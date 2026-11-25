@@ -1071,10 +1071,12 @@ impl CheckCtx<'_> {
             // Non-rec fields never go through the SCC group loop, so doc
             // comment annotations must be applied here (GitHub issue #24).
             let value = self.infer_expr(e);
-            let (value_ty, err) = self.bind_name(name, value);
+            let (_value_ty, err) = self.bind_name(name, value);
             self.deferred_errors.extend(err);
 
-            fields.insert(name_text, value_ty);
+            // Expose the name slot, not the value: annotations add their
+            // `Named` alias as a lower bound on the slot only.
+            fields.insert(name_text, self.ty_for_name_direct(name));
         }
 
         let dyn_ty = if !bindings.dynamics.is_empty() {

@@ -965,6 +965,20 @@ error_case!(
     matches TixDiagnosticKind::TypeMismatch { .. }
 );
 
+/// Selecting an annotated non-rec field keeps the alias name, as a `let`
+/// reference does.
+#[test]
+fn non_rec_attrset_field_annotation_alias_on_select() {
+    let ty = get_inferred_root(indoc! {"
+        # type Port = int;
+        {
+            /** type: p :: Port */
+            p = 1;
+        }.p
+    "});
+    assert_eq!(format!("{ty}"), "Port");
+}
+
 /// Look up the type of a named binding by text name, with aliases loaded.
 /// When the same name has multiple NameIds (e.g. definition + inherit reference),
 /// prefer the version without unions/intersections (the clean early-canonicalized form).
