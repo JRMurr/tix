@@ -1056,18 +1056,15 @@ impl CheckCtx<'_> {
                 continue;
             }
 
-            let name_ty = self.ty_for_name_direct(name);
-            let value_ty = match value {
-                BindingValue::Inherit(e) | BindingValue::Expr(e) | BindingValue::InheritFrom(e) => {
-                    self.infer_expr(e)?
-                }
-            };
-            // Named types flow through constrain_equal automatically.
-            self.constrain_equal(value_ty, name_ty)?;
+            let (BindingValue::Inherit(e) | BindingValue::Expr(e) | BindingValue::InheritFrom(e)) =
+                value;
 
             // Non-rec fields never go through the SCC group loop, so doc
             // comment annotations must be applied here (GitHub issue #24).
-            self.apply_type_annotation(name, value_ty)?;
+            // Errors are deferred so one bad field keeps its siblings' types.
+            let value = self.infer_expr(e);
+            let (value_ty, err) = self.bind_name(name, value);
+            self.deferred_errors.extend(err);
 
             fields.insert(name_text, value_ty);
         }

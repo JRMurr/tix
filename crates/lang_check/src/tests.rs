@@ -8699,6 +8699,48 @@ fn get_name_type_partial(src: &str, name: &str) -> Option<RootTy> {
     best.map(|ty| RootTy::new(ty, result.arena.clone()))
 }
 
+/// A failed annotation on one non-rec attrset field must not abort inference
+/// of its siblings, matching the `let` recovery above.
+#[test]
+fn attrset_error_recovery_annotation_mismatch() {
+    let nix = indoc! {"
+        {
+            /** type: foo :: string -> int */
+            foo = x: x;
+            # type: bar :: int
+            bar = ''s'';
+            baz = 1;
+            qux = y: y + 1;
+        }
+    "};
+
+    let baz = get_name_type_partial(nix, "baz");
+    let qux = get_name_type_partial(nix, "qux");
+    assert_eq!(baz.expect("baz should have a type"), expected_ty!(Int));
+    assert_eq!(
+        qux.expect("qux should have a type"),
+        expected_ty!(Number -> Number)
+    );
+
+    let result = crate::CheckBuilder::from_source(
+        nix,
+        Arc::new(TypeAliasRegistry::default()),
+        HashMap::default(),
+        Arc::default(),
+    )
+    .run();
+    let mismatches = result
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, TixDiagnosticKind::TypeMismatch { .. }))
+        .count();
+    assert_eq!(
+        mismatches, 2,
+        "both foo and bar should report: {:?}",
+        result.diagnostics
+    );
+}
+
 /// When one binding in a let block has a type error, other bindings in the
 /// same SCC group should still receive their inferred types.
 #[test]
