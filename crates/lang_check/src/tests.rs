@@ -8741,6 +8741,19 @@ fn attrset_error_recovery_annotation_mismatch() {
     );
 }
 
+/// Errors in `inherit (src)` sources and dynamic keys must not abort the
+/// attrset either.
+#[test]
+fn attrset_error_recovery_inherit_from_and_dynamic() {
+    let inherit_from = "{ inherit (-''a'') x; d = 1; }";
+    let dynamic = "{ ${-''a''} = 1; d = 1; }";
+
+    for nix in [inherit_from, dynamic] {
+        let d = get_name_type_partial(nix, "d");
+        assert_eq!(d.expect("d should have a type"), expected_ty!(Int), "{nix}");
+    }
+}
+
 /// When one binding in a let block has a type error, other bindings in the
 /// same SCC group should still receive their inferred types.
 #[test]

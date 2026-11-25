@@ -1008,8 +1008,9 @@ impl CheckCtx<'_> {
     /// returns the AttrSetTy for attrsets.
     fn infer_bindings(&mut self, bindings: &Bindings) -> Result<(), LocatedError> {
         // Infer inherit-from expressions.
+        // Errors below are deferred so one bad entry keeps its siblings' types.
         for &from_expr in bindings.inherit_froms.iter() {
-            self.infer_expr(from_expr)?;
+            self.infer_deferring(from_expr);
         }
 
         for &(name, value) in bindings.statics.iter() {
@@ -1032,13 +1033,21 @@ impl CheckCtx<'_> {
         Ok(())
     }
 
+    /// Infer `e` for its side effects, deferring any error.
+    fn infer_deferring(&mut self, e: ExprId) {
+        if let Err(err) = self.infer_expr(e) {
+            self.deferred_errors.push(err);
+        }
+    }
+
     /// Like infer_bindings, but also constructs the AttrSetTy for use in attrset expressions.
     fn infer_bindings_to_attrset(
         &mut self,
         bindings: &Bindings,
     ) -> Result<AttrSetTy<TyId>, LocatedError> {
+        // Errors below are deferred so one bad entry keeps its siblings' types.
         for &from_expr in bindings.inherit_froms.iter() {
-            self.infer_expr(from_expr)?;
+            self.infer_deferring(from_expr);
         }
 
         let mut fields = BTreeMap::new();
@@ -1061,7 +1070,6 @@ impl CheckCtx<'_> {
 
             // Non-rec fields never go through the SCC group loop, so doc
             // comment annotations must be applied here (GitHub issue #24).
-            // Errors are deferred so one bad field keeps its siblings' types.
             let value = self.infer_expr(e);
             let (value_ty, err) = self.bind_name(name, value);
             self.deferred_errors.extend(err);
@@ -1079,8 +1087,8 @@ impl CheckCtx<'_> {
             // For now, infer the expressions (to populate sub-expression types)
             // but don't track dynamic keys in the attrset type.
             for &(key_expr, value_expr) in bindings.dynamics.iter() {
-                self.infer_expr(key_expr)?;
-                self.infer_expr(value_expr)?;
+                self.infer_deferring(key_expr);
+                self.infer_deferring(value_expr);
             }
             None
         } else {
