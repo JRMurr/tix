@@ -174,6 +174,10 @@ impl CheckCtx<'_> {
             OutputTy::Top => self.new_var(),
             // Extern: wrap back as a Frozen type for inference.
             OutputTy::Extern(owned) => self.intern_frozen_owned_ty(owned),
+            OutputTy::Pred(asserted) => {
+                let asserted = self.intern_output_ty_guarded(arena, *asserted, var_map, ref_cache);
+                self.alloc_concrete(Ty::Pred(asserted))
+            }
         };
 
         ref_cache.insert(ty, result);

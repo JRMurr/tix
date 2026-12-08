@@ -13,9 +13,10 @@ use std::sync::Arc;
 
 use crate::arc_ty::{
     needs_parens_in_intersection_member, needs_parens_in_lambda_param, needs_parens_in_neg,
-    needs_parens_in_union_member, tyvar_name, DisplayConfig, UNKNOWN_TYVAR,
+    needs_parens_in_pred, needs_parens_in_union_member, tyvar_name, DisplayConfig,
+    PRED_ANON_SUBJECT, UNKNOWN_TYVAR,
 };
-use crate::{AttrSetTy, OutputTy, Substitutions};
+use crate::{AttrSetTy, OutputTy, PrimitiveTy, Substitutions};
 use la_arena::{Arena, Idx};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -275,6 +276,15 @@ impl TypeArena {
     }
 
     /// Returns true if this type or any child contains a Neg.
+    /// How the argument is spelled in a displayed `a -> a is T`: the param's
+    /// type variable, or `_` when the param is anything else.
+    fn pred_subject(&self, param: TyRef) -> String {
+        match &self[param] {
+            OutputTy::TyVar(var) => tyvar_name(*var),
+            _ => PRED_ANON_SUBJECT.to_string(),
+        }
+    }
+
     pub fn contains_neg(&self, ty: TyRef) -> bool {
         self.any_node_matches(ty, &|node| matches!(node, OutputTy::Neg(_)))
     }
@@ -564,10 +574,30 @@ impl TypeArena {
                     if !state.budget_exceeded {
                         state.push(buf, " -> ");
                     }
+
+                    let (shown, close) = match &self[*body] {
+                        OutputTy::Pred(asserted) => {
+                            let parens = needs_parens_in_pred(&self[*asserted]);
+                            let open = if parens { "(" } else { "" };
+                            if !state.budget_exceeded {
+                                let subject = self.pred_subject(*param);
+                                state.push(buf, &format!("{subject} is {open}"));
+                            }
+                            (*asserted, if parens { ")" } else { "" })
+                        }
+                        _ => (*body, ""),
+                    };
                     if !state.budget_exceeded {
-                        self.write_truncated(*body, buf, state, depth + 1);
+                        self.write_truncated(shown, buf, state, depth + 1);
+                    }
+                    if !state.budget_exceeded {
+                        state.push(buf, close);
                     }
                 }
+            }
+            // Outside a lambda body a predicate is just a bool.
+            OutputTy::Pred(_) => {
+                state.push(buf, &format!("{}", PrimitiveTy::Bool));
             }
             OutputTy::AttrSet(attr) => {
                 if state.at_depth_limit(depth) {
@@ -942,7 +972,7 @@ fn structurally_eq_inner(
         (OutputTy::Named(an, ai), OutputTy::Named(bn, bi)) => {
             an == bn && structurally_eq_inner(a_arena, *ai, b_arena, *bi, visited)
         }
-        (OutputTy::Neg(ai), OutputTy::Neg(bi)) => {
+        (OutputTy::Neg(ai), OutputTy::Neg(bi)) | (OutputTy::Pred(ai), OutputTy::Pred(bi)) => {
             structurally_eq_inner(a_arena, *ai, b_arena, *bi, visited)
         }
         // Extern: follow through to the external arena.
@@ -987,11 +1017,23 @@ fn write_ty(arena: &TypeArena, ty: TyRef, f: &mut fmt::Formatter<'_>) -> fmt::Re
         }
         OutputTy::Lambda { param, body } => {
             if needs_parens_in_lambda_param(&arena[*param]) {
-                write!(f, "({}) -> {}", arena.display(*param), arena.display(*body))
+                write!(f, "({}) -> ", arena.display(*param))?;
             } else {
-                write!(f, "{} -> {}", arena.display(*param), arena.display(*body))
+                write!(f, "{} -> ", arena.display(*param))?;
+            }
+
+            let OutputTy::Pred(asserted) = &arena[*body] else {
+                return write!(f, "{}", arena.display(*body));
+            };
+            let subject = arena.pred_subject(*param);
+            if needs_parens_in_pred(&arena[*asserted]) {
+                write!(f, "{subject} is ({})", arena.display(*asserted))
+            } else {
+                write!(f, "{subject} is {}", arena.display(*asserted))
             }
         }
+        // Outside a lambda body a predicate is just a bool.
+        OutputTy::Pred(_) => write!(f, "{}", PrimitiveTy::Bool),
         OutputTy::AttrSet(attr) => write_attrset_display(arena, attr, f),
         OutputTy::Union(members) => {
             for (i, &m) in members.iter().enumerate() {
@@ -1111,7 +1153,7 @@ impl TruncState<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{arc_ty, PrimitiveTy};
+    use crate::arc_ty;
 
     /// Build a simple OwnedTy from a closure that populates an arena.
     fn make_owned(f: impl FnOnce(&mut TypeArena) -> TyRef) -> OwnedTy {
@@ -1261,6 +1303,56 @@ mod tests {
             arena.intern(OutputTy::Named("Bar".into(), inner))
         });
         assert!(!a.structurally_eq(&b));
+    }
+
+    /// `var -> Pred(asserted)` over the given param.
+    fn predicate_over(arena: &mut TypeArena, param: TyRef, asserted: TyRef) -> TyRef {
+        let body = arena.intern(OutputTy::Pred(asserted));
+        arena.intern(OutputTy::Lambda { param, body })
+    }
+
+    #[test]
+    fn pred_displays_with_param_var_as_subject() {
+        let owned = make_owned(|arena| {
+            let param = arena.intern(OutputTy::TyVar(0));
+            let string = arena.intern(OutputTy::Primitive(PrimitiveTy::String));
+            predicate_over(arena, param, string)
+        });
+
+        assert_eq!(owned.to_string(), "a -> a is string");
+        assert_eq!(
+            owned
+                .arena
+                .display_truncated(owned.root, &DisplayConfig::cli()),
+            "a -> a is string"
+        );
+    }
+
+    #[test]
+    fn pred_displays_anonymous_subject_for_concrete_param() {
+        let owned = make_owned(|arena| {
+            let param = arena.intern(OutputTy::Primitive(PrimitiveTy::Int));
+            let asserted_param = arena.intern(OutputTy::TyVar(0));
+            let asserted_body = arena.intern(OutputTy::TyVar(1));
+            let asserted = arena.intern(OutputTy::Lambda {
+                param: asserted_param,
+                body: asserted_body,
+            });
+            predicate_over(arena, param, asserted)
+        });
+
+        assert_eq!(owned.to_string(), "int -> _ is (a -> b)");
+    }
+
+    #[test]
+    fn pred_outside_lambda_body_displays_as_bool() {
+        let owned = make_owned(|arena| {
+            let null = arena.intern(OutputTy::Primitive(PrimitiveTy::Null));
+            let pred = arena.intern(OutputTy::Pred(null));
+            arena.intern(OutputTy::List(pred))
+        });
+
+        assert_eq!(owned.to_string(), "[bool]");
     }
 
     #[test]

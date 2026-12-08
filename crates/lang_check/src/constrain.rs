@@ -87,6 +87,13 @@ impl CheckCtx<'_> {
             return Ok(());
         }
 
+        // A predicate is a plain bool for subtyping: declared predicates are
+        // trusted, never checked. Demoting here also keeps `Pred` out of
+        // variable bounds, so it cannot leak into the return type of a
+        // lambda whose argument it does not describe (`x: isCommand y`).
+        let sub = self.demote_pred(sub);
+        let sup = self.demote_pred(sup);
+
         // Reflexivity: identical ids are trivially subtypes.
         if sub == sup {
             return Ok(());
@@ -164,6 +171,15 @@ impl CheckCtx<'_> {
                 (false, false) => self.constrain_concrete(sub, sup),
             }
         })
+    }
+
+    /// `bool` if `ty` is a predicate type, `ty` otherwise.
+    fn demote_pred(&mut self, ty: TyId) -> TyId {
+        if self.types.is_var(ty) || !matches!(self.types.concrete_ref(ty), Ty::Pred(_)) {
+            return ty;
+        }
+
+        self.alloc_prim(lang_ty::PrimitiveTy::Bool)
     }
 
     /// Structural subtyping between two concrete types.

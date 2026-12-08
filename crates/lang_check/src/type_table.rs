@@ -39,6 +39,7 @@ impl TypeHead {
             Ty::Lambda { .. } => TypeHead::Lambda,
             Ty::AttrSet(_) => TypeHead::AttrSet,
             Ty::Neg(_) => TypeHead::Neg,
+            Ty::Pred(_) => TypeHead::Primitive(PrimitiveTy::Bool),
             Ty::Inter(_, _) => TypeHead::Inter,
             Ty::Union(_, _) => TypeHead::Union,
             Ty::Named(_, _) => TypeHead::Named,
@@ -221,7 +222,7 @@ impl TypeTable {
                 Ty::Union(a, b) | Ty::Inter(a, b) => {
                     self.variable_free.contains(a) && self.variable_free.contains(b)
                 }
-                Ty::Neg(i) | Ty::Named(_, i) => self.variable_free.contains(i),
+                Ty::Neg(i) | Ty::Named(_, i) | Ty::Pred(i) => self.variable_free.contains(i),
                 Ty::Frozen(_) => true, // always variable-free (no TyIds)
             },
         };

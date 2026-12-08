@@ -176,6 +176,8 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
         ),
         OutputTy::Named(_, inner) => output_ty_to_parsed_ty(arena, *inner),
         OutputTy::Neg(_) => ParsedTy::Top, // approximation
+        // TODO: keep the predicate once the type grammar has `is`.
+        OutputTy::Pred(_) => ParsedTy::Primitive(lang_ty::PrimitiveTy::Bool),
         OutputTy::Top => ParsedTy::Top,
         OutputTy::Bottom => ParsedTy::Bottom,
         OutputTy::Extern(ext) => owned_ty_to_parsed_ty(ext),

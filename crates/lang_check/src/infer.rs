@@ -968,6 +968,11 @@ impl CheckCtx<'_> {
                         Ty::Neg(inner) => {
                             extrude_single!(inner, polarity.flip(), |e| Ty::Neg(e))
                         }
+                        // The asserted type is copied at the predicate's own
+                        // polarity; each instantiation gets its own field vars.
+                        Ty::Pred(asserted) => {
+                            extrude_single!(asserted, polarity, |e| Ty::Pred(e))
+                        }
                         // Intersection and Union: covariant — polarity preserved.
                         // This is what makes narrowing survive generalization:
                         // Inter(α, ¬T) extrudes to Inter(α', ¬T') where α' is
@@ -1557,7 +1562,7 @@ impl CheckCtx<'_> {
                     self.lift_reachable_vars_inner(a, visited);
                     self.lift_reachable_vars_inner(b, visited);
                 }
-                Ty::Neg(inner) => {
+                Ty::Neg(inner) | Ty::Pred(inner) => {
                     self.lift_reachable_vars_inner(inner, visited);
                 }
                 Ty::Named(_, inner) => {

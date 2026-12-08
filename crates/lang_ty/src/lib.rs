@@ -73,6 +73,13 @@ where
     #[debug("Named({_0:?}, {_1:?})")]
     Named(smol_str::SmolStr, R),
 
+    /// Predicate type — `bool` that is `true` iff the argument of the
+    /// enclosing `Lambda` is a `T` (written `a -> a is T`). Only meaningful
+    /// as a `Lambda` body; everywhere else, and for all subtyping, it is
+    /// `bool`. See docs/internal/predicate-types-design.md.
+    #[debug("Pred({_0:?})")]
+    Pred(R),
+
     /// A frozen (rigid) type from a cross-file import. Wraps a fully-resolved
     /// OwnedTy (arena + root index) without eagerly converting it to inference
     /// TyIds. Fields are materialized on demand when constrain encounters the
