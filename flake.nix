@@ -97,6 +97,14 @@
 
           devShells = {
             default = pkgs.mkShell {
+              # `packages` (nativeBuildInputs) puts dev's share/ on XDG_DATA_DIRS,
+              # which is how shells find its completions under direnv.
+              packages = [
+                (nargs.lib.mkCli pkgs {
+                  name = "dev";
+                  file = "commands.nix";
+                })
+              ];
               buildInputs = [
                 rustAttrs.rust-shell
                 (pkgs.cargo-tarpaulin.override ({ rustPlatform = rustAttrs.rustPlatform; }))
@@ -109,10 +117,6 @@
                 pkgs.nixfmt
 
                 # common
-                (nargs.lib.mkCli pkgs {
-                  name = "dev";
-                  file = "commands.nix";
-                })
                 pkgs.mdbook
                 pkgs.mdbook-mermaid
               ];

@@ -111,11 +111,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796692371,
-        "narHash": "sha256-4UpBxi7natR/yd7IFuCuOICpWhnT/OZkoBi5eUVmlXc=",
+        "lastModified": 1796746019,
+        "narHash": "sha256-9iA5vAlSp+4wj3LTIQqoQD5/3wxmKs6eN2yFh//tVxw=",
         "owner": "JRMurr",
         "repo": "nargs",
-        "rev": "435eb9d021d9485e405bfaf83877bf567f4b27d3",
+        "rev": "c7008977fa30d8c56f3f8196ccbc26d9a7091326",
         "type": "github"
       },
       "original": {
