@@ -175,6 +175,8 @@ in result: if tree.isCommand result then result._nargs else null
 
 `isShort` is not a predicate: its second conjunct is not a test tix recognizes, so `false` would not mean "not a string". Only exact bodies are inferred — built from `is*` builtins, `x ? field`, `x == null`, calls to other predicates, and `&&`, `||`, `!`.
 
+The `is*` builtins have predicate types themselves (`builtins.isString :: a -> a is string`), so a renamed one (`check = builtins.isString`) still narrows.
+
 For a test tix can't read, declare the predicate. In a stub:
 
 ```tix

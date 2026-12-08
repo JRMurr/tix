@@ -161,9 +161,20 @@ impl CheckCtx<'_> {
             // Priority 1 — Type predicates & simple functions
             // =================================================================
 
-            // a -> bool
+            // a -> a is T
             "isAttrs" | "isBool" | "isFloat" | "isFunction" | "isInt" | "isList" | "isNull"
-            | "isPath" | "isString" | "pathExists" => synth_ty!(self; a => a -> Bool),
+            | "isPath" | "isString" => {
+                let test = lang_ast::narrow::builtin_type_test(name)
+                    .expect("every `is*` builtin has a narrowing test");
+                let param = self.new_var();
+                let asserted = self.test_ty(&test);
+                let body = self.alloc_concrete(Ty::Pred(asserted));
+
+                Ok(self.alloc_concrete(Ty::Lambda { param, body }))
+            }
+
+            // a -> bool
+            "pathExists" => synth_ty!(self; a => a -> Bool),
 
             // a -> string
             "typeOf" | "toString" | "toJSON" | "readFile" => synth_ty!(self; a => a -> String),

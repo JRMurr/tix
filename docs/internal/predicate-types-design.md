@@ -224,8 +224,8 @@ and narrow the else branch (`¬A ∧ ¬B`), but not the then branch.
    `nargs.isCommand` through an attrset field, chained predicate, inexact body
    stays `bool`.
 5. Builtin `is*` get predicate types (renamed aliases start narrowing);
-   `lib.tix` via `gen_lib_stubs.py`. **Dropped**: works, but shifts type
-   allocation order, which flips an order-dependent E015 check and adds 4
-   nixpkgs errors (see SESSION.md).
+   `lib.isAttrs` via `gen_lib_stubs.py`. Needed E015 made order-independent
+   first: the changed allocation order flipped its verdict on four
+   `string | null` interpolations in nixpkgs.
 6. `docs/src`, nargs `nargs.tix`, nixpkgs `tix check` diff against a baseline
    taken before step 1.

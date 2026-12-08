@@ -129,6 +129,22 @@ const COMPOUND_PREDICATES: &[(&str, NarrowPredicate)] = &[
     ("isFunction", NarrowPredicate::IsFunction),
 ];
 
+/// The test a builtin `is*` function performs on its argument:
+/// `isString` → `IsType(string)`, `isAttrs` → `IsAttrSet`.
+pub fn builtin_type_test(builtin: &str) -> Option<NarrowPredicate> {
+    let on_primitive = TYPE_PREDICATES
+        .iter()
+        .find(|(name, _)| *name == builtin)
+        .map(|&(_, prim)| NarrowPredicate::IsType(prim));
+
+    on_primitive.or_else(|| {
+        COMPOUND_PREDICATES
+            .iter()
+            .find(|(name, _)| *name == builtin)
+            .map(|(_, test)| test.clone())
+    })
+}
+
 /// Look up a narrowing predicate by builtin leaf name and return the
 /// corresponding NarrowInfo for the given variable.
 fn narrow_info_for_predicate(leaf_name: &str, narrowed_var: NameId) -> Option<NarrowInfo> {

@@ -10480,3 +10480,45 @@ fn interpolating_union_without_strings_is_rejected() {
         );
     }
 }
+
+// ------------------------------------------------------------------------------
+// Builtin `is*` as predicate types
+// ------------------------------------------------------------------------------
+
+#[test]
+fn builtin_type_tests_are_predicates() {
+    assert_eq!(inferred_predicate("builtins.isString"), "a -> a is string");
+    assert_eq!(inferred_predicate("builtins.isNull"), "a -> a is null");
+    assert_eq!(inferred_predicate("builtins.isAttrs"), "a -> a is { ... }");
+    assert_eq!(inferred_predicate("builtins.pathExists"), "a -> bool");
+}
+
+/// A renamed builtin is not recognized by name; its type still narrows.
+#[test]
+fn renamed_builtin_test_narrows() {
+    let (_, result) = check_str(indoc! {"
+        let
+          tests = { text = builtins.isString; };
+          f = x: if tests.text x then builtins.stringLength x else x + 1;
+        in f 1
+    "});
+    result.expect("`tests.text x` should narrow like `isString x`");
+}
+
+/// The shipped `lib.isAttrs` stub is a predicate, so a renamed copy narrows.
+#[test]
+fn renamed_lib_is_attrs_narrows() {
+    let registry = registry_from_tix(include_str!("../../../stubs/lib.tix"));
+    let (_, result) = check_str_with_aliases(
+        indoc! {"
+            let
+              /** type: lib :: Lib */
+              lib = import ./lib.nix;
+              isSet = lib.isAttrs;
+              f = x: if isSet x then x.name else null;
+            in f 1
+        "},
+        &registry,
+    );
+    result.expect("`isSet x` should narrow like `lib.isAttrs x`");
+}
