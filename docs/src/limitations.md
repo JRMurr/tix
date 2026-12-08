@@ -42,7 +42,6 @@ Narrowing works well for most common patterns (see [Type System](./type-system.m
   - Declared predicates are trusted, not checked against the body.
   - A union predicate (`a is int | string`) narrows the else-branch only.
   - Curried predicates (`isType "option" v`) and renamed builtins (`check = builtins.isString`) don't narrow.
-  - `if isCommand x then x.name …` narrows `x` but doesn't type `x.name` from `Command`'s fields.
   - `~T` (as in the inferred `a -> a is ~null`) can't be written in an annotation.
 - **Value equality**: `if x == "foo"` doesn't narrow `x` to the literal `"foo"` (no literal types).
 - **Overloaded function annotations**: intersection-type annotations (e.g. `(int -> int) & (string -> string)`) are trusted, not verified per-branch.

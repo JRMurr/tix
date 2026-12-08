@@ -10429,3 +10429,21 @@ fn predicate_keeps_primitive_fact_before_lacks_field() {
     "});
     result.expect("then-branch is unreachable for null");
 }
+
+/// A read through the narrowed value has the asserted type's field type.
+#[test]
+fn stub_predicate_types_field_reads() {
+    let registry = registry_from_tix(COMMAND_STUBS);
+
+    let root =
+        get_inferred_root_with_aliases("x: if isCommand x then x._nargs.name else 0", &registry);
+    assert!(root.to_string().ends_with("-> int | string"), "{root}");
+
+    let (_, result) =
+        check_str_with_aliases("x: if isCommand x then x._nargs.name + 1 else 0", &registry);
+    let error = result
+        .expect_err("`Command._nargs.name` is a string")
+        .kind
+        .to_string();
+    assert!(error.contains("cannot apply `+`"), "{error}");
+}

@@ -193,10 +193,6 @@ which have no type until the enclosing lambda is walked.
 ## Out of scope
 
 - Checking a declared predicate against the function body.
-- Field types of the asserted type on reads: `if isCommand x then x.name …`
-  does not see `Command.name`. `α ∧ C <: { f: γ }` never links `γ` to `C.f`
-  (pre-existing for `x ? f`; see SESSION.md). The narrowed value itself is
-  `x & Command` when returned.
 - One-sided predicates (true ⇒ `T`, false ⇒ nothing).
 - `~T` in the type grammar: `a is ~null` displays but does not parse back.
   Same gap as all negation types today.
