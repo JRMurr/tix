@@ -28,3 +28,6 @@ repo-check-results/
 
 # hegel failure database (per-crate, created on first failure)
 .hegel/
+
+# nargs tix stubs, linked by the dev shell
+.nargs/

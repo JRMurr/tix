@@ -120,6 +120,12 @@
                 pkgs.mdbook
                 pkgs.mdbook-mermaid
               ];
+
+              # tix stubs for commands.nix, pinned to the locked nargs (see tix.toml).
+              shellHook = ''
+                mkdir -p .nargs
+                ln -sfn ${nargs}/nargs.tix .nargs/nargs.tix
+              '';
             };
           };
           packages = {
