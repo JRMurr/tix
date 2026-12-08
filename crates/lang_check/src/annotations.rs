@@ -185,13 +185,15 @@ impl CheckCtx<'_> {
     }
 
     /// If `name_id` has a doc comment type annotation (e.g. `/** type: x :: int */`),
-    /// constrain `ty` to match the declared type. Returns Ok(()) if no annotation
-    /// is present or if the constraint succeeds.
+    /// constrain `ty` to match the declared type.
+    ///
+    /// Returns the declared type when it is a predicate (`a -> a is T`): it
+    /// then stands in for the inferred type of the binding.
     pub(crate) fn apply_type_annotation(
         &mut self,
         name_id: NameId,
         ty: TyId,
-    ) -> Result<(), LocatedError> {
+    ) -> Result<Option<TyId>, LocatedError> {
         // Extract doc strings without borrowing self mutably so we can
         // emit diagnostics for parse errors afterwards.
         let docs = self.module.type_dec_map.docs_for_name(name_id).cloned();
@@ -242,7 +244,7 @@ impl CheckCtx<'_> {
                              but not verified against the body"
                         .into(),
                 });
-                return Ok(());
+                return Ok(None);
             }
 
             // Guard: skip annotations whose arity is LESS than the expression's
@@ -268,7 +270,7 @@ impl CheckCtx<'_> {
                     annotation_arity: annot_arity,
                     expression_arity: expr_arity,
                 });
-                return Ok(());
+                return Ok(None);
             }
 
             // Annotations that contain union types in function parameters can't
@@ -304,7 +306,7 @@ impl CheckCtx<'_> {
                 let name_slot = self.ty_for_name_direct(name_id);
                 self.types.storage.add_lower_bound(name_slot, annotation_ty);
                 self.propagate_annotation_bounds(annotation_ty, name_id);
-                return Ok(());
+                return Ok(None);
             }
 
             let annotation_ty = self.intern_fresh_ty(known_ty);
@@ -315,9 +317,16 @@ impl CheckCtx<'_> {
             let name_slot = self.ty_for_name_direct(name_id);
             self.types.storage.add_lower_bound(name_slot, annotation_ty);
             self.propagate_annotation_bounds(annotation_ty, name_id);
+
+            // The body only ever infers `bool` for a test tix cannot read
+            // (`v.type or null == "derivation"`), and `constrain` reads
+            // `Pred` as `bool`, so the declared predicate would be lost.
+            if self.is_predicate(annotation_ty) {
+                return Ok(Some(annotation_ty));
+            }
         }
 
-        Ok(())
+        Ok(None)
     }
 
     /// Walk an interned annotation type and the corresponding expression in

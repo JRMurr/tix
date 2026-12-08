@@ -71,19 +71,26 @@ error. Curried predicates work: `string -> a -> a is { ... }`.
 
 ## Narrowing at the call site
 
-For `if f x` where `f`'s type is `_ -> Pred(T)`:
+For `if f x` where `f`'s type is `_ -> Pred(T)`, the fact is `T` in the then
+branch and `¬T` (pushed to the atoms by De Morgan) in the else branch. The
+fact is split into the members of its intersection, and each *usable* member
+is applied as its own narrowing, through the same code as an inline test.
 
-- then: `x ∧ T`.
-- else: `x ∧ ¬T` when `¬T` is representable, otherwise not narrowed.
-
-Representable negations (the forms narrowing already produces):
-
-| `T` | `¬T` |
+| Member | Usable |
 |---|---|
-| primitive `p` | `~p` |
-| `~p` | `p` |
-| union of the above | intersection of the negations |
-| `{ f: _, ... }` (single field, open) | `~{ f: ⊤, ... }` |
+| primitive, record, list, function | yes |
+| `~p` for a primitive `p` | yes |
+| `~{ f: _, ... }` (single untyped field, open) | yes |
+| any other negation (`~{ ... }`, `~[a]`, `~{ f: int, ... }`) | no |
+| union | no (see Risk) |
+
+Dropping a member only weakens the narrowing. So `T` can be anything; what a
+branch gets is whatever part of the fact narrowing can express.
+
+A "lacks field" narrowing restarts from the bare variable (pre-existing, for
+variable isolation), discarding earlier facts. The typed path moves earlier
+primitive facts after it so they survive; earlier structural facts are lost,
+as they are inline.
 
 ## Inferred predicates
 
@@ -109,18 +116,24 @@ enum PredShape {
 - `Test` → its constraint type (the predicate→type half of
   `compute_narrow_override`, extracted).
 - `Callee` → the callee's `T`; no predicate if the callee has none.
-- `And` → `Inter`, `Or` → `Union`, `Not` → `¬T` per the table; no predicate if
-  unrepresentable.
+- `And` → `Inter`, `Or` → `Union`, `Not` → `¬T` by De Morgan. Any negation is
+  allowed in the type; usability is decided at the call site.
+- `isAttrs v && v ? f` → `{ f: β, ... }` alone, so its negation stays usable.
 - `v == 1` and similar non-singleton comparisons are not exact → no predicate.
 
 Examples:
 
 | Body | Type |
 |---|---|
-| `isAttrs v && v ? _nargs` | `a -> a is { ... } & { _nargs: b, ... }` |
+| `isAttrs v && v ? _nargs` | `a -> a is { _nargs: b, ... }` |
+| `!(isAttrs v)` | `a -> a is ~{ ... }` |
 | `v != null` | `a -> a is ~null` |
 | `isString v \|\| isPath v` | `a -> a is string \| path` |
 | `isString v && f v` | `a -> bool` |
+
+A doc-comment annotation `p :: a -> a is T` binds the name to the declared
+type instead of the inferred one (the body only infers `bool`, and constrain
+reads `Pred` as `bool`).
 
 Export needs nothing new: the predicate is part of the lambda's type, so it
 flows through generalization, `FileSignature`, `Frozen` imports, attrset fields
@@ -188,6 +201,9 @@ which have no type until the enclosing lambda is walked.
 - `~T` in the type grammar: `a is ~null` displays but does not parse back.
   Same gap as all negation types today.
 - Negating records (beyond single-field), lists, functions in the else branch.
+- Narrowing by a union: `isInt v || isString v` narrows the else branch only.
+- Curried predicates (`isType "option" v`): the `Pred` is read as `bool` when
+  the partial application's result flows into a variable.
 - Predicates on pattern params (`{ a, ... }: ...`), on a non-final argument, or
   on anything but a local name at the call site (`isCommand x.y`).
 - Callee with several lower bounds (`(if c then isA else isB) x`).
@@ -195,9 +211,10 @@ which have no type until the enclosing lambda is walked.
 
 ## Risk
 
-`Or` narrows to `x ∧ (A | B)`. SESSION.md records a bug in constraining a
-record against a union containing negated/intersected records. If `Or` hits it,
-`Or` yields no predicate in this branch and the bug stays in SESSION.md.
+Materialized: narrowing to `x ∧ (A | B)` gives false errors on a later
+`isString x` or `x + 1` (no rule distributes the intersection over the union;
+overloads do not resolve on `int | string`). Union predicates keep their type
+and narrow the else branch (`¬A ∧ ¬B`), but not the then branch.
 
 ## Steps (one commit each, test first)
 

@@ -365,7 +365,11 @@ impl CheckCtx<'_> {
             return (ty, Some(err));
         }
 
-        (ty, self.apply_type_annotation(name, ty).err())
+        match self.apply_type_annotation(name, ty) {
+            Ok(Some(declared_pred)) => (declared_pred, None),
+            Ok(None) => (ty, None),
+            Err(err) => (ty, Some(err)),
+        }
     }
 
     /// Infer an SCC group, returning any errors that occurred. Cleanup (level
@@ -440,10 +444,16 @@ impl CheckCtx<'_> {
         // may have Named lower bounds from apply_type_annotation that aren't
         // visible on the concrete type itself.
         let canon_start = std::time::Instant::now();
-        for &(name_id, _ty) in &inferred {
-            let name_slot = self.ty_for_name_direct(name_id);
+        for &(name_id, bound_ty) in &inferred {
+            // A predicate is shown as bound: the name slot also holds the
+            // same lambda with the `Pred` read as `bool`, and their union
+            // would print as `(a -> bool) | (a -> a is T)`.
+            let root = match self.is_predicate(bound_ty) {
+                true => bound_ty,
+                false => self.ty_for_name_direct(name_id),
+            };
             let (mut arena, ty) =
-                canonicalize_standalone(&self.types.storage, name_slot, Polarity::Positive);
+                canonicalize_standalone(&self.types.storage, root, Polarity::Positive);
             let simplified = simplify(&mut arena, ty);
             self.early_canonical
                 .insert(name_id, (Arc::new(arena), simplified));

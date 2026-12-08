@@ -442,6 +442,127 @@ fn by_callee(module: &Mod, name_res: &NameRes, fun: ExprId, arg: ExprId) -> Opti
     })
 }
 
+// ==============================================================================
+// Predicate shapes — what a lambda body tests about its parameter
+// ==============================================================================
+
+/// A lambda body that is, in full, a test on the lambda's parameter: the
+/// body is `true` exactly when the parameter satisfies the shape. Inference
+/// turns it into the `T` of `a -> a is T`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PredShape {
+    /// A recognized test on the parameter: `isString v`, `v ? f`,
+    /// `v == null`. Only the positive predicates (`IsType`, `HasField`,
+    /// `IsAttrSet`, `IsList`, `IsFunction`) appear here.
+    Test(NarrowPredicate),
+    /// `g v` for any other callee: whatever `g`'s type asserts, if anything.
+    Callee(ExprId),
+    And(Box<PredShape>, Box<PredShape>),
+    Or(Box<PredShape>, Box<PredShape>),
+    Not(Box<PredShape>),
+}
+
+/// The shape of `body` as a test on `param`, or `None` if any part of it is
+/// not one. Exactness is the point: with an unrecognized conjunct
+/// (`isString v && f v 3`) a `false` result proves nothing, so there is no
+/// `T` the body is true *iff* the parameter is.
+pub fn predicate_shape(
+    module: &Mod,
+    name_res: &NameRes,
+    binding_exprs: &BindingExprs,
+    body: ExprId,
+    param: NameId,
+) -> Option<PredShape> {
+    crate::stack::with_stack(|| {
+        let recurse = |expr| predicate_shape(module, name_res, binding_exprs, expr, param);
+        let both = |lhs, rhs| Some((Box::new(recurse(lhs)?), Box::new(recurse(rhs)?)));
+
+        match &module[body] {
+            Expr::UnaryOp {
+                op: rnix::ast::UnaryOpKind::Invert,
+                expr: inner,
+            } => Some(PredShape::Not(Box::new(recurse(*inner)?))),
+
+            Expr::BinOp {
+                lhs,
+                rhs,
+                op: BinOP::Normal(NormalBinOp::Bool(crate::BoolBinOp::And)),
+            } => both(*lhs, *rhs).map(|(a, b)| PredShape::And(a, b)),
+
+            Expr::BinOp {
+                lhs,
+                rhs,
+                op: BinOP::Normal(NormalBinOp::Bool(crate::BoolBinOp::Or)),
+            } => both(*lhs, *rhs).map(|(a, b)| PredShape::Or(a, b)),
+
+            Expr::Apply { fun, arg } => {
+                // `builtins.hasAttr "f" v`
+                if let Some(info) =
+                    try_hasattr_builtin_call(module, name_res, binding_exprs, *fun, *arg)
+                {
+                    return exact_test(&info, param);
+                }
+                if expr_as_local_name(module, name_res, *arg) != Some(param) {
+                    return None;
+                }
+
+                let builtin = builtin_callee_name(module, name_res, binding_exprs, *fun, 0)
+                    .filter(|name| is_predicate_name(name))
+                    .or_else(|| {
+                        try_select_chain_predicate(module, name_res, *fun, *arg)
+                            .map(|(leaf, _)| leaf)
+                    })
+                    .and_then(|name| narrow_info_for_predicate(&name, param));
+
+                match builtin {
+                    Some(info) => exact_test(&info, param),
+                    // Not inlined, unlike `analyze_condition`: an inlined
+                    // body cannot tell exact from inexact. The callee's own
+                    // inferred type can.
+                    None => Some(PredShape::Callee(*fun)),
+                }
+            }
+
+            // `v == null`, `v ? f`: no user predicates involved, so the
+            // condition analysis is exact about what it recognizes.
+            Expr::BinOp { .. } | Expr::HasAttr { .. } => {
+                let info = analyze_condition(module, name_res, binding_exprs, body);
+                exact_test(&info, param)
+            }
+
+            _ => None,
+        }
+    })
+}
+
+/// Read a leaf condition's narrowing as an exact test on `param`.
+///
+/// Exact means the else-branch is the negation of the then-branch
+/// (`IsType`/`IsNotType`, `HasField`/`NotHasField`), or is empty only
+/// because the negation of a compound type is not representable.
+fn exact_test(info: &NarrowInfo, param: NameId) -> Option<PredShape> {
+    use NarrowPredicate::*;
+
+    let predicate_on_param = |bindings: &[NarrowBinding]| match bindings {
+        [binding] if binding.name == param => Some(binding.predicate.clone()),
+        _ => None,
+    };
+    let test = |predicate| PredShape::Test(predicate);
+
+    let holds = predicate_on_param(&info.then_branch)?;
+    if info.else_branch.is_empty() {
+        return matches!(holds, IsAttrSet | IsList | IsFunction).then(|| test(holds));
+    }
+
+    match (holds, predicate_on_param(&info.else_branch)?) {
+        (IsType(a), IsNotType(b)) if a == b => Some(test(IsType(a))),
+        (HasField(a), NotHasField(b)) if a == b => Some(test(HasField(a))),
+        // `v != null`
+        (IsNotType(a), IsType(b)) if a == b => Some(PredShape::Not(Box::new(test(IsType(a))))),
+        _ => None,
+    }
+}
+
 /// Check whether an expression refers to a known conditional library function
 /// (e.g. `lib.optionalString`, `optionalString`, `lib.strings.optionalString`).
 ///
@@ -1683,5 +1804,140 @@ mod tests {
             unreachable!("checked by defers_to_callee_type");
         };
         assert!(matches!(&module[fun], Expr::Reference(name) if name == "isNode"));
+    }
+
+    // ==================================================================
+    // Group 16: predicate_shape
+    // ==================================================================
+
+    /// Shape of the body of the root lambda `v: body`, as a test on `v`.
+    fn shape(src: &str) -> Option<PredShape> {
+        let r = crate::run_syntax_pipeline(src);
+        let Expr::Lambda {
+            param: Some(param),
+            body,
+            ..
+        } = &r.module[r.module.entry_expr]
+        else {
+            panic!("expected `v: body`");
+        };
+
+        predicate_shape(
+            &r.module,
+            &r.name_res,
+            &r.module_indices.binding_expr,
+            *body,
+            *param,
+        )
+    }
+
+    fn test(predicate: NarrowPredicate) -> PredShape {
+        PredShape::Test(predicate)
+    }
+
+    fn not(shape: PredShape) -> PredShape {
+        PredShape::Not(Box::new(shape))
+    }
+
+    const IS_NULL: NarrowPredicate = NarrowPredicate::IsType(PrimitiveTy::Null);
+    const IS_STRING: NarrowPredicate = NarrowPredicate::IsType(PrimitiveTy::String);
+
+    #[test]
+    fn shape_of_builtin_tests() {
+        assert_eq!(shape("v: builtins.isString v"), Some(test(IS_STRING)));
+        assert_eq!(
+            shape("v: builtins.isAttrs v"),
+            Some(test(NarrowPredicate::IsAttrSet))
+        );
+        assert_eq!(
+            shape("v: v ? name"),
+            Some(test(NarrowPredicate::HasField("name".into())))
+        );
+        assert_eq!(
+            shape(r#"v: builtins.hasAttr "name" v"#),
+            Some(test(NarrowPredicate::HasField("name".into())))
+        );
+    }
+
+    #[test]
+    fn shape_of_null_comparisons() {
+        assert_eq!(shape("v: v == null"), Some(test(IS_NULL)));
+        assert_eq!(shape("v: v != null"), Some(not(test(IS_NULL))));
+        assert_eq!(shape("v: !(v == null)"), Some(not(test(IS_NULL))));
+    }
+
+    #[test]
+    fn shape_of_connectives() {
+        let has_nargs = test(NarrowPredicate::HasField("_nargs".into()));
+        assert_eq!(
+            shape("v: builtins.isAttrs v && v ? _nargs"),
+            Some(PredShape::And(
+                Box::new(test(NarrowPredicate::IsAttrSet)),
+                Box::new(has_nargs)
+            ))
+        );
+        assert_eq!(
+            shape("v: builtins.isString v || v == null"),
+            Some(PredShape::Or(
+                Box::new(test(IS_STRING)),
+                Box::new(test(IS_NULL))
+            ))
+        );
+    }
+
+    #[test]
+    fn shape_of_unknown_callee() {
+        assert!(matches!(
+            shape("v: isCommand v"),
+            Some(PredShape::Callee(_))
+        ));
+    }
+
+    /// A local predicate is a `Callee`, not inlined: only its type knows
+    /// whether its body was exact.
+    #[test]
+    fn shape_does_not_inline_local_predicates() {
+        let r = crate::run_syntax_pipeline("let p = v: v ? a; in w: p w");
+        let (param, body) = r
+            .module
+            .exprs()
+            .find_map(|(_, e)| match e {
+                Expr::Lambda {
+                    param: Some(param),
+                    body,
+                    ..
+                } if r.module[*param].text == "w" => Some((*param, *body)),
+                _ => None,
+            })
+            .expect("lambda `w: …`");
+
+        let shape = predicate_shape(
+            &r.module,
+            &r.name_res,
+            &r.module_indices.binding_expr,
+            body,
+            param,
+        );
+        assert!(matches!(shape, Some(PredShape::Callee(_))), "{shape:?}");
+    }
+
+    #[test]
+    fn inexact_bodies_have_no_shape() {
+        // Unrecognized conjunct.
+        assert_eq!(
+            shape("v: builtins.isString v && builtins.stringLength v > 3"),
+            None
+        );
+        // Non-singleton comparison: `v == 1` false does not rule out int.
+        assert_eq!(shape("v: v == 1"), None);
+        // Not a condition at all.
+        assert_eq!(shape("v: v"), None);
+    }
+
+    #[test]
+    fn tests_on_other_names_have_no_shape() {
+        assert_eq!(shape("v: y: v == null"), None);
+        assert_eq!(shape("v: isCommand other"), None);
+        assert_eq!(shape("v: builtins.isString other"), None);
     }
 }

@@ -10164,3 +10164,268 @@ fn nested_let_narrowing_ignores_binding_order() {
         in f 1
     "});
 }
+
+// ------------------------------------------------------------------------------
+// Inferred predicates
+// ------------------------------------------------------------------------------
+
+/// The displayed type of a predicate-shaped lambda.
+#[track_caller]
+fn inferred_predicate(nix: &str) -> String {
+    get_inferred_root(nix).to_string()
+}
+
+#[test]
+fn has_field_lambda_infers_predicate() {
+    // `v ? f` itself requires an attrset, hence the `{ ... }` param.
+    assert_eq!(
+        inferred_predicate("v: v ? _nargs"),
+        "{ ... } -> _ is { _nargs: a, ... }"
+    );
+}
+
+#[test]
+fn conjunction_lambda_infers_intersection_predicate() {
+    let ty = inferred_predicate("v: builtins.isAttrs v && v ? _nargs");
+    assert!(ty.ends_with("-> _ is { _nargs: a, ... }"), "{ty}");
+
+    let ty = inferred_predicate("v: v ? a && v ? b");
+    assert!(
+        ty.ends_with("-> _ is { a: b, ... } & { b: c, ... }"),
+        "{ty}"
+    );
+}
+
+#[test]
+fn not_null_lambda_infers_negated_predicate() {
+    assert_eq!(inferred_predicate("v: v != null"), "a -> a is ~null");
+    assert_eq!(inferred_predicate("v: !(v == null)"), "a -> a is ~null");
+    assert_eq!(
+        inferred_predicate("v: !(builtins.isString v)"),
+        "a -> a is ~string"
+    );
+}
+
+#[test]
+fn disjunction_lambda_infers_union_predicate() {
+    assert_eq!(
+        inferred_predicate("v: builtins.isString v || builtins.isPath v"),
+        "a -> a is string | path"
+    );
+}
+
+/// Exact-only: an unrecognized conjunct means `false` proves nothing, so no
+/// predicate is inferred at all.
+#[test]
+fn inexact_body_stays_bool() {
+    let ty = inferred_predicate("v: builtins.isString v && builtins.stringLength v > 3");
+    assert!(ty.ends_with("-> bool"), "{ty}");
+    assert_eq!(inferred_predicate("v: v == 1"), "a -> bool");
+}
+
+/// A test on a captured name says nothing about the argument.
+#[test]
+fn test_on_other_name_is_not_a_predicate() {
+    assert_eq!(inferred_predicate("y: v: y == null"), "a -> b -> bool");
+
+    let registry = registry_from_tix(COMMAND_STUBS);
+    let root = get_inferred_root_with_aliases("y: v: isNil y", &registry);
+    assert_eq!(root.to_string(), "a -> b -> bool");
+}
+
+/// A wrapper around a declared predicate is itself a predicate.
+#[test]
+fn wrapper_of_stub_predicate_infers_predicate() {
+    let registry = registry_from_tix(COMMAND_STUBS);
+    let root = get_inferred_root_with_aliases("v: isNil v", &registry);
+    assert_eq!(root.to_string(), "a -> a is null");
+}
+
+/// Multi-file check that must produce no import errors and no diagnostics.
+#[track_caller]
+fn check_files_clean(files: &[(&str, &str)]) -> RootTy {
+    let (root, import_errors, diagnostics) =
+        check_multifile_with_aliases(files, &TypeAliasRegistry::default());
+    assert!(import_errors.is_empty(), "import errors: {import_errors:?}");
+    assert!(
+        diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        diagnostics
+            .iter()
+            .map(|d| d.kind.to_string())
+            .collect::<Vec<_>>()
+    );
+    root
+}
+
+const TREE_NIX: &str = indoc! {"
+    {
+      isCommand = v: builtins.isAttrs v && v ? _nargs;
+      notNull = v: v != null;
+    }
+"};
+
+/// The nargs case: `nargs.isCommand result` with `isCommand` inferred in
+/// another file.
+#[test]
+fn imported_inferred_predicate_narrows() {
+    check_files_clean(&[
+        (
+            "/entry.nix",
+            indoc! {"
+                let
+                  nargs = import /tree.nix;
+                  f = result: if nargs.isCommand result then result._nargs else null;
+                in f 1
+            "},
+        ),
+        ("/tree.nix", TREE_NIX),
+    ]);
+}
+
+#[test]
+fn imported_inferred_predicate_narrows_else_branch() {
+    check_files_clean(&[
+        (
+            "/entry.nix",
+            indoc! {"
+                let
+                  tree = import /tree.nix;
+                  f = x: if tree.notNull x then x.count else 0;
+                in f null
+            "},
+        ),
+        ("/tree.nix", TREE_NIX),
+    ]);
+}
+
+/// `isNode` wraps an imported predicate; its own inferred type carries it on.
+#[test]
+fn predicate_chains_through_wrapper() {
+    check_files_clean(&[
+        (
+            "/entry.nix",
+            indoc! {"
+                let
+                  tree = import /tree.nix;
+                  isNode = v: tree.isCommand v;
+                  f = x: if isNode x then x._nargs else null;
+                in f 1
+            "},
+        ),
+        ("/tree.nix", TREE_NIX),
+    ]);
+}
+
+/// Same-file predicate used through an attrset field: inlining does not
+/// see through `preds.hasNargs`, the type does.
+#[test]
+fn inferred_predicate_narrows_through_local_attrset() {
+    let (_, result) = check_str(indoc! {"
+        let
+          preds = { hasNargs = v: v ? _nargs; };
+          f = x: if preds.hasNargs x then x._nargs else null;
+        in f { other = 1; }
+    "});
+    result.expect("`preds.hasNargs x` should narrow like `x ? _nargs`");
+}
+
+/// An intersection predicate (`{ a, .. } & { b, .. }`) leaves callers free to
+/// pass a value that fails it.
+#[test]
+fn two_field_predicate_narrows_non_attrset_argument() {
+    let (_, result) = check_str(indoc! {"
+        let
+          preds = { hasBoth = v: builtins.isAttrs v && v ? a && v ? b; };
+          f = x: if preds.hasBoth x then x.a else null;
+        in f 1
+    "});
+    result.expect("`1` is not an attrset, so the then-branch is unreachable for it");
+}
+
+/// A doc-comment predicate annotation is trusted like a stub: the body
+/// (`v.type or null == …`) is not a recognized test.
+#[test]
+fn annotated_predicate_narrows() {
+    let (_, result) = check_str(indoc! {r#"
+        let
+          /** type: isDrv :: a -> a is { outPath: string, ... } */
+          isDrv = v: (v.type or null) == "derivation";
+          f = x: if isDrv x then x.outPath else "none";
+        in f { name = "hello"; }
+    "#});
+    result.expect("`isDrv x` should narrow `x` to the annotated type");
+}
+
+#[test]
+fn annotated_predicate_displays_declared_type() {
+    let ty = get_inferred_root(indoc! {r#"
+        let
+          /** type: isDrv :: a -> a is { outPath: string, ... } */
+          isDrv = v: (v.type or null) == "derivation";
+        in isDrv
+    "#});
+    assert!(
+        ty.to_string().ends_with("-> _ is { outPath: string, ... }"),
+        "{ty}"
+    );
+}
+
+/// `p x` false rules out both members of a union predicate.
+#[test]
+fn union_predicate_narrows_else_branch() {
+    let (_, result) = check_str(indoc! {"
+        let
+          preds = { isScalar = v: builtins.isInt v || builtins.isString v; };
+          f = x: if preds.isScalar x then 0 else x.count;
+        in [ (f 1) (f \"text\") ]
+    "});
+    result.expect("else-branch excludes int and string");
+}
+
+/// Narrowing by a union gives false errors on later tests of the same
+/// variable, so the then-branch of a union predicate is left alone.
+#[test]
+fn union_predicate_leaves_then_branch_alone() {
+    let (_, result) = check_str(indoc! {"
+        let
+          preds = { isScalar = v: builtins.isInt v || builtins.isString v; };
+          f = x:
+            if preds.isScalar x then
+              (if builtins.isString x then builtins.stringLength x else x + 1)
+            else 0;
+        in f 1
+    "});
+    result.expect("no false error from a union narrowing");
+}
+
+/// `!(isAttrs v)` has a predicate type even though `~{ ... }` cannot narrow:
+/// the else-branch of a call gets `{ ... }`.
+#[test]
+fn negated_structural_predicate_narrows_else_branch() {
+    assert_eq!(
+        inferred_predicate("v: !(builtins.isAttrs v)"),
+        "a -> a is ~{ ... }"
+    );
+
+    let (_, result) = check_str(indoc! {"
+        let
+          preds = { notAttrs = v: !(builtins.isAttrs v); };
+          f = x: if preds.notAttrs x then null else x.name;
+        in f 1
+    "});
+    result.expect("else-branch of `notAttrs x` sees an attrset");
+}
+
+/// A "lacks field" fact restarts narrowing from the bare variable; the
+/// `~null` asserted before it must survive, or `f null` is rejected.
+#[test]
+fn predicate_keeps_primitive_fact_before_lacks_field() {
+    let (_, result) = check_str(indoc! {"
+        let
+          preds = { isPlain = v: v != null && !(v ? _type); };
+          f = x: if preds.isPlain x then x.foo else 0;
+        in f null
+    "});
+    result.expect("then-branch is unreachable for null");
+}

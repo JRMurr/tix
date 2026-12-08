@@ -10,8 +10,8 @@
 // See docs/internal/predicate-types-design.md.
 
 use lang_ast::nameres::ResolveResult;
-use lang_ast::narrow::CallOutcome;
-use lang_ast::{Expr, ExprId, Literal};
+use lang_ast::narrow::{CallOutcome, NarrowPredicate, PredShape};
+use lang_ast::{Expr, ExprId, Literal, NameId};
 use lang_ty::{AttrSetTy, OutputTy, OwnedTy, Ty};
 use smol_str::SmolStr;
 
@@ -30,43 +30,156 @@ enum Shallow {
 
 impl CheckCtx<'_> {
     /// What `fun x` proves about `x` in the branch reached under `outcome`,
-    /// as a type to intersect `x` with. `None` if `fun` is not a predicate,
-    /// or the branch's fact is not representable.
-    pub(crate) fn callee_narrowing(&mut self, fun: ExprId, outcome: CallOutcome) -> Option<TyId> {
-        let asserted = self.asserted_by_callee(fun)?;
+    /// as types to intersect `x` with. Empty if `fun` is not a predicate, or
+    /// nothing the branch proves is usable.
+    ///
+    /// Negation is only usable on primitives and on "has field `f`"
+    /// (`¬{ f: int, ... }` also admits a non-int `f`; `¬{ ... }`, `¬[a]` and
+    /// `¬(a -> b)` have no constraint rules), and unions are not usable at
+    /// all yet. Dropping a member of an intersection only weakens the
+    /// narrowing.
+    ///
+    /// Alias wrappers are removed on the way: narrowing decides
+    /// `x ∧ T <: U` by constructor disjointness, which treats a `Named` as
+    /// opaque, so `int <: ¬Command` would fail for a record alias.
+    pub(crate) fn callee_narrowing(&mut self, fun: ExprId, outcome: CallOutcome) -> Vec<TyId> {
+        let fact = self
+            .asserted_by_callee(fun)
+            .and_then(|asserted| match outcome {
+                CallOutcome::Holds => Some(asserted),
+                CallOutcome::Fails => self.negate(asserted, 0),
+            });
 
-        match outcome {
-            CallOutcome::Holds => self.without_aliases(asserted, 0),
-            CallOutcome::Fails => self.negate_asserted(asserted, 0),
+        let mut usable = Vec::new();
+        if let Some(fact) = fact {
+            self.usable_members(fact, 0, &mut usable);
         }
+
+        self.survive_restart(usable)
     }
 
-    /// `ty` with alias wrappers removed from its head and from the members
-    /// of a head union/intersection. Narrowing decides `x ∧ T <: U` by
-    /// constructor disjointness, which treats a `Named` as opaque:
-    /// `int <: ¬Command` would fail for a record alias.
-    fn without_aliases(&mut self, ty: TyId, depth: u8) -> Option<TyId> {
-        if depth >= MAX_SHALLOW_DEPTH {
-            return None;
-        }
+    /// Reorder `facts` so that applying them in sequence loses as little as
+    /// possible to a "lacks field" fact.
+    ///
+    /// Such a narrowing restarts from the bare variable (see `narrow_by`),
+    /// discarding the facts before it — as the inline condition
+    /// `isAttrs x && !(x ? f)` loses `isAttrs`. Earlier facts on primitives
+    /// are moved after it instead: `α ∧ ¬{ f } ∧ ¬int <: U` isolates `α`
+    /// fine. Earlier structural facts stay lost: isolating `α` next to
+    /// `{ ... }` would need `¬{ ... }`.
+    fn survive_restart(&self, mut facts: Vec<TyId>) -> Vec<TyId> {
+        let Some(restart) = facts
+            .iter()
+            .rposition(|&fact| self.is_negated_attrset(fact))
+        else {
+            return facts;
+        };
 
-        let local = match self.shallow(ty)? {
-            Shallow::Local(id) => id,
-            Shallow::Imported(owned) => self.intern_output_ty(&owned),
+        let after = facts.split_off(restart + 1);
+        let lacks_field = facts.pop();
+        let on_primitives = facts
+            .into_iter()
+            .filter(|&fact| self.is_primitive_fact(fact));
+
+        lacks_field
+            .into_iter()
+            .chain(on_primitives)
+            .chain(after)
+            .collect()
+    }
+
+    /// `int` or `~int`.
+    fn is_primitive_fact(&self, fact: TyId) -> bool {
+        let atom = match *self.types.concrete_ref(fact) {
+            Ty::Neg(inner) if !self.types.is_var(inner) => inner,
+            _ => fact,
+        };
+
+        matches!(self.types.concrete_ref(atom), Ty::Primitive(_))
+    }
+
+    /// Collect the usable members of the intersection `fact` into `out`.
+    fn usable_members(&mut self, fact: TyId, depth: u8, out: &mut Vec<TyId>) {
+        if depth >= MAX_SHALLOW_DEPTH {
+            return;
+        }
+        let Some(local) = self.shallow_local(fact) else {
+            return;
         };
 
         match *self.types.concrete_ref(local) {
-            Ty::Union(a, b) => {
-                let a = self.without_aliases(a, depth + 1)?;
-                let b = self.without_aliases(b, depth + 1)?;
-                Some(self.alloc_concrete(Ty::Union(a, b)))
-            }
             Ty::Inter(a, b) => {
-                let a = self.without_aliases(a, depth + 1)?;
-                let b = self.without_aliases(b, depth + 1)?;
+                self.usable_members(a, depth + 1, out);
+                self.usable_members(b, depth + 1, out);
+            }
+            // TODO: narrow by a union. `x ∧ (int | string)` then
+            // `isString x` or `x + 1` gives false errors: constrain has no
+            // rule distributing an intersection over a union member, and
+            // overloads do not resolve on `int | string`.
+            Ty::Union(..) => {}
+            Ty::Neg(inner) => {
+                let Some(inner) = self.shallow_local(inner) else {
+                    return;
+                };
+                let is_usable = match self.types.concrete_ref(inner) {
+                    Ty::Primitive(_) => true,
+                    Ty::AttrSet(attr) => self.sole_untyped_field(attr).is_some(),
+                    _ => false,
+                };
+                if is_usable {
+                    out.push(self.alloc_concrete(Ty::Neg(inner)));
+                }
+            }
+            _ => out.push(local),
+        }
+    }
+
+    /// `ty` with variables, aliases and import wrappers peeled off, in this
+    /// file's storage.
+    fn shallow_local(&mut self, ty: TyId) -> Option<TyId> {
+        match self.shallow(ty)? {
+            Shallow::Local(id) => Some(id),
+            Shallow::Imported(owned) => Some(self.intern_output_ty(&owned)),
+        }
+    }
+
+    /// `Pred(T)` for a lambda `param: body` whose body is exactly a test on
+    /// `param`; `None` for any other body.
+    pub(crate) fn synthesize_pred(&mut self, body: ExprId, param: NameId) -> Option<TyId> {
+        let shape = lang_ast::narrow::predicate_shape(
+            self.module,
+            self.name_res,
+            self.binding_exprs,
+            body,
+            param,
+        )?;
+        let asserted = self.shape_ty(&shape)?;
+
+        Some(self.alloc_concrete(Ty::Pred(asserted)))
+    }
+
+    /// The type a value has exactly when it passes `shape`. `None` if a
+    /// callee in it is not a predicate.
+    fn shape_ty(&mut self, shape: &PredShape) -> Option<TyId> {
+        match shape {
+            PredShape::Test(test) => Some(self.test_ty(test)),
+            PredShape::Callee(fun) => self.asserted_by_callee(*fun),
+            // `isAttrs v && v ? f`: the field test already implies an
+            // attrset, and `{ f: β, ... }` alone keeps a usable negation.
+            PredShape::And(a, b) if is_attrset_test(a) && is_field_test(b) => self.shape_ty(b),
+            PredShape::And(a, b) if is_field_test(a) && is_attrset_test(b) => self.shape_ty(a),
+            PredShape::And(a, b) => {
+                let (a, b) = (self.shape_ty(a)?, self.shape_ty(b)?);
                 Some(self.alloc_concrete(Ty::Inter(a, b)))
             }
-            _ => Some(local),
+            PredShape::Or(a, b) => {
+                let (a, b) = (self.shape_ty(a)?, self.shape_ty(b)?);
+                Some(self.alloc_concrete(Ty::Union(a, b)))
+            }
+            PredShape::Not(inner) => {
+                let inner = self.shape_ty(inner)?;
+                self.negate(inner, 0)
+            }
         }
     }
 
@@ -96,6 +209,11 @@ impl CheckCtx<'_> {
                 !var.lower_bounds.is_empty() || !var.upper_bounds.is_empty()
             }
         }
+    }
+
+    /// Whether `ty` is `_ -> _ is T`.
+    pub(crate) fn is_predicate(&mut self, ty: TyId) -> bool {
+        self.asserted_by(ty).is_some()
     }
 
     /// `T` if `callee` is `_ -> _ is T`.
@@ -198,37 +316,27 @@ impl CheckCtx<'_> {
         }
     }
 
-    /// `¬asserted`, for the forms narrowing can represent:
-    /// primitives, negated primitives, unions of those, and "has field `f`".
-    fn negate_asserted(&mut self, asserted: TyId, depth: u8) -> Option<TyId> {
+    /// `¬ty`, pushed down to the atoms by De Morgan. Fails only if `ty`
+    /// has no head constructor to negate.
+    fn negate(&mut self, ty: TyId, depth: u8) -> Option<TyId> {
         if depth >= MAX_SHALLOW_DEPTH {
             return None;
         }
 
-        let local = match self.shallow(asserted)? {
-            Shallow::Local(id) => id,
-            Shallow::Imported(owned) => self.intern_output_ty(&owned),
-        };
-
-        match self.types.concrete_ref(local).clone() {
-            Ty::Primitive(_) => Some(self.alloc_concrete(Ty::Neg(local))),
-            Ty::Neg(inner) => {
-                let is_prim = !self.types.is_var(inner)
-                    && matches!(self.types.concrete_ref(inner), Ty::Primitive(_));
-                is_prim.then_some(inner)
-            }
+        let local = self.shallow_local(ty)?;
+        match *self.types.concrete_ref(local) {
+            Ty::Neg(inner) => Some(inner),
             Ty::Union(a, b) => {
-                let not_a = self.negate_asserted(a, depth + 1)?;
-                let not_b = self.negate_asserted(b, depth + 1)?;
+                let not_a = self.negate(a, depth + 1)?;
+                let not_b = self.negate(b, depth + 1)?;
                 Some(self.alloc_concrete(Ty::Inter(not_a, not_b)))
             }
-            Ty::AttrSet(attr) => {
-                let field = self.sole_untyped_field(&attr)?;
-                let any_value = self.new_var();
-                let has_field = self.alloc_single_field_open_attrset(field, any_value);
-                Some(self.alloc_concrete(Ty::Neg(has_field)))
+            Ty::Inter(a, b) => {
+                let not_a = self.negate(a, depth + 1)?;
+                let not_b = self.negate(b, depth + 1)?;
+                Some(self.alloc_concrete(Ty::Union(not_a, not_b)))
             }
-            _ => None,
+            _ => Some(self.alloc_concrete(Ty::Neg(local))),
         }
     }
 
@@ -252,6 +360,14 @@ impl CheckCtx<'_> {
         };
         unconstrained.then(|| name.clone())
     }
+}
+
+fn is_attrset_test(shape: &PredShape) -> bool {
+    matches!(shape, PredShape::Test(NarrowPredicate::IsAttrSet))
+}
+
+fn is_field_test(shape: &PredShape) -> bool {
+    matches!(shape, PredShape::Test(NarrowPredicate::HasField(_)))
 }
 
 /// Follow aliases and nested import wrappers to the head constructor.
