@@ -1,0 +1,25 @@
+name: Push to Cachix
+
+# Builds the tix packages on main so users get them from the cache.
+# cachix-action pushes every store path built in the job.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: cachix-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and push tix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: cachix/cachix-action@v15
+        with:
+          name: tix
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - run: nix build -L --no-link .#default .#with-stubs
