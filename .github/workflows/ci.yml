@@ -64,3 +64,15 @@ jobs:
           nix develop --command cargo nextest run \
             -E 'kind(test)' \
             --failure-output immediate --success-output never
+
+  # Single required status check: matrix job names change as checks are
+  # added, so branch rules require this instead. `always()` keeps it from
+  # being skipped (a skipped required check counts as passing).
+  all-checks:
+    name: All checks
+    if: always()
+    needs: [nix-eval, nix-check, integration-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: exit 1
