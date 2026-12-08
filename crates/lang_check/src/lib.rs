@@ -943,15 +943,6 @@ pub struct CheckCtx<'db> {
     typeof_import_types: HashMap<PathBuf, OwnedTy>,
 }
 
-/// Count the function arity (number of arrows along the spine) of a ParsedTy.
-/// For example, `a -> b -> c` has arity 2, and `int` has arity 0.
-fn parsed_ty_arity(ty: &ParsedTy) -> usize {
-    match ty {
-        ParsedTy::Lambda { body, .. } => 1 + parsed_ty_arity(&body.0),
-        _ => 0,
-    }
-}
-
 /// Nixpkgs doc comments conventionally use uppercase primitive names
 /// (`String`, `Bool`, `Int`, etc.) while Tix's grammar only recognizes
 /// lowercase. Map the common uppercase variants to their primitive type

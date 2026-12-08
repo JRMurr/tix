@@ -17,9 +17,7 @@ use lang_ty::{OutputTy, OwnedTy, TyRef, TypeArena};
 use rustc_hash::FxHashMap as HashMap;
 use smol_str::SmolStr;
 
-use crate::{
-    parsed_ty_arity, uppercase_primitive_alias, CheckCtx, LocatedError, Polarity, Ty, TyId, Warning,
-};
+use crate::{uppercase_primitive_alias, CheckCtx, LocatedError, Polarity, Ty, TyId, Warning};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum AliasKey {
@@ -254,7 +252,7 @@ impl CheckCtx<'_> {
             // function body may return a function (eta-reduction), e.g.
             // `escape :: [string] -> string -> string` on `escape = list: ...`
             // where the body returns `string -> string`.
-            let annot_arity = parsed_ty_arity(&known_ty);
+            let annot_arity = known_ty.arity_resolving(&|name| self.type_aliases.get(name));
             let expr_arity = self
                 .binding_exprs
                 .get(&name_id)
@@ -283,8 +281,11 @@ impl CheckCtx<'_> {
             // incorrectly cause the entire annotation to be dropped.
             //
             // Expand alias references to detect unions hidden behind type aliases
-            // (e.g. `Nullable = int | null`).
-            let has_union = known_ty.contains_union_resolving(&|name| self.type_aliases.get(name));
+            // (e.g. `Nullable = int | null`). Unions nested in a record inside a
+            // record param (e.g. `Derivation.builder`) don't skip: the body
+            // rarely branches on them, and skipping would leave the whole
+            // annotation unchecked.
+            let has_union = known_ty.has_branchable_union(&|name| self.type_aliases.get(name));
             if has_union && expr_arity > 0 {
                 // Still intern for display purposes, but don't apply constraints.
                 // Add annotation as lower bound of the name slot so

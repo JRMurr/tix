@@ -9838,3 +9838,128 @@ fn null_default_with_interp_body_stays_polymorphic() {
         "param should stay polymorphic, got: {formatted}"
     );
 }
+
+// ==============================================================================
+// Function annotations over records with deeply nested unions (nargs wrappers)
+// ==============================================================================
+
+/// `Drv.builder` is a union two records deep in the param. It must not make
+/// the annotation display-only: the body is still checked against it.
+const WRAPPER_TIX: &str = "
+    type Drv = { name: string, builder: path | string, ... };
+    type WrapperInput = { name: string, script: Drv, args: { ... }, parent: string -> string };
+    type Wrapper = WrapperInput -> string;
+";
+
+fn wrapper_check(src: &str) -> crate::CheckResult {
+    crate::CheckBuilder::from_source(
+        src,
+        Arc::new(registry_from_tix(WRAPPER_TIX)),
+        HashMap::default(),
+        Arc::default(),
+    )
+    .run()
+}
+
+#[track_caller]
+fn wrapper_error(src: &str) -> TixDiagnosticKind {
+    let (_, result) = check_str_with_aliases(src, &registry_from_tix(WRAPPER_TIX));
+    result.expect_err("expected an inference error").kind
+}
+
+#[test]
+fn nested_union_annotation_checks_param_use() {
+    let error = wrapper_error(indoc! {r#"
+        let
+            /** type: w :: WrapperInput -> string */
+            w = { script, parent, ... }: parent 1;
+        in w
+    "#});
+    assert!(
+        matches!(error, TixDiagnosticKind::TypeMismatch { .. }),
+        "got: {error:?}"
+    );
+}
+
+#[test]
+fn nested_union_annotation_checks_return() {
+    let error = wrapper_error(indoc! {r#"
+        let
+            /** type: w :: WrapperInput -> string */
+            w = { script, parent, ... }: 1;
+        in w
+    "#});
+    assert!(
+        matches!(error, TixDiagnosticKind::TypeMismatch { .. }),
+        "got: {error:?}"
+    );
+}
+
+#[test]
+fn nested_union_annotation_checks_closed_fields() {
+    let error = wrapper_error(indoc! {r#"
+        let
+            /** type: w :: WrapperInput -> string */
+            w = { script, parent, nope, ... }: parent "x";
+        in w
+    "#});
+    assert!(
+        matches!(error, TixDiagnosticKind::MissingField { .. }),
+        "got: {error:?}"
+    );
+}
+
+#[test]
+fn nested_union_annotation_on_attrset_field() {
+    let error = wrapper_error(indoc! {r#"
+        {
+            /** type: _wrapper :: WrapperInput -> string */
+            _wrapper = { script, parent, ... }: parent 1;
+        }
+    "#});
+    assert!(
+        matches!(error, TixDiagnosticKind::TypeMismatch { .. }),
+        "got: {error:?}"
+    );
+}
+
+#[test]
+fn nested_union_line_annotation_on_attrset_field() {
+    let error = wrapper_error(indoc! {r#"
+        {
+            # type: _wrapper :: WrapperInput -> string
+            _wrapper = { script, parent, ... }: parent 1;
+        }
+    "#});
+    assert!(
+        matches!(error, TixDiagnosticKind::TypeMismatch { .. }),
+        "got: {error:?}"
+    );
+}
+
+/// A function-type alias counts its arrows after expansion.
+#[test]
+fn function_alias_annotation_arity() {
+    let result = wrapper_check(indoc! {r#"
+        let
+            /** type: w :: Wrapper */
+            w = { script, parent, ... }: parent "x";
+        in w
+    "#});
+    let kinds: Vec<_> = result.diagnostics.iter().map(|d| &d.kind).collect();
+    assert!(kinds.is_empty(), "expected no diagnostics, got: {kinds:?}");
+}
+
+#[test]
+fn function_alias_annotation_checks_body() {
+    let error = wrapper_error(indoc! {r#"
+        let
+            /** type: w :: Wrapper */
+            w = { script, parent, ... }: parent 1;
+        in w
+    "#});
+    assert!(
+        matches!(error, TixDiagnosticKind::TypeMismatch { .. }),
+        "got: {error:?}"
+    );
+}
