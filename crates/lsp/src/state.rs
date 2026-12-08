@@ -20,7 +20,7 @@ use lang_check::aliases::TypeAliasRegistry;
 use lang_check::coordinator::{InferenceCoordinator, SyntaxProvider, TypeofLookup};
 #[cfg(test)]
 use lang_check::diagnostic::{TixDiagnostic, TixDiagnosticKind};
-use lang_check::imports::{import_errors_to_diagnostics, resolve_import_types};
+use lang_check::imports::{import_errors_to_diagnostics, normalize_path, resolve_import_types};
 #[cfg(test)]
 use lang_check::InferenceResult;
 use lang_check::{CheckResult, SyntaxBundle};
@@ -806,10 +806,9 @@ pub(crate) fn build_name_to_import(
                     find_path_literal_target(module, typedef.expr(), dir)
                 });
             if let Some(path) = target {
-                // Canonicalize once here so per-request consumers (e.g.
-                // import_nav's pass-through scans) can compare directly
-                // instead of canonicalizing per element.
-                let path = path.canonicalize().unwrap_or(path);
+                // Normalize once here so per-request consumers (e.g.
+                // import_nav's pass-through scans) can compare directly.
+                let path = normalize_path(&path);
                 name_to_import.insert(typedef.name(), path);
             }
         }
@@ -890,15 +889,14 @@ fn collect_path_literals(
 /// Handles Nix's directory-import convention: if the path points to a directory,
 /// tries `<dir>/default.nix`. Returns `None` if no matching file exists.
 pub fn resolve_nix_path(base_dir: &Path, path_str: &str) -> Option<PathBuf> {
-    let resolved = base_dir.join(path_str);
-    let resolved = resolved.canonicalize().ok()?;
+    let resolved = normalize_path(&base_dir.join(path_str));
 
     if resolved.is_file() {
         Some(resolved)
     } else if resolved.is_dir() {
         let default = resolved.join("default.nix");
         if default.is_file() {
-            default.canonicalize().ok()
+            Some(default)
         } else {
             None
         }

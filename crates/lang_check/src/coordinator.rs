@@ -461,7 +461,7 @@ impl InferenceCoordinator {
 
         for (path_str, at_expr) in anchors {
             let resolved = base_dir.join(&path_str);
-            let canonical = resolved.canonicalize().unwrap_or(resolved);
+            let canonical = crate::imports::normalize_path(&resolved);
 
             if let Some(provider) = syntax_provider {
                 if let Some(exports) = self.demand_type_exports(&canonical, provider) {

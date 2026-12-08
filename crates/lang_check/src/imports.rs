@@ -203,9 +203,10 @@ pub(crate) fn extract_return_type(owned: &OwnedTy) -> OwnedTy {
 
 /// Normalize path components (`.`, `..`) without any syscalls.
 ///
-/// Safe when `base_dir` is already canonical — the joined path won't contain
-/// symlinks that would make textual `..` resolution incorrect.
-fn normalize_path(path: &Path) -> PathBuf {
+/// This is how Nix itself resolves path literals: `..` is lexical, symlinks
+/// are not followed. Paths keep the spelling the user gave them, so an editor
+/// that opened a file through a symlink gets answers in its own paths (#23).
+pub fn normalize_path(path: &Path) -> PathBuf {
     let mut out = Vec::new();
     for component in path.components() {
         match component {
@@ -225,9 +226,6 @@ fn normalize_path(path: &Path) -> PathBuf {
 /// paths, applies directory → `default.nix` resolution, and deduplicates.
 /// Returns only normalized paths — no ExprIds, no types. Used by `tix check`
 /// to build the file-level dependency graph before inference begins.
-///
-/// When `base_dir` is canonical, the returned paths are equivalent to
-/// `canonicalize` results (no symlinks within the Nix store tree).
 pub fn scan_all_import_paths(
     module: &Module,
     name_res: &NameResolution,
@@ -246,8 +244,6 @@ pub fn scan_all_import_paths(
         .chain(callpackage.iter().map(|(_, _, _, p)| p.clone()));
 
     for path in all_paths {
-        // Cheap textual normalization instead of canonicalize() syscall.
-        // Safe because base_dir is already canonical (no symlinks to resolve).
         let normalized = normalize_path(&path);
 
         // Apply directory → default.nix resolution.
@@ -376,7 +372,7 @@ fn resolve_angle_bracket_type(path: &str, registry: &TypeAliasRegistry) -> Optio
 ///
 /// For each scanned import target path:
 /// 1. Records navigation targets (for goto-def) regardless of type availability
-/// 2. Calls `lookup(canonicalized_path)` to get the imported file's root type
+/// 2. Calls `lookup(normalized_path)` to get the imported file's root type
 /// 3. Falls through to ⊤ (no entry in result map → builtin `import :: a -> b`)
 ///
 /// The `lookup` closure abstracts over the type source — it can read from an
@@ -399,20 +395,20 @@ where
     let import_paths: HashSet<PathBuf> = scanned
         .resolved
         .iter()
-        .filter_map(|(_, p)| p.canonicalize().ok())
+        .map(|(_, p)| normalize_path(p))
         .collect();
 
-    // Pre-collect canonical import paths from both scan results before the
+    // Pre-collect normalized import paths from both scan results before the
     // for loops consume the vectors. This populates resolved_paths so callers
     // (e.g. compute_file) don't need to re-scan.
     let resolved_paths: Vec<PathBuf> = scanned
         .resolved
         .iter()
-        .map(|(_, p)| p.canonicalize().unwrap_or_else(|_| p.clone()))
+        .map(|(_, p)| normalize_path(p))
         .chain(
             callpackage_imports
                 .iter()
-                .map(|(_, _, _, p)| p.canonicalize().unwrap_or_else(|_| p.clone())),
+                .map(|(_, _, _, p)| normalize_path(p)),
         )
         .collect();
 
@@ -436,7 +432,7 @@ where
 
     // ---- Literal imports ----
     for (apply_expr_id, target_path) in scanned.resolved {
-        let target_path = target_path.canonicalize().unwrap_or(target_path);
+        let target_path = normalize_path(&target_path);
 
         let target_path = match resolve_directory_path(target_path.clone()) {
             Some(p) => p,
@@ -477,9 +473,7 @@ where
 
     // ---- callPackage imports ----
     for (outer_apply_id, inner_apply_id, path_literal_id, target_path) in callpackage_imports {
-        let target_path = target_path
-            .canonicalize()
-            .unwrap_or_else(|_| target_path.clone());
+        let target_path = normalize_path(&target_path);
 
         // Skip if a regular import already covers this file.
         if import_paths.contains(&target_path) {

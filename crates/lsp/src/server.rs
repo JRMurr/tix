@@ -33,6 +33,7 @@ use rowan::ast::AstNode;
 use tokio::sync::mpsc;
 
 use lang_check::aliases::TypeAliasRegistry;
+use lang_check::imports::normalize_path;
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
@@ -1518,15 +1519,13 @@ fn content_modified_error() -> tower_lsp::jsonrpc::Error {
     }
 }
 
-/// Convert a file:// URI to a PathBuf, canonicalizing to resolve symlinks and
-/// `..` components. This ensures all downstream caches (snapshots, pending_text,
-/// state.files) use consistent keys. Falls back to the raw path for files that
-/// don't exist on disk yet (e.g. unsaved buffers).
+/// Convert a file:// URI to a PathBuf, normalizing `.`/`..` so downstream
+/// caches (snapshots, pending_text, state.files) use consistent keys.
+/// Symlinks are deliberately not resolved: answers must use the client's
+/// spelling of the path (#23).
 fn uri_to_path(uri: &Url) -> Option<PathBuf> {
     if uri.scheme() != "file" {
         return None;
     }
-    uri.to_file_path()
-        .ok()
-        .map(|p| p.canonicalize().unwrap_or(p))
+    uri.to_file_path().ok().map(|p| normalize_path(&p))
 }

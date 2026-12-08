@@ -27,3 +27,6 @@
 - `x: if x ? f then x.f else null` displays `(… { f: null, ... } | ~{ f: a, ... }) -> null`: the field var has no lower bound, so the result loses it and `null` leaks into the param's field. Same through a predicate type.
 - TODO: strict mode for E015. Interpolating a union is accepted if any member is interpolable (`string | null` passes). Rejecting any non-interpolable member adds ~10 errors in nixpkgs (lib/path, make-disk-image, gtest, libvpx, …); a quick strict prototype also flagged one plain `string` (pkgs/build-support/writers/scripts.nix:157), so it needs care around hidden members.
 - E015 false positive (pre-existing): `cond: x: "${if cond then 0 else x}"` reports "`int` cannot be used in string interpolation". `x` (a bare var) doesn't show up among the `if` result's lower bounds, so `concrete_lower_bounds` only sees `int`.
+- LSP keys files by the client's path spelling (#23). One file reached via two spellings (symlink vs real path) is now two cache entries: duplicate diagnostics/inference, and cross-file references won't connect them. Fix needs a same-file check (e.g. by inode, like gopls).
+- CLI (`check.rs`, `main.rs`) still canonicalizes input paths, so CLI and LSP can report different paths for the same file.
+- Pre-existing clippy warning: empty line after doc comment in `crates/lsp/tests/e2e_nixpkgs.rs:117`.

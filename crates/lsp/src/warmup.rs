@@ -24,7 +24,7 @@ use lang_ast::SyntaxResult;
 use lang_check::aliases::TypeAliasRegistry;
 use lang_check::coordinator::InferenceCoordinator;
 use lang_check::diagnostic::TixDiagnostic;
-use lang_check::imports::import_errors_to_diagnostics;
+use lang_check::imports::{import_errors_to_diagnostics, normalize_path};
 use rayon::prelude::*;
 use smol_str::SmolStr;
 
@@ -90,10 +90,8 @@ pub fn run_batch_warmup(
     let mut prepared: Vec<PreparedFile> = Vec::with_capacity(files.len());
 
     for (file_path, source_text) in &files {
-        // Canonicalize so the path matches what scan_all_import_paths produces.
-        // Without this, symlinked dirs (e.g. /tmp → /nix/store) would cause
-        // import edges to not match file map keys.
-        let file_path = &std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.clone());
+        // Normalize so the path matches what scan_all_import_paths produces.
+        let file_path = &normalize_path(file_path);
 
         let parsed = rnix::Root::parse(source_text);
         let syntax = lang_ast::run_syntax_pipeline_for_file(file_path, source_text);

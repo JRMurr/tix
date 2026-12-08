@@ -43,6 +43,27 @@ pub struct LspTestHarness {
     notif_rx: mpsc::UnboundedReceiver<Request>,
     next_id: AtomicI64,
     pub workspace: TempProject,
+    /// Symlink the client uses to address the workspace, if any.
+    client_root: Option<SymlinkGuard>,
+}
+
+/// A symlink to a directory, removed on drop.
+struct SymlinkGuard {
+    path: PathBuf,
+}
+
+impl SymlinkGuard {
+    fn new(target: &std::path::Path) -> Self {
+        let path = tix_lsp::test_util::temp_path("link");
+        std::os::unix::fs::symlink(target, &path).expect("create symlink");
+        SymlinkGuard { path }
+    }
+}
+
+impl Drop for SymlinkGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 #[allow(dead_code)]
@@ -57,16 +78,41 @@ impl LspTestHarness {
     /// When `no_default_stubs` is true, built-in nixpkgs stubs are not loaded
     /// (faster, but hover results won't show lib types).
     pub async fn with_options(files: &[(&str, &str)], no_default_stubs: bool) -> Self {
-        let workspace = TempProject::new(files);
-        let root_dir = workspace.root_dir();
-        let root_uri = Url::from_file_path(&root_dir).unwrap();
-
         let registry = if no_default_stubs {
             TypeAliasRegistry::new()
         } else {
             TypeAliasRegistry::with_builtins()
         };
 
+        Self::start(TempProject::new(files), registry, None).await
+    }
+
+    /// Create a harness whose client addresses the workspace through a
+    /// symlink (like `/home -> /var/home`). Every name-based request uses the
+    /// symlinked path, so tests can assert the server answers in the client's
+    /// paths rather than canonical ones.
+    pub async fn with_symlinked_root(files: &[(&str, &str)]) -> Self {
+        let workspace = TempProject::new(files);
+        let link = SymlinkGuard::new(&workspace.root_dir());
+
+        Self::start(workspace, TypeAliasRegistry::new(), Some(link)).await
+    }
+
+    /// Create a harness rooted at an existing directory (e.g. nixpkgs lib/).
+    ///
+    /// Loads built-in stubs so lib type annotations are available. The
+    /// directory is NOT deleted on drop — we don't own it.
+    pub async fn with_root(root: PathBuf) -> Self {
+        let workspace = TempProject::from_existing(root);
+
+        Self::start(workspace, TypeAliasRegistry::with_builtins(), None).await
+    }
+
+    async fn start(
+        workspace: TempProject,
+        registry: TypeAliasRegistry,
+        client_root: Option<SymlinkGuard>,
+    ) -> Self {
         let (service, client_socket) =
             LspService::new(|client| TixLanguageServer::new(client, registry, None));
 
@@ -87,9 +133,11 @@ impl LspTestHarness {
             notif_rx,
             next_id: AtomicI64::new(1),
             workspace,
+            client_root,
         };
 
         // Send initialize + initialized to get the server running.
+        let root_uri = Url::from_file_path(harness.client_root_dir()).unwrap();
         let init_request = Request::build("initialize")
             .params(json!({
                 "capabilities": {},
@@ -106,49 +154,25 @@ impl LspTestHarness {
         harness
     }
 
-    /// Create a harness rooted at an existing directory (e.g. nixpkgs lib/).
-    ///
-    /// Loads built-in stubs so lib type annotations are available. The
-    /// directory is NOT deleted on drop — we don't own it.
-    pub async fn with_root(root: PathBuf) -> Self {
-        let workspace = TempProject::from_existing(root);
-        let root_dir = workspace.root_dir();
-        let root_uri = Url::from_file_path(&root_dir).unwrap();
+    /// Root directory as the client sees it.
+    pub fn client_root_dir(&self) -> PathBuf {
+        match &self.client_root {
+            Some(link) => link.path.clone(),
+            None => self.workspace.root_dir(),
+        }
+    }
 
-        let registry = TypeAliasRegistry::with_builtins();
+    /// Absolute path of a workspace file as the client sees it.
+    pub fn client_path(&self, name: &str) -> PathBuf {
+        match &self.client_root {
+            Some(link) => link.path.join(name),
+            None => self.workspace.path(name),
+        }
+    }
 
-        let (service, client_socket) =
-            LspService::new(|client| TixLanguageServer::new(client, registry, None));
-
-        let (notif_tx, notif_rx) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            let mut stream = client_socket;
-            while let Some(msg) = stream.next().await {
-                let _ = notif_tx.send(msg);
-            }
-        });
-
-        let mut harness = LspTestHarness {
-            service,
-            notif_rx,
-            next_id: AtomicI64::new(1),
-            workspace,
-        };
-
-        let init_request = Request::build("initialize")
-            .params(json!({
-                "capabilities": {},
-                "rootUri": root_uri.as_str(),
-            }))
-            .id(harness.next_id())
-            .finish();
-
-        harness.send_request(init_request).await;
-
-        let initialized = Request::build("initialized").params(json!({})).finish();
-        harness.send_notification(initialized).await;
-
-        harness
+    /// URI of a workspace file as the client sees it.
+    pub fn uri(&self, name: &str) -> Url {
+        Url::from_file_path(self.client_path(name)).unwrap()
     }
 
     fn next_id(&self) -> i64 {
@@ -196,7 +220,7 @@ impl LspTestHarness {
 
     /// Open a file (reads content from the TempProject on disk).
     pub async fn open(&mut self, name: &str) {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
         let text = std::fs::read_to_string(&path).expect("read file for didOpen");
 
@@ -225,7 +249,7 @@ impl LspTestHarness {
     /// so that `markers()` reads the updated content.
     pub async fn edit(&mut self, name: &str, new_text: &str) {
         self.workspace.write_file(name, new_text);
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let notif = Request::build("textDocument/didChange")
@@ -240,7 +264,7 @@ impl LspTestHarness {
 
     /// Close a file.
     pub async fn close(&mut self, name: &str) {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let notif = Request::build("textDocument/didClose")
@@ -304,7 +328,7 @@ impl LspTestHarness {
 
     /// Hover at a given line/character position.
     pub async fn hover(&mut self, name: &str, line: u32, character: u32) -> Option<Hover> {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let req = Request::build("textDocument/hover")
@@ -328,7 +352,7 @@ impl LspTestHarness {
         line: u32,
         character: u32,
     ) -> Option<CompletionResponse> {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let req = Request::build("textDocument/completion")
@@ -352,7 +376,7 @@ impl LspTestHarness {
         line: u32,
         character: u32,
     ) -> Option<GotoDefinitionResponse> {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let req = Request::build("textDocument/typeDefinition")
@@ -376,7 +400,7 @@ impl LspTestHarness {
         line: u32,
         character: u32,
     ) -> Option<GotoDefinitionResponse> {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let req = Request::build("textDocument/definition")
@@ -401,7 +425,7 @@ impl LspTestHarness {
         character: u32,
         include_declaration: bool,
     ) -> Option<Vec<Location>> {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let req = Request::build("textDocument/references")
@@ -426,7 +450,7 @@ impl LspTestHarness {
         line: u32,
         character: u32,
     ) -> Option<PrepareRenameResponse> {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let req = Request::build("textDocument/prepareRename")
@@ -451,7 +475,7 @@ impl LspTestHarness {
         character: u32,
         new_name: &str,
     ) -> Option<WorkspaceEdit> {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let req = Request::build("textDocument/rename")
@@ -476,7 +500,7 @@ impl LspTestHarness {
         line: u32,
         character: u32,
     ) -> Option<SignatureHelp> {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let req = Request::build("textDocument/signatureHelp")
@@ -500,7 +524,7 @@ impl LspTestHarness {
         line: u32,
         character: u32,
     ) -> Option<Vec<DocumentHighlight>> {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let req = Request::build("textDocument/documentHighlight")
@@ -519,7 +543,7 @@ impl LspTestHarness {
 
     /// Document symbols for a file.
     pub async fn document_symbols(&mut self, name: &str) -> Option<DocumentSymbolResponse> {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let req = Request::build("textDocument/documentSymbol")
@@ -537,7 +561,7 @@ impl LspTestHarness {
 
     /// Semantic tokens for a file.
     pub async fn semantic_tokens(&mut self, name: &str) -> Option<SemanticTokensResult> {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let req = Request::build("textDocument/semanticTokens/full")
@@ -555,7 +579,7 @@ impl LspTestHarness {
 
     /// Document links for a file.
     pub async fn document_links(&mut self, name: &str) -> Option<Vec<DocumentLink>> {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let req = Request::build("textDocument/documentLink")
@@ -573,7 +597,7 @@ impl LspTestHarness {
 
     /// Format a document.
     pub async fn formatting(&mut self, name: &str) -> Option<Vec<TextEdit>> {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let req = Request::build("textDocument/formatting")
@@ -592,7 +616,7 @@ impl LspTestHarness {
 
     /// Inlay hints for a range in a file.
     pub async fn inlay_hints(&mut self, name: &str, range: Range) -> Option<Vec<InlayHint>> {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let req = Request::build("textDocument/inlayHint")
@@ -618,7 +642,7 @@ impl LspTestHarness {
         name: &str,
         positions: &[Position],
     ) -> Option<Vec<SelectionRange>> {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let positions_json: Vec<_> = positions
@@ -647,7 +671,7 @@ impl LspTestHarness {
         range: Range,
         diagnostics: Vec<Diagnostic>,
     ) -> Option<CodeActionResponse> {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let uri = Url::from_file_path(&path).unwrap();
 
         let req = Request::build("textDocument/codeAction")
@@ -725,7 +749,7 @@ impl LspTestHarness {
         name: &str,
         timeout: Duration,
     ) -> Option<PublishDiagnosticsParams> {
-        let path = self.workspace.path(name);
+        let path = self.client_path(name);
         let expected_uri = Url::from_file_path(&path).unwrap();
 
         let deadline = tokio::time::Instant::now() + timeout;

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use lang_ast::nameres::ResolveResult;
 use lang_ast::{Expr, ExprId, Literal, Module, NameId};
-use lang_check::imports::resolve_import_types;
+use lang_check::imports::{normalize_path, resolve_import_types};
 use rowan::ast::AstNode;
 use tower_lsp::lsp_types::{Location, Position, Range, Url};
 
@@ -209,10 +209,8 @@ fn find_cross_file_field_references_inner(
 /// A pass-through file imports origin_path and returns the result directly.
 fn is_passthrough_of(syntax: &SyntaxData, origin_path: &Path) -> bool {
     // Check if any name in this file is bound to an import of origin_path.
-    // name_to_import paths are canonicalized at build time, so canonicalize
-    // the origin once and compare directly.
-    let origin_canon = origin_path.canonicalize();
-    let origin: &Path = origin_canon.as_deref().unwrap_or(origin_path);
+    // name_to_import paths are normalized at build time.
+    let origin = normalize_path(origin_path);
     let import_names: Vec<_> = syntax
         .name_to_import
         .iter()
@@ -257,9 +255,8 @@ fn scan_file_for_field_references(
     };
 
     // Find all NameIds that are bound to imports of origin_path.
-    // name_to_import paths are canonicalized at build time — see above.
-    let origin_canon = origin_path.canonicalize();
-    let origin: &Path = origin_canon.as_deref().unwrap_or(origin_path);
+    // name_to_import paths are normalized at build time — see above.
+    let origin = normalize_path(origin_path);
     let import_names: HashSet<NameId> = syntax
         .name_to_import
         .iter()

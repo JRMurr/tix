@@ -7,6 +7,8 @@
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::path::{Path, PathBuf};
+
+use lang_check::imports::normalize_path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use comment_parser::ParsedTy;
@@ -443,14 +445,11 @@ fn walk_dir_matching(
                 }
             }
             if glob_set.is_match(relative) {
-                // Canonicalize so background-queue paths match uri_to_path()
-                // (which also canonicalizes). Without this, symlinked dirs
-                // like /etc/nixos → /home/user/config produce different URIs
-                // for background vs user-triggered analysis, causing stale
-                // diagnostics that are never cleared.
-                let canonical = path.canonicalize().unwrap_or(path);
-                if seen.insert(canonical.clone()) {
-                    out.push(canonical);
+                // Normalize so background-queue paths match uri_to_path().
+                // Symlinks are kept: the client's spelling is the identity.
+                let normalized = normalize_path(&path);
+                if seen.insert(normalized.clone()) {
+                    out.push(normalized);
                 }
             }
         }
@@ -651,33 +650,24 @@ mod tests {
         assert!(config.diagnostics.is_none());
     }
 
-    /// Regression test: symlinked directories should produce canonical paths
-    /// so that background analysis diagnostics match uri_to_path() paths.
-    /// Without canonicalization, stale timeout diagnostics persist because
-    /// the editor sees two different URIs for the same file.
+    /// Regression test: paths under a symlinked root keep the client's
+    /// spelling, matching uri_to_path(). If background analysis used a
+    /// different spelling than the editor, its diagnostics would land on a
+    /// URI the editor never opened and go stale (#23).
     #[cfg(unix)]
     #[test]
-    fn symlinked_dir_returns_canonical_paths() {
+    fn symlinked_dir_keeps_client_paths() {
         let dir = tempfile::tempdir().unwrap();
-        // Create actual directory with a .nix file.
         let real_dir = dir.path().join("real");
         std::fs::create_dir(&real_dir).unwrap();
         std::fs::write(real_dir.join("config.nix"), "42").unwrap();
-        // Create a symlink pointing to the real directory.
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&real_dir, &link).unwrap();
 
         let config = config_with_includes(vec!["*.nix"]);
-        // Resolve starting from the symlink path.
         let result = resolve_include_globs(&config, &link);
-        assert_eq!(result.len(), 1);
-        // The returned path should be canonical (through real_dir, not link).
-        let canonical_real = real_dir.canonicalize().unwrap();
-        assert_eq!(
-            result[0],
-            canonical_real.join("config.nix"),
-            "paths should be canonicalized to match uri_to_path()"
-        );
+
+        assert_eq!(result, vec![link.join("config.nix")]);
     }
 
     #[test]
