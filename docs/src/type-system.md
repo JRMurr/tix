@@ -120,6 +120,7 @@ Structural predicates (`isAttrs`, `isList`, `isFunction`) narrow in the then-bra
 - `cond1 && cond2` — both narrowings apply in the then-branch
 - `cond1 || cond2` — both narrowings apply in the else-branch
 - `pred x` where `pred = v: cond` is a `let` or `rec` binding in the same file — narrows as `cond` with `v` replaced by `x` (up to 3 nested predicates)
+- `pred x` where `pred` has a [predicate type](#predicate-types) `a -> a is T` — from another file, an attrset field (`lib.isCommand x`), a stub, or an annotation
 
 ### Boolean combinators
 
@@ -148,6 +149,52 @@ safe = x: x == null || x + 1 > 0;
 # &&: x is non-null in the RHS (runs when x != null is true)
 safe = x: x != null && isString x.name;
 ```
+
+### Predicate types
+
+A function's type can say what a `true` result proves about its argument: `a -> a is T` means "returns `true` exactly when the argument is a `T`". Calling it in a condition narrows the argument, wherever the function comes from.
+
+Tix infers a predicate type when the whole body is a test on the parameter:
+
+```nix
+# tree.nix
+{
+  isCommand = v: builtins.isAttrs v && v ? _nargs;   # … -> _ is { _nargs: a, ... }
+  notNull   = v: v != null;                          # a -> a is ~null
+  isScalar  = v: builtins.isInt v || builtins.isString v;  # a -> a is int | string
+  isShort   = v: builtins.isString v && builtins.stringLength v < 8;  # … -> bool
+}
+```
+
+```nix
+# entry.nix
+let tree = import ./tree.nix;
+in result: if tree.isCommand result then result._nargs else null
+# then-branch: result has field `_nargs`
+```
+
+`isShort` is not a predicate: its second conjunct is not a test tix recognizes, so `false` would not mean "not a string". Only exact bodies are inferred — built from `is*` builtins, `x ? field`, `x == null`, calls to other predicates, and `&&`, `||`, `!`.
+
+For a test tix can't read, declare the predicate. In a stub:
+
+```tix
+type Command = { _nargs: { name: string, ... }, ... };
+val isCommand :: a -> a is Command;
+```
+
+or on the binding:
+
+```nix
+/** type: isDerivation :: a -> a is { outPath: string, ... } */
+isDerivation = v: (v.type or null) == "derivation";
+```
+
+Declared predicates are trusted; the body is not checked against them. Write `a is T` only if the function returns `true` *exactly* for values of type `T` — the else-branch assumes the argument is **not** a `T`.
+
+What each branch gets:
+
+- **then**: the argument is narrowed to `T`. Not for a union `T` (`int | string`).
+- **else**: `T` is excluded when that is expressible — primitives (`a is string` excludes `string`), unions of them, and "has field" (`a is { f: b, ... }` excludes values with `f`). A record alias like `Command` leaves the else-branch unchanged.
 
 ### Conditional library functions
 

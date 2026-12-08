@@ -149,18 +149,20 @@ Tix extends SimpleSub with BAS (Boolean-Algebraic Subtyping): negation types (`N
 - `x ? attr` / `builtins.hasAttr "attr" x` → then: `α ∧ {attr: β_fresh}`, else: `α ∧ ¬{attr: ⊤}`
 - `!cond` → flips then/else narrowings
 - `a && b` → combines then-branch narrowings; `a || b` → combines else-branch narrowings
+- `f x` with `f :: a -> a is T` (predicate type) → then: `α ∧ T`, else: `α ∧ ¬T` where usable. Inferred for lambdas whose body is exactly a test on the param; declared in stubs/annotations (trusted)
 - Unrecognized conditions → no narrowing, both branches see original type
 
 **Key files for narrowing:**
 - `lang_ast/src/narrow.rs` — guard recognition, `NarrowPredicate` enum, `analyze_condition()`
 - `lang_check/src/infer_expr.rs` — `infer_with_narrowing()`, `compute_narrow_override()`
+- `lang_check/src/predicate.rs` — predicate types: synthesis from `predicate_shape`, call-site facts
 - `lang_check/src/constrain.rs` — `are_types_disjoint()`, negation constraint rules
 
 **Key references:**
 - `github.com/fo5for/sebas` — BAS reference impl (POPL 2026 artifact)
 - Parreaux & Chau, "MLstruct" (OOPSLA 2022) — negation + pattern matching
 - Chau & Parreaux, "Simple Essence of Boolean-Algebraic Subtyping" (POPL 2026)
-- See `docs/internal/narrowing-design.md` for full rationale and pseudocode
+- See `docs/internal/narrowing-design.md` for full rationale and pseudocode; `docs/internal/predicate-types-design.md` for `a -> a is T`
 
 ## `.tix` Declaration Files (Stubs)
 
@@ -233,6 +235,7 @@ mkDerivation { name = "my-package"; src = ./.; }
 | `a -> b` | Function type (right-associative) |
 | `a \| b` | Union type |
 | `a & b` | Intersection type |
+| `a -> a is T` | Predicate type (`_ is T` if the param is not a type variable) |
 | `{ name: string, age: int }` | Closed attrset |
 | `{}` | Empty closed attrset |
 | `{ name: string, ... }` | Open attrset |
