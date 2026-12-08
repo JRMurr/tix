@@ -1,0 +1,68 @@
+# Dev commands, run with `dev <command> [args]` (see github.com/JRMurr/nargs).
+# Toolchain commands (cargo, nix) come from the dev shell's PATH.
+{ inputs, pkgs, command, ... }:
+let
+  stubsDir = "stubs/generated";
+  nixpkgsSrc = "nixpkgs=${inputs.nixpkgs}";
+
+  # `kind` is nixos | home-manager | pkgs.
+  genStubs = kind: ''
+    mkdir -p ${stubsDir}
+    cargo run --bin tix -- stubs generate ${kind} ${if kind == "pkgs" then "" else "--descriptions"} \
+      --source-root ${nixpkgsSrc} \
+      -o ${stubsDir}/${kind}.tix "$@"
+  '';
+
+  # `kind` is nixos | home-manager; `selector` is --hostname | --username.
+  genStubsFlake = kind: selector: ''
+    mkdir -p ${stubsDir}
+    flake=''${1:?usage: <flake> [name]}
+    name=''${2:-}
+    cargo run --bin tix -- stubs generate ${kind} --descriptions --flake "$flake" \
+      ''${name:+${selector} "$name"} \
+      --source-root ${nixpkgsSrc} \
+      -o ${stubsDir}/${kind}.tix
+  '';
+
+  code = profile: flag: ''
+    cargo build ${flag}
+    nix run .#tix-code-${profile} -- "''${1:-test/nixos_fixture}"
+  '';
+in
+{
+  build = command "build" { } ''cargo build "$@"'' // {
+    release = command "build-release" { } ''cargo build --release "$@"'';
+  };
+
+  test = command "test" { } ''cargo test "$@"'' // {
+    crate = command "test-crate" { } ''cargo test --package "''${1:?usage: <crate>}"'';
+    pbt = command "pbt" { } ''./scripts/pbt.sh "''${1:-50000}"'';
+  };
+
+  fmt = command "fmt" { } ''cargo fmt "$@"'';
+  clippy = command "clippy" { } ''cargo clippy "$@"'';
+
+  gen-stubs = command "gen-stubs" { } ''
+    ${genStubs "nixos"}
+    ${genStubs "home-manager"}
+    ${genStubs "pkgs"}
+  '' // {
+    nixos = command "gen-stubs-nixos" { } (genStubs "nixos") // {
+      flake = command "gen-stubs-nixos-flake" { } (genStubsFlake "nixos" "--hostname");
+    };
+    home-manager = command "gen-stubs-home-manager" { } (genStubs "home-manager") // {
+      flake = command "gen-stubs-hm-flake" { } (genStubsFlake "home-manager" "--username");
+    };
+    pkgs = command "gen-stubs-pkgs" { } (genStubs "pkgs");
+  };
+
+  code = command "code" { } (code "dev" "") // {
+    release = command "code-release" { } (code "release" "--release");
+  };
+
+  docs = command "docs" { } ''
+    cd docs
+    ${pkgs.mdbook-mermaid}/bin/mdbook-mermaid install .
+    ${pkgs.mdbook}/bin/mdbook serve "$@"
+  '';
+}

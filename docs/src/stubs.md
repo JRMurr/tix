@@ -367,7 +367,7 @@ stubs directory is used via `TIX_BUILTIN_STUBS` (where runtime generation
 is skipped), tix reads this file to resolve `@source` annotations — without
 it, hover docs still work but go-to-definition can't map `nixpkgs:...`
 paths to real files. Stubs generated before this file existed need to be
-re-generated (e.g. `just gen-stubs`) for go-to-definition to work.
+re-generated (e.g. `dev gen-stubs`) for go-to-definition to work.
 
 ## Using stubs in your code
 

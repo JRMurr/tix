@@ -15,6 +15,10 @@
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    nargs = {
+      url = "github:JRMurr/nargs";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -25,6 +29,7 @@
       rust-overlay,
       crane,
       home-manager,
+      nargs,
       ...
     }:
     (
@@ -104,7 +109,10 @@
                 pkgs.nixfmt
 
                 # common
-                pkgs.just
+                (nargs.lib.mkCli pkgs {
+                  name = "dev";
+                  file = "commands.nix";
+                })
                 pkgs.mdbook
                 pkgs.mdbook-mermaid
               ];
