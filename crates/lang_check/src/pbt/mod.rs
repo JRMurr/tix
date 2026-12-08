@@ -23,6 +23,7 @@
 mod cyclic;
 mod frozen;
 mod gen;
+mod interpolation;
 mod let_bridged_export;
 mod partial;
 mod predicate;

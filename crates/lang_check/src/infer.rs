@@ -1610,13 +1610,19 @@ impl CheckCtx<'_> {
                 };
 
                 let ty_id = self.ty_for_expr(expr_id);
-                let concrete = match self.types.find_concrete_through_inter(ty_id) {
-                    Some(ty) => ty,
-                    // Type variable — can't tell, skip.
-                    None => continue,
-                };
+                // A union is rejected only if no member can be interpolated:
+                // `string | null` is usually guarded in a way narrowing does
+                // not see (`assert isValid x; "${reason x}"`).
+                // TODO: a strict mode rejecting any non-interpolable member.
+                let members = self.types.concrete_lower_bounds(ty_id);
+                // Type variable — can't tell, skip.
+                if members.is_empty() {
+                    continue;
+                }
 
-                let is_interpolable = is_type_interpolable(&self.types, &concrete);
+                let is_interpolable = members
+                    .iter()
+                    .any(|member| is_type_interpolable(&self.types, member));
 
                 if !is_interpolable {
                     // Canonicalize the type for the diagnostic message.

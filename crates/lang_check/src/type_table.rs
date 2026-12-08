@@ -345,6 +345,46 @@ impl TypeTable {
         })
     }
 
+    /// Every concrete type `ty_id` may be: all those reachable through lower
+    /// bounds, with unions flattened into their members and narrowing
+    /// intersections reduced as in `find_concrete_through_inter`.
+    ///
+    /// Unlike `find_concrete`, the result does not depend on bound order.
+    pub fn concrete_lower_bounds(&self, ty_id: TyId) -> Vec<Ty<TyId>> {
+        let mut visited = FxHashSet::default();
+        let mut members = Vec::new();
+        self.collect_lower_bounds(ty_id, &mut visited, &mut members);
+        members
+    }
+
+    fn collect_lower_bounds(
+        &self,
+        ty_id: TyId,
+        visited: &mut FxHashSet<TyId>,
+        members: &mut Vec<Ty<TyId>>,
+    ) {
+        if !visited.insert(ty_id) {
+            return;
+        }
+
+        lang_ast::stack::with_stack(|| match self.storage.get(ty_id) {
+            TypeEntry::Variable(var) => {
+                for lower in var.lower_bounds.clone() {
+                    self.collect_lower_bounds(lower, visited, members);
+                }
+            }
+            TypeEntry::Concrete(Ty::Union(a, b)) => {
+                let (a, b) = (*a, *b);
+                self.collect_lower_bounds(a, visited, members);
+                self.collect_lower_bounds(b, visited, members);
+            }
+            TypeEntry::Concrete(inter @ Ty::Inter(..)) => {
+                members.extend(unwrap_inter_concrete(&self.storage, inter));
+            }
+            TypeEntry::Concrete(ty) => members.push(ty.clone()),
+        })
+    }
+
     /// Like `resolve_to_concrete_id`, but returns `None` when lower bounds
     /// contain 2+ distinct type heads (indicating a genuine union like
     /// `int | string`). Returns `Some(first_concrete_id)` when all reachable

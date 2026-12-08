@@ -10447,3 +10447,36 @@ fn stub_predicate_types_field_reads() {
         .to_string();
     assert!(error.contains("cannot apply `+`"), "{error}");
 }
+
+// ------------------------------------------------------------------------------
+// Interpolating a union (E015)
+// ------------------------------------------------------------------------------
+
+/// A union is accepted if any member can be interpolated, whichever branch
+/// comes first.
+#[test]
+fn interpolating_string_or_null_is_accepted() {
+    for reason in [
+        r#"v: if v == 1 then "invalid" else null"#,
+        r#"v: if v == 1 then null else "invalid""#,
+    ] {
+        let nix = format!(r#"let reason = {reason}; in subpath: "why: ${{reason subpath}}""#);
+        let (_, result) = check_str(&nix);
+        assert!(result.is_ok(), "{nix}: {:?}", result.err().map(|d| d.kind));
+    }
+}
+
+#[test]
+fn interpolating_union_without_strings_is_rejected() {
+    for count in [
+        "v: if v == 1 then 0 else null",
+        "v: if v == 1 then null else 0",
+    ] {
+        let nix = format!(r#"let count = {count}; in item: "n: ${{count item}}""#);
+        let error = get_check_error(&nix);
+        assert!(
+            matches!(error, TixDiagnosticKind::InvalidInterpolation { .. }),
+            "{nix}: {error}"
+        );
+    }
+}
