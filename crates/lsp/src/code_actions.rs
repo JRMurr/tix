@@ -16,6 +16,7 @@
 
 use lang_ast::{Expr, NameKind};
 use lang_check::diagnostic::TixDiagnosticKind;
+use lang_ty::OutputTy;
 use rowan::ast::AstNode;
 use tower_lsp::lsp_types::*;
 
@@ -536,8 +537,8 @@ fn add_invalid_interpolation_actions(
 // ==============================================================================
 //
 // When the cursor is on a let-binding or attrset-field name that has an
-// inferred type, offers to insert a `/** type: name :: <type> */` doc comment
-// above the binding.
+// inferred non-primitive type, offers to insert a `/** type: name :: <type> */`
+// doc comment above the binding.
 
 fn add_type_annotation_actions(
     analysis: &FileSnapshot,
@@ -593,6 +594,11 @@ fn add_type_annotation_actions(
             None => continue,
         };
 
+        // A primitive comes from a literal; annotating it adds nothing.
+        if matches!(inference.arena[*ty], OutputTy::Primitive(_)) {
+            continue;
+        }
+
         let ty_str = inference.arena.display(*ty).to_string();
         let name_text = &name.text;
         let comment = format!("/** type: {name_text} :: {ty_str} */");
@@ -612,12 +618,14 @@ fn add_type_annotation_actions(
 }
 
 /// The `AttrpathValue` a doc comment must precede to annotate `name_node`,
-/// or `None` if the name isn't the sole segment of a binding's attrpath.
+/// or `None` if the name isn't the sole segment of a binding's attrpath or
+/// isn't a bare identifier (annotations can't name `"foo bar"`).
 fn annotatable_binding(name_node: &rnix::SyntaxNode) -> Option<rnix::ast::AttrpathValue> {
     let attrpath = name_node.ancestors().find_map(rnix::ast::Attrpath::cast)?;
-    if attrpath.attrs().count() != 1 {
+    let mut attrs = attrpath.attrs();
+    let (Some(rnix::ast::Attr::Ident(_)), None) = (attrs.next(), attrs.next()) else {
         return None;
-    }
+    };
 
     rnix::ast::AttrpathValue::cast(attrpath.syntax().parent()?)
 }
@@ -914,7 +922,7 @@ mod tests {
     #[test]
     fn add_type_annotation_offers_refactor() {
         let src = indoc! {"
-            let x = 42; in x
+            let x = [ 42 ]; in x
             #   ^1
         "};
         let actions = actions_at_marker(src, 1);
@@ -929,7 +937,7 @@ mod tests {
     #[test]
     fn add_type_annotation_inserts_doc_comment() {
         let src = indoc! {"
-            let x = 42; in x
+            let x = [ 42 ]; in x
             #   ^1
         "};
         let actions = actions_at_marker(src, 1);
@@ -950,8 +958,8 @@ mod tests {
             "annotation should contain 'x ::', got: {new_text}"
         );
         assert!(
-            new_text.contains("int"),
-            "annotation should contain 'int' for an integer literal, got: {new_text}"
+            new_text.contains("[int]"),
+            "annotation should contain '[int]' for an int list, got: {new_text}"
         );
     }
 
@@ -993,7 +1001,7 @@ mod tests {
     #[test]
     fn add_type_annotation_plain_attrset_inline() {
         let src = indoc! {"
-            { port = 8080; }
+            { port = [ 8080 ]; }
             # ^1
         "};
         let out = annotate_at_marker(src, 1).expect("action should be offered");
@@ -1001,7 +1009,7 @@ mod tests {
         assert_eq!(
             out,
             indoc! {"
-                { /** type: port :: int */ port = 8080; }
+                { /** type: port :: [int] */ port = [ 8080 ]; }
                 # ^1
             "}
         );
@@ -1011,13 +1019,13 @@ mod tests {
     #[test]
     fn add_type_annotation_let_inline() {
         let src = indoc! {"
-            let x = 42; in x
+            let x = [ 42 ]; in x
             #   ^1
         "};
         let out = annotate_at_marker(src, 1).expect("action should be offered");
 
         assert!(
-            out.starts_with("let /** type: x :: int */ x = 42; in x"),
+            out.starts_with("let /** type: x :: [int] */ x = [ 42 ]; in x"),
             "got: {out}"
         );
         assert!(name_has_annotation(&out, "x"));
@@ -1027,23 +1035,44 @@ mod tests {
     fn add_type_annotation_own_line_keeps_indent() {
         let src = indoc! {"
             {
-              port = 8080;
+              port = [ 8080 ];
             # ^1
             }
         "};
         let out = annotate_at_marker(src, 1).expect("action should be offered");
 
         assert!(
-            out.starts_with("{\n  /** type: port :: int */\n  port = 8080;\n"),
+            out.starts_with("{\n  /** type: port :: [int] */\n  port = [ 8080 ];\n"),
             "got: {out}"
         );
         assert!(name_has_annotation(&out, "port"));
     }
 
     #[test]
+    fn no_type_annotation_for_primitive() {
+        let src = indoc! {"
+            let x = 42; in x
+            #   ^1
+        "};
+
+        assert_eq!(annotate_at_marker(src, 1), None);
+    }
+
+    /// Annotation names must be identifiers: `foo bar :: ...` can't parse.
+    #[test]
+    fn no_type_annotation_for_quoted_key() {
+        let src = indoc! {"
+            { \"foo bar\" = [ 1 ]; }
+            #  ^1
+        "};
+
+        assert_eq!(annotate_at_marker(src, 1), None);
+    }
+
+    #[test]
     fn no_type_annotation_for_attrpath_segments() {
         let src = indoc! {"
-            { a.b = 1; }
+            { a.b = [ 1 ]; }
             # ^1^2
         "};
 
@@ -1054,7 +1083,7 @@ mod tests {
     #[test]
     fn no_type_annotation_for_inherit() {
         let src = indoc! {"
-            let lib = 1; in { inherit lib; }
+            let lib = [ 1 ]; in { inherit lib; }
             #                         ^1
         "};
 
@@ -1065,8 +1094,8 @@ mod tests {
     fn no_type_annotation_when_line_comment_exists() {
         let src = indoc! {"
             {
-              # type: port :: int
-              port = 8080;
+              # type: port :: [int]
+              port = [ 8080 ];
             # ^1
             }
         "};
@@ -1093,8 +1122,8 @@ mod tests {
     fn no_type_annotation_when_already_annotated() {
         let src = indoc! {"
             let
-              /** type: x :: int */
-              x = 42;
+              /** type: x :: [int] */
+              x = [ 42 ];
             # ^1
             in x
         "};
