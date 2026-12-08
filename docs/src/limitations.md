@@ -37,6 +37,7 @@ Narrowing works well for most common patterns (see [Type System](./type-system.m
 
 - **Structural predicates** (`isAttrs`, `isList`, `isFunction`) only narrow in the then-branch. The else-branch doesn't exclude these types.
 - **Multi-element attrpaths**: `x ? a.b.c` doesn't narrow — only single-key `x ? field` works.
+- **Predicates from other files**: `pred x` narrows only when `pred = v: cond` is defined in the same file. A predicate imported from another file or declared in a stub (e.g. `lib.isCommand x`) doesn't narrow.
 - **Value equality**: `if x == "foo"` doesn't narrow `x` to the literal `"foo"` (no literal types).
 - **Overloaded function annotations**: intersection-type annotations (e.g. `(int -> int) & (string -> string)`) are trusted, not verified per-branch.
 - **Recursive narrowing**: using `isFunction x` in one branch and recursing from another can cause false positives because both branches share the same type variable.

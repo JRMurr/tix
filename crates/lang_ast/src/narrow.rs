@@ -23,6 +23,10 @@ use smol_str::SmolStr;
 /// Prevents infinite loops through pathological alias chains.
 const MAX_ALIAS_TRACE_DEPTH: u8 = 3;
 
+/// Maximum nesting of user-defined predicates inlined into a condition
+/// (e.g. `isNode = v: isCommand v`). Also stops recursive predicates.
+const MAX_PREDICATE_INLINE_DEPTH: u8 = 3;
+
 /// What a condition tells us about a variable's type in a given branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NarrowPredicate {
@@ -167,7 +171,20 @@ pub fn analyze_condition(
     binding_exprs: &BindingExprs,
     cond: ExprId,
 ) -> NarrowInfo {
-    crate::stack::with_stack(|| analyze_condition_inner(module, name_res, binding_exprs, cond))
+    analyze_at(module, name_res, binding_exprs, cond, 0)
+}
+
+/// `analyze_condition` at a user-predicate inlining depth.
+fn analyze_at(
+    module: &Mod,
+    name_res: &NameRes,
+    binding_exprs: &BindingExprs,
+    cond: ExprId,
+    depth: u8,
+) -> NarrowInfo {
+    crate::stack::with_stack(|| {
+        analyze_condition_inner(module, name_res, binding_exprs, cond, depth)
+    })
 }
 
 fn analyze_condition_inner(
@@ -175,6 +192,7 @@ fn analyze_condition_inner(
     name_res: &NameRes,
     binding_exprs: &BindingExprs,
     cond: ExprId,
+    depth: u8,
 ) -> NarrowInfo {
     let expr = &module[cond];
     match expr {
@@ -258,7 +276,7 @@ fn analyze_condition_inner(
             op: rnix::ast::UnaryOpKind::Invert,
             expr: inner,
         } => {
-            let mut info = analyze_condition(module, name_res, binding_exprs, *inner);
+            let mut info = analyze_at(module, name_res, binding_exprs, *inner, depth);
             std::mem::swap(&mut info.then_branch, &mut info.else_branch);
             info
         }
@@ -269,8 +287,8 @@ fn analyze_condition_inner(
             rhs,
             op: BinOP::Normal(NormalBinOp::Bool(crate::BoolBinOp::And)),
         } => {
-            let a = analyze_condition(module, name_res, binding_exprs, *lhs);
-            let b = analyze_condition(module, name_res, binding_exprs, *rhs);
+            let a = analyze_at(module, name_res, binding_exprs, *lhs, depth);
+            let b = analyze_at(module, name_res, binding_exprs, *rhs, depth);
             NarrowInfo {
                 then_branch: [a.then_branch, b.then_branch].concat(),
                 else_branch: vec![], // can't determine which guard failed
@@ -283,8 +301,8 @@ fn analyze_condition_inner(
             rhs,
             op: BinOP::Normal(NormalBinOp::Bool(crate::BoolBinOp::Or)),
         } => {
-            let a = analyze_condition(module, name_res, binding_exprs, *lhs);
-            let b = analyze_condition(module, name_res, binding_exprs, *rhs);
+            let a = analyze_at(module, name_res, binding_exprs, *lhs, depth);
+            let b = analyze_at(module, name_res, binding_exprs, *rhs, depth);
             NarrowInfo {
                 then_branch: vec![], // can't determine which guard holds
                 else_branch: [a.else_branch, b.else_branch].concat(),
@@ -330,11 +348,61 @@ fn analyze_condition_inner(
                 }
             }
 
-            NarrowInfo::default()
+            inline_user_predicate(module, name_res, binding_exprs, *fun, *arg, depth)
+                .unwrap_or_default()
         }
 
         _ => NarrowInfo::default(),
     }
+}
+
+/// `isCommand x` where `isCommand = v: <condition on v>` is a local binding:
+/// analyze the predicate's body and move its narrowings from `v` to `x`.
+/// Narrowings on other names (captured variables) are dropped.
+// TODO: predicates from other files or stubs (e.g. `nargs.isCommand`) need a
+// type-level predicate signature; see SESSION.md.
+fn inline_user_predicate(
+    module: &Mod,
+    name_res: &NameRes,
+    binding_exprs: &BindingExprs,
+    fun: ExprId,
+    arg: ExprId,
+    depth: u8,
+) -> Option<NarrowInfo> {
+    if depth >= MAX_PREDICATE_INLINE_DEPTH {
+        return None;
+    }
+
+    let Some(ResolveResult::Definition(pred_name)) = name_res.get(fun) else {
+        return None;
+    };
+    let &pred_expr = binding_exprs.get(pred_name)?;
+    let Expr::Lambda {
+        param: Some(param),
+        pat: None,
+        body,
+    } = &module[pred_expr]
+    else {
+        return None;
+    };
+    let target = expr_as_local_name(module, name_res, arg)?;
+
+    let info = analyze_at(module, name_res, binding_exprs, *body, depth + 1);
+    let rebind = |bindings: Vec<NarrowBinding>| {
+        bindings
+            .into_iter()
+            .filter(|b| b.name == *param)
+            .map(|b| NarrowBinding {
+                name: target,
+                predicate: b.predicate,
+            })
+            .collect()
+    };
+
+    Some(NarrowInfo {
+        then_branch: rebind(info.then_branch),
+        else_branch: rebind(info.else_branch),
+    })
 }
 
 /// Check whether an expression refers to a known conditional library function
@@ -546,6 +614,59 @@ fn try_select_chain_predicate(
 
     let name = expr_as_local_name(module, name_res, arg_expr)?;
     Some((leaf_name.clone(), name))
+}
+
+/// Whether `expr` has an `if` whose condition type-guards a field access
+/// (`isPath script.builder`, `drv.src == null`). Such guards don't narrow,
+/// since narrowing only applies to local names.
+// TODO: narrow through field accesses, then drop this check.
+pub fn guards_field_access(module: &Mod, expr: ExprId) -> bool {
+    crate::stack::with_stack(|| {
+        let node = &module[expr];
+        if let Expr::IfThenElse { cond, .. } = node {
+            if cond_guards_field(module, *cond) {
+                return true;
+            }
+        }
+
+        let mut found = false;
+        node.walk_child_exprs(|child| found = found || guards_field_access(module, child));
+        found
+    })
+}
+
+/// Whether a condition (or a sub-condition under `!`, `&&`, `||`) is a type
+/// guard on a field access. Purely syntactic: the callee is matched by name.
+fn cond_guards_field(module: &Mod, cond: ExprId) -> bool {
+    let is_field = |e: ExprId| matches!(module[e], Expr::Select { .. });
+
+    match &module[cond] {
+        Expr::Apply { fun, arg } if is_field(*arg) => {
+            callee_leaf_name(module, *fun).is_some_and(|name| is_predicate_name(&name))
+        }
+        Expr::BinOp {
+            lhs,
+            rhs,
+            op: BinOP::Normal(NormalBinOp::Expr(ExprBinOp::Equal | ExprBinOp::NotEqual)),
+        } => is_field(*lhs) || is_field(*rhs),
+        node => {
+            let mut found = false;
+            node.walk_child_exprs(|child| found = found || cond_guards_field(module, child));
+            found
+        }
+    }
+}
+
+/// `isPath` for `isPath`, `builtins.isPath` and `lib.types.isPath`.
+fn callee_leaf_name(module: &Mod, fun: ExprId) -> Option<SmolStr> {
+    match &module[fun] {
+        Expr::Reference(name) => Some(name.clone()),
+        Expr::Select { attrpath, .. } => match &module[*attrpath.last()?] {
+            Expr::Literal(Literal::String(leaf)) => Some(leaf.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Whether `name` is one of the recognized narrowing predicates.
@@ -1369,5 +1490,92 @@ mod tests {
             result.is_none(),
             "should return None when condition produces no narrowing"
         );
+    }
+
+    // ==================================================================
+    // Group 14: User-defined predicates (inlined from local lambdas)
+    // ==================================================================
+
+    #[test]
+    fn user_predicate_inlines_then_branch() {
+        let src = indoc! {"
+            let isCommand = v: builtins.isAttrs v && v ? _nargs;
+            in node: if isCommand node then node else node
+        "};
+        let (info, module) = analyze(src);
+        assert_eq!(info.then_branch.len(), 2);
+        assert_binding(
+            &info.then_branch[0],
+            &module,
+            "node",
+            &NarrowPredicate::IsAttrSet,
+        );
+        assert_binding(
+            &info.then_branch[1],
+            &module,
+            "node",
+            &NarrowPredicate::HasField("_nargs".into()),
+        );
+        assert!(info.else_branch.is_empty());
+    }
+
+    #[test]
+    fn user_predicate_inlines_else_branch() {
+        let src = indoc! {"
+            let notNull = v: v != null;
+            in x: if notNull x then x else x
+        "};
+        let (info, module) = analyze(src);
+        assert_eq!(info.then_branch.len(), 1);
+        assert_binding(
+            &info.then_branch[0],
+            &module,
+            "x",
+            &NarrowPredicate::IsNotType(PrimitiveTy::Null),
+        );
+        assert_eq!(info.else_branch.len(), 1);
+        assert_binding(
+            &info.else_branch[0],
+            &module,
+            "x",
+            &NarrowPredicate::IsType(PrimitiveTy::Null),
+        );
+    }
+
+    #[test]
+    fn user_predicate_nested() {
+        let src = indoc! {"
+            let
+              isCmd = v: v ? a;
+              isNode = v: isCmd v;
+            in x: if isNode x then x else x
+        "};
+        let (info, module) = analyze(src);
+        assert_eq!(info.then_branch.len(), 1);
+        assert_binding(
+            &info.then_branch[0],
+            &module,
+            "x",
+            &NarrowPredicate::HasField("a".into()),
+        );
+    }
+
+    #[test]
+    fn user_predicate_recursive_terminates() {
+        let (info, _) = analyze("let p = v: p v; in x: if p x then x else x");
+        assert!(info.then_branch.is_empty() && info.else_branch.is_empty());
+    }
+
+    /// Narrowings on names other than the predicate's param are dropped.
+    #[test]
+    fn user_predicate_drops_captured_names() {
+        let (info, _) = analyze("y: let p = v: y == null; in x: if p x then x else x");
+        assert!(info.then_branch.is_empty() && info.else_branch.is_empty());
+    }
+
+    #[test]
+    fn user_predicate_pattern_param_no_narrowing() {
+        let (info, _) = analyze("let p = { a }: a == null; in x: if p x then x else x");
+        assert!(info.then_branch.is_empty() && info.else_branch.is_empty());
     }
 }

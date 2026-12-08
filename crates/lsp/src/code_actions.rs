@@ -8,7 +8,7 @@
 //    expression, offers to add the field with a placeholder value to the attrset
 //    definition being selected from.
 //
-// 2. "Add type annotation" — when the cursor is on a let-binding name with an
+// 2. "Add type annotation" — when the cursor is on a let-binding or attrset field with an
 //    inferred type, offers to insert a doc comment annotation above the binding.
 //
 // 3. "Remove unused binding" — when a let-binding has no references, offers to
@@ -16,6 +16,7 @@
 
 use lang_ast::{Expr, NameKind};
 use lang_check::diagnostic::TixDiagnosticKind;
+use lang_ty::OutputTy;
 use rowan::ast::AstNode;
 use tower_lsp::lsp_types::*;
 
@@ -535,8 +536,9 @@ fn add_invalid_interpolation_actions(
 // "Add type annotation" refactoring
 // ==============================================================================
 //
-// When the cursor is on a let-binding name that has an inferred type, offers to
-// insert a `/** type: name :: <type> */` doc comment above the binding.
+// When the cursor is on a let-binding or attrset-field name that has an
+// inferred non-primitive type, offers to insert a `/** type: name :: <type> */`
+// doc comment above the binding.
 
 fn add_type_annotation_actions(
     analysis: &FileSnapshot,
@@ -553,8 +555,11 @@ fn add_type_annotation_actions(
     let request_range = params.range;
 
     for (name_id, name) in analysis.syntax.module.names() {
-        // Only offer annotations for let-bindings and rec-attrset fields.
-        if !matches!(name.kind, NameKind::LetIn | NameKind::RecAttrset) {
+        // Only offer annotations for let-bindings and attrset fields.
+        if !matches!(
+            name.kind,
+            NameKind::LetIn | NameKind::RecAttrset | NameKind::PlainAttrset
+        ) {
             continue;
         }
 
@@ -571,35 +576,33 @@ fn add_type_annotation_actions(
             continue;
         }
 
+        // Doc comments attach to the binding's AttrpathValue, which lowering
+        // only hands to single-segment names. `inherit` names and dotted
+        // attrpath segments would get a dead annotation.
+        let Some(binding) = annotatable_binding(&node) else {
+            continue;
+        };
+
+        // Lowering already collected any `/** */` or `#` annotation on it.
+        if has_type_annotation(analysis, name_id) {
+            continue;
+        }
+
         // Look up the inferred type.
         let ty = match inference.name_ty_map.get(name_id) {
             Some(t) => t,
             None => continue,
         };
 
-        // Skip if there's already a doc comment annotation for this name.
-        // Check if the binding's AttrpathValue or LetIn entry already has a
-        // preceding doc comment with `type:`.
-        if has_existing_annotation(&node) {
+        // A primitive comes from a literal; annotating it adds nothing.
+        if matches!(inference.arena[*ty], OutputTy::Primitive(_)) {
             continue;
         }
 
         let ty_str = inference.arena.display(*ty).to_string();
         let name_text = &name.text;
-
-        // Insert position: start of the line containing the name binding.
-        // The annotation goes on the line above.
-        let binding_line = name_range.start.line;
-        let indent = " ".repeat(name_range.start.character as usize);
-        let annotation = format!("{indent}/** type: {name_text} :: {ty_str} */\n");
-
-        let insert_pos = Position::new(binding_line, 0);
-        let insert_range = Range::new(insert_pos, insert_pos);
-
-        let edit = TextEdit {
-            range: insert_range,
-            new_text: annotation,
-        };
+        let comment = format!("/** type: {name_text} :: {ty_str} */");
+        let edit = annotation_edit(analysis, &binding, &comment);
 
         let mut changes = std::collections::HashMap::new();
         changes.insert(uri.clone(), vec![edit]);
@@ -614,52 +617,64 @@ fn add_type_annotation_actions(
     }
 }
 
-/// Check whether the syntax node already has a doc comment annotation.
-///
-/// Walks backward through preceding siblings/tokens looking for a comment
-/// that contains `type:`.
-fn has_existing_annotation(name_node: &rnix::SyntaxNode) -> bool {
-    // Walk up to find the AttrpathValue or the let-binding parent.
-    let binding_node = name_node.ancestors().find(|n| {
-        rnix::ast::AttrpathValue::can_cast(n.kind()) || rnix::ast::LetIn::can_cast(n.kind())
-    });
-
-    let binding_node = match binding_node {
-        Some(n) => n,
-        None => return false,
+/// The `AttrpathValue` a doc comment must precede to annotate `name_node`,
+/// or `None` if the name isn't the sole segment of a binding's attrpath or
+/// isn't a bare identifier (annotations can't name `"foo bar"`).
+fn annotatable_binding(name_node: &rnix::SyntaxNode) -> Option<rnix::ast::AttrpathValue> {
+    let attrpath = name_node.ancestors().find_map(rnix::ast::Attrpath::cast)?;
+    let mut attrs = attrpath.attrs();
+    let (Some(rnix::ast::Attr::Ident(_)), None) = (attrs.next(), attrs.next()) else {
+        return None;
     };
 
-    // For AttrpathValue, check preceding siblings for doc comments.
-    // For LetIn, look at children before the first binding.
-    for sibling in binding_node.children_with_tokens() {
-        if let Some(token) = sibling.as_token() {
-            let text = token.text();
-            if text.contains("/**") && text.contains("type:") {
-                return true;
-            }
-        }
+    rnix::ast::AttrpathValue::cast(attrpath.syntax().parent()?)
+}
+
+fn has_type_annotation(analysis: &FileSnapshot, name_id: lang_ast::NameId) -> bool {
+    let module = &analysis.syntax.module;
+    let Some(docs) = module.type_dec_map.docs_for_name(name_id) else {
+        return false;
+    };
+
+    docs.iter().any(|doc| doc.contains("type:"))
+}
+
+/// The indentation before `node` if only whitespace precedes it on its line.
+fn line_indent(node: &rnix::SyntaxNode) -> Option<String> {
+    let Some(prev) = node.first_token().and_then(|t| t.prev_token()) else {
+        return Some(String::new()); // start of file
+    };
+    if prev.kind() != rnix::SyntaxKind::TOKEN_WHITESPACE {
+        return None;
     }
 
-    // Also check tokens immediately before the binding node.
-    let mut prev = binding_node.prev_sibling_or_token();
-    while let Some(el) = prev {
-        match el {
-            rowan::NodeOrToken::Token(ref token) => {
-                let text = token.text();
-                if text.contains("/**") && text.contains("type:") {
-                    return true;
-                }
-                // Stop at non-whitespace, non-comment tokens.
-                if !text.trim().is_empty() && !text.starts_with('#') && !text.starts_with("/*") {
-                    break;
-                }
-            }
-            rowan::NodeOrToken::Node(_) => break,
-        }
-        prev = el.prev_sibling_or_token();
+    let text = prev.text();
+    let newline = text.rfind('\n')?;
+    Some(text[newline + 1..].to_string())
+}
+
+/// Insert `comment` directly before `binding`: on its own line when the
+/// binding starts its line, otherwise inline (e.g. `{ port = 8080; }`).
+fn annotation_edit(
+    analysis: &FileSnapshot,
+    binding: &rnix::ast::AttrpathValue,
+    comment: &str,
+) -> TextEdit {
+    let start = binding.syntax().text_range().start();
+    let pos = analysis.syntax.line_index.position(start.into());
+    let line_start = Position::new(pos.line, 0);
+
+    if let Some(indent) = line_indent(binding.syntax()) {
+        return TextEdit {
+            range: Range::new(line_start, line_start),
+            new_text: format!("{indent}{comment}\n"),
+        };
     }
 
-    false
+    TextEdit {
+        range: Range::new(pos, pos),
+        new_text: format!("{comment} "),
+    }
 }
 
 // ==============================================================================
@@ -907,7 +922,7 @@ mod tests {
     #[test]
     fn add_type_annotation_offers_refactor() {
         let src = indoc! {"
-            let x = 42; in x
+            let x = [ 42 ]; in x
             #   ^1
         "};
         let actions = actions_at_marker(src, 1);
@@ -922,7 +937,7 @@ mod tests {
     #[test]
     fn add_type_annotation_inserts_doc_comment() {
         let src = indoc! {"
-            let x = 42; in x
+            let x = [ 42 ]; in x
             #   ^1
         "};
         let actions = actions_at_marker(src, 1);
@@ -943,9 +958,149 @@ mod tests {
             "annotation should contain 'x ::', got: {new_text}"
         );
         assert!(
-            new_text.contains("int"),
-            "annotation should contain 'int' for an integer literal, got: {new_text}"
+            new_text.contains("[int]"),
+            "annotation should contain '[int]' for an int list, got: {new_text}"
         );
+    }
+
+    /// Apply the "Add type annotation" edit at `marker` and return the new
+    /// source, or `None` if the action isn't offered. Positions are ASCII-only.
+    fn annotate_at_marker(src: &str, marker: u32) -> Option<String> {
+        let actions = actions_at_marker(src, marker);
+        let edit = edit_for_title(&actions, "Add type annotation")?;
+        let changes = edit.changes.expect("edit should carry changes");
+        let [text_edit] = changes.values().next().expect("one file").as_slice() else {
+            panic!("expected exactly one text edit");
+        };
+
+        let line_start: usize = src
+            .split_inclusive('\n')
+            .take(text_edit.range.start.line as usize)
+            .map(str::len)
+            .sum();
+        let offset = line_start + text_edit.range.start.character as usize;
+
+        let mut out = src.to_string();
+        out.insert_str(offset, &text_edit.new_text);
+        Some(out)
+    }
+
+    /// Whether lowering `src` attaches a `type:` doc comment to `name`.
+    fn name_has_annotation(src: &str, name: &str) -> bool {
+        let module = lang_ast::run_syntax_pipeline(src).module;
+        let annotated = module.names().any(|(id, n)| {
+            n.text == name
+                && module
+                    .type_dec_map
+                    .docs_for_name(id)
+                    .is_some_and(|docs| docs.iter().any(|d| d.contains("type:")))
+        });
+        annotated
+    }
+
+    #[test]
+    fn add_type_annotation_plain_attrset_inline() {
+        let src = indoc! {"
+            { port = [ 8080 ]; }
+            # ^1
+        "};
+        let out = annotate_at_marker(src, 1).expect("action should be offered");
+
+        assert_eq!(
+            out,
+            indoc! {"
+                { /** type: port :: [int] */ port = [ 8080 ]; }
+                # ^1
+            "}
+        );
+        assert!(name_has_annotation(&out, "port"));
+    }
+
+    #[test]
+    fn add_type_annotation_let_inline() {
+        let src = indoc! {"
+            let x = [ 42 ]; in x
+            #   ^1
+        "};
+        let out = annotate_at_marker(src, 1).expect("action should be offered");
+
+        assert!(
+            out.starts_with("let /** type: x :: [int] */ x = [ 42 ]; in x"),
+            "got: {out}"
+        );
+        assert!(name_has_annotation(&out, "x"));
+    }
+
+    #[test]
+    fn add_type_annotation_own_line_keeps_indent() {
+        let src = indoc! {"
+            {
+              port = [ 8080 ];
+            # ^1
+            }
+        "};
+        let out = annotate_at_marker(src, 1).expect("action should be offered");
+
+        assert!(
+            out.starts_with("{\n  /** type: port :: [int] */\n  port = [ 8080 ];\n"),
+            "got: {out}"
+        );
+        assert!(name_has_annotation(&out, "port"));
+    }
+
+    #[test]
+    fn no_type_annotation_for_primitive() {
+        let src = indoc! {"
+            let x = 42; in x
+            #   ^1
+        "};
+
+        assert_eq!(annotate_at_marker(src, 1), None);
+    }
+
+    /// Annotation names must be identifiers: `foo bar :: ...` can't parse.
+    #[test]
+    fn no_type_annotation_for_quoted_key() {
+        let src = indoc! {"
+            { \"foo bar\" = [ 1 ]; }
+            #  ^1
+        "};
+
+        assert_eq!(annotate_at_marker(src, 1), None);
+    }
+
+    #[test]
+    fn no_type_annotation_for_attrpath_segments() {
+        let src = indoc! {"
+            { a.b = [ 1 ]; }
+            # ^1^2
+        "};
+
+        assert_eq!(annotate_at_marker(src, 1), None);
+        assert_eq!(annotate_at_marker(src, 2), None);
+    }
+
+    #[test]
+    fn no_type_annotation_for_inherit() {
+        let src = indoc! {"
+            let lib = [ 1 ]; in { inherit lib; }
+            #                         ^1
+        "};
+
+        assert_eq!(annotate_at_marker(src, 1), None);
+    }
+
+    #[test]
+    fn no_type_annotation_when_line_comment_exists() {
+        let src = indoc! {"
+            {
+              # type: port :: [int]
+              port = [ 8080 ];
+            # ^1
+            }
+        "};
+
+        assert_eq!(annotate_at_marker(src, 1), None);
     }
 
     #[test]
@@ -967,8 +1122,8 @@ mod tests {
     fn no_type_annotation_when_already_annotated() {
         let src = indoc! {"
             let
-              /** type: x :: int */
-              x = 42;
+              /** type: x :: [int] */
+              x = [ 42 ];
             # ^1
             in x
         "};

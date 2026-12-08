@@ -39,20 +39,33 @@ const SKIP_DIRS: &[&str] = &["node_modules", "result", ".direnv", "target"];
 /// Discover `.nix` files to check under `root`.
 ///
 /// If `[project] includes` globs are configured, only files matching those
-/// patterns are returned (via `resolve_include_globs`). Otherwise falls back
-/// to walking all `.nix` files with exclude patterns, `.gitignore` rules, and
+/// patterns or a `[context.*]`'s globs are returned. Otherwise falls back to
+/// walking all `.nix` files with exclude patterns, `.gitignore` rules, and
 /// hardcoded ignores.
 pub fn discover_all_nix_files(root: &Path, config: &TixConfig) -> Vec<PathBuf> {
-    // If [project] analyze is specified, use those globs instead of walking
+    let exclude_set = build_exclude_set(config);
+
+    // If [project] includes is specified, use those globs instead of walking
     // everything. This reduces checked files dramatically for projects that
     // only want a subset analyzed (e.g. 40 → 7 files).
-    let analyze_files = tix_lsp::project_config::resolve_include_globs(config, root);
-    if !analyze_files.is_empty() {
-        return analyze_files;
+    let mut files = tix_lsp::project_config::resolve_include_globs(config, root);
+    if files.is_empty() {
+        return walk_nix_files(root, &exclude_set);
     }
 
-    let exclude_set = build_exclude_set(config);
-    walk_nix_files(root, &exclude_set)
+    // A context declares files tix knows how to type: check them too.
+    if !config.context.is_empty() {
+        let contexts = CompiledContexts::new(config);
+        files.extend(
+            walk_nix_files(root, &exclude_set)
+                .into_iter()
+                .filter(|f| contexts.find_matching(f, root).is_some()),
+        );
+        files.sort();
+        files.dedup();
+    }
+
+    files
 }
 
 /// Build a GlobSet from the `[project] exclude` patterns.
@@ -333,6 +346,43 @@ mod tests {
             !names.iter().any(|n| n.contains("untracked")),
             "should NOT include untracked.nix outside includes globs, got: {names:?}"
         );
+    }
+
+    /// A context declares files tix knows how to type, so `tix check` checks
+    /// them even when `[project] includes` doesn't list them.
+    #[test]
+    fn discover_adds_context_files_to_includes() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let root = dir.path();
+
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::create_dir_all(root.join("cmds/vendor")).unwrap();
+        std::fs::write(root.join("lib/a.nix"), "42").unwrap();
+        std::fs::write(root.join("cmds/build.nix"), "42").unwrap();
+        std::fs::write(root.join("cmds/skip.nix"), "42").unwrap();
+        std::fs::write(root.join("cmds/vendor/x.nix"), "42").unwrap();
+        std::fs::write(root.join("other.nix"), "42").unwrap();
+
+        let config: TixConfig = toml::from_str(
+            r#"
+            [project]
+            includes = ["lib/*.nix"]
+            excludes = ["cmds/vendor/**"]
+
+            [context.cmds]
+            includes = ["cmds/**/*.nix", "lib/*.nix"]
+            excludes = ["cmds/skip.nix"]
+            "#,
+        )
+        .unwrap();
+
+        let files = discover_all_nix_files(root, &config);
+        let names: Vec<_> = files
+            .iter()
+            .map(|p| p.strip_prefix(root).unwrap().to_str().unwrap())
+            .collect();
+
+        assert_eq!(names, ["cmds/build.nix", "lib/a.nix"]);
     }
 
     #[test]

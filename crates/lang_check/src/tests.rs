@@ -913,6 +913,72 @@ test_case!(
     String
 );
 
+// ==============================================================================
+// Annotations on non-rec attrset fields (GitHub issue #24)
+// ==============================================================================
+
+// Non-rec fields are not SCC groups, so annotations must be applied in the
+// attrset inference path rather than the per-group loop.
+error_case!(
+    non_rec_attrset_field_annotation_mismatch,
+    "
+    {
+        # type: a :: int
+        a = ''test'';
+    }
+    ",
+    matches TixDiagnosticKind::TypeMismatch { .. }
+);
+
+test_case!(
+    non_rec_attrset_field_annotation_constrains,
+    "
+    {
+        /** type: f :: int -> int */
+        f = x: x;
+    }
+    ",
+    { "f": (Int -> Int) }
+);
+
+error_case!(
+    non_rec_attrset_field_annotation_nested_mismatch,
+    "
+    {
+        outer = {
+            # type: inner :: string
+            inner = 1;
+        };
+    }
+    ",
+    matches TixDiagnosticKind::TypeMismatch { .. }
+);
+
+error_case!(
+    rec_attrset_field_annotation_mismatch,
+    "
+    rec {
+        # type: a :: int
+        a = ''test'';
+    }
+    ",
+    matches TixDiagnosticKind::TypeMismatch { .. }
+);
+
+/// Selecting an annotated non-rec field keeps the alias name, as a `let`
+/// reference does.
+#[test]
+fn non_rec_attrset_field_annotation_alias_on_select() {
+    let ty = get_inferred_root(indoc! {"
+        # type Port = int;
+        {
+            /** type: p :: Port */
+            p = 1;
+        }.p
+    "});
+    assert_eq!(format!("{ty}"), "Port");
+}
+
 /// Look up the type of a named binding by text name, with aliases loaded.
 /// When the same name has multiple NameIds (e.g. definition + inherit reference),
 /// prefer the version without unions/intersections (the clean early-canonicalized form).
@@ -8647,6 +8713,61 @@ fn get_name_type_partial(src: &str, name: &str) -> Option<RootTy> {
     best.map(|ty| RootTy::new(ty, result.arena.clone()))
 }
 
+/// A failed annotation on one non-rec attrset field must not abort inference
+/// of its siblings, matching the `let` recovery above.
+#[test]
+fn attrset_error_recovery_annotation_mismatch() {
+    let nix = indoc! {"
+        {
+            /** type: foo :: string -> int */
+            foo = x: x;
+            # type: bar :: int
+            bar = ''s'';
+            baz = 1;
+            qux = y: y + 1;
+        }
+    "};
+
+    let baz = get_name_type_partial(nix, "baz");
+    let qux = get_name_type_partial(nix, "qux");
+    assert_eq!(baz.expect("baz should have a type"), expected_ty!(Int));
+    assert_eq!(
+        qux.expect("qux should have a type"),
+        expected_ty!(Number -> Number)
+    );
+
+    let result = crate::CheckBuilder::from_source(
+        nix,
+        Arc::new(TypeAliasRegistry::default()),
+        HashMap::default(),
+        Arc::default(),
+    )
+    .run();
+    let mismatches = result
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d.kind, TixDiagnosticKind::TypeMismatch { .. }))
+        .count();
+    assert_eq!(
+        mismatches, 2,
+        "both foo and bar should report: {:?}",
+        result.diagnostics
+    );
+}
+
+/// Errors in `inherit (src)` sources and dynamic keys must not abort the
+/// attrset either.
+#[test]
+fn attrset_error_recovery_inherit_from_and_dynamic() {
+    let inherit_from = "{ inherit (-''a'') x; d = 1; }";
+    let dynamic = "{ ${-''a''} = 1; d = 1; }";
+
+    for nix in [inherit_from, dynamic] {
+        let d = get_name_type_partial(nix, "d");
+        assert_eq!(d.expect("d should have a type"), expected_ty!(Int), "{nix}");
+    }
+}
+
 /// When one binding in a let block has a type error, other bindings in the
 /// same SCC group should still receive their inferred types.
 #[test]
@@ -9716,4 +9837,187 @@ fn null_default_with_interp_body_stays_polymorphic() {
         !formatted.contains("x?: null") && !formatted.contains("x: null"),
         "param should stay polymorphic, got: {formatted}"
     );
+}
+
+// ==============================================================================
+// Function annotations over records with deeply nested unions (nargs wrappers)
+// ==============================================================================
+
+/// `Drv.builder` is a union two records deep in the param. It must not make
+/// the annotation display-only: the body is still checked against it.
+const WRAPPER_TIX: &str = "
+    type Drv = { name: string, builder: path | string, ... };
+    type WrapperInput = { name: string, script: Drv, args: { ... }, parent: string -> string };
+    type Wrapper = WrapperInput -> string;
+";
+
+fn wrapper_check(src: &str) -> crate::CheckResult {
+    crate::CheckBuilder::from_source(
+        src,
+        Arc::new(registry_from_tix(WRAPPER_TIX)),
+        HashMap::default(),
+        Arc::default(),
+    )
+    .run()
+}
+
+#[track_caller]
+fn wrapper_error(src: &str) -> TixDiagnosticKind {
+    let (_, result) = check_str_with_aliases(src, &registry_from_tix(WRAPPER_TIX));
+    result.expect_err("expected an inference error").kind
+}
+
+#[test]
+fn nested_union_annotation_checks_param_use() {
+    let error = wrapper_error(indoc! {r#"
+        let
+            /** type: w :: WrapperInput -> string */
+            w = { script, parent, ... }: parent 1;
+        in w
+    "#});
+    assert!(
+        matches!(error, TixDiagnosticKind::TypeMismatch { .. }),
+        "got: {error:?}"
+    );
+}
+
+#[test]
+fn nested_union_annotation_checks_return() {
+    let error = wrapper_error(indoc! {r#"
+        let
+            /** type: w :: WrapperInput -> string */
+            w = { script, parent, ... }: 1;
+        in w
+    "#});
+    assert!(
+        matches!(error, TixDiagnosticKind::TypeMismatch { .. }),
+        "got: {error:?}"
+    );
+}
+
+#[test]
+fn nested_union_annotation_checks_closed_fields() {
+    let error = wrapper_error(indoc! {r#"
+        let
+            /** type: w :: WrapperInput -> string */
+            w = { script, parent, nope, ... }: parent "x";
+        in w
+    "#});
+    assert!(
+        matches!(error, TixDiagnosticKind::MissingField { .. }),
+        "got: {error:?}"
+    );
+}
+
+#[test]
+fn nested_union_annotation_on_attrset_field() {
+    let error = wrapper_error(indoc! {r#"
+        {
+            /** type: _wrapper :: WrapperInput -> string */
+            _wrapper = { script, parent, ... }: parent 1;
+        }
+    "#});
+    assert!(
+        matches!(error, TixDiagnosticKind::TypeMismatch { .. }),
+        "got: {error:?}"
+    );
+}
+
+#[test]
+fn nested_union_line_annotation_on_attrset_field() {
+    let error = wrapper_error(indoc! {r#"
+        {
+            # type: _wrapper :: WrapperInput -> string
+            _wrapper = { script, parent, ... }: parent 1;
+        }
+    "#});
+    assert!(
+        matches!(error, TixDiagnosticKind::TypeMismatch { .. }),
+        "got: {error:?}"
+    );
+}
+
+/// A function-type alias counts its arrows after expansion.
+#[test]
+fn function_alias_annotation_arity() {
+    let result = wrapper_check(indoc! {r#"
+        let
+            /** type: w :: Wrapper */
+            w = { script, parent, ... }: parent "x";
+        in w
+    "#});
+    let kinds: Vec<_> = result.diagnostics.iter().map(|d| &d.kind).collect();
+    assert!(kinds.is_empty(), "expected no diagnostics, got: {kinds:?}");
+}
+
+#[test]
+fn function_alias_annotation_checks_body() {
+    let error = wrapper_error(indoc! {r#"
+        let
+            /** type: w :: Wrapper */
+            w = { script, parent, ... }: parent 1;
+        in w
+    "#});
+    assert!(
+        matches!(error, TixDiagnosticKind::TypeMismatch { .. }),
+        "got: {error:?}"
+    );
+}
+
+/// Narrowing doesn't see through `script.builder`, so a body branching on a
+/// nested union must not be checked against the annotation.
+#[test]
+fn nested_union_guarded_field() {
+    let result = wrapper_check(indoc! {r#"
+        let
+            /** type: w :: WrapperInput -> string */
+            w = { script, ... }:
+              if builtins.isPath script.builder then "p" else script.builder;
+        in w
+    "#});
+    let kinds: Vec<_> = result.diagnostics.iter().map(|d| &d.kind).collect();
+    assert!(kinds.is_empty(), "expected no diagnostics, got: {kinds:?}");
+}
+
+/// A function alias that refers to itself must not hang arity counting.
+#[test]
+fn recursive_fn_alias_annotation() {
+    let src = indoc! {"
+        # type Stream = int -> Stream;
+        let
+            /** type: s :: Stream */
+            s = x: s;
+        in s
+    "};
+    get_name_type(src, "s");
+}
+
+/// An unchecked overloaded annotation on a plain field must not leak into
+/// calls through the field (`let` and `rec` already behave this way).
+#[test]
+fn overloaded_plain_field_call() {
+    let ty = get_inferred_root(indoc! {r#"
+        {
+            /** type: f :: (int -> int) & (string -> string) */
+            f = x: if builtins.isInt x then x + 1 else x + "s";
+        }.f 1
+    "#});
+    assert_eq!(format!("{ty}"), "int");
+}
+
+// ==============================================================================
+// Narrowing through user-defined predicates
+// ==============================================================================
+
+/// `hasNargs node` narrows like the inlined `node ? _nargs`, so callers
+/// needn't pass `_nargs`.
+#[test]
+fn user_predicate_narrows_caller_param() {
+    let (_, result) = check_str(indoc! {"
+        let
+          hasNargs = v: v ? _nargs;
+          f = node: if hasNargs node then node._nargs.name else ''x'';
+        in f { other = 1; }
+    "});
+    result.expect("predicate should narrow like `node ? _nargs`");
 }

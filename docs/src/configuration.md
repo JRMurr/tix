@@ -103,6 +103,8 @@ excludes = ["result", ".direnv", "vendor/**"]
 - **includes** — glob patterns for files to include in analysis. When the LSP starts, these files are analyzed in the background and their inferred types become ephemeral stubs available to all open files.
 - **excludes** — glob patterns for files/directories to skip during `tix check`. Excluded files are fully skipped from discovery. Hardcoded ignores (`.git`, `node_modules`, `result`, `.direnv`, `target`) are always applied.
 
+`tix check` checks the files matching `includes` plus every file matching a `[context.*]`'s globs. Without `includes`, it checks every `.nix` file under the config directory.
+
 `tix init` generates a `[project]` section with sensible defaults.
 
 Files matching `includes` are processed in the background after LSP initialization. As each file's type is inferred, any open files that import it are automatically re-analyzed with the updated type information.

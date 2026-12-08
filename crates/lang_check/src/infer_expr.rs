@@ -1008,8 +1008,9 @@ impl CheckCtx<'_> {
     /// returns the AttrSetTy for attrsets.
     fn infer_bindings(&mut self, bindings: &Bindings) -> Result<(), LocatedError> {
         // Infer inherit-from expressions.
+        // Errors below are deferred so one bad entry keeps its siblings' types.
         for &from_expr in bindings.inherit_froms.iter() {
-            self.infer_expr(from_expr)?;
+            self.infer_deferring(from_expr);
         }
 
         for &(name, value) in bindings.statics.iter() {
@@ -1032,13 +1033,21 @@ impl CheckCtx<'_> {
         Ok(())
     }
 
+    /// Infer `e` for its side effects, deferring any error.
+    fn infer_deferring(&mut self, e: ExprId) {
+        if let Err(err) = self.infer_expr(e) {
+            self.deferred_errors.push(err);
+        }
+    }
+
     /// Like infer_bindings, but also constructs the AttrSetTy for use in attrset expressions.
     fn infer_bindings_to_attrset(
         &mut self,
         bindings: &Bindings,
     ) -> Result<AttrSetTy<TyId>, LocatedError> {
+        // Errors below are deferred so one bad entry keeps its siblings' types.
         for &from_expr in bindings.inherit_froms.iter() {
-            self.infer_expr(from_expr)?;
+            self.infer_deferring(from_expr);
         }
 
         let mut fields = BTreeMap::new();
@@ -1056,16 +1065,20 @@ impl CheckCtx<'_> {
                 continue;
             }
 
-            let name_ty = self.ty_for_name_direct(name);
-            let value_ty = match value {
-                BindingValue::Inherit(e) | BindingValue::Expr(e) | BindingValue::InheritFrom(e) => {
-                    self.infer_expr(e)?
-                }
-            };
-            // Named types flow through constrain_equal automatically.
-            self.constrain_equal(value_ty, name_ty)?;
+            let (BindingValue::Inherit(e) | BindingValue::Expr(e) | BindingValue::InheritFrom(e)) =
+                value;
 
-            fields.insert(name_text, value_ty);
+            // Non-rec fields never go through the SCC group loop, so doc
+            // comment annotations must be applied here (GitHub issue #24).
+            let value = self.infer_expr(e);
+            let (value_ty, err) = self.bind_name(name, value);
+            self.deferred_errors.extend(err);
+
+            // Like `let`: expose the value wrapped in the annotation's alias,
+            // not the name slot, which also holds unchecked annotations.
+            let name_slot = self.ty_for_name_direct(name);
+            let field_ty = self.wrap_named_if_annotated(name_slot, value_ty);
+            fields.insert(name_text, field_ty);
         }
 
         let dyn_ty = if !bindings.dynamics.is_empty() {
@@ -1078,8 +1091,8 @@ impl CheckCtx<'_> {
             // For now, infer the expressions (to populate sub-expression types)
             // but don't track dynamic keys in the attrset type.
             for &(key_expr, value_expr) in bindings.dynamics.iter() {
-                self.infer_expr(key_expr)?;
-                self.infer_expr(value_expr)?;
+                self.infer_deferring(key_expr);
+                self.infer_deferring(value_expr);
             }
             None
         } else {

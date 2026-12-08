@@ -54,6 +54,15 @@ Line comments work too — handy for attrset pattern parameters where `/**` feel
 
 The `type:` prefix distinguishes annotations from regular comments.
 
+Annotations attach to the binding directly below them: `let` bindings, attrset fields (both `{ ... }` and `rec { ... }`), and lambda pattern fields.
+
+```nix
+{
+  # type: port :: int
+  port = 8080;
+}
+```
+
 ### Assigning type aliases
 
 When you import something typed by stubs, you assign it a type alias:
@@ -153,9 +162,9 @@ Two rules follow from how the knot is tied:
 
 Tix checks that annotations are compatible with the inferred types. In a few cases, annotations are accepted without full verification — a warning is emitted so you know the annotation is trusted rather than checked:
 
-**Arity mismatch.** If the annotation has fewer arrows than the function's visible lambda parameters (e.g. `foo :: string -> string` on a two-argument function `x: y: ...`), the annotation is skipped. An annotation with *more* arrows than visible lambdas is fine — the body may return a function.
+**Arity mismatch.** If the annotation has fewer arrows than the function's visible lambda parameters (e.g. `foo :: string -> string` on a two-argument function `x: y: ...`), the annotation is skipped. An annotation with *more* arrows than visible lambdas is fine — the body may return a function. Aliases are expanded when counting arrows, so `type Wrapper = Input -> string;` has one.
 
-**Union types.** Annotations containing union types (e.g. `f :: string -> (string | [string]) -> string`) are currently trusted without verification. The function is still type-checked based on its body alone.
+**Union types.** Function annotations with a union the body might branch on (e.g. `f :: string -> (string | [string]) -> string`) are currently trusted without verification. The function is still type-checked based on its body alone. This covers unions in a parameter, in a direct field of a record parameter, or in the return type. A union nested deeper inside a record parameter (e.g. `{ script: Derivation } -> string`, where `Derivation.builder` is `path | string`) does not count: the annotation is checked, unless the body type-guards a field access (e.g. `if builtins.isPath script.builder`), since narrowing does not apply to field accesses.
 
 **Intersection types (overloaded functions).** Annotations with intersection function types (e.g. `(int -> int) & (string -> string)`) are accepted as declared types for callers but the individual overloads aren't verified against the body. This is useful for declaring overloaded APIs where the implementation dispatches with type guards (`builtins.isInt`, etc.).
 

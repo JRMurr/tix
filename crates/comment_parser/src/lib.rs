@@ -474,6 +474,69 @@ impl ParsedTy {
         }
     }
 
+    /// Follow alias references until a non-alias type (or an unknown alias).
+    /// Depth-guarded against cyclic aliases.
+    pub fn resolve_alias<'s, 'a: 's, F>(&'s self, lookup: &F) -> &'s ParsedTy
+    where
+        F: Fn(&str) -> Option<&'a ParsedTy>,
+    {
+        let mut ty = self;
+        for _ in 0..ALIAS_DEPTH_LIMIT {
+            let ParsedTy::TyVar(TypeVarValue::Reference(name)) = ty else {
+                return ty;
+            };
+            let Some(body) = lookup(name) else {
+                return ty;
+            };
+            ty = body;
+        }
+        ty
+    }
+
+    /// Number of arrows on the function spine, expanding aliases at each level
+    /// (so `Wrapper = Input -> string` has arity 1). A recursive alias such as
+    /// `Stream = int -> Stream` stops after `ALIAS_DEPTH_LIMIT` arrows.
+    pub fn arity_resolving<'a, F>(&self, lookup: &F) -> usize
+    where
+        F: Fn(&str) -> Option<&'a ParsedTy>,
+    {
+        let mut arity = 0;
+        let mut ty = self.resolve_alias(lookup);
+        while let ParsedTy::Lambda { body, .. } = ty {
+            arity += 1;
+            if arity == ALIAS_DEPTH_LIMIT {
+                break;
+            }
+            ty = body.0.resolve_alias(lookup);
+        }
+        arity
+    }
+
+    /// Whether a function annotation has a union the body might branch on:
+    /// in a return position, inside a param, or in a direct field of a record
+    /// param. Unions deeper inside a record param's record fields (e.g.
+    /// `{ script: Derivation }` with `Derivation.builder: path | string`)
+    /// don't count, so such annotations are still checked against the body.
+    pub fn has_branchable_union<'a, F>(&self, lookup: &F) -> bool
+    where
+        F: Fn(&str) -> Option<&'a ParsedTy>,
+    {
+        let mut ty = self;
+        for _ in 0..ALIAS_DEPTH_LIMIT {
+            let ParsedTy::Lambda { param, body } = ty.resolve_alias(lookup) else {
+                return ty.contains_union_resolving(lookup);
+            };
+            if param_has_union(&param.0, lookup) {
+                return true;
+            }
+            ty = &body.0;
+        }
+
+        // Recursive function alias (`Stream = int -> Stream`): no union found
+        // on the first `ALIAS_DEPTH_LIMIT` arrows.
+        false
+    }
+
     /// Like `contains_union`, but expands alias references via a lookup closure.
     /// This catches unions hidden behind type aliases (e.g. `Nullable = int | null`).
     /// Depth-guarded to 20 to prevent infinite recursion on cyclic aliases.
@@ -537,6 +600,28 @@ impl ParsedTy {
             _ => false,
         }
     }
+}
+
+/// Max alias expansions when resolving a reference chain.
+const ALIAS_DEPTH_LIMIT: usize = 20;
+
+/// See [`ParsedTy::has_branchable_union`]: a union anywhere in the param,
+/// except inside a record nested in a record param.
+fn param_has_union<'a, F>(param: &ParsedTy, lookup: &F) -> bool
+where
+    F: Fn(&str) -> Option<&'a ParsedTy>,
+{
+    let ParsedTy::AttrSet(attr) = param.resolve_alias(lookup) else {
+        return param.contains_union_resolving(lookup);
+    };
+
+    attr.fields
+        .values()
+        .chain(attr.dyn_ty.as_ref())
+        .any(|field| match field.0.resolve_alias(lookup) {
+            ParsedTy::AttrSet(_) => false,
+            _ => field.0.contains_union_resolving(lookup),
+        })
 }
 
 // TODO: Structurally duplicated from `arc_ty!` in `lang_ty`. If more variants

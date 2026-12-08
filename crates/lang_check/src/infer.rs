@@ -339,6 +339,35 @@ impl CheckCtx<'_> {
         Ok(())
     }
 
+    /// Bind `name` to its inferred value: link the name slot and apply its
+    /// doc comment annotation. Errors are returned alongside the type, not
+    /// propagated, so one bad binding never aborts its siblings. On a failed
+    /// `value`, the binding gets a fresh var so downstream refs stay valid.
+    pub(crate) fn bind_name(
+        &mut self,
+        name: lang_ast::NameId,
+        value: Result<TyId, LocatedError>,
+    ) -> (TyId, Option<LocatedError>) {
+        let name_slot = self.ty_for_name_direct(name);
+
+        let ty = match value {
+            Ok(ty) => ty,
+            Err(err) => {
+                let fresh = self.new_var();
+                // Best-effort: we're already in error recovery.
+                let _ = self.constrain_equal(fresh, name_slot);
+                return (fresh, Some(err));
+            }
+        };
+
+        // Named types flow through constrain_equal automatically.
+        if let Err(err) = self.constrain_equal(ty, name_slot) {
+            return (ty, Some(err));
+        }
+
+        (ty, self.apply_type_annotation(name, ty).err())
+    }
+
     /// Infer an SCC group, returning any errors that occurred. Cleanup (level
     /// exit, deferred overload bookkeeping, poly_type_env updates) always runs
     /// regardless of whether inference succeeded — this prevents level counter
@@ -559,28 +588,9 @@ impl CheckCtx<'_> {
             };
 
             let def_start = std::time::Instant::now();
-            let ty = match self.infer_expr(def.expr()) {
-                Ok(ty) => {
-                    self.restore_narrow_overrides(saved);
-                    ty
-                }
-                Err(err) => {
-                    self.restore_narrow_overrides(saved);
-                    // Record the error but continue with remaining defs.
-                    // Use a fresh unconstrained tyvar so downstream refs
-                    // get a valid (overly permissive) type rather than
-                    // cascading errors.
-                    errors.push(err);
-                    let name_id = def.name();
-                    let fresh = self.new_var();
-                    let name_slot = self.ty_for_name_direct(name_id);
-                    // Best-effort: link the fresh var to the name slot.
-                    // Ignore any error here — we're already in error recovery.
-                    let _ = self.constrain_equal(fresh, name_slot);
-                    inferred.push((name_id, fresh));
-                    continue;
-                }
-            };
+            let value = self.infer_expr(def.expr());
+            self.restore_narrow_overrides(saved);
+
             let name_id = def.name();
             log::trace!(
                 "  def '{}': infer_expr {:.1}ms",
@@ -588,21 +598,8 @@ impl CheckCtx<'_> {
                 def_start.elapsed().as_secs_f64() * 1000.0,
             );
 
-            // Link the pre-allocated name slot to the inferred type.
-            let name_slot = self.ty_for_name_direct(name_id);
-            if let Err(err) = self.constrain_equal(ty, name_slot) {
-                errors.push(err);
-                inferred.push((name_id, ty));
-                continue;
-            }
-
-            // Check for type annotations in doc comments.
-            if let Err(err) = self.apply_type_annotation(name_id, ty) {
-                errors.push(err);
-                inferred.push((name_id, ty));
-                continue;
-            }
-
+            let (ty, err) = self.bind_name(name_id, value);
+            errors.extend(err);
             inferred.push((name_id, ty));
         }
 
@@ -1631,7 +1628,7 @@ impl CheckCtx<'_> {
     /// annotation, wrap `poly_ty` in the same Named. This ensures extrusion
     /// preserves the alias name at usage sites.
     ///
-    fn wrap_named_if_annotated(&mut self, name_slot: TyId, poly_ty: TyId) -> TyId {
+    pub(crate) fn wrap_named_if_annotated(&mut self, name_slot: TyId, poly_ty: TyId) -> TyId {
         if let Some(v) = self.types.storage.get_var(name_slot) {
             for &lb in &v.lower_bounds.clone() {
                 if let TypeEntry::Concrete(Ty::Named(name, _)) = self.types.storage.get(lb) {

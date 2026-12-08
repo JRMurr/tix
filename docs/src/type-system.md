@@ -119,6 +119,7 @@ Structural predicates (`isAttrs`, `isList`, `isFunction`) narrow in the then-bra
 - `assert cond; body` — narrows in the body
 - `cond1 && cond2` — both narrowings apply in the then-branch
 - `cond1 || cond2` — both narrowings apply in the else-branch
+- `pred x` where `pred = v: cond` is a `let` or `rec` binding in the same file — narrows as `cond` with `v` replaced by `x` (up to 3 nested predicates)
 
 ### Boolean combinators
 
