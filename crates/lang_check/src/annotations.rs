@@ -174,6 +174,10 @@ impl CheckCtx<'_> {
             OutputTy::Top => self.new_var(),
             // Extern: wrap back as a Frozen type for inference.
             OutputTy::Extern(owned) => self.intern_frozen_owned_ty(owned),
+            OutputTy::Pred(asserted) => {
+                let asserted = self.intern_output_ty_guarded(arena, *asserted, var_map, ref_cache);
+                self.alloc_concrete(Ty::Pred(asserted))
+            }
         };
 
         ref_cache.insert(ty, result);
@@ -181,13 +185,15 @@ impl CheckCtx<'_> {
     }
 
     /// If `name_id` has a doc comment type annotation (e.g. `/** type: x :: int */`),
-    /// constrain `ty` to match the declared type. Returns Ok(()) if no annotation
-    /// is present or if the constraint succeeds.
+    /// constrain `ty` to match the declared type.
+    ///
+    /// Returns the declared type when it is a predicate (`a -> a is T`): it
+    /// then stands in for the inferred type of the binding.
     pub(crate) fn apply_type_annotation(
         &mut self,
         name_id: NameId,
         ty: TyId,
-    ) -> Result<(), LocatedError> {
+    ) -> Result<Option<TyId>, LocatedError> {
         // Extract doc strings without borrowing self mutably so we can
         // emit diagnostics for parse errors afterwards.
         let docs = self.module.type_dec_map.docs_for_name(name_id).cloned();
@@ -238,7 +244,7 @@ impl CheckCtx<'_> {
                              but not verified against the body"
                         .into(),
                 });
-                return Ok(());
+                return Ok(None);
             }
 
             // Guard: skip annotations whose arity is LESS than the expression's
@@ -264,7 +270,7 @@ impl CheckCtx<'_> {
                     annotation_arity: annot_arity,
                     expression_arity: expr_arity,
                 });
-                return Ok(());
+                return Ok(None);
             }
 
             // Annotations that contain union types in function parameters can't
@@ -292,6 +298,13 @@ impl CheckCtx<'_> {
             };
             let has_union = known_ty.has_branchable_union(&lookup)
                 || (known_ty.contains_union_resolving(&lookup) && guards_field());
+
+            // The body only ever infers `bool` for a test tix cannot read
+            // (`v.type or null == "derivation"`), and `constrain` reads
+            // `Pred` as `bool`, so a declared predicate anywhere in the
+            // annotation (`{ isDrv: a -> a is Drv }`) would be lost: the
+            // declared type replaces the inferred one.
+            let declares_pred = known_ty.contains_pred_resolving(&lookup);
             if has_union && expr_arity > 0 {
                 // Still intern for display purposes, but don't apply constraints.
                 // Add annotation as lower bound of the name slot so
@@ -300,7 +313,7 @@ impl CheckCtx<'_> {
                 let name_slot = self.ty_for_name_direct(name_id);
                 self.types.storage.add_lower_bound(name_slot, annotation_ty);
                 self.propagate_annotation_bounds(annotation_ty, name_id);
-                return Ok(());
+                return Ok(declares_pred.then_some(annotation_ty));
             }
 
             let annotation_ty = self.intern_fresh_ty(known_ty);
@@ -311,9 +324,13 @@ impl CheckCtx<'_> {
             let name_slot = self.ty_for_name_direct(name_id);
             self.types.storage.add_lower_bound(name_slot, annotation_ty);
             self.propagate_annotation_bounds(annotation_ty, name_id);
+
+            if declares_pred {
+                return Ok(Some(annotation_ty));
+            }
         }
 
-        Ok(())
+        Ok(None)
     }
 
     /// Walk an interned annotation type and the corresponding expression in
@@ -591,6 +608,10 @@ impl CheckCtx<'_> {
                     param: new_param,
                     body: new_body,
                 })
+            }
+            ParsedTy::Pred(asserted) => {
+                let asserted = self.intern_parsed_ty(&asserted.0, substitutions, st, memo);
+                self.alloc_concrete(Ty::Pred(asserted))
             }
             ParsedTy::AttrSet(attr) => {
                 st.guard_depth += 1;

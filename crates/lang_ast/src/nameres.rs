@@ -331,6 +331,25 @@ struct NameDependencies {
     /// traverse_expr as it walks through if-then-else, assert, and
     /// conditional-apply scopes.
     narrow_scopes: HashMap<NameId, Vec<crate::narrow::NarrowBinding>>,
+    /// `(binding, callee)`: the binding sits under a guard `callee x` that
+    /// narrows by the callee's type, so the callee should be inferred first.
+    /// Ordering hints only — see `add_guard_callee_edges`.
+    guard_callee_edges: Vec<(NameId, NameId)>,
+}
+
+/// Upper bound on ordering hints checked per file; each costs a graph search.
+const MAX_GUARD_CALLEE_EDGES: usize = 256;
+
+/// The binding at the root of a callee expression: `f` in `f` or `f.a.b`.
+fn callee_root(module: &Module, name_res: &NameResolution, callee: ExprId) -> Option<NameId> {
+    match &module[callee] {
+        Expr::Reference(_) => match name_res.get(callee)? {
+            ResolveResult::Definition(name) => Some(*name),
+            _ => None,
+        },
+        Expr::Select { set, .. } => callee_root(module, name_res, *set),
+        _ => None,
+    }
 }
 
 impl NameDependencies {
@@ -343,6 +362,7 @@ impl NameDependencies {
             edges: Vec::with_capacity(module.exprs.len()),
             name_to_expr: HashMap::default(),
             narrow_scopes: HashMap::default(),
+            guard_callee_edges: Vec::new(),
         };
 
         name_deps.traverse_expr(
@@ -529,6 +549,15 @@ impl NameDependencies {
                     .entry(*name)
                     .or_default()
                     .extend(active.iter().cloned());
+
+                let callees = active.iter().filter_map(|b| match b.predicate {
+                    crate::narrow::NarrowPredicate::ByCallee { fun, .. } => {
+                        callee_root(module, name_res, fun)
+                    }
+                    _ => None,
+                });
+                self.guard_callee_edges
+                    .extend(callees.map(|callee| (*name, callee)));
             }
 
             self.traverse_expr(module, name_res, binding_exprs, expr, Some(*name), active);
@@ -573,6 +602,34 @@ pub type DependentGroup = Vec<TypeDef>;
 pub type GroupedDefs = Vec<DependentGroup>;
 type DepGraph = DiGraph<NameId, ()>;
 
+/// Order each guarded binding after its guard's callee, where that is free.
+///
+/// A let-binding nested in `if callee x then … else …` is inferred with its
+/// own SCC group, before the `if`. Narrowing it by the callee's type needs
+/// the callee generalized by then. These edges only reorder groups: one that
+/// would close a cycle is skipped, since merging groups costs the binding its
+/// let-polymorphism. Skipped (or over the cap) means that binding is not
+/// narrowed by the callee's type.
+fn add_guard_callee_edges(
+    dep_graph: &mut DepGraph,
+    node_of: &HashMap<NameId, petgraph::graph::NodeIndex>,
+    mut edges: Vec<(NameId, NameId)>,
+) {
+    edges.sort_unstable();
+    edges.dedup();
+
+    for (binding, callee) in edges.into_iter().take(MAX_GUARD_CALLEE_EDGES) {
+        let (Some(&binding), Some(&callee)) = (node_of.get(&binding), node_of.get(&callee)) else {
+            continue;
+        };
+        if petgraph::algo::has_path_connecting(&*dep_graph, callee, binding, None) {
+            continue;
+        }
+
+        dep_graph.add_edge(binding, callee, ());
+    }
+}
+
 #[instrument(level = "info", skip_all, name = "group_def")]
 pub fn compute_group_def(
     module: &Module,
@@ -610,6 +667,12 @@ pub fn compute_group_def(
 
         dep_graph.add_edge(*from, *to, ());
     }
+
+    add_guard_callee_edges(
+        &mut dep_graph,
+        &name_to_node_id,
+        name_deps.guard_callee_edges,
+    );
 
     let scc = petgraph::algo::tarjan_scc(&dep_graph);
 

@@ -28,6 +28,9 @@ type Tree = { value: a, children: [Tree] };
 # Value declarations
 val mkDerivation :: { name: string, src: path, ... } -> Derivation;
 
+# Predicates — `if isCommand x` narrows x to Command
+val isCommand :: a -> a is Command;
+
 # Modules — nest values and create type aliases from the module name
 module lib {
   val id :: a -> a;

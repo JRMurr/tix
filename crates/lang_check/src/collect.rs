@@ -586,6 +586,8 @@ impl<'a> Canonicalizer<'a> {
                 negate_output_ty(&mut self.arena, c_inner)
             }
 
+            Ty::Pred(asserted) => OutputTy::Pred(self.canonicalize_child(*asserted, polarity)),
+
             // Named: canonicalize the inner type and wrap in OutputTy::Named.
             Ty::Named(name, inner) => {
                 OutputTy::Named(name.clone(), self.canonicalize_child(*inner, polarity))

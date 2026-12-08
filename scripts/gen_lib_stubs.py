@@ -71,7 +71,7 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     ("attrsets", "hasAttr"): "string -> { ... } -> bool",
     ("attrsets", "getAttr"): "string -> { _: a, ... } -> a",
     ("attrsets", "listToAttrs"): "[{ name: string, value: a }] -> { _: a, ... }",
-    ("attrsets", "isAttrs"): "a -> bool",
+    ("attrsets", "isAttrs"): "a -> a is { ... }",
     # strings builtins
     ("strings", "replaceStrings"): "[string] -> [string] -> string -> string",
     # Top-level re-exports of the above
@@ -88,7 +88,7 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     (None, "hasAttr"): "string -> { ... } -> bool",
     (None, "getAttr"): "string -> { _: a, ... } -> a",
     (None, "listToAttrs"): "[{ name: string, value: a }] -> { _: a, ... }",
-    (None, "isAttrs"): "a -> bool",
+    (None, "isAttrs"): "a -> a is { ... }",
     (None, "findFirst"): "(a -> bool) -> b -> [a] -> (a | b)",
     (None, "replaceStrings"): "[string] -> [string] -> string -> string",
     (None, "naturalSort"): "[string] -> [string]",

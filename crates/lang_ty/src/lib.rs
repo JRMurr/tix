@@ -10,7 +10,7 @@ pub mod hegel_gen;
 #[cfg(any(test, feature = "hegel_support"))]
 pub mod raw_ty;
 
-pub use arc_ty::{DisplayConfig, OutputTy, Substitutions, TyRef};
+pub use arc_ty::{DisplayConfig, OutputTy, Substitutions, TyRef, PRED_ANON_SUBJECT};
 pub use arena::{import_from_arena, import_node_from_arena, OwnedTy, TypeArena, TypeDisplay};
 pub use attrset::AttrSetTy;
 use derive_more::Debug;
@@ -72,6 +72,13 @@ where
     /// `OutputTy::Named`.
     #[debug("Named({_0:?}, {_1:?})")]
     Named(smol_str::SmolStr, R),
+
+    /// Predicate type — `bool` that is `true` iff the argument of the
+    /// enclosing `Lambda` is a `T` (written `a -> a is T`). Only meaningful
+    /// as a `Lambda` body; everywhere else, and for all subtyping, it is
+    /// `bool`. See docs/internal/predicate-types-design.md.
+    #[debug("Pred({_0:?})")]
+    Pred(R),
 
     /// A frozen (rigid) type from a cross-file import. Wraps a fully-resolved
     /// OwnedTy (arena + root index) without eagerly converting it to inference

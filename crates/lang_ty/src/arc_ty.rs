@@ -52,6 +52,12 @@ pub enum OutputTy {
     #[debug("Neg({_0:?})")]
     Neg(TyRef),
 
+    /// Predicate type — `bool` that is `true` iff the enclosing `Lambda`'s
+    /// argument is a `T`. Displayed as `a -> a is T` under a `Lambda`,
+    /// `bool` elsewhere.
+    #[debug("Pred({_0:?})")]
+    Pred(TyRef),
+
     /// The uninhabited (bottom) type. Displayed as `never`.
     #[debug("Bottom")]
     Bottom,
@@ -91,6 +97,7 @@ impl Ord for OutputTy {
                 OutputTy::Named(..) => 9,
                 OutputTy::Neg(_) => 10,
                 OutputTy::Extern(_) => 11,
+                OutputTy::Pred(_) => 12,
             }
         }
 
@@ -123,6 +130,7 @@ impl Ord for OutputTy {
                 na.cmp(nb).then_with(|| ta.cmp(tb))
             }
             (OutputTy::Neg(a), OutputTy::Neg(b)) => a.cmp(b),
+            (OutputTy::Pred(a), OutputTy::Pred(b)) => a.cmp(b),
             (OutputTy::Extern(a), OutputTy::Extern(b)) => a.cmp(b),
             _ => unreachable!(),
         }
@@ -169,6 +177,14 @@ pub(crate) fn needs_parens_in_union_member(ty: &OutputTy) -> bool {
 pub(crate) fn needs_parens_in_intersection_member(ty: &OutputTy) -> bool {
     matches!(ty, OutputTy::Lambda { .. } | OutputTy::Union(_))
 }
+
+/// The asserted type of `a -> a is T` needs parens if it is a lambda.
+pub(crate) fn needs_parens_in_pred(ty: &OutputTy) -> bool {
+    matches!(ty, OutputTy::Lambda { .. })
+}
+
+/// Subject of a displayed predicate when the param is not a type variable.
+pub const PRED_ANON_SUBJECT: &str = "_";
 
 /// Negation operands need parens if they are unions, intersections, or lambdas.
 pub(crate) fn needs_parens_in_neg(ty: &OutputTy) -> bool {
@@ -295,6 +311,7 @@ impl OutputTy {
             }
             OutputTy::Named(name, inner) => OutputTy::Named(name.clone(), f(*inner)),
             OutputTy::Neg(inner) => OutputTy::Neg(f(*inner)),
+            OutputTy::Pred(inner) => OutputTy::Pred(f(*inner)),
         }
     }
 
@@ -325,7 +342,7 @@ impl OutputTy {
                 }
             }
             OutputTy::Named(_, inner) => f(*inner),
-            OutputTy::Neg(inner) => f(*inner),
+            OutputTy::Neg(inner) | OutputTy::Pred(inner) => f(*inner),
         }
     }
 
@@ -361,7 +378,7 @@ impl OutputTy {
                 ControlFlow::Continue(())
             }
             OutputTy::Named(_, inner) => f(*inner),
-            OutputTy::Neg(inner) => f(*inner),
+            OutputTy::Neg(inner) | OutputTy::Pred(inner) => f(*inner),
         }
     }
 }

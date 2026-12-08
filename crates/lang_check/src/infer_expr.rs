@@ -54,7 +54,7 @@ pub struct PendingWithFallback {
 
 impl CheckCtx<'_> {
     /// Allocate an empty open attrset type `{ ... }`.
-    fn alloc_empty_open_attrset(&mut self) -> TyId {
+    pub(crate) fn alloc_empty_open_attrset(&mut self) -> TyId {
         self.alloc_concrete(Ty::AttrSet(AttrSetTy {
             fields: BTreeMap::new(),
             dyn_ty: None,
@@ -64,7 +64,11 @@ impl CheckCtx<'_> {
     }
 
     /// Allocate an open attrset type with a single field `{ field: field_ty, ... }`.
-    fn alloc_single_field_open_attrset(&mut self, field: SmolStr, field_ty: TyId) -> TyId {
+    pub(crate) fn alloc_single_field_open_attrset(
+        &mut self,
+        field: SmolStr,
+        field_ty: TyId,
+    ) -> TyId {
         self.alloc_concrete(Ty::AttrSet(AttrSetTy {
             fields: [(field, field_ty)].into_iter().collect(),
             dyn_ty: None,
@@ -273,6 +277,13 @@ impl CheckCtx<'_> {
                         // so the lambda still has a function type.
                         self.new_var()
                     }
+                };
+
+                // `v: isAttrs v && v ? f` — a body that is exactly a test on
+                // the param makes the lambda a predicate: `a -> a is T`.
+                let body_ty = match (param, &pat) {
+                    (Some(param), None) => self.synthesize_pred(body, param).unwrap_or(body_ty),
+                    _ => body_ty,
                 };
 
                 let lambda_ty = self.alloc_concrete(Ty::Lambda {
@@ -681,10 +692,49 @@ impl CheckCtx<'_> {
     /// variable with all its lower bounds. While `resolve_to_single_concrete_id`
     /// now preserves unions (returning None for multi-headed bounds), the name
     /// slot variable is still the right source for narrowing intersections.
+    ///
+    /// `None` when the predicate turns out to narrow nothing: a `ByCallee`
+    /// whose callee is not a predicate.
     pub(crate) fn compute_narrow_override(
         &mut self,
         binding: &crate::narrow::NarrowBinding,
-    ) -> TyId {
+    ) -> Option<TyId> {
+        let facts = match binding.predicate {
+            crate::narrow::NarrowPredicate::ByCallee { fun, outcome } => {
+                self.callee_narrowing(fun, outcome)
+            }
+            ref test => vec![self.test_ty(test)],
+        };
+
+        // A predicate type can assert several facts (`isAttrs v && v ? f`).
+        // Each is applied as its own narrowing, exactly as the equivalent
+        // inline condition would be.
+        let mut narrowed = self.narrow_overrides.get(&binding.name).copied();
+        let unchanged = narrowed;
+        for fact in facts {
+            narrowed = Some(self.narrow_by(binding.name, narrowed, fact));
+        }
+
+        if narrowed == unchanged {
+            return None;
+        }
+        narrowed
+    }
+
+    /// `name`'s type under one more fact, given its current override.
+    fn narrow_by(&mut self, name: NameId, current: Option<TyId>, fact: TyId) -> TyId {
+        // α ∧ ¬{field: β, ...} — the variable does NOT have this field.
+        //
+        // Always use the raw name slot as the base (not the existing
+        // override) to ensure variable isolation works in
+        // constrain_lhs_inter. The poly_type_env entry may have been
+        // resolved to a concrete type (e.g. a closed attrset), which
+        // lacks the variable needed for MLstruct-style isolation.
+        if self.is_negated_attrset(fact) {
+            let var_ty = self.ty_for_name_direct(name);
+            return self.alloc_concrete(Ty::Inter(var_ty, fact));
+        }
+
         // For narrowing, use the pre-allocated name slot (raw variable) rather
         // than the poly_type_env entry. The name slot variable retains all
         // lower bounds, so `Inter(name_slot, ~Null)` correctly represents
@@ -700,54 +750,60 @@ impl CheckCtx<'_> {
         // This avoids creating Inter(Inter(var, C1), C2) which causes
         // MLstruct variable isolation in constrain_lhs_inter to recursively
         // unwrap and add spurious negation constraints to the base variable.
-        let (base_var, existing_constraint) =
-            if let Some(&overridden) = self.narrow_overrides.get(&binding.name) {
-                self.decompose_narrow_inter(overridden)
-            } else {
-                (self.ty_for_name_direct(binding.name), None)
-            };
+        let (base_var, existing_constraint) = match current {
+            Some(overridden) => self.decompose_narrow_inter(overridden),
+            None => (self.ty_for_name_direct(name), None),
+        };
 
-        let new_constraint = match binding.predicate {
-            crate::narrow::NarrowPredicate::IsType(prim) => {
-                // α ∧ PrimType — structural intersection with the primitive.
-                self.alloc_prim(prim)
-            }
-            crate::narrow::NarrowPredicate::IsNotType(prim) => {
-                // α ∧ ¬PrimType — structural intersection with negation.
-                let prim_ty = self.alloc_prim(prim);
+        // Compose: Inter(base_var, Inter(existing, new)) or Inter(base_var, new)
+        let combined = match existing_constraint {
+            Some(existing) => self.alloc_concrete(Ty::Inter(existing, fact)),
+            None => fact,
+        };
+        self.alloc_concrete(Ty::Inter(base_var, combined))
+    }
+
+    pub(crate) fn is_negated_attrset(&self, ty: TyId) -> bool {
+        if self.types.is_var(ty) {
+            return false;
+        }
+        let Ty::Neg(inner) = *self.types.concrete_ref(ty) else {
+            return false;
+        };
+
+        !self.types.is_var(inner) && matches!(self.types.concrete_ref(inner), Ty::AttrSet(_))
+    }
+
+    /// The type a syntactic test intersects the tested variable with:
+    /// `isString x` → `string`, `x ? f` → `{ f: β, ... }`.
+    ///
+    /// Shared by branch narrowing and by predicate synthesis, where it is
+    /// the `T` of `a -> a is T`.
+    pub(crate) fn test_ty(&mut self, test: &crate::narrow::NarrowPredicate) -> TyId {
+        use crate::narrow::NarrowPredicate;
+
+        match test {
+            NarrowPredicate::IsType(prim) => self.alloc_prim(*prim),
+            NarrowPredicate::IsNotType(prim) => {
+                let prim_ty = self.alloc_prim(*prim);
                 self.alloc_concrete(Ty::Neg(prim_ty))
             }
-            crate::narrow::NarrowPredicate::HasField(ref field_name) => {
-                // α ∧ {field: β}
+            NarrowPredicate::HasField(field_name) => {
                 let fresh_field_var = self.new_var();
                 self.alloc_single_field_open_attrset(field_name.clone(), fresh_field_var)
             }
-            crate::narrow::NarrowPredicate::NotHasField(ref field_name) => {
-                // α ∧ ¬{field: β, ...} — the variable does NOT have this field.
-                //
-                // For NotHasField, always use the raw name slot as the base
-                // (not the existing override) to ensure variable isolation works
-                // in constrain_lhs_inter. The poly_type_env entry may have been
-                // resolved to a concrete type (e.g. a closed attrset), which
-                // lacks the variable needed for MLstruct-style isolation.
-                let var_ty = self.ty_for_name_direct(binding.name);
+            NarrowPredicate::NotHasField(field_name) => {
                 let fresh_field_var = self.new_var();
                 let has_field_ty =
                     self.alloc_single_field_open_attrset(field_name.clone(), fresh_field_var);
-                let neg = self.alloc_concrete(Ty::Neg(has_field_ty));
-                return self.alloc_concrete(Ty::Inter(var_ty, neg));
+                self.alloc_concrete(Ty::Neg(has_field_ty))
             }
-            crate::narrow::NarrowPredicate::IsAttrSet => {
-                // α ∧ {..}
-                self.alloc_empty_open_attrset()
-            }
-            crate::narrow::NarrowPredicate::IsList => {
-                // α ∧ [β]
+            NarrowPredicate::IsAttrSet => self.alloc_empty_open_attrset(),
+            NarrowPredicate::IsList => {
                 let elem_var = self.new_var();
                 self.alloc_concrete(Ty::List(elem_var))
             }
-            crate::narrow::NarrowPredicate::IsFunction => {
-                // α ∧ (β → γ)
+            NarrowPredicate::IsFunction => {
                 let param_var = self.new_var();
                 let body_var = self.new_var();
                 self.alloc_concrete(Ty::Lambda {
@@ -755,14 +811,10 @@ impl CheckCtx<'_> {
                     body: body_var,
                 })
             }
-        };
-
-        // Compose: Inter(base_var, Inter(existing, new)) or Inter(base_var, new)
-        let combined = match existing_constraint {
-            Some(existing) => self.alloc_concrete(Ty::Inter(existing, new_constraint)),
-            None => new_constraint,
-        };
-        self.alloc_concrete(Ty::Inter(base_var, combined))
+            NarrowPredicate::ByCallee { .. } => {
+                unreachable!("ByCallee is resolved from the callee's type, not the syntax")
+            }
+        }
     }
 
     /// Decompose a narrowing override `Inter(base, constraint)` into its parts.
@@ -822,7 +874,9 @@ impl CheckCtx<'_> {
         let mut saved: Vec<(NameId, Option<TyId>)> = Vec::new();
 
         for binding in bindings.iter() {
-            let override_ty = self.compute_narrow_override(binding);
+            let Some(override_ty) = self.compute_narrow_override(binding) else {
+                continue;
+            };
             let prev = self.narrow_overrides.insert(binding.name, override_ty);
             saved.push((binding.name, prev));
         }

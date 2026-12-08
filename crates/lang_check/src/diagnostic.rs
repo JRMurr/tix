@@ -491,6 +491,10 @@ fn canonicalize_ty_structural(
             let c_inner = child!(*inner, Polarity::Positive);
             arena.intern(OutputTy::Neg(c_inner))
         }
+        lang_ty::Ty::Pred(asserted) => {
+            let c_asserted = child!(*asserted, Polarity::Positive);
+            arena.intern(OutputTy::Pred(c_asserted))
+        }
         lang_ty::Ty::Inter(a, b) => {
             let ca = child!(*a, Polarity::Positive);
             let cb = child!(*b, Polarity::Positive);

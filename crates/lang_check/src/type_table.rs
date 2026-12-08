@@ -39,6 +39,7 @@ impl TypeHead {
             Ty::Lambda { .. } => TypeHead::Lambda,
             Ty::AttrSet(_) => TypeHead::AttrSet,
             Ty::Neg(_) => TypeHead::Neg,
+            Ty::Pred(_) => TypeHead::Primitive(PrimitiveTy::Bool),
             Ty::Inter(_, _) => TypeHead::Inter,
             Ty::Union(_, _) => TypeHead::Union,
             Ty::Named(_, _) => TypeHead::Named,
@@ -221,7 +222,7 @@ impl TypeTable {
                 Ty::Union(a, b) | Ty::Inter(a, b) => {
                     self.variable_free.contains(a) && self.variable_free.contains(b)
                 }
-                Ty::Neg(i) | Ty::Named(_, i) => self.variable_free.contains(i),
+                Ty::Neg(i) | Ty::Named(_, i) | Ty::Pred(i) => self.variable_free.contains(i),
                 Ty::Frozen(_) => true, // always variable-free (no TyIds)
             },
         };
@@ -340,6 +341,57 @@ impl TypeTable {
                     }
                 }
                 None
+            }
+        })
+    }
+
+    /// Every concrete type `ty_id` may be: all those reachable through lower
+    /// bounds, with unions flattened into their members and narrowing
+    /// intersections reduced as in `find_concrete_through_inter`.
+    ///
+    /// Unlike `find_concrete`, the result does not depend on bound order.
+    /// `None` when some member is unknown: a variable with no lower bounds,
+    /// or a narrowing with no concrete part (`α ∧ ~null`).
+    pub fn concrete_lower_bounds(&self, ty_id: TyId) -> Option<Vec<Ty<TyId>>> {
+        let mut visited = FxHashSet::default();
+        let mut members = Vec::new();
+        self.collect_lower_bounds(ty_id, &mut visited, &mut members)
+            .then_some(members)
+    }
+
+    /// Returns `false` if a member is unknown (see `concrete_lower_bounds`).
+    fn collect_lower_bounds(
+        &self,
+        ty_id: TyId,
+        visited: &mut FxHashSet<TyId>,
+        members: &mut Vec<Ty<TyId>>,
+    ) -> bool {
+        if !visited.insert(ty_id) {
+            return true;
+        }
+
+        lang_ast::stack::with_stack(|| match self.storage.get(ty_id) {
+            TypeEntry::Variable(var) if var.lower_bounds.is_empty() => false,
+            TypeEntry::Variable(var) => var
+                .lower_bounds
+                .clone()
+                .into_iter()
+                .all(|lower| self.collect_lower_bounds(lower, visited, members)),
+            TypeEntry::Concrete(Ty::Union(a, b)) => {
+                let (a, b) = (*a, *b);
+                self.collect_lower_bounds(a, visited, members)
+                    && self.collect_lower_bounds(b, visited, members)
+            }
+            TypeEntry::Concrete(inter @ Ty::Inter(..)) => {
+                let Some(member) = unwrap_inter_concrete(&self.storage, inter) else {
+                    return false;
+                };
+                members.push(member);
+                true
+            }
+            TypeEntry::Concrete(ty) => {
+                members.push(ty.clone());
+                true
             }
         })
     }

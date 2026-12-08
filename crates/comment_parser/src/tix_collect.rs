@@ -524,6 +524,99 @@ mod tests {
     }
 
     // =========================================================================
+    // Predicate types: `a -> a is T`
+    // =========================================================================
+
+    fn val_ty(src: &str) -> crate::ParsedTy {
+        let file = parse_tix_file(src).expect("parse error");
+        expect_val_decl(&file.declarations, 0).1.clone()
+    }
+
+    fn generic(name: &str) -> crate::ParsedTy {
+        crate::ParsedTy::TyVar(crate::TypeVarValue::Generic(name.into()))
+    }
+
+    fn predicate(param: crate::ParsedTy, asserted: crate::ParsedTy) -> crate::ParsedTy {
+        crate::ParsedTy::Lambda {
+            param: param.into(),
+            body: crate::ParsedTy::Pred(asserted.into()).into(),
+        }
+    }
+
+    #[test]
+    fn predicate_with_param_var_subject() {
+        let command = crate::ParsedTy::TyVar(crate::TypeVarValue::Reference("Command".into()));
+        assert_eq!(
+            val_ty("val isCommand :: a -> a is Command;"),
+            predicate(generic("a"), command)
+        );
+    }
+
+    #[test]
+    fn predicate_with_anonymous_subject() {
+        let int = crate::ParsedTy::Primitive(lang_ty::PrimitiveTy::Int);
+        let string = crate::ParsedTy::Primitive(lang_ty::PrimitiveTy::String);
+        assert_eq!(
+            val_ty("val isShort :: string -> _ is int;"),
+            predicate(string, int)
+        );
+    }
+
+    #[test]
+    fn predicate_on_last_curried_param() {
+        let string = crate::ParsedTy::Primitive(lang_ty::PrimitiveTy::String);
+        let null = crate::ParsedTy::Primitive(lang_ty::PrimitiveTy::Null);
+        assert_eq!(
+            val_ty("val isType :: string -> a -> a is null;"),
+            crate::ParsedTy::Lambda {
+                param: string.into(),
+                body: predicate(generic("a"), null).into(),
+            }
+        );
+    }
+
+    #[test]
+    fn predicate_asserting_union() {
+        let string = crate::ParsedTy::Primitive(lang_ty::PrimitiveTy::String);
+        let path = crate::ParsedTy::Primitive(lang_ty::PrimitiveTy::Path);
+        assert_eq!(
+            val_ty("val isStringLike :: a -> a is string | path;"),
+            predicate(
+                generic("a"),
+                crate::ParsedTy::Union(vec![string.into(), path.into()])
+            )
+        );
+    }
+
+    /// `is` stays usable as a type variable name.
+    #[test]
+    fn is_remains_a_generic_name() {
+        assert_eq!(
+            val_ty("val id :: is -> is;"),
+            crate::ParsedTy::Lambda {
+                param: generic("is").into(),
+                body: generic("is").into(),
+            }
+        );
+    }
+
+    #[test]
+    fn predicate_subject_must_be_the_param() {
+        assert!(parse_tix_file("val p :: a -> b is int;").is_err());
+        assert!(parse_tix_file("val p :: int -> a is int;").is_err());
+    }
+
+    #[test]
+    fn predicate_needs_a_param() {
+        assert!(parse_tix_file("val p :: a is int;").is_err());
+    }
+
+    #[test]
+    fn predicate_must_be_the_final_return() {
+        assert!(parse_tix_file("val p :: a -> a is int -> string;").is_err());
+    }
+
+    // =========================================================================
     // any/never keyword tests
     // =========================================================================
 

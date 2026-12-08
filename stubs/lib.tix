@@ -324,7 +324,7 @@ module lib {
     val hasAttrByPath :: [string] -> { ... } -> bool;
     ## Return true if e evaluates to a set, and false otherwise.
     @source nixpkgs:lib/attrsets.nix:34:5
-    val isAttrs :: a -> bool;
+    val isAttrs :: a -> a is { ... };
     ## Check whether the argument is a derivation. Any set with { type =
     ## "derivation"; } counts as a derivation.
     @source nixpkgs:lib/attrsets.nix:1412:18
@@ -1700,7 +1700,7 @@ module lib {
   val init :: [a] -> [a];
   val intersectLists :: [a] -> [a] -> [a];
   val intersperse :: a -> [a] -> [a];
-  val isAttrs :: a -> bool;
+  val isAttrs :: a -> a is { ... };
   val isDerivation :: Any -> bool;
   val isFunction :: Any -> bool;
   val isOption :: Any -> bool;

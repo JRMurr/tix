@@ -10021,3 +10021,614 @@ fn user_predicate_narrows_caller_param() {
     "});
     result.expect("predicate should narrow like `node ? _nargs`");
 }
+
+// ==============================================================================
+// Predicate types: narrowing through `a -> a is T`
+// ==============================================================================
+
+const COMMAND_STUBS: &str = indoc! {"
+    type Command = { _nargs: { name: string }, ... };
+    val isCommand :: a -> a is Command;
+    val isNil :: a -> a is null;
+    val isBig :: a -> bool;
+    module lib {
+        val isCommand :: a -> a is Command;
+    }
+"};
+
+/// Check `nix` against `COMMAND_STUBS`, panicking on a type error.
+///
+/// The narrowing tests call `f` with an argument the un-narrowed body would
+/// reject (`1` where `x._nargs` is read), so passing means the branch saw
+/// the narrowed `x`.
+#[track_caller]
+fn check_with_command_stubs(nix: &str) {
+    let registry = registry_from_tix(COMMAND_STUBS);
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    if let Err(diag) = result {
+        panic!("type error: {}", diag.kind);
+    }
+}
+
+/// Without narrowing, `x._nargs` would force every caller to pass a command.
+#[test]
+fn stub_predicate_narrows_then_branch() {
+    check_with_command_stubs(indoc! {"
+        let f = x: if isCommand x then x._nargs.name else ''none'';
+        in f 1
+    "});
+}
+
+/// `a is null`: a false result rules null out.
+#[test]
+fn stub_predicate_narrows_else_branch() {
+    check_with_command_stubs(indoc! {"
+        let f = x: if isNil x then 0 else x.count;
+        in f null
+    "});
+}
+
+#[test]
+fn negated_stub_predicate_swaps_branches() {
+    check_with_command_stubs(indoc! {"
+        let f = x: if !(isCommand x) then ''none'' else x._nargs.name;
+        in f 1
+    "});
+}
+
+#[test]
+fn stub_predicate_narrows_under_and() {
+    check_with_command_stubs(indoc! {"
+        let f = x: flag: if flag && isCommand x then x._nargs.name else ''none'';
+        in f 1 true
+    "});
+}
+
+/// A record predicate proves nothing usable when false: `~Command` is not
+/// representable, so the else branch sees the un-narrowed `x`.
+#[test]
+fn record_predicate_leaves_else_branch_alone() {
+    let registry = registry_from_tix(COMMAND_STUBS);
+    let (_, result) = check_str_with_aliases(
+        indoc! {"
+            let f = x: if isCommand x then 0 else x.count;
+            in f 1
+        "},
+        &registry,
+    );
+    result.expect_err("else branch must still require `count`");
+}
+
+/// The callee is an attrset field, as in `nargs.isCommand result`.
+#[test]
+fn stub_predicate_narrows_through_attrset_field() {
+    check_with_command_stubs(indoc! {"
+        let
+          /** type: lib :: Lib */
+          lib = import ./lib.nix;
+          f = x: if lib.isCommand x then x._nargs.name else ''none'';
+        in f 1
+    "});
+}
+
+/// A plain `a -> bool` callee narrows nothing and breaks nothing.
+#[test]
+fn non_predicate_callee_does_not_narrow() {
+    check_with_command_stubs("(x: if isBig x then x + 1 else x) 1");
+}
+
+/// A let-binding inside the guarded branch is inferred before the enclosing
+/// `if`; the predicate must still reach it.
+#[test]
+fn stub_predicate_narrows_nested_let_binding() {
+    check_with_command_stubs(indoc! {"
+        let
+          f = x:
+            if isCommand x then
+              let name = x._nargs.name; in name
+            else
+              ''none'';
+        in f 1
+    "});
+}
+
+/// Same, with the predicate reached through a let-bound attrset.
+#[test]
+fn field_predicate_narrows_nested_let_binding() {
+    check_with_command_stubs(indoc! {"
+        let
+          /** type: lib :: Lib */
+          lib = import ./lib.nix;
+          f = x:
+            if lib.isCommand x then
+              let name = x._nargs.name; in name
+            else
+              ''none'';
+        in f 1
+    "});
+}
+
+/// As above with the callee's root bound after its use: SCC grouping must
+/// still infer `lib` before the nested `name`.
+#[test]
+fn nested_let_narrowing_ignores_binding_order() {
+    check_with_command_stubs(indoc! {"
+        let
+          f = x:
+            if lib.isCommand x then
+              let name = x._nargs.name; in name
+            else
+              ''none'';
+          /** type: lib :: Lib */
+          lib = import ./lib.nix;
+        in f 1
+    "});
+}
+
+// ------------------------------------------------------------------------------
+// Inferred predicates
+// ------------------------------------------------------------------------------
+
+/// The displayed type of a predicate-shaped lambda.
+#[track_caller]
+fn inferred_predicate(nix: &str) -> String {
+    get_inferred_root(nix).to_string()
+}
+
+#[test]
+fn has_field_lambda_infers_predicate() {
+    // `v ? f` itself requires an attrset, hence the `{ ... }` param.
+    assert_eq!(
+        inferred_predicate("v: v ? _nargs"),
+        "{ ... } -> _ is { _nargs: a, ... }"
+    );
+}
+
+#[test]
+fn conjunction_lambda_infers_intersection_predicate() {
+    let ty = inferred_predicate("v: builtins.isAttrs v && v ? _nargs");
+    assert!(ty.ends_with("-> _ is { _nargs: a, ... }"), "{ty}");
+
+    let ty = inferred_predicate("v: v ? a && v ? b");
+    assert!(
+        ty.ends_with("-> _ is { a: b, ... } & { b: c, ... }"),
+        "{ty}"
+    );
+}
+
+#[test]
+fn not_null_lambda_infers_negated_predicate() {
+    assert_eq!(inferred_predicate("v: v != null"), "a -> a is ~null");
+    assert_eq!(inferred_predicate("v: !(v == null)"), "a -> a is ~null");
+    assert_eq!(
+        inferred_predicate("v: !(builtins.isString v)"),
+        "a -> a is ~string"
+    );
+}
+
+#[test]
+fn disjunction_lambda_infers_union_predicate() {
+    assert_eq!(
+        inferred_predicate("v: builtins.isString v || builtins.isPath v"),
+        "a -> a is string | path"
+    );
+}
+
+/// Exact-only: an unrecognized conjunct means `false` proves nothing, so no
+/// predicate is inferred at all.
+#[test]
+fn inexact_body_stays_bool() {
+    let ty = inferred_predicate("v: builtins.isString v && builtins.stringLength v > 3");
+    assert!(ty.ends_with("-> bool"), "{ty}");
+    assert_eq!(inferred_predicate("v: v == 1"), "a -> bool");
+}
+
+/// A test on a captured name says nothing about the argument.
+#[test]
+fn test_on_other_name_is_not_a_predicate() {
+    assert_eq!(inferred_predicate("y: v: y == null"), "a -> b -> bool");
+
+    let registry = registry_from_tix(COMMAND_STUBS);
+    let root = get_inferred_root_with_aliases("y: v: isNil y", &registry);
+    assert_eq!(root.to_string(), "a -> b -> bool");
+}
+
+/// A wrapper around a declared predicate is itself a predicate.
+#[test]
+fn wrapper_of_stub_predicate_infers_predicate() {
+    let registry = registry_from_tix(COMMAND_STUBS);
+    let root = get_inferred_root_with_aliases("v: isNil v", &registry);
+    assert_eq!(root.to_string(), "a -> a is null");
+}
+
+/// Multi-file check that must produce no import errors and no diagnostics.
+#[track_caller]
+fn check_files_clean(files: &[(&str, &str)]) -> RootTy {
+    let (root, import_errors, diagnostics) =
+        check_multifile_with_aliases(files, &TypeAliasRegistry::default());
+    assert!(import_errors.is_empty(), "import errors: {import_errors:?}");
+    assert!(
+        diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        diagnostics
+            .iter()
+            .map(|d| d.kind.to_string())
+            .collect::<Vec<_>>()
+    );
+    root
+}
+
+const TREE_NIX: &str = indoc! {"
+    {
+      isCommand = v: builtins.isAttrs v && v ? _nargs;
+      notNull = v: v != null;
+    }
+"};
+
+/// The nargs case: `nargs.isCommand result` with `isCommand` inferred in
+/// another file.
+#[test]
+fn imported_inferred_predicate_narrows() {
+    check_files_clean(&[
+        (
+            "/entry.nix",
+            indoc! {"
+                let
+                  nargs = import /tree.nix;
+                  f = result: if nargs.isCommand result then result._nargs else null;
+                in f 1
+            "},
+        ),
+        ("/tree.nix", TREE_NIX),
+    ]);
+}
+
+#[test]
+fn imported_inferred_predicate_narrows_else_branch() {
+    check_files_clean(&[
+        (
+            "/entry.nix",
+            indoc! {"
+                let
+                  tree = import /tree.nix;
+                  f = x: if tree.notNull x then x.count else 0;
+                in f null
+            "},
+        ),
+        ("/tree.nix", TREE_NIX),
+    ]);
+}
+
+/// `isNode` wraps an imported predicate; its own inferred type carries it on.
+#[test]
+fn predicate_chains_through_wrapper() {
+    check_files_clean(&[
+        (
+            "/entry.nix",
+            indoc! {"
+                let
+                  tree = import /tree.nix;
+                  isNode = v: tree.isCommand v;
+                  f = x: if isNode x then x._nargs else null;
+                in f 1
+            "},
+        ),
+        ("/tree.nix", TREE_NIX),
+    ]);
+}
+
+/// Same-file predicate used through an attrset field: inlining does not
+/// see through `preds.hasNargs`, the type does.
+#[test]
+fn inferred_predicate_narrows_through_local_attrset() {
+    let (_, result) = check_str(indoc! {"
+        let
+          preds = { hasNargs = v: v ? _nargs; };
+          f = x: if preds.hasNargs x then x._nargs else null;
+        in f { other = 1; }
+    "});
+    result.expect("`preds.hasNargs x` should narrow like `x ? _nargs`");
+}
+
+/// An intersection predicate (`{ a, .. } & { b, .. }`) leaves callers free to
+/// pass a value that fails it.
+#[test]
+fn two_field_predicate_narrows_non_attrset_argument() {
+    let (_, result) = check_str(indoc! {"
+        let
+          preds = { hasBoth = v: builtins.isAttrs v && v ? a && v ? b; };
+          f = x: if preds.hasBoth x then x.a else null;
+        in f 1
+    "});
+    result.expect("`1` is not an attrset, so the then-branch is unreachable for it");
+}
+
+/// A doc-comment predicate annotation is trusted like a stub: the body
+/// (`v.type or null == …`) is not a recognized test.
+#[test]
+fn annotated_predicate_narrows() {
+    let (_, result) = check_str(indoc! {r#"
+        let
+          /** type: isDrv :: a -> a is { outPath: string, ... } */
+          isDrv = v: (v.type or null) == "derivation";
+          f = x: if isDrv x then x.outPath else "none";
+        in f { name = "hello"; }
+    "#});
+    result.expect("`isDrv x` should narrow `x` to the annotated type");
+}
+
+#[test]
+fn annotated_predicate_displays_declared_type() {
+    let ty = get_inferred_root(indoc! {r#"
+        let
+          /** type: isDrv :: a -> a is { outPath: string, ... } */
+          isDrv = v: (v.type or null) == "derivation";
+        in isDrv
+    "#});
+    assert!(
+        ty.to_string().ends_with("-> _ is { outPath: string, ... }"),
+        "{ty}"
+    );
+}
+
+/// `p x` false rules out both members of a union predicate.
+#[test]
+fn union_predicate_narrows_else_branch() {
+    let (_, result) = check_str(indoc! {"
+        let
+          preds = { isScalar = v: builtins.isInt v || builtins.isString v; };
+          f = x: if preds.isScalar x then 0 else x.count;
+        in [ (f 1) (f \"text\") ]
+    "});
+    result.expect("else-branch excludes int and string");
+}
+
+/// Narrowing by a union gives false errors on later tests of the same
+/// variable, so the then-branch of a union predicate is left alone.
+#[test]
+fn union_predicate_leaves_then_branch_alone() {
+    let (_, result) = check_str(indoc! {"
+        let
+          preds = { isScalar = v: builtins.isInt v || builtins.isString v; };
+          f = x:
+            if preds.isScalar x then
+              (if builtins.isString x then builtins.stringLength x else x + 1)
+            else 0;
+        in f 1
+    "});
+    result.expect("no false error from a union narrowing");
+}
+
+/// `!(isAttrs v)` has a predicate type even though `~{ ... }` cannot narrow:
+/// the else-branch of a call gets `{ ... }`.
+#[test]
+fn negated_structural_predicate_narrows_else_branch() {
+    assert_eq!(
+        inferred_predicate("v: !(builtins.isAttrs v)"),
+        "a -> a is ~{ ... }"
+    );
+
+    let (_, result) = check_str(indoc! {"
+        let
+          preds = { notAttrs = v: !(builtins.isAttrs v); };
+          f = x: if preds.notAttrs x then null else x.name;
+        in f 1
+    "});
+    result.expect("else-branch of `notAttrs x` sees an attrset");
+}
+
+/// A "lacks field" fact restarts narrowing from the bare variable; the
+/// `~null` asserted before it must survive, or `f null` is rejected.
+#[test]
+fn predicate_keeps_primitive_fact_before_lacks_field() {
+    let (_, result) = check_str(indoc! {"
+        let
+          preds = { isPlain = v: v != null && !(v ? _type); };
+          f = x: if preds.isPlain x then x.foo else 0;
+        in f null
+    "});
+    result.expect("then-branch is unreachable for null");
+}
+
+/// A read through the narrowed value has the asserted type's field type.
+#[test]
+fn stub_predicate_types_field_reads() {
+    let registry = registry_from_tix(COMMAND_STUBS);
+
+    let root =
+        get_inferred_root_with_aliases("x: if isCommand x then x._nargs.name else 0", &registry);
+    assert!(root.to_string().ends_with("-> int | string"), "{root}");
+
+    let (_, result) =
+        check_str_with_aliases("x: if isCommand x then x._nargs.name + 1 else 0", &registry);
+    let error = result
+        .expect_err("`Command._nargs.name` is a string")
+        .kind
+        .to_string();
+    assert!(error.contains("cannot apply `+`"), "{error}");
+}
+
+// ------------------------------------------------------------------------------
+// Interpolating a union (E015)
+// ------------------------------------------------------------------------------
+
+/// A union is accepted if any member can be interpolated, whichever branch
+/// comes first.
+#[test]
+fn interpolating_string_or_null_is_accepted() {
+    for reason in [
+        r#"v: if v == 1 then "invalid" else null"#,
+        r#"v: if v == 1 then null else "invalid""#,
+    ] {
+        let nix = format!(r#"let reason = {reason}; in subpath: "why: ${{reason subpath}}""#);
+        let (_, result) = check_str(&nix);
+        assert!(result.is_ok(), "{nix}: {:?}", result.err().map(|d| d.kind));
+    }
+}
+
+#[test]
+fn interpolating_union_without_strings_is_rejected() {
+    for count in [
+        "v: if v == 1 then 0 else null",
+        "v: if v == 1 then null else 0",
+    ] {
+        let nix = format!(r#"let count = {count}; in item: "n: ${{count item}}""#);
+        let error = get_check_error(&nix);
+        assert!(
+            matches!(error, TixDiagnosticKind::InvalidInterpolation { .. }),
+            "{nix}: {error}"
+        );
+    }
+}
+
+// ------------------------------------------------------------------------------
+// Builtin `is*` as predicate types
+// ------------------------------------------------------------------------------
+
+#[test]
+fn builtin_type_tests_are_predicates() {
+    assert_eq!(inferred_predicate("builtins.isString"), "a -> a is string");
+    assert_eq!(inferred_predicate("builtins.isNull"), "a -> a is null");
+    assert_eq!(inferred_predicate("builtins.isAttrs"), "a -> a is { ... }");
+    assert_eq!(inferred_predicate("builtins.pathExists"), "a -> bool");
+}
+
+/// A renamed builtin is not recognized by name; its type still narrows.
+#[test]
+fn renamed_builtin_test_narrows() {
+    let (_, result) = check_str(indoc! {"
+        let
+          tests = { text = builtins.isString; };
+          f = x: if tests.text x then builtins.stringLength x else x + 1;
+        in f 1
+    "});
+    result.expect("`tests.text x` should narrow like `isString x`");
+}
+
+/// The shipped `lib.isAttrs` stub is a predicate, so a renamed copy narrows.
+#[test]
+fn renamed_lib_is_attrs_narrows() {
+    let registry = registry_from_tix(include_str!("../../../stubs/lib.tix"));
+    let (_, result) = check_str_with_aliases(
+        indoc! {"
+            let
+              /** type: lib :: Lib */
+              lib = import ./lib.nix;
+              isSet = lib.isAttrs;
+              f = x: if isSet x then x.name else null;
+            in f 1
+        "},
+        &registry,
+    );
+    result.expect("`isSet x` should narrow like `lib.isAttrs x`");
+}
+
+// ------------------------------------------------------------------------------
+// Same-file predicates that call a typed predicate
+// ------------------------------------------------------------------------------
+
+/// Inlining `isCmd` used to keep `!= null` and drop the `isCommand` call.
+#[test]
+fn inlined_predicate_keeps_typed_callee() {
+    check_with_command_stubs(indoc! {"
+        let
+          isCmd = v: v != null && isCommand v;
+          f = x: if isCmd x then x._nargs else null;
+        in f { other = 1; }
+    "});
+}
+
+/// An inexact predicate has no type of its own; the typed call inside it
+/// still narrows through inlining.
+#[test]
+fn inexact_predicate_keeps_typed_callee() {
+    check_with_command_stubs(indoc! {r#"
+        let
+          isNamed = v: isCommand v && v._nargs.name != "";
+          f = x: if isNamed x then x._nargs else null;
+        in f { other = 1; }
+    "#});
+}
+
+#[test]
+fn inlined_predicate_keeps_typed_callee_else_branch() {
+    check_with_command_stubs(indoc! {"
+        let
+          isMissing = v: isNil v || v == 0;
+          f = x: if isMissing x then 0 else x.count;
+        in f null
+    "});
+}
+
+/// Each use of the inlined predicate gets its own copy of the callee's
+/// field variable: `a` is an int for `f` and a string for `g`.
+#[test]
+fn inlined_typed_callee_is_instantiated_per_use() {
+    let (_, result) = check_str(indoc! {r#"
+        let
+          tests = { hasA = v: v ? a; };
+          present = v: v != null && tests.hasA v;
+          f = x: if present x then x.a + 1 else 0;
+          g = y: if present y then builtins.stringLength y.a else 0;
+        in [ (f { a = 1; }) (g { a = "text"; }) ]
+    "#});
+    result.expect("the two uses must not share `a`'s type");
+}
+
+// ------------------------------------------------------------------------------
+// PR #26 review regressions
+// ------------------------------------------------------------------------------
+
+/// A narrowed member with no concrete part (`x ∧ ~null`) may be a string.
+#[test]
+fn interp_narrowed_union_member() {
+    let src = r#"x: "${if x != null then x else 0}""#;
+    let (_, result) = check_str(src);
+    assert!(result.is_ok(), "{src}: {:?}", result.err().map(|d| d.kind));
+}
+
+/// The union-skip path must still keep a declared predicate.
+#[test]
+fn union_param_predicate() {
+    let (_, result) = check_str(indoc! {r#"
+        let
+          /** type: isStr :: (string | int) -> _ is string */
+          isStr = v: builtins.typeOf v == "string";
+          f = x: if isStr x then builtins.stringLength x else x + 1;
+        in f 1
+    "#});
+    result.expect("`isStr x` should narrow to the declared `string`");
+}
+
+/// A predicate nested in a record annotation is kept like one in a stub.
+#[test]
+fn record_field_predicate() {
+    let (_, result) = check_str(indoc! {r#"
+        let
+          /** type: preds :: { isDrv: a -> a is { outPath: string, ... } } */
+          preds = { isDrv = v: (v.type or null) == "derivation"; };
+          f = x: if preds.isDrv x then x.outPath else "none";
+        in f { name = "hello"; }
+    "#});
+    result.expect("`preds.isDrv x` should narrow to the declared record");
+}
+
+/// A declared predicate wins over inlining its body, so `isStr x` and
+/// `preds.isStr x` agree.
+#[test]
+fn declared_pred_beats_inline() {
+    for call in ["isStr x", "preds.isStr x"] {
+        let src = format!(
+            r#"
+            let
+              /** type: isStr :: a -> a is string */
+              isStr = v: builtins.isString v && v != "";
+              preds = {{ inherit isStr; }};
+              f = x: if {call} then 0 else x.count;
+            in f ""
+            "#
+        );
+        let (_, result) = check_str(&src);
+        assert!(result.is_ok(), "{call}: {:?}", result.err().map(|d| d.kind));
+    }
+}

@@ -142,7 +142,7 @@ fn analyze(
                     path.pop();
                 }
             }
-            OutputTy::Named(_, inner) => {
+            OutputTy::Named(_, inner) | OutputTy::Pred(inner) => {
                 let inner = *inner;
                 analyze(arena, inner, positive, path, vars);
             }
@@ -397,6 +397,10 @@ fn apply_simplification_uncached(
         OutputTy::Neg(inner) => {
             let new_inner = apply_simplification(arena, *inner, substitution, removable, cache);
             arena.intern(OutputTy::Neg(new_inner))
+        }
+        OutputTy::Pred(inner) => {
+            let new_inner = apply_simplification(arena, *inner, substitution, removable, cache);
+            arena.intern(OutputTy::Pred(new_inner))
         }
     })
 }

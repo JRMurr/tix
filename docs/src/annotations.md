@@ -93,6 +93,7 @@ Casing matters: lowercase names like `a` and `b` are generic type variables (imp
 | `a -> b` | Function (right-associative) |
 | `a \| b` | Union |
 | `a & b` | Intersection |
+| `a -> a is T` | [Predicate](./type-system.md#predicate-types): returns `true` exactly when the argument is a `T`. Write `_ is T` when the parameter isn't a type variable |
 | `{ name: string, age: int }` | Closed attrset |
 | `{}` | Empty closed attrset |
 | `{ name: string, ... }` | Open attrset |

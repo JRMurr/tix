@@ -12,6 +12,7 @@ pub use infer::rss_mb;
 pub(crate) mod infer_expr;
 mod narrow;
 mod operators;
+mod predicate;
 pub(crate) mod storage;
 pub(crate) mod type_table;
 
@@ -68,7 +69,10 @@ fn collect_typeof_names(ty: &ParsedTy, out: &mut HashSet<smol_str::SmolStr>) {
         ParsedTy::TypeOf(name) => {
             out.insert(name.clone());
         }
-        ParsedTy::Param(inner) | ParsedTy::Return(inner) | ParsedTy::FieldAccess(inner, _) => {
+        ParsedTy::Param(inner)
+        | ParsedTy::Return(inner)
+        | ParsedTy::Pred(inner)
+        | ParsedTy::FieldAccess(inner, _) => {
             collect_typeof_names(&inner.0, out);
         }
         ParsedTy::Lambda { param, body } => {
@@ -176,6 +180,9 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
         ),
         OutputTy::Named(_, inner) => output_ty_to_parsed_ty(arena, *inner),
         OutputTy::Neg(_) => ParsedTy::Top, // approximation
+        OutputTy::Pred(asserted) => {
+            ParsedTy::Pred(ParsedTyRef::from(output_ty_to_parsed_ty(arena, *asserted)))
+        }
         OutputTy::Top => ParsedTy::Top,
         OutputTy::Bottom => ParsedTy::Bottom,
         OutputTy::Extern(ext) => owned_ty_to_parsed_ty(ext),
@@ -221,6 +228,10 @@ fn resolve_typeof_in_parsed_ty(
         ParsedTy::Return(inner) => ParsedTy::Return(ParsedTyRef::from(
             resolve_typeof_in_parsed_ty(&inner.0, binding_types),
         )),
+        ParsedTy::Pred(inner) => ParsedTy::Pred(ParsedTyRef::from(resolve_typeof_in_parsed_ty(
+            &inner.0,
+            binding_types,
+        ))),
         ParsedTy::FieldAccess(inner, field) => ParsedTy::FieldAccess(
             ParsedTyRef::from(resolve_typeof_in_parsed_ty(&inner.0, binding_types)),
             field.clone(),

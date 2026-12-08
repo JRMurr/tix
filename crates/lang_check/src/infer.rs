@@ -365,7 +365,11 @@ impl CheckCtx<'_> {
             return (ty, Some(err));
         }
 
-        (ty, self.apply_type_annotation(name, ty).err())
+        match self.apply_type_annotation(name, ty) {
+            Ok(Some(declared_pred)) => (declared_pred, None),
+            Ok(None) => (ty, None),
+            Err(err) => (ty, Some(err)),
+        }
     }
 
     /// Infer an SCC group, returning any errors that occurred. Cleanup (level
@@ -440,10 +444,16 @@ impl CheckCtx<'_> {
         // may have Named lower bounds from apply_type_annotation that aren't
         // visible on the concrete type itself.
         let canon_start = std::time::Instant::now();
-        for &(name_id, _ty) in &inferred {
-            let name_slot = self.ty_for_name_direct(name_id);
+        for &(name_id, bound_ty) in &inferred {
+            // A predicate is shown as bound: the name slot also holds the
+            // same lambda with the `Pred` read as `bool`, and their union
+            // would print as `(a -> bool) | (a -> a is T)`.
+            let root = match self.is_predicate(bound_ty) {
+                true => bound_ty,
+                false => self.ty_for_name_direct(name_id),
+            };
             let (mut arena, ty) =
-                canonicalize_standalone(&self.types.storage, name_slot, Polarity::Positive);
+                canonicalize_standalone(&self.types.storage, root, Polarity::Positive);
             let simplified = simplify(&mut arena, ty);
             self.early_canonical
                 .insert(name_id, (Arc::new(arena), simplified));
@@ -967,6 +977,11 @@ impl CheckCtx<'_> {
                         // Negation flips polarity, same as Lambda param.
                         Ty::Neg(inner) => {
                             extrude_single!(inner, polarity.flip(), |e| Ty::Neg(e))
+                        }
+                        // The asserted type is copied at the predicate's own
+                        // polarity; each instantiation gets its own field vars.
+                        Ty::Pred(asserted) => {
+                            extrude_single!(asserted, polarity, |e| Ty::Pred(e))
                         }
                         // Intersection and Union: covariant — polarity preserved.
                         // This is what makes narrowing survive generalization:
@@ -1557,7 +1572,7 @@ impl CheckCtx<'_> {
                     self.lift_reachable_vars_inner(a, visited);
                     self.lift_reachable_vars_inner(b, visited);
                 }
-                Ty::Neg(inner) => {
+                Ty::Neg(inner) | Ty::Pred(inner) => {
                     self.lift_reachable_vars_inner(inner, visited);
                 }
                 Ty::Named(_, inner) => {
@@ -1595,13 +1610,21 @@ impl CheckCtx<'_> {
                 };
 
                 let ty_id = self.ty_for_expr(expr_id);
-                let concrete = match self.types.find_concrete_through_inter(ty_id) {
-                    Some(ty) => ty,
-                    // Type variable — can't tell, skip.
-                    None => continue,
+                // A union is rejected only if no member can be interpolated:
+                // `string | null` is usually guarded in a way narrowing does
+                // not see (`assert isValid x; "${reason x}"`).
+                // TODO: a strict mode rejecting any non-interpolable member.
+                // An unknown member (type variable) may be a string — skip.
+                let Some(members) = self.types.concrete_lower_bounds(ty_id) else {
+                    continue;
                 };
+                if members.is_empty() {
+                    continue;
+                }
 
-                let is_interpolable = is_type_interpolable(&self.types, &concrete);
+                let is_interpolable = members
+                    .iter()
+                    .any(|member| is_type_interpolable(&self.types, member));
 
                 if !is_interpolable {
                     // Canonicalize the type for the diagnostic message.
