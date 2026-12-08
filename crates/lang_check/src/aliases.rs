@@ -986,7 +986,7 @@ fn collect_references_inner(ty: &ParsedTy, depth: usize, refs: &mut Vec<(SmolStr
         // Type-level operators: opaque references have no type alias refs,
         // but Param/Return/FieldAccess may contain them in their inner types.
         ParsedTy::TypeOf(_) | ParsedTy::TypeOfImport(_) | ParsedTy::ImportType(_, _) => {}
-        ParsedTy::Param(inner) | ParsedTy::Return(inner) => {
+        ParsedTy::Param(inner) | ParsedTy::Return(inner) | ParsedTy::Pred(inner) => {
             collect_references_inner(&inner.0, depth, refs);
         }
         ParsedTy::FieldAccess(inner, _) => {
@@ -1109,6 +1109,10 @@ fn parsed_ty_to_output_ty_inner(
                 })
                 .collect(),
         ),
+        ParsedTy::Pred(asserted) => {
+            let asserted = recurse!(&asserted.0);
+            OutputTy::Pred(arena.intern(asserted))
+        }
         ParsedTy::Top => OutputTy::Top,
         ParsedTy::Bottom => OutputTy::Bottom,
         // Type-level operators are not resolvable at the ParsedTy→OutputTy level
@@ -2169,7 +2173,7 @@ mod hegel_tests {
     use comment_parser::{parse_tix_file, TixDeclaration};
     use lang_ty::hegel_gen::raw_tys;
     use lang_ty::raw_ty::{intern_raw, RawTy};
-    use lang_ty::TypeArena;
+    use lang_ty::{OutputTy, TypeArena};
 
     const DEPTH: u32 = 4;
 
@@ -2244,6 +2248,84 @@ mod hegel_tests {
 
         let nix = "let /** type: x :: Rec */ x = null; in x";
         let _ = crate::check_source_with_aliases(nix, &registry);
+    }
+
+    /// `param -> _ is asserted` survives print → parse → lower. Params are
+    /// variable-free here (see `printable`), so the subject is always `_`.
+    #[hegel::test]
+    fn predicate_print_parse_roundtrip(tc: hegel::TestCase) {
+        let param = tc.draw(raw_tys(DEPTH));
+        let asserted = tc.draw(raw_tys(DEPTH));
+        tc.assume(printable(&param) && printable(&asserted));
+
+        let mut arena = TypeArena::new();
+        let param = intern_raw(&mut arena, &param);
+        let asserted = intern_raw(&mut arena, &asserted);
+        let body = arena.intern(OutputTy::Pred(asserted));
+        let root = arena.intern(OutputTy::Lambda { param, body });
+        let root = arena.normalize_set_ops(root);
+        let printed = arena.display(root).to_string();
+
+        let src = format!("val p :: {printed};");
+        let parsed = parse_val(&src).unwrap_or_else(|| panic!("failed to parse: {src}"));
+        let registry = TypeAliasRegistry::new();
+        let back = parsed_ty_to_output_ty(&parsed, &registry, &mut arena, 0);
+        let back = arena.intern(back);
+        let back = arena.normalize_set_ops(back);
+
+        assert_eq!(
+            root,
+            back,
+            "printed: {printed}\nreparsed: {}",
+            arena.display(back)
+        );
+    }
+
+    /// Uses of a stubbed `p` that involve no narrowing and no lambda, so a
+    /// predicate return type must check exactly like `bool`.
+    const BOOL_USES: &[&str] = &[
+        "p 1",
+        "if p null then 1 else 2",
+        "p 1 && true",
+        "[ (p 1) true ]",
+        "!(p 1)",
+        // Errors whose message names no type variable: their numbering
+        // differs between the two stubs.
+        "p 1 + 1",
+        "builtins.length (p 1)",
+    ];
+
+    /// Root type, or the diagnostic, of `nix` checked against `tix` stubs.
+    fn outcome(tix: &str, nix: &str) -> String {
+        let file = parse_tix_file(tix).unwrap_or_else(|e| panic!("failed to parse {tix}: {e}"));
+        let mut registry = TypeAliasRegistry::new();
+        registry.load_tix_file(&file);
+
+        let (module, result) = crate::tests::check_str_with_aliases(nix, &registry);
+        match result {
+            Ok(inference) => {
+                let root = inference.expr_ty_map[module.entry_expr];
+                inference.arena.display(root).to_string()
+            }
+            Err(diagnostic) => format!("error: {}", diagnostic.kind),
+        }
+    }
+
+    /// For subtyping, `a -> a is T` is `a -> bool` whatever `T` is.
+    #[hegel::test]
+    fn predicate_checks_like_bool(tc: hegel::TestCase) {
+        let asserted = tc.draw(raw_tys(DEPTH));
+        tc.assume(printable(&asserted));
+        let nix = tc.draw(hegel::generators::sampled_from(BOOL_USES.to_vec()));
+
+        let mut arena = TypeArena::new();
+        let asserted = intern_raw(&mut arena, &asserted);
+        let asserted = arena.display(asserted).to_string();
+
+        let as_pred = outcome(&format!("val p :: a -> a is ({asserted});"), nix);
+        let as_bool = outcome("val p :: a -> bool;", nix);
+
+        assert_eq!(as_pred, as_bool, "asserted: {asserted}, nix: {nix}");
     }
 
     #[hegel::test]

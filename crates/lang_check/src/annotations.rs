@@ -596,6 +596,10 @@ impl CheckCtx<'_> {
                     body: new_body,
                 })
             }
+            ParsedTy::Pred(asserted) => {
+                let asserted = self.intern_parsed_ty(&asserted.0, substitutions, st, memo);
+                self.alloc_concrete(Ty::Pred(asserted))
+            }
             ParsedTy::AttrSet(attr) => {
                 st.guard_depth += 1;
                 let mut fields = std::collections::BTreeMap::new();

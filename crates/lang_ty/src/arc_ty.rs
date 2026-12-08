@@ -184,7 +184,7 @@ pub(crate) fn needs_parens_in_pred(ty: &OutputTy) -> bool {
 }
 
 /// Subject of a displayed predicate when the param is not a type variable.
-pub(crate) const PRED_ANON_SUBJECT: &str = "_";
+pub const PRED_ANON_SUBJECT: &str = "_";
 
 /// Negation operands need parens if they are unions, intersections, or lambdas.
 pub(crate) fn needs_parens_in_neg(ty: &OutputTy) -> bool {

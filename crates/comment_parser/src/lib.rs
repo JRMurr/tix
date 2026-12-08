@@ -270,6 +270,8 @@ pub struct TypeDecl {
     pub type_expr: ParsedTy,
 }
 
+pub use lang_ty::PRED_ANON_SUBJECT;
+
 // =============================================================================
 // Parsed type representation
 // =============================================================================
@@ -301,6 +303,10 @@ pub enum ParsedTy {
     Union(Vec<ParsedTyRef>),
     #[debug("Intersection({_0:?})")]
     Intersection(Vec<ParsedTyRef>),
+    /// Predicate: the body of `a -> a is T`. A `bool` that is `true` iff the
+    /// enclosing lambda's argument is a `T`.
+    #[debug("Pred({_0:?})")]
+    Pred(ParsedTyRef),
     /// The top type (⊤) — supertype of all types. Written `any` in `.tix` files.
     Top,
     /// The bottom type (⊥) — subtype of all types. Written `never` in `.tix` files.
@@ -377,7 +383,7 @@ impl ParsedTy {
             // inferred types at check time, not parsed type variables.
             // Param/Return/FieldAccess recurse into their inner types.
             ParsedTy::TypeOf(_) | ParsedTy::TypeOfImport(_) | ParsedTy::ImportType(_, _) => {}
-            ParsedTy::Param(inner) | ParsedTy::Return(inner) => {
+            ParsedTy::Param(inner) | ParsedTy::Return(inner) | ParsedTy::Pred(inner) => {
                 inner.0.collect_free_vars(set);
             }
             ParsedTy::FieldAccess(inner, _) => {
@@ -446,6 +452,9 @@ impl ParsedTy {
             ParsedTy::Return(inner) => {
                 ParsedTy::Return(ParsedTyRef::from(inner.0.rename_generics(suffix)))
             }
+            ParsedTy::Pred(inner) => {
+                ParsedTy::Pred(ParsedTyRef::from(inner.0.rename_generics(suffix)))
+            }
             ParsedTy::FieldAccess(inner, key) => ParsedTy::FieldAccess(
                 ParsedTyRef::from(inner.0.rename_generics(suffix)),
                 key.clone(),
@@ -461,6 +470,8 @@ impl ParsedTy {
         match self {
             ParsedTy::Union(_) => true,
             ParsedTy::TyVar(_) | ParsedTy::Primitive(_) | ParsedTy::Top | ParsedTy::Bottom => false,
+            // A predicate is a bool for checking; its asserted type is never constrained.
+            ParsedTy::Pred(_) => false,
             ParsedTy::List(inner) => inner.0.contains_union(),
             ParsedTy::Lambda { param, body } => param.0.contains_union() || body.0.contains_union(),
             ParsedTy::AttrSet(attr) => {
@@ -561,7 +572,8 @@ impl ParsedTy {
             ParsedTy::TyVar(TypeVarValue::Generic(_))
             | ParsedTy::Primitive(_)
             | ParsedTy::Top
-            | ParsedTy::Bottom => false,
+            | ParsedTy::Bottom
+            | ParsedTy::Pred(_) => false,
             ParsedTy::List(inner) => inner.0.contains_union_resolving_inner(lookup, depth),
             ParsedTy::Lambda { param, body } => {
                 param.0.contains_union_resolving_inner(lookup, depth)

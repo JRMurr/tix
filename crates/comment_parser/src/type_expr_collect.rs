@@ -124,6 +124,24 @@ macro_rules! impl_type_expr_collection {
                 }
             };
 
+            if pairs
+                .peek()
+                .is_some_and(|next| next.as_rule() == Rule::pred_type)
+            {
+                let pred = pairs.next().expect("peeked");
+                if let Some(trailing) = pairs.next() {
+                    return Err(err_at_pair(
+                        "a predicate must be the final return type",
+                        &trailing,
+                    ));
+                }
+
+                return Ok(Some(ParsedTy::Lambda {
+                    param: curr.clone().into(),
+                    body: collect_pred(pred, &curr, ctx)?.into(),
+                }));
+            }
+
             // Arrow chaining: right-associative lambdas.
             if let Some(lam_body) = collect_type_expr(pairs, ctx)? {
                 return Ok(Some(ParsedTy::Lambda {
@@ -133,6 +151,41 @@ macro_rules! impl_type_expr_collection {
             }
 
             Ok(Some(curr))
+        }
+
+        /// Collect `S is T` following the param type `param`.
+        fn collect_pred(
+            pair: pest::iterators::Pair<Rule>,
+            param: &ParsedTy,
+            ctx: &mut $crate::collect_shared::CollectCtx,
+        ) -> Result<ParsedTy, CollectError> {
+            let mut inner = pair.clone().into_inner();
+            let subject = inner
+                .next()
+                .ok_or_else(|| CollectError::new("predicate missing subject"))?;
+
+            let names_param = match param {
+                ParsedTy::TyVar(TypeVarValue::Generic(name)) => name == subject.as_str(),
+                _ => false,
+            };
+            if subject.as_str() != $crate::PRED_ANON_SUBJECT && !names_param {
+                return Err(err_at_pair(
+                    format!(
+                        "predicate subject `{}` must be the parameter's type variable or `{}`",
+                        subject.as_str(),
+                        $crate::PRED_ANON_SUBJECT,
+                    ),
+                    &subject,
+                ));
+            }
+
+            let asserted = inner
+                .find(|p| p.as_rule() == Rule::union_type)
+                .ok_or_else(|| err_at_pair("predicate missing asserted type", &pair))?;
+
+            Ok(ParsedTy::Pred(
+                collect_union(asserted.into_inner(), ctx)?.into(),
+            ))
         }
 
         /// Collect a single type from a Pair. Unlike `collect_type_expr`, this

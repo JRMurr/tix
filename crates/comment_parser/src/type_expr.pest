@@ -15,7 +15,16 @@
 
 // A minimal arrow-based type expression, e.g. `Int -> String`, `[a] -> (a -> b) -> [b]`.
 // Precedence (lowest to highest): `->` > `|` > `&` > atoms.
-type_expr     = { arrow_segment ~ ("->" ~ arrow_segment)* }
+//
+// A predicate `P -> S is T` may end the chain: the function returns `true`
+// iff its argument is a `T`. The subject `S` names the argument: `P`'s type
+// variable, or `_`. pest tries `pred_type` first; the collector rejects one
+// that is not last.
+type_expr     = { arrow_segment ~ ("->" ~ (pred_type | arrow_segment))* }
+
+pred_type    = { pred_subject ~ is_kw ~ union_type }
+pred_subject = @{ generic_ident | "_" ~ !(ASCII_ALPHANUMERIC | "_") }
+is_kw        = @{ "is" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 // One segment in an arrow chain. Union has lower precedence than intersection.
 arrow_segment = { union_type }

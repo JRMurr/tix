@@ -651,7 +651,10 @@ fn collect_import_paths_from_parsed_ty(ty: &ParsedTy, out: &mut HashSet<String>)
         ParsedTy::ImportType(path, _) | ParsedTy::TypeOfImport(path) => {
             out.insert(path.clone());
         }
-        ParsedTy::Param(inner) | ParsedTy::Return(inner) | ParsedTy::FieldAccess(inner, _) => {
+        ParsedTy::Param(inner)
+        | ParsedTy::Return(inner)
+        | ParsedTy::Pred(inner)
+        | ParsedTy::FieldAccess(inner, _) => {
             collect_import_paths_from_parsed_ty(&inner.0, out);
         }
         ParsedTy::Lambda { param, body } => {
