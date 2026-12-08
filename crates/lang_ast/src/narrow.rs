@@ -616,6 +616,59 @@ fn try_select_chain_predicate(
     Some((leaf_name.clone(), name))
 }
 
+/// Whether `expr` has an `if` whose condition type-guards a field access
+/// (`isPath script.builder`, `drv.src == null`). Such guards don't narrow,
+/// since narrowing only applies to local names.
+// TODO: narrow through field accesses, then drop this check.
+pub fn guards_field_access(module: &Mod, expr: ExprId) -> bool {
+    crate::stack::with_stack(|| {
+        let node = &module[expr];
+        if let Expr::IfThenElse { cond, .. } = node {
+            if cond_guards_field(module, *cond) {
+                return true;
+            }
+        }
+
+        let mut found = false;
+        node.walk_child_exprs(|child| found = found || guards_field_access(module, child));
+        found
+    })
+}
+
+/// Whether a condition (or a sub-condition under `!`, `&&`, `||`) is a type
+/// guard on a field access. Purely syntactic: the callee is matched by name.
+fn cond_guards_field(module: &Mod, cond: ExprId) -> bool {
+    let is_field = |e: ExprId| matches!(module[e], Expr::Select { .. });
+
+    match &module[cond] {
+        Expr::Apply { fun, arg } if is_field(*arg) => {
+            callee_leaf_name(module, *fun).is_some_and(|name| is_predicate_name(&name))
+        }
+        Expr::BinOp {
+            lhs,
+            rhs,
+            op: BinOP::Normal(NormalBinOp::Expr(ExprBinOp::Equal | ExprBinOp::NotEqual)),
+        } => is_field(*lhs) || is_field(*rhs),
+        node => {
+            let mut found = false;
+            node.walk_child_exprs(|child| found = found || cond_guards_field(module, child));
+            found
+        }
+    }
+}
+
+/// `isPath` for `isPath`, `builtins.isPath` and `lib.types.isPath`.
+fn callee_leaf_name(module: &Mod, fun: ExprId) -> Option<SmolStr> {
+    match &module[fun] {
+        Expr::Reference(name) => Some(name.clone()),
+        Expr::Select { attrpath, .. } => match &module[*attrpath.last()?] {
+            Expr::Literal(Literal::String(leaf)) => Some(leaf.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether `name` is one of the recognized narrowing predicates.
 fn is_predicate_name(name: &str) -> bool {
     TYPE_PREDICATES.iter().any(|&(n, _)| n == name)

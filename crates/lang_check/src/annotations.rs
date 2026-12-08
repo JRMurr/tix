@@ -282,10 +282,16 @@ impl CheckCtx<'_> {
             //
             // Expand alias references to detect unions hidden behind type aliases
             // (e.g. `Nullable = int | null`). Unions nested in a record inside a
-            // record param (e.g. `Derivation.builder`) don't skip: the body
-            // rarely branches on them, and skipping would leave the whole
-            // annotation unchecked.
-            let has_union = known_ty.has_branchable_union(&|name| self.type_aliases.get(name));
+            // record param (e.g. `Derivation.builder`) don't skip unless the
+            // body type-guards a field access, which narrowing can't follow.
+            let lookup = |name: &str| self.type_aliases.get(name);
+            let guards_field = || {
+                self.binding_exprs
+                    .get(&name_id)
+                    .is_some_and(|&e| lang_ast::narrow::guards_field_access(self.module, e))
+            };
+            let has_union = known_ty.has_branchable_union(&lookup)
+                || (known_ty.contains_union_resolving(&lookup) && guards_field());
             if has_union && expr_arity > 0 {
                 // Still intern for display purposes, but don't apply constraints.
                 // Add annotation as lower bound of the name slot so

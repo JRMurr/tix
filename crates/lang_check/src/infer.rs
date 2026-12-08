@@ -1628,7 +1628,7 @@ impl CheckCtx<'_> {
     /// annotation, wrap `poly_ty` in the same Named. This ensures extrusion
     /// preserves the alias name at usage sites.
     ///
-    fn wrap_named_if_annotated(&mut self, name_slot: TyId, poly_ty: TyId) -> TyId {
+    pub(crate) fn wrap_named_if_annotated(&mut self, name_slot: TyId, poly_ty: TyId) -> TyId {
         if let Some(v) = self.types.storage.get_var(name_slot) {
             for &lb in &v.lower_bounds.clone() {
                 if let TypeEntry::Concrete(Ty::Named(name, _)) = self.types.storage.get(lb) {

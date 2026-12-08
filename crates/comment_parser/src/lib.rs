@@ -494,7 +494,8 @@ impl ParsedTy {
     }
 
     /// Number of arrows on the function spine, expanding aliases at each level
-    /// (so `Wrapper = Input -> string` has arity 1).
+    /// (so `Wrapper = Input -> string` has arity 1). A recursive alias such as
+    /// `Stream = int -> Stream` stops after `ALIAS_DEPTH_LIMIT` arrows.
     pub fn arity_resolving<'a, F>(&self, lookup: &F) -> usize
     where
         F: Fn(&str) -> Option<&'a ParsedTy>,
@@ -503,6 +504,9 @@ impl ParsedTy {
         let mut ty = self.resolve_alias(lookup);
         while let ParsedTy::Lambda { body, .. } = ty {
             arity += 1;
+            if arity == ALIAS_DEPTH_LIMIT {
+                break;
+            }
             ty = body.0.resolve_alias(lookup);
         }
         arity
@@ -517,11 +521,20 @@ impl ParsedTy {
     where
         F: Fn(&str) -> Option<&'a ParsedTy>,
     {
-        let ParsedTy::Lambda { param, body } = self.resolve_alias(lookup) else {
-            return self.contains_union_resolving(lookup);
-        };
+        let mut ty = self;
+        for _ in 0..ALIAS_DEPTH_LIMIT {
+            let ParsedTy::Lambda { param, body } = ty.resolve_alias(lookup) else {
+                return ty.contains_union_resolving(lookup);
+            };
+            if param_has_union(&param.0, lookup) {
+                return true;
+            }
+            ty = &body.0;
+        }
 
-        param_has_union(&param.0, lookup) || body.0.has_branchable_union(lookup)
+        // Recursive function alias (`Stream = int -> Stream`): no union found
+        // on the first `ALIAS_DEPTH_LIMIT` arrows.
+        false
     }
 
     /// Like `contains_union`, but expands alias references via a lookup closure.

@@ -9964,6 +9964,47 @@ fn function_alias_annotation_checks_body() {
     );
 }
 
+/// Narrowing doesn't see through `script.builder`, so a body branching on a
+/// nested union must not be checked against the annotation.
+#[test]
+fn nested_union_guarded_field() {
+    let result = wrapper_check(indoc! {r#"
+        let
+            /** type: w :: WrapperInput -> string */
+            w = { script, ... }:
+              if builtins.isPath script.builder then "p" else script.builder;
+        in w
+    "#});
+    let kinds: Vec<_> = result.diagnostics.iter().map(|d| &d.kind).collect();
+    assert!(kinds.is_empty(), "expected no diagnostics, got: {kinds:?}");
+}
+
+/// A function alias that refers to itself must not hang arity counting.
+#[test]
+fn recursive_fn_alias_annotation() {
+    let src = indoc! {"
+        # type Stream = int -> Stream;
+        let
+            /** type: s :: Stream */
+            s = x: s;
+        in s
+    "};
+    get_name_type(src, "s");
+}
+
+/// An unchecked overloaded annotation on a plain field must not leak into
+/// calls through the field (`let` and `rec` already behave this way).
+#[test]
+fn overloaded_plain_field_call() {
+    let ty = get_inferred_root(indoc! {r#"
+        {
+            /** type: f :: (int -> int) & (string -> string) */
+            f = x: if builtins.isInt x then x + 1 else x + "s";
+        }.f 1
+    "#});
+    assert_eq!(format!("{ty}"), "int");
+}
+
 // ==============================================================================
 // Narrowing through user-defined predicates
 // ==============================================================================
