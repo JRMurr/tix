@@ -15,6 +15,10 @@
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    nargs = {
+      url = "github:JRMurr/nargs";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -25,6 +29,7 @@
       rust-overlay,
       crane,
       home-manager,
+      nargs,
       ...
     }:
     (
@@ -92,6 +97,14 @@
 
           devShells = {
             default = pkgs.mkShell {
+              # `packages` (nativeBuildInputs) puts dev's share/ on XDG_DATA_DIRS,
+              # which is how shells find its completions under direnv.
+              packages = [
+                (nargs.lib.mkCli pkgs {
+                  name = "dev";
+                  file = "commands.nix";
+                })
+              ];
               buildInputs = [
                 rustAttrs.rust-shell
                 (pkgs.cargo-tarpaulin.override ({ rustPlatform = rustAttrs.rustPlatform; }))
@@ -104,10 +117,15 @@
                 pkgs.nixfmt
 
                 # common
-                pkgs.just
                 pkgs.mdbook
                 pkgs.mdbook-mermaid
               ];
+
+              # tix stubs for commands.nix, pinned to the locked nargs (see tix.toml).
+              shellHook = ''
+                mkdir -p .nargs
+                ln -sfn ${nargs}/nargs.tix .nargs/nargs.tix
+              '';
             };
           };
           packages = {
