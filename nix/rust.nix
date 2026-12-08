@@ -39,6 +39,15 @@ let
   # Rebuilds only when Cargo.toml or Cargo.lock changes.
   cargoArtifacts = craneLib.buildDepsOnly commonArgs;
 
+  # Checks build with the `test` profile (opt-level 1) instead of crane's
+  # default `release`, whose thin LTO + codegen-units=1 dominated CI time.
+  # Debuginfo is dropped: CI never attaches a debugger.
+  checkArgs = commonArgs // {
+    CARGO_PROFILE = "test";
+    CARGO_PROFILE_TEST_DEBUG = "0";
+  };
+  checkArtifacts = craneLib.buildDepsOnly checkArgs;
+
   # Phase 2: Build workspace crates, reusing pre-built deps.
   rustBin = craneLib.buildPackage (commonArgs // {
     inherit cargoArtifacts;
@@ -58,7 +67,7 @@ let
   });
 
   # ==============================================================================
-  # CI Checks — all reuse the same cargoArtifacts so deps are compiled once
+  # CI Checks — all reuse checkArtifacts so deps are compiled once
   # ==============================================================================
 
   rustFmt = craneLib.cargoFmt {
@@ -68,28 +77,23 @@ let
     # cargoFmt doesn't need compiled artifacts, just the source
   };
 
-  rustClippy = craneLib.cargoClippy (commonArgs // {
-    inherit cargoArtifacts;
+  rustClippy = craneLib.cargoClippy (checkArgs // {
+    cargoArtifacts = checkArtifacts;
     cargoClippyExtraArgs = "-- -D warnings";
   });
 
-  # Unit tests only. Integration tests (crates/*/tests/*.rs) are gated out
-  # with `not kind(test)` because some of them need a real `nix` binary
-  # available as a subprocess, which the nix build sandbox lacks. A
-  # separate GitHub Actions step runs `kind(test)` via `nix develop`.
-  rustTests = craneLib.cargoNextest (commonArgs // {
-    inherit cargoArtifacts;
+  # Unit tests, including the property-based (hegel) suites at an elevated
+  # case count: lang_check/src/pbt, lsp/src/pbt*.rs, and the `hegel_tests`
+  # modules. One derivation so the workspace compiles once.
+  #
+  # Integration tests (crates/*/tests/*.rs) are gated out with
+  # `not kind(test)` because some of them need a real `nix` binary available
+  # as a subprocess, which the nix build sandbox lacks. A separate GitHub
+  # Actions job runs `kind(test)` via `nix develop`.
+  rustTests = craneLib.cargoNextest (checkArgs // {
+    cargoArtifacts = checkArtifacts;
     nativeBuildInputs = [ pkgs.cargo-nextest pkgs.nixfmt ];
     cargoNextestExtraArgs = "-E 'not kind(test)' --failure-output immediate --success-output never";
-  });
-
-  # Property-based (hegel) tests at an elevated case count: lang_check/src/pbt,
-  # lsp/src/pbt*.rs, and the `hegel_tests` modules across crates.
-  rustPbt = craneLib.cargoNextest (commonArgs // {
-    inherit cargoArtifacts;
-    nativeBuildInputs = [ pkgs.cargo-nextest ];
-    pname = "tix-pbt";
-    cargoNextestExtraArgs = "--workspace -E 'test(pbt) or test(hegel_tests)' --failure-output immediate --success-output never";
     HEGEL_TEST_CASES = "10000";
   });
 in
@@ -108,6 +112,5 @@ in
     fmt = rustFmt;
     clippy = rustClippy;
     tests = rustTests;
-    pbt = rustPbt;
   };
 }

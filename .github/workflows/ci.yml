@@ -11,14 +11,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  nix-check:
-    name: Nix checks (unit tests, clippy, fmt, pbt, docs)
+  # Evaluates the whole flake (catches broken outputs without building
+  # them) and emits the check names for the build matrix below.
+  nix-eval:
+    name: Nix flake eval
     runs-on: ubuntu-latest
+    outputs:
+      checks: ${{ steps.list.outputs.checks }}
     steps:
       - uses: actions/checkout@v4
       - uses: DeterminateSystems/nix-installer-action@main
-      - uses: DeterminateSystems/magic-nix-cache-action@main
-      - run: nix flake check
+      - run: nix flake check --no-build
+      - id: list
+        run: |
+          echo "checks=$(nix eval --json .#checks.x86_64-linux --apply builtins.attrNames)" >> "$GITHUB_OUTPUT"
+
+  # One runner per check so they don't share the runner's 4 cores.
+  nix-check:
+    name: Nix check (${{ matrix.check }})
+    needs: nix-eval
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ${{ fromJSON(needs.nix-eval.outputs.checks) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: cachix/cachix-action@v15
+        with:
+          name: tix
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - run: nix build -L --no-link .#checks.x86_64-linux.${{ matrix.check }}
 
   integration-tests:
     # Integration tests (crates/*/tests/*.rs) run outside the nix build
@@ -30,7 +54,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: DeterminateSystems/nix-installer-action@main
-      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - uses: cachix/cachix-action@v15
+        with:
+          name: tix
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
       - uses: Swatinem/rust-cache@v2
       - name: Run integration tests
         run: |
