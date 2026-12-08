@@ -9963,3 +9963,20 @@ fn function_alias_annotation_checks_body() {
         "got: {error:?}"
     );
 }
+
+// ==============================================================================
+// Narrowing through user-defined predicates
+// ==============================================================================
+
+/// `hasNargs node` narrows like the inlined `node ? _nargs`, so callers
+/// needn't pass `_nargs`.
+#[test]
+fn user_predicate_narrows_caller_param() {
+    let (_, result) = check_str(indoc! {"
+        let
+          hasNargs = v: v ? _nargs;
+          f = node: if hasNargs node then node._nargs.name else ''x'';
+        in f { other = 1; }
+    "});
+    result.expect("predicate should narrow like `node ? _nargs`");
+}
