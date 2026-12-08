@@ -350,38 +350,49 @@ impl TypeTable {
     /// intersections reduced as in `find_concrete_through_inter`.
     ///
     /// Unlike `find_concrete`, the result does not depend on bound order.
-    pub fn concrete_lower_bounds(&self, ty_id: TyId) -> Vec<Ty<TyId>> {
+    /// `None` when some member is unknown: a variable with no lower bounds,
+    /// or a narrowing with no concrete part (`α ∧ ~null`).
+    pub fn concrete_lower_bounds(&self, ty_id: TyId) -> Option<Vec<Ty<TyId>>> {
         let mut visited = FxHashSet::default();
         let mut members = Vec::new();
-        self.collect_lower_bounds(ty_id, &mut visited, &mut members);
-        members
+        self.collect_lower_bounds(ty_id, &mut visited, &mut members)
+            .then_some(members)
     }
 
+    /// Returns `false` if a member is unknown (see `concrete_lower_bounds`).
     fn collect_lower_bounds(
         &self,
         ty_id: TyId,
         visited: &mut FxHashSet<TyId>,
         members: &mut Vec<Ty<TyId>>,
-    ) {
+    ) -> bool {
         if !visited.insert(ty_id) {
-            return;
+            return true;
         }
 
         lang_ast::stack::with_stack(|| match self.storage.get(ty_id) {
-            TypeEntry::Variable(var) => {
-                for lower in var.lower_bounds.clone() {
-                    self.collect_lower_bounds(lower, visited, members);
-                }
-            }
+            TypeEntry::Variable(var) if var.lower_bounds.is_empty() => false,
+            TypeEntry::Variable(var) => var
+                .lower_bounds
+                .clone()
+                .into_iter()
+                .all(|lower| self.collect_lower_bounds(lower, visited, members)),
             TypeEntry::Concrete(Ty::Union(a, b)) => {
                 let (a, b) = (*a, *b);
-                self.collect_lower_bounds(a, visited, members);
-                self.collect_lower_bounds(b, visited, members);
+                self.collect_lower_bounds(a, visited, members)
+                    && self.collect_lower_bounds(b, visited, members)
             }
             TypeEntry::Concrete(inter @ Ty::Inter(..)) => {
-                members.extend(unwrap_inter_concrete(&self.storage, inter));
+                let Some(member) = unwrap_inter_concrete(&self.storage, inter) else {
+                    return false;
+                };
+                members.push(member);
+                true
             }
-            TypeEntry::Concrete(ty) => members.push(ty.clone()),
+            TypeEntry::Concrete(ty) => {
+                members.push(ty.clone());
+                true
+            }
         })
     }
 

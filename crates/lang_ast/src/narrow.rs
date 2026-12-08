@@ -409,6 +409,11 @@ fn inline_user_predicate(
     let Some(ResolveResult::Definition(pred_name)) = name_res.get(fun) else {
         return None;
     };
+    // A declared type is the contract: `by_callee` reads it, so `isStr x`
+    // and `preds.isStr x` agree.
+    if has_type_annotation(module, *pred_name) {
+        return None;
+    }
     let &pred_expr = binding_exprs.get(pred_name)?;
     let Expr::Lambda {
         param: Some(param),
@@ -785,6 +790,14 @@ fn try_select_chain_predicate(
 
     let name = expr_as_local_name(module, name_res, arg_expr)?;
     Some((leaf_name.clone(), name))
+}
+
+/// Whether `name` carries a `type:` doc-comment annotation.
+fn has_type_annotation(module: &Mod, name: NameId) -> bool {
+    module
+        .type_dec_map
+        .docs_for_name(name)
+        .is_some_and(|docs| docs.iter().any(|doc| doc.contains("type:")))
 }
 
 /// Whether `expr` has an `if` whose condition type-guards a field access

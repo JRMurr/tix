@@ -298,6 +298,13 @@ impl CheckCtx<'_> {
             };
             let has_union = known_ty.has_branchable_union(&lookup)
                 || (known_ty.contains_union_resolving(&lookup) && guards_field());
+
+            // The body only ever infers `bool` for a test tix cannot read
+            // (`v.type or null == "derivation"`), and `constrain` reads
+            // `Pred` as `bool`, so a declared predicate anywhere in the
+            // annotation (`{ isDrv: a -> a is Drv }`) would be lost: the
+            // declared type replaces the inferred one.
+            let declares_pred = known_ty.contains_pred_resolving(&lookup);
             if has_union && expr_arity > 0 {
                 // Still intern for display purposes, but don't apply constraints.
                 // Add annotation as lower bound of the name slot so
@@ -306,7 +313,7 @@ impl CheckCtx<'_> {
                 let name_slot = self.ty_for_name_direct(name_id);
                 self.types.storage.add_lower_bound(name_slot, annotation_ty);
                 self.propagate_annotation_bounds(annotation_ty, name_id);
-                return Ok(None);
+                return Ok(declares_pred.then_some(annotation_ty));
             }
 
             let annotation_ty = self.intern_fresh_ty(known_ty);
@@ -318,10 +325,7 @@ impl CheckCtx<'_> {
             self.types.storage.add_lower_bound(name_slot, annotation_ty);
             self.propagate_annotation_bounds(annotation_ty, name_id);
 
-            // The body only ever infers `bool` for a test tix cannot read
-            // (`v.type or null == "derivation"`), and `constrain` reads
-            // `Pred` as `bool`, so the declared predicate would be lost.
-            if self.is_predicate(annotation_ty) {
+            if declares_pred {
                 return Ok(Some(annotation_ty));
             }
         }

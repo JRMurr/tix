@@ -10574,3 +10574,61 @@ fn inlined_typed_callee_is_instantiated_per_use() {
     "#});
     result.expect("the two uses must not share `a`'s type");
 }
+
+// ------------------------------------------------------------------------------
+// PR #26 review regressions
+// ------------------------------------------------------------------------------
+
+/// A narrowed member with no concrete part (`x ∧ ~null`) may be a string.
+#[test]
+fn interp_narrowed_union_member() {
+    let src = r#"x: "${if x != null then x else 0}""#;
+    let (_, result) = check_str(src);
+    assert!(result.is_ok(), "{src}: {:?}", result.err().map(|d| d.kind));
+}
+
+/// The union-skip path must still keep a declared predicate.
+#[test]
+fn union_param_predicate() {
+    let (_, result) = check_str(indoc! {r#"
+        let
+          /** type: isStr :: (string | int) -> _ is string */
+          isStr = v: builtins.typeOf v == "string";
+          f = x: if isStr x then builtins.stringLength x else x + 1;
+        in f 1
+    "#});
+    result.expect("`isStr x` should narrow to the declared `string`");
+}
+
+/// A predicate nested in a record annotation is kept like one in a stub.
+#[test]
+fn record_field_predicate() {
+    let (_, result) = check_str(indoc! {r#"
+        let
+          /** type: preds :: { isDrv: a -> a is { outPath: string, ... } } */
+          preds = { isDrv = v: (v.type or null) == "derivation"; };
+          f = x: if preds.isDrv x then x.outPath else "none";
+        in f { name = "hello"; }
+    "#});
+    result.expect("`preds.isDrv x` should narrow to the declared record");
+}
+
+/// A declared predicate wins over inlining its body, so `isStr x` and
+/// `preds.isStr x` agree.
+#[test]
+fn declared_pred_beats_inline() {
+    for call in ["isStr x", "preds.isStr x"] {
+        let src = format!(
+            r#"
+            let
+              /** type: isStr :: a -> a is string */
+              isStr = v: builtins.isString v && v != "";
+              preds = {{ inherit isStr; }};
+              f = x: if {call} then 0 else x.count;
+            in f ""
+            "#
+        );
+        let (_, result) = check_str(&src);
+        assert!(result.is_ok(), "{call}: {:?}", result.err().map(|d| d.kind));
+    }
+}

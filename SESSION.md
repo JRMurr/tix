@@ -26,3 +26,4 @@
 - `v.type or null` infers `v :: { type?: a, ... }`, rejecting `f 1`; Nix evaluates `(1).type or null` to `null`.
 - `x: if x ? f then x.f else null` displays `(… { f: null, ... } | ~{ f: a, ... }) -> null`: the field var has no lower bound, so the result loses it and `null` leaks into the param's field. Same through a predicate type.
 - TODO: strict mode for E015. Interpolating a union is accepted if any member is interpolable (`string | null` passes). Rejecting any non-interpolable member adds ~10 errors in nixpkgs (lib/path, make-disk-image, gtest, libvpx, …); a quick strict prototype also flagged one plain `string` (pkgs/build-support/writers/scripts.nix:157), so it needs care around hidden members.
+- E015 false positive (pre-existing): `cond: x: "${if cond then 0 else x}"` reports "`int` cannot be used in string interpolation". `x` (a bare var) doesn't show up among the `if` result's lower bounds, so `concrete_lower_bounds` only sees `int`.

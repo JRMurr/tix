@@ -550,53 +550,58 @@ impl ParsedTy {
 
     /// Like `contains_union`, but expands alias references via a lookup closure.
     /// This catches unions hidden behind type aliases (e.g. `Nullable = int | null`).
-    /// Depth-guarded to 20 to prevent infinite recursion on cyclic aliases.
     pub fn contains_union_resolving<'a, F>(&self, lookup: &F) -> bool
     where
         F: Fn(&str) -> Option<&'a ParsedTy>,
     {
-        self.contains_union_resolving_inner(lookup, 0)
+        self.contains_resolving(lookup, &|ty| matches!(ty, ParsedTy::Union(_)), 0)
     }
 
-    fn contains_union_resolving_inner<'a, F>(&self, lookup: &F, depth: usize) -> bool
+    /// Whether a predicate (`_ is T`) appears anywhere, expanding aliases.
+    pub fn contains_pred_resolving<'a, F>(&self, lookup: &F) -> bool
     where
         F: Fn(&str) -> Option<&'a ParsedTy>,
     {
-        if depth > 20 {
+        self.contains_resolving(lookup, &|ty| matches!(ty, ParsedTy::Pred(_)), 0)
+    }
+
+    /// Whether some node matches `target`, expanding aliases. A predicate's
+    /// asserted type is not searched. Depth-guarded against cyclic aliases.
+    fn contains_resolving<'a, F, T>(&self, lookup: &F, target: &T, depth: usize) -> bool
+    where
+        F: Fn(&str) -> Option<&'a ParsedTy>,
+        T: Fn(&ParsedTy) -> bool,
+    {
+        if depth > ALIAS_DEPTH_LIMIT {
             return false;
         }
+        if target(self) {
+            return true;
+        }
+
+        let search = |ty: &ParsedTyRef| ty.0.contains_resolving(lookup, target, depth);
         match self {
-            ParsedTy::Union(_) => true,
-            ParsedTy::TyVar(TypeVarValue::Reference(name)) => lookup(name)
-                .is_some_and(|body| body.contains_union_resolving_inner(lookup, depth + 1)),
+            ParsedTy::TyVar(TypeVarValue::Reference(name)) => {
+                lookup(name).is_some_and(|body| body.contains_resolving(lookup, target, depth + 1))
+            }
             ParsedTy::TyVar(TypeVarValue::Generic(_))
             | ParsedTy::Primitive(_)
             | ParsedTy::Top
             | ParsedTy::Bottom
-            | ParsedTy::Pred(_) => false,
-            ParsedTy::List(inner) => inner.0.contains_union_resolving_inner(lookup, depth),
-            ParsedTy::Lambda { param, body } => {
-                param.0.contains_union_resolving_inner(lookup, depth)
-                    || body.0.contains_union_resolving_inner(lookup, depth)
-            }
+            | ParsedTy::Pred(_)
+            | ParsedTy::TypeOf(_)
+            | ParsedTy::TypeOfImport(_)
+            | ParsedTy::ImportType(_, _) => false,
+            ParsedTy::List(inner)
+            | ParsedTy::Param(inner)
+            | ParsedTy::Return(inner)
+            | ParsedTy::FieldAccess(inner, _) => search(inner),
+            ParsedTy::Lambda { param, body } => search(param) || search(body),
             ParsedTy::AttrSet(attr) => {
-                attr.fields
-                    .values()
-                    .any(|v| v.0.contains_union_resolving_inner(lookup, depth))
-                    || attr
-                        .dyn_ty
-                        .as_ref()
-                        .is_some_and(|d| d.0.contains_union_resolving_inner(lookup, depth))
+                attr.fields.values().any(search) || attr.dyn_ty.as_ref().is_some_and(search)
             }
-            ParsedTy::Intersection(members) => members
-                .iter()
-                .any(|m| m.0.contains_union_resolving_inner(lookup, depth)),
-            ParsedTy::TypeOf(_) | ParsedTy::TypeOfImport(_) | ParsedTy::ImportType(_, _) => false,
-            ParsedTy::Param(inner) | ParsedTy::Return(inner) => {
-                inner.0.contains_union_resolving_inner(lookup, depth)
-            }
-            ParsedTy::FieldAccess(inner, _) => {
-                inner.0.contains_union_resolving_inner(lookup, depth)
+            ParsedTy::Union(members) | ParsedTy::Intersection(members) => {
+                members.iter().any(search)
             }
         }
     }

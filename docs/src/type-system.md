@@ -191,7 +191,9 @@ or on the binding:
 isDerivation = v: (v.type or null) == "derivation";
 ```
 
-Declared predicates are trusted; the body is not checked against them. Write `a is T` only if the function returns `true` *exactly* for values of type `T` — the else-branch assumes the argument is **not** a `T`.
+A predicate can also sit inside a larger annotation (`preds :: { isDrv: a -> a is Drv }`).
+
+Declared predicates are trusted; the body is not checked against them. An annotated function's declared type is used even when tix could read its body: `/** type: isFoo :: a -> bool */` does not narrow. Write `a is T` only if the function returns `true` *exactly* for values of type `T` — the else-branch assumes the argument is **not** a `T`.
 
 What each branch gets:
 

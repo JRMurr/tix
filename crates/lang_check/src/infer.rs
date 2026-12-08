@@ -1614,8 +1614,10 @@ impl CheckCtx<'_> {
                 // `string | null` is usually guarded in a way narrowing does
                 // not see (`assert isValid x; "${reason x}"`).
                 // TODO: a strict mode rejecting any non-interpolable member.
-                let members = self.types.concrete_lower_bounds(ty_id);
-                // Type variable — can't tell, skip.
+                // An unknown member (type variable) may be a string — skip.
+                let Some(members) = self.types.concrete_lower_bounds(ty_id) else {
+                    continue;
+                };
                 if members.is_empty() {
                     continue;
                 }
