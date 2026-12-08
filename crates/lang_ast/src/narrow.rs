@@ -425,12 +425,9 @@ fn inline_user_predicate(
         bindings
             .into_iter()
             .filter(|b| b.name == *param)
-            // A `ByCallee` must name a callee at the condition being
-            // analyzed, whose type inference has at hand. One from inside the
-            // predicate's body is covered by the predicate's own type.
-            // TODO: `v: isAttrs v && imported.isCmd v` then narrows by
-            // `isAttrs` only; also emit `ByCallee` for the outer call.
-            .filter(|b| !matches!(b.predicate, NarrowPredicate::ByCallee { .. }))
+            // A `ByCallee` keeps pointing at the callee inside the
+            // predicate's body (`v: isAttrs v && imported.isCmd v`);
+            // inference instantiates that callee's type at each use.
             .map(|b| NarrowBinding {
                 name: target,
                 predicate: b.predicate,
@@ -1804,10 +1801,10 @@ mod tests {
         assert!(info.then_branch.is_empty() && info.else_branch.is_empty());
     }
 
-    /// A callee inside an inlined predicate body is not at the condition, so
-    /// it is dropped; the outer call then defers to `isNode`'s own type.
+    /// A callee inside an inlined predicate body is kept, pointing into the
+    /// body: `isNode x` narrows by whatever `isCmd`'s type says.
     #[test]
-    fn callee_inside_inlined_predicate_is_dropped() {
+    fn callee_inside_inlined_predicate_is_kept() {
         let src = indoc! {"
             isCmd:
             let isNode = v: isCmd v;
@@ -1819,7 +1816,7 @@ mod tests {
         let NarrowPredicate::ByCallee { fun, .. } = info.then_branch[0].predicate else {
             unreachable!("checked by defers_to_callee_type");
         };
-        assert!(matches!(&module[fun], Expr::Reference(name) if name == "isNode"));
+        assert!(matches!(&module[fun], Expr::Reference(name) if name == "isCmd"));
     }
 
     // ==================================================================

@@ -186,18 +186,21 @@ impl CheckCtx<'_> {
     /// `T` if the callee expression has type `_ -> _ is T`.
     fn asserted_by_callee(&mut self, fun: ExprId) -> Option<TyId> {
         let slot = self.ty_for_expr(fun);
-        if self.is_inferred(slot) {
-            return self.asserted_by(slot);
-        }
-
-        // The condition has not been inferred yet: we are in a let-binding
-        // nested in a guarded branch, and SCC groups run before the
-        // expression that contains them. Read the callee's type without
-        // inferring it, so its expression slot is left for the real walk.
-        let callee = self.peek_callee_ty(fun)?;
+        let callee = match self.is_inferred(slot) {
+            true => slot,
+            // The condition has not been inferred yet: we are in a
+            // let-binding nested in a guarded branch, and SCC groups run
+            // before the expression that contains them. Read the callee's
+            // type without inferring it, so its expression slot is left for
+            // the real walk.
+            false => self.peek_callee_ty(fun)?,
+        };
         let asserted = self.asserted_by(callee)?;
 
-        // `callee` is a generalized type, not an instance.
+        // Instantiate. The callee may sit in the body of an already
+        // generalized binding (a same-file predicate inlined at this call),
+        // or be a generalized type from `peek_callee_ty`. For a callee in
+        // the condition itself there is nothing to copy.
         Some(self.extrude(asserted, super::Polarity::Positive, None))
     }
 

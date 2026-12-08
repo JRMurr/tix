@@ -160,9 +160,10 @@ single `Lambda` whose body is `Pred(T)`, and build `Inter(x, T)` or
 Same-file inlining keeps priority, so existing behavior is unchanged. It also
 still covers inexact predicates (`isString v && f v`), then-branch only.
 
-A `ByCallee` always names a callee at the condition itself. One found while
-inlining a predicate's body is dropped; the outer call then falls back to
-`ByCallee` on the predicate, whose own type covers it.
+A `ByCallee` found while inlining a predicate's body is kept, still naming
+the callee inside that body (`v: v != null && imported.isCmd v`). The body
+belongs to an already generalized binding, so the asserted type is
+instantiated (extruded) at each use.
 
 The asserted type is intersected with aliases stripped from its head
 (`Command` → its record), because narrowing decides `x ∧ T <: U` by constructor

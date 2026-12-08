@@ -10522,3 +10522,55 @@ fn renamed_lib_is_attrs_narrows() {
     );
     result.expect("`isSet x` should narrow like `lib.isAttrs x`");
 }
+
+// ------------------------------------------------------------------------------
+// Same-file predicates that call a typed predicate
+// ------------------------------------------------------------------------------
+
+/// Inlining `isCmd` used to keep `!= null` and drop the `isCommand` call.
+#[test]
+fn inlined_predicate_keeps_typed_callee() {
+    check_with_command_stubs(indoc! {"
+        let
+          isCmd = v: v != null && isCommand v;
+          f = x: if isCmd x then x._nargs else null;
+        in f { other = 1; }
+    "});
+}
+
+/// An inexact predicate has no type of its own; the typed call inside it
+/// still narrows through inlining.
+#[test]
+fn inexact_predicate_keeps_typed_callee() {
+    check_with_command_stubs(indoc! {r#"
+        let
+          isNamed = v: isCommand v && v._nargs.name != "";
+          f = x: if isNamed x then x._nargs else null;
+        in f { other = 1; }
+    "#});
+}
+
+#[test]
+fn inlined_predicate_keeps_typed_callee_else_branch() {
+    check_with_command_stubs(indoc! {"
+        let
+          isMissing = v: isNil v || v == 0;
+          f = x: if isMissing x then 0 else x.count;
+        in f null
+    "});
+}
+
+/// Each use of the inlined predicate gets its own copy of the callee's
+/// field variable: `a` is an int for `f` and a string for `g`.
+#[test]
+fn inlined_typed_callee_is_instantiated_per_use() {
+    let (_, result) = check_str(indoc! {r#"
+        let
+          tests = { hasA = v: v ? a; };
+          present = v: v != null && tests.hasA v;
+          f = x: if present x then x.a + 1 else 0;
+          g = y: if present y then builtins.stringLength y.a else 0;
+        in [ (f { a = 1; }) (g { a = "text"; }) ]
+    "#});
+    result.expect("the two uses must not share `a`'s type");
+}
