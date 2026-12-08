@@ -10021,3 +10021,146 @@ fn user_predicate_narrows_caller_param() {
     "});
     result.expect("predicate should narrow like `node ? _nargs`");
 }
+
+// ==============================================================================
+// Predicate types: narrowing through `a -> a is T`
+// ==============================================================================
+
+const COMMAND_STUBS: &str = indoc! {"
+    type Command = { _nargs: { name: string }, ... };
+    val isCommand :: a -> a is Command;
+    val isNil :: a -> a is null;
+    val isBig :: a -> bool;
+    module lib {
+        val isCommand :: a -> a is Command;
+    }
+"};
+
+/// Check `nix` against `COMMAND_STUBS`, panicking on a type error.
+///
+/// The narrowing tests call `f` with an argument the un-narrowed body would
+/// reject (`1` where `x._nargs` is read), so passing means the branch saw
+/// the narrowed `x`.
+#[track_caller]
+fn check_with_command_stubs(nix: &str) {
+    let registry = registry_from_tix(COMMAND_STUBS);
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    if let Err(diag) = result {
+        panic!("type error: {}", diag.kind);
+    }
+}
+
+/// Without narrowing, `x._nargs` would force every caller to pass a command.
+#[test]
+fn stub_predicate_narrows_then_branch() {
+    check_with_command_stubs(indoc! {"
+        let f = x: if isCommand x then x._nargs.name else ''none'';
+        in f 1
+    "});
+}
+
+/// `a is null`: a false result rules null out.
+#[test]
+fn stub_predicate_narrows_else_branch() {
+    check_with_command_stubs(indoc! {"
+        let f = x: if isNil x then 0 else x.count;
+        in f null
+    "});
+}
+
+#[test]
+fn negated_stub_predicate_swaps_branches() {
+    check_with_command_stubs(indoc! {"
+        let f = x: if !(isCommand x) then ''none'' else x._nargs.name;
+        in f 1
+    "});
+}
+
+#[test]
+fn stub_predicate_narrows_under_and() {
+    check_with_command_stubs(indoc! {"
+        let f = x: flag: if flag && isCommand x then x._nargs.name else ''none'';
+        in f 1 true
+    "});
+}
+
+/// A record predicate proves nothing usable when false: `~Command` is not
+/// representable, so the else branch sees the un-narrowed `x`.
+#[test]
+fn record_predicate_leaves_else_branch_alone() {
+    let registry = registry_from_tix(COMMAND_STUBS);
+    let (_, result) = check_str_with_aliases(
+        indoc! {"
+            let f = x: if isCommand x then 0 else x.count;
+            in f 1
+        "},
+        &registry,
+    );
+    result.expect_err("else branch must still require `count`");
+}
+
+/// The callee is an attrset field, as in `nargs.isCommand result`.
+#[test]
+fn stub_predicate_narrows_through_attrset_field() {
+    check_with_command_stubs(indoc! {"
+        let
+          /** type: lib :: Lib */
+          lib = import ./lib.nix;
+          f = x: if lib.isCommand x then x._nargs.name else ''none'';
+        in f 1
+    "});
+}
+
+/// A plain `a -> bool` callee narrows nothing and breaks nothing.
+#[test]
+fn non_predicate_callee_does_not_narrow() {
+    check_with_command_stubs("(x: if isBig x then x + 1 else x) 1");
+}
+
+/// A let-binding inside the guarded branch is inferred before the enclosing
+/// `if`; the predicate must still reach it.
+#[test]
+fn stub_predicate_narrows_nested_let_binding() {
+    check_with_command_stubs(indoc! {"
+        let
+          f = x:
+            if isCommand x then
+              let name = x._nargs.name; in name
+            else
+              ''none'';
+        in f 1
+    "});
+}
+
+/// Same, with the predicate reached through a let-bound attrset.
+#[test]
+fn field_predicate_narrows_nested_let_binding() {
+    check_with_command_stubs(indoc! {"
+        let
+          /** type: lib :: Lib */
+          lib = import ./lib.nix;
+          f = x:
+            if lib.isCommand x then
+              let name = x._nargs.name; in name
+            else
+              ''none'';
+        in f 1
+    "});
+}
+
+/// As above with the callee's root bound after its use: SCC grouping must
+/// still infer `lib` before the nested `name`.
+#[test]
+fn nested_let_narrowing_ignores_binding_order() {
+    check_with_command_stubs(indoc! {"
+        let
+          f = x:
+            if lib.isCommand x then
+              let name = x._nargs.name; in name
+            else
+              ''none'';
+          /** type: lib :: Lib */
+          lib = import ./lib.nix;
+        in f 1
+    "});
+}

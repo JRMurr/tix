@@ -64,7 +64,11 @@ impl CheckCtx<'_> {
     }
 
     /// Allocate an open attrset type with a single field `{ field: field_ty, ... }`.
-    fn alloc_single_field_open_attrset(&mut self, field: SmolStr, field_ty: TyId) -> TyId {
+    pub(crate) fn alloc_single_field_open_attrset(
+        &mut self,
+        field: SmolStr,
+        field_ty: TyId,
+    ) -> TyId {
         self.alloc_concrete(Ty::AttrSet(AttrSetTy {
             fields: [(field, field_ty)].into_iter().collect(),
             dyn_ty: None,
@@ -681,10 +685,22 @@ impl CheckCtx<'_> {
     /// variable with all its lower bounds. While `resolve_to_single_concrete_id`
     /// now preserves unions (returning None for multi-headed bounds), the name
     /// slot variable is still the right source for narrowing intersections.
+    ///
+    /// `None` when the predicate turns out to narrow nothing: a `ByCallee`
+    /// whose callee is not a predicate.
     pub(crate) fn compute_narrow_override(
         &mut self,
         binding: &crate::narrow::NarrowBinding,
-    ) -> TyId {
+    ) -> Option<TyId> {
+        // Resolved first: it reads types but must not see a half-built
+        // override for the same name.
+        let by_callee = match binding.predicate {
+            crate::narrow::NarrowPredicate::ByCallee { fun, outcome } => {
+                Some(self.callee_narrowing(fun, outcome)?)
+            }
+            _ => None,
+        };
+
         // For narrowing, use the pre-allocated name slot (raw variable) rather
         // than the poly_type_env entry. The name slot variable retains all
         // lower bounds, so `Inter(name_slot, ~Null)` correctly represents
@@ -735,7 +751,7 @@ impl CheckCtx<'_> {
                 let has_field_ty =
                     self.alloc_single_field_open_attrset(field_name.clone(), fresh_field_var);
                 let neg = self.alloc_concrete(Ty::Neg(has_field_ty));
-                return self.alloc_concrete(Ty::Inter(var_ty, neg));
+                return Some(self.alloc_concrete(Ty::Inter(var_ty, neg)));
             }
             crate::narrow::NarrowPredicate::IsAttrSet => {
                 // α ∧ {..}
@@ -755,6 +771,9 @@ impl CheckCtx<'_> {
                     body: body_var,
                 })
             }
+            crate::narrow::NarrowPredicate::ByCallee { .. } => {
+                by_callee.expect("resolved above; returned early if not a predicate")
+            }
         };
 
         // Compose: Inter(base_var, Inter(existing, new)) or Inter(base_var, new)
@@ -762,7 +781,7 @@ impl CheckCtx<'_> {
             Some(existing) => self.alloc_concrete(Ty::Inter(existing, new_constraint)),
             None => new_constraint,
         };
-        self.alloc_concrete(Ty::Inter(base_var, combined))
+        Some(self.alloc_concrete(Ty::Inter(base_var, combined)))
     }
 
     /// Decompose a narrowing override `Inter(base, constraint)` into its parts.
@@ -822,7 +841,9 @@ impl CheckCtx<'_> {
         let mut saved: Vec<(NameId, Option<TyId>)> = Vec::new();
 
         for binding in bindings.iter() {
-            let override_ty = self.compute_narrow_override(binding);
+            let Some(override_ty) = self.compute_narrow_override(binding) else {
+                continue;
+            };
             let prev = self.narrow_overrides.insert(binding.name, override_ty);
             saved.push((binding.name, prev));
         }

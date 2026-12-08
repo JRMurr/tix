@@ -131,7 +131,7 @@ flows through generalization, `FileSignature`, `Frozen` imports, attrset fields
 One pipeline. `NarrowPredicate` gains one variant:
 
 ```rust
-NarrowPredicate::ByCallee { fun: ExprId, sense: Sense }  // Sense::{Holds, Fails}
+NarrowPredicate::ByCallee { fun: ExprId, outcome: CallOutcome }  // Holds | Fails
 ```
 
 `analyze_condition` emits it as the last fallback for `f x` (`x` a local name)
@@ -142,18 +142,34 @@ any other binding.
 Inference resolves it in `compute_narrow_override` (now returns `Option`): take
 the already-inferred type of `fun`, walk lower bounds / `Named` / `Frozen` to a
 single `Lambda` whose body is `Pred(T)`, and build `Inter(x, T)` or
-`Inter(x, ¬T)` by `sense`. No predicate → no override.
+`Inter(x, ¬T)` by `outcome`. No predicate → no override.
 
 Same-file inlining keeps priority, so existing behavior is unchanged. It also
 still covers inexact predicates (`isString v && f v`), then-branch only.
 
+A `ByCallee` always names a callee at the condition itself. One found while
+inlining a predicate's body is dropped; the outer call then falls back to
+`ByCallee` on the predicate, whose own type covers it.
+
+The asserted type is intersected with aliases stripped from its head
+(`Command` → its record), because narrowing decides `x ∧ T <: U` by constructor
+disjointness and a `Named` is opaque there.
+
 ### Let-bindings inside a guarded branch
 
-SCC groups are inferred before the enclosing condition, so when a nested
-binding's narrow scope is installed the callee's type is not known yet. Step 3
-tries inferring the callee expression on demand at that point; if that
-duplicates constraints or disturbs hover types it becomes a TODO and such
-bindings are not narrowed by type-based predicates.
+SCC groups are inferred before the expression that contains them, so a
+let-binding nested in `if f x then … else …` is inferred before the condition
+and `f`'s expression slot is still empty. Two pieces cover it:
+
+- `peek_callee_ty` reads the callee's type without inferring the expression:
+  a generalized name, a `.tix` global, or a static field path off one. The
+  asserted type is then instantiated with `extrude`.
+- `nameres` adds an ordering edge from each guarded binding to the root of the
+  guard's callee, so the callee is generalized first. An edge that would close
+  a cycle is skipped: merging SCC groups would cost let-polymorphism.
+
+Not covered: callees rooted at a lambda param (`nargs: … nargs.isCommand x`),
+which have no type until the enclosing lambda is walked.
 
 ## Workarounds for inexact predicates across files
 
@@ -164,6 +180,10 @@ bindings are not narrowed by type-based predicates.
 ## Out of scope
 
 - Checking a declared predicate against the function body.
+- Field types of the asserted type on reads: `if isCommand x then x.name …`
+  does not see `Command.name`. `α ∧ C <: { f: γ }` never links `γ` to `C.f`
+  (pre-existing for `x ? f`; see SESSION.md). The narrowed value itself is
+  `x & Command` when returned.
 - One-sided predicates (true ⇒ `T`, false ⇒ nothing).
 - `~T` in the type grammar: `a is ~null` displays but does not parse back.
   Same gap as all negation types today.

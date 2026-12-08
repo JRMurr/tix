@@ -46,6 +46,18 @@ pub enum NarrowPredicate {
     IsList,
     /// The variable is known to be a function (from `isFunction x`).
     IsFunction,
+    /// `fun x` with a callee the syntax says nothing about. If `fun`'s type
+    /// turns out to be a predicate (`a -> a is T`), the variable is a `T`
+    /// where the call holds and not a `T` where it fails. Resolved during
+    /// inference; narrows nothing for any other callee.
+    ByCallee { fun: ExprId, outcome: CallOutcome },
+}
+
+/// The result of a predicate call under which a branch is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallOutcome {
+    Holds,
+    Fails,
 }
 
 /// A narrowing derived from a condition expression — binds a name to a
@@ -348,8 +360,13 @@ fn analyze_condition_inner(
                 }
             }
 
-            inline_user_predicate(module, name_res, binding_exprs, *fun, *arg, depth)
-                .unwrap_or_default()
+            let inlined = inline_user_predicate(module, name_res, binding_exprs, *fun, *arg, depth)
+                .unwrap_or_default();
+            if !inlined.then_branch.is_empty() || !inlined.else_branch.is_empty() {
+                return inlined;
+            }
+
+            by_callee(module, name_res, *fun, *arg).unwrap_or_default()
         }
 
         _ => NarrowInfo::default(),
@@ -392,6 +409,12 @@ fn inline_user_predicate(
         bindings
             .into_iter()
             .filter(|b| b.name == *param)
+            // A `ByCallee` must name a callee at the condition being
+            // analyzed, whose type inference has at hand. One from inside the
+            // predicate's body is covered by the predicate's own type.
+            // TODO: `v: isAttrs v && imported.isCmd v` then narrows by
+            // `isAttrs` only; also emit `ByCallee` for the outer call.
+            .filter(|b| !matches!(b.predicate, NarrowPredicate::ByCallee { .. }))
             .map(|b| NarrowBinding {
                 name: target,
                 predicate: b.predicate,
@@ -402,6 +425,20 @@ fn inline_user_predicate(
     Some(NarrowInfo {
         then_branch: rebind(info.then_branch),
         else_branch: rebind(info.else_branch),
+    })
+}
+
+/// `fun x` for any callee: narrow `x` by whatever predicate type `fun` has.
+fn by_callee(module: &Mod, name_res: &NameRes, fun: ExprId, arg: ExprId) -> Option<NarrowInfo> {
+    let name = expr_as_local_name(module, name_res, arg)?;
+    let binding = |outcome| NarrowBinding {
+        name,
+        predicate: NarrowPredicate::ByCallee { fun, outcome },
+    };
+
+    Some(NarrowInfo {
+        then_branch: vec![binding(CallOutcome::Holds)],
+        else_branch: vec![binding(CallOutcome::Fails)],
     })
 }
 
@@ -839,6 +876,21 @@ mod tests {
             "wrong variable narrowed"
         );
         assert_eq!(&binding.predicate, pred, "wrong predicate for {name_text}");
+    }
+
+    /// The syntax recognized nothing: the only narrowing left is whatever
+    /// the callee's type says, one `ByCallee` per branch.
+    fn defers_to_callee_type(info: &NarrowInfo) -> bool {
+        let outcome_of = |bindings: &[NarrowBinding]| match bindings {
+            [NarrowBinding {
+                predicate: NarrowPredicate::ByCallee { outcome, .. },
+                ..
+            }] => Some(*outcome),
+            _ => None,
+        };
+
+        outcome_of(&info.then_branch) == Some(CallOutcome::Holds)
+            && outcome_of(&info.else_branch) == Some(CallOutcome::Fails)
     }
 
     // ==================================================================
@@ -1312,10 +1364,7 @@ mod tests {
             in x: if myIsNull x then x else x
         "};
         let (info, _module) = analyze(src);
-        assert!(
-            info.then_branch.is_empty(),
-            "renamed alias should not narrow"
-        );
+        assert!(defers_to_callee_type(&info), "renamed alias: {info:?}");
     }
 
     // ==================================================================
@@ -1563,19 +1612,76 @@ mod tests {
     #[test]
     fn user_predicate_recursive_terminates() {
         let (info, _) = analyze("let p = v: p v; in x: if p x then x else x");
-        assert!(info.then_branch.is_empty() && info.else_branch.is_empty());
+        assert!(defers_to_callee_type(&info), "{info:?}");
     }
 
     /// Narrowings on names other than the predicate's param are dropped.
     #[test]
     fn user_predicate_drops_captured_names() {
         let (info, _) = analyze("y: let p = v: y == null; in x: if p x then x else x");
-        assert!(info.then_branch.is_empty() && info.else_branch.is_empty());
+        assert!(defers_to_callee_type(&info), "{info:?}");
     }
 
     #[test]
     fn user_predicate_pattern_param_no_narrowing() {
         let (info, _) = analyze("let p = { a }: a == null; in x: if p x then x else x");
+        assert!(defers_to_callee_type(&info), "{info:?}");
+    }
+
+    // ==================================================================
+    // Group 15: Unknown callees defer to the callee's type
+    // ==================================================================
+
+    #[test]
+    fn unknown_callee_defers_to_its_type() {
+        let (info, module) = analyze("isCommand: x: if isCommand x then x else x");
+        assert!(defers_to_callee_type(&info), "{info:?}");
+        assert_eq!(module[info.then_branch[0].name].text, "x");
+
+        let NarrowPredicate::ByCallee { fun, .. } = info.then_branch[0].predicate else {
+            unreachable!("checked by defers_to_callee_type");
+        };
+        assert!(matches!(&module[fun], Expr::Reference(name) if name == "isCommand"));
+    }
+
+    #[test]
+    fn select_callee_defers_to_its_type() {
+        let (info, _) = analyze("nargs: x: if nargs.isCommand x then x else x");
+        assert!(defers_to_callee_type(&info), "{info:?}");
+    }
+
+    #[test]
+    fn negated_unknown_callee_swaps_outcomes() {
+        let (info, _) = analyze("isCommand: x: if !(isCommand x) then x else x");
+        let flipped = NarrowInfo {
+            then_branch: info.else_branch,
+            else_branch: info.then_branch,
+        };
+        assert!(defers_to_callee_type(&flipped), "{flipped:?}");
+    }
+
+    /// Only a local name can be narrowed.
+    #[test]
+    fn unknown_callee_on_non_name_arg_is_ignored() {
+        let (info, _) = analyze("isCommand: x: if isCommand x.y then x else x");
         assert!(info.then_branch.is_empty() && info.else_branch.is_empty());
+    }
+
+    /// A callee inside an inlined predicate body is not at the condition, so
+    /// it is dropped; the outer call then defers to `isNode`'s own type.
+    #[test]
+    fn callee_inside_inlined_predicate_is_dropped() {
+        let src = indoc! {"
+            isCmd:
+            let isNode = v: isCmd v;
+            in x: if isNode x then x else x
+        "};
+        let (info, module) = analyze(src);
+        assert!(defers_to_callee_type(&info), "{info:?}");
+
+        let NarrowPredicate::ByCallee { fun, .. } = info.then_branch[0].predicate else {
+            unreachable!("checked by defers_to_callee_type");
+        };
+        assert!(matches!(&module[fun], Expr::Reference(name) if name == "isNode"));
     }
 }
