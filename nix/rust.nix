@@ -4,6 +4,8 @@
   */
   pkgs,
   crane,
+  # Git short rev appended to the version (`0.1.0+abc1234`); null for plain.
+  rev ? null,
 }:
 
 let
@@ -15,6 +17,9 @@ let
   };
 
   craneLib = (crane.mkLib pkgs).overrideToolchain rustVersion;
+
+  baseVersion = (builtins.fromTOML (builtins.readFile ../Cargo.toml)).workspace.package.version;
+  fullVersion = if rev == null then baseVersion else "${baseVersion}+${rev}";
 
   fs = lib.fileset;
   src = fs.toSource {
@@ -32,7 +37,7 @@ let
   commonArgs = {
     inherit src;
     pname = "tix";
-    version = "0.1.0";
+    version = baseVersion;
   };
 
   # Phase 1: Build only third-party dependencies (cached separately).
@@ -51,6 +56,10 @@ let
   # Phase 2: Build workspace crates, reusing pre-built deps.
   rustBin = craneLib.buildPackage (commonArgs // {
     inherit cargoArtifacts;
+    # Only the final binary carries the rev, so dependency builds stay cached
+    # across commits. Read by `tix_lsp::VERSION`.
+    version = fullVersion;
+    TIX_VERSION = fullVersion;
     # Tests are run separately via rustTests (checks.tests) which has the
     # needed extra dependencies like nixfmt. Skip them here to avoid
     # duplicating test deps in the binary build.
@@ -73,7 +82,7 @@ let
   rustFmt = craneLib.cargoFmt {
     inherit src;
     pname = "tix";
-    version = "0.1.0";
+    version = baseVersion;
     # cargoFmt doesn't need compiled artifacts, just the source
   };
 

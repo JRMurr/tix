@@ -36,6 +36,13 @@ use lang_check::aliases::TypeAliasRegistry;
 use rlimit::Resource;
 use tower_lsp::{LspService, Server};
 
+/// Version shown by `tix --version` and the LSP. Nix builds set
+/// `TIX_VERSION` to the crate version plus the git rev (e.g. `0.1.0+abc1234`).
+pub const VERSION: &str = match option_env!("TIX_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 /// Load .tix files from a path. If the path is a file, load it directly.
 /// If it's a directory, recursively find all .tix files and load them.
 pub fn load_stubs(
@@ -106,11 +113,7 @@ async fn async_lsp_main(mem_limit_override: Option<u64>, log_level_override: Opt
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(&default_filter))
         .init();
 
-    log::info!(
-        "tix lsp {} starting (pid {})",
-        env!("CARGO_PKG_VERSION"),
-        std::process::id(),
-    );
+    log::info!("tix lsp {} starting (pid {})", VERSION, std::process::id(),);
 
     #[cfg(unix)]
     let rss_limit_mb = apply_limits(mem_limit_override);

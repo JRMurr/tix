@@ -32,6 +32,10 @@
       nargs,
       ...
     }:
+    let
+      # `dirtyShortRev` covers builds from an uncommitted tree.
+      rev = self.shortRev or self.dirtyShortRev or null;
+    in
     (
       flake-utils.lib.eachDefaultSystem (
         system:
@@ -42,7 +46,7 @@
             type: pkgs :: Pkgs
           */
           pkgs = import nixpkgs { inherit system overlays; };
-          rustAttrs = import ./nix/rust.nix { inherit pkgs crane; };
+          rustAttrs = import ./nix/rust.nix { inherit pkgs crane rev; };
           tix-lsp-dev = import ./nix/lsp-local.nix {
             inherit pkgs;
             profile = "debug";
@@ -254,7 +258,7 @@
 
           rust-overlay = (import rust-overlay);
 
-          tix = import ./nix/overlay.nix { inherit crane; };
+          tix = import ./nix/overlay.nix { inherit crane rev; };
         };
       }
     );
