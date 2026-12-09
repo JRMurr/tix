@@ -55,7 +55,7 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 //   - `tix lsp`     — start the language server
 
 #[derive(Parser, Debug)]
-#[command(author, version = tix_lsp::VERSION, about, long_about = None)]
+#[command(name = "tix", author, version = tix_lsp::VERSION, about, long_about = None)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
