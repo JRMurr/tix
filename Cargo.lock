@@ -258,7 +258,7 @@ checksum = "f46ad14479a25103f283c0f10005961cf086d8dc42205bb44c46ac563475dca6"
 
 [[package]]
 name = "cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "comment_parser",
@@ -296,7 +296,7 @@ checksum = "5b63caa9aa9397e2d9480a9b13673856c78d8ac123288526c37d7839f2a86990"
 
 [[package]]
 name = "comment_parser"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "derive_more",
  "hegeltest",
@@ -1006,7 +1006,7 @@ checksum = "3752f229dcc5a481d60f385fa479ff46818033d881d2d801aa27dffcfb5e8306"
 
 [[package]]
 name = "lang_ast"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "derive_more",
  "indoc",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "lang_check"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "comment_parser",
  "dashmap 6.1.0",
@@ -1055,7 +1055,7 @@ dependencies = [
 
 [[package]]
 name = "lang_ty"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "derive_more",
  "hegeltest",
@@ -1547,7 +1547,7 @@ checksum = "2b15c43186be67a4fd63bee50d0303afffcef381492ebe2c5d87f324e1b8815c"
 
 [[package]]
 name = "repo_check"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "serde",
@@ -1943,7 +1943,7 @@ dependencies = [
 
 [[package]]
 name = "tix-lsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "comment_parser",
  "dashmap 6.1.0",
