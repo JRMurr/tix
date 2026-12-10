@@ -82,8 +82,8 @@ let
     else
       let
         hmSrc = home-manager-path;
-        hmLib = import (hmSrc + "/modules/lib") { lib = quietLib; };
-        extendedLib = quietLib.extend (_self: _super: { hm = hmLib; });
+        # HM's own extension: its lib refers to `lib.hm`, so it must see the extended lib.
+        extendedLib = import (hmSrc + "/modules/lib/stdlib-extended.nix") quietLib;
         hmModuleList = import (hmSrc + "/modules/modules.nix") {
           inherit pkgs;
           lib = extendedLib;

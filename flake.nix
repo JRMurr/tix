@@ -18,6 +18,7 @@
     nargs = {
       url = "github:JRMurr/nargs";
       inputs.nixpkgs.follows = "nixpkgs";
+      inputs.crane.follows = "crane";
     };
   };
 
