@@ -1588,6 +1588,19 @@ fn heterogeneous_list() {
     }
 }
 
+/// Identical element types collapse to one union member regardless of list
+/// length. Long lists used to keep every duplicate.
+#[test]
+fn long_list_dedups_identical_elements() {
+    const ELEMS: usize = 100;
+
+    let elems: String = (0..ELEMS)
+        .map(|i| format!("{{ a = {i}; b = \"s\"; }} "))
+        .collect();
+    let src = format!("[ {elems}]");
+    expect_ty_inference(&src, expected_ty!([{ "a": Int, "b": String }]));
+}
+
 // List of functions — all elements are lambdas with `+ int_literal`. The `+`
 // overload partially resolves: the int operand constrains the other side to
 // Number (not pinned to Int since `+` is deferred). Both param and result

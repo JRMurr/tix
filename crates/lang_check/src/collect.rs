@@ -940,63 +940,55 @@ fn remove_tautological_pairs(arena: &TypeArena, members: Vec<OutputTy>) -> Vec<O
 /// `{ ... }` (open, no fields) absorbing any open attrset. Closed attrsets
 /// are never absorbed because they assert "exactly these fields".
 fn absorb_subsumed_union_members(members: Vec<OutputTy>) -> Vec<OutputTy> {
-    // Collect indices of attrset members for pairwise comparison.
-    let attrset_indices: SmallVec<[usize; 8]> = members
-        .iter()
-        .enumerate()
-        .filter_map(|(i, m)| matches!(m, OutputTy::AttrSet(_)).then_some(i))
-        .collect();
-
-    if attrset_indices.len() < 2 {
-        return members;
-    }
-
-    // Mark indices that are subsumed by another attrset in the union.
-    // SmallVec for small N (typically 2-4 attrsets in a union).
-    let mut subsumed: SmallVec<[usize; 8]> = SmallVec::new();
-    for &i in &attrset_indices {
-        if subsumed.contains(&i) {
-            continue;
-        }
-        for &j in &attrset_indices {
-            if i == j || subsumed.contains(&j) {
-                continue;
-            }
-            let a = match &members[i] {
-                OutputTy::AttrSet(a) => a,
-                _ => unreachable!(),
-            };
-            let b = match &members[j] {
-                OutputTy::AttrSet(b) => b,
-                _ => unreachable!(),
-            };
-            // A subsumes B when B <: A:
-            // - Both open (closed attrsets assert exact fields)
-            // - A has no dyn_ty or same dyn_ty as B
-            // - Every required field of A appears in B
-            if a.open
-                && b.open
-                && (a.dyn_ty.is_none() || a.dyn_ty == b.dyn_ty)
-                && a.fields
-                    .keys()
-                    .all(|k| a.optional_fields.contains(k) || b.fields.contains_key(k))
-            {
-                // B is more specific than A, so A absorbs B.
-                subsumed.push(j);
-            }
-        }
-    }
-
-    if subsumed.is_empty() {
+    let subsumed = mark_subsumed(&members);
+    if !subsumed.contains(&true) {
         return members;
     }
 
     members
         .into_iter()
-        .enumerate()
-        .filter(|(i, _)| !subsumed.contains(i))
-        .map(|(_, m)| m)
+        .zip(subsumed)
+        .filter_map(|(m, s)| (!s).then_some(m))
         .collect()
+}
+
+/// Flags members subsumed by another open attrset in the union.
+fn mark_subsumed(members: &[OutputTy]) -> Vec<bool> {
+    let mut subsumed = vec![false; members.len()];
+
+    // Only open attrsets take part (closed ones assert exact fields), so a
+    // union of many closed records skips the pairwise scan.
+    let open: SmallVec<[(usize, &AttrSetTy<TyRef>); 8]> = members
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| match m {
+            OutputTy::AttrSet(attr) if attr.open => Some((i, attr)),
+            _ => None,
+        })
+        .collect();
+
+    for &(i, a) in &open {
+        if subsumed[i] {
+            continue;
+        }
+        for &(j, b) in &open {
+            if i == j || subsumed[j] {
+                continue;
+            }
+            // A subsumes B when B <: A:
+            // - A has no dyn_ty or same dyn_ty as B
+            // - Every required field of A appears in B
+            if (a.dyn_ty.is_none() || a.dyn_ty == b.dyn_ty)
+                && a.fields
+                    .keys()
+                    .all(|k| a.optional_fields.contains(k) || b.fields.contains_key(k))
+            {
+                // B is more specific than A, so A absorbs B.
+                subsumed[j] = true;
+            }
+        }
+    }
+    subsumed
 }
 
 /// Factor shared members from an intersection of unions using the distributive law:
@@ -1397,7 +1389,8 @@ fn simplify_union_neg_intersection(arena: &mut TypeArena, members: Vec<OutputTy>
     }
 }
 
-/// Flatten a nested composite type (union or intersection) and deduplicate members.
+/// Flatten a nested composite type (union or intersection) and deduplicate
+/// members, keeping first occurrences in order.
 /// `extract_nested` returns the inner members if the OutputTy is the matching
 /// composite variant (Union or Intersection), or None for other variants.
 /// Uses structural equality (not normalize_vars) so that distinct type variables
@@ -1407,34 +1400,39 @@ fn flatten_composite(
     members: Vec<OutputTy>,
     extract_nested: fn(&OutputTy) -> Option<&Vec<TyRef>>,
 ) -> Vec<OutputTy> {
-    // Fast path: when no member is a nested composite, flattening is a no-op.
-    // With large member counts (e.g. hackage-packages.nix: 19K+ intersection
-    // members from callPackage), the linear contains() dedup becomes O(n²)
-    // and dominates inference time. Since expand_bounds already TyId-dedups
-    // its bounds, duplicates in the non-flattened case are rare (only when
-    // different TyIds canonicalize to structurally equal OutputTy), so we
-    // can safely skip the expensive OutputTy-level dedup for large N.
-    let needs_flatten = members.iter().any(|m| extract_nested(m).is_some());
-    if !needs_flatten && members.len() > 64 {
-        return members;
+    /// Where a kept member comes from.
+    enum Pick {
+        Member(usize),
+        Child(TyRef),
     }
 
-    let mut result: SmallVec<[OutputTy; 8]> = SmallVec::new();
-    for m in members {
-        if let Some(inner) = extract_nested(&m) {
-            for &sub in inner {
-                // Look up the child OutputTy from the arena.
-                let child = &arena[sub];
-                // Linear contains() is faster than HashSet for N typically 2-8.
-                if !result.contains(child) {
-                    result.push(child.clone());
-                }
+    // Hash dedup keeps this linear: a long list of records reaches here with
+    // one (often identical) member per element.
+    let mut seen: FxHashSet<&OutputTy> = FxHashSet::default();
+    let mut picks: Vec<Pick> = Vec::with_capacity(members.len());
+    for (i, m) in members.iter().enumerate() {
+        let Some(inner) = extract_nested(m) else {
+            if seen.insert(m) {
+                picks.push(Pick::Member(i));
             }
-        } else if !result.contains(&m) {
-            result.push(m);
+            continue;
+        };
+
+        for &sub in inner {
+            if seen.insert(&arena[sub]) {
+                picks.push(Pick::Child(sub));
+            }
         }
     }
-    result.into_vec()
+
+    let mut members: Vec<Option<OutputTy>> = members.into_iter().map(Some).collect();
+    picks
+        .into_iter()
+        .map(|pick| match pick {
+            Pick::Member(i) => members[i].take().expect("each member picked once"),
+            Pick::Child(sub) => arena[sub].clone(),
+        })
+        .collect()
 }
 
 /// Drop predicate for bare `TyVar` / `Bottom` / `Top` inside flattened
@@ -2543,6 +2541,45 @@ mod tests {
         assert_eq!(result, vec![string(), bare_open]);
     }
 
+    /// Closed attrsets never absorb nor get absorbed, so a union of many
+    /// distinct ones must not be compared pairwise.
+    #[test]
+    fn absorb_many_closed_not_quadratic() {
+        const MEMBERS: usize = 20_000;
+        const BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let mut a = TypeArena::new();
+        let int_ref = a.intern(int());
+        let members: Vec<OutputTy> = (0..MEMBERS)
+            .map(|i| {
+                OutputTy::AttrSet(AttrSetTy {
+                    fields: BTreeMap::from([(SmolStr::from(format!("f{i}")), int_ref)]),
+                    dyn_ty: None,
+                    open: false,
+                    optional_fields: Default::default(),
+                })
+            })
+            .collect();
+
+        let start = Instant::now();
+        let result = absorb_subsumed_union_members(members.clone());
+        let elapsed = start.elapsed();
+
+        assert_eq!(result, members);
+        assert!(elapsed < BUDGET, "took {elapsed:?}");
+    }
+
+    // -- flatten_composite tests ----------------------------------------------
+
+    #[test]
+    fn flatten_dedups_long_member_list() {
+        const MEMBERS: usize = 100;
+
+        let a = TypeArena::new();
+        let members = vec![int(); MEMBERS];
+        assert_eq!(flatten_union(&a, members), vec![int()]);
+    }
+
     // -- factor_shared_from_intersection tests --------------------------------
 
     #[test]
@@ -2877,5 +2914,140 @@ mod tests {
             }
             other => panic!("expected Union, got: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod hegel_tests {
+    use super::*;
+    use hegel::generators;
+    use hegel::TestCase;
+    use lang_ty::hegel_gen::raw_tys;
+    use lang_ty::raw_ty::intern_raw;
+    use lang_ty::PrimitiveTy;
+
+    /// Above the member count where `flatten_composite` used to skip dedup.
+    const MAX_MEMBERS: usize = 100;
+    /// Distinct candidates per test case; small so members repeat.
+    const POOL_SIZE: usize = 6;
+    const DEPTH: u32 = 2;
+    const FIELD_NAMES: [&str; 3] = ["a", "b", "c"];
+    const FIELD_PRIMS: [PrimitiveTy; 2] = [PrimitiveTy::Int, PrimitiveTy::String];
+
+    fn draw_prim(tc: &TestCase, arena: &mut TypeArena) -> TyRef {
+        let prim = tc.draw(generators::sampled_from(FIELD_PRIMS.to_vec()));
+        arena.intern(OutputTy::Primitive(prim))
+    }
+
+    fn draw_attrset(tc: &TestCase, arena: &mut TypeArena) -> OutputTy {
+        let mut fields = BTreeMap::new();
+        let mut optional_fields = std::collections::BTreeSet::new();
+        for name in FIELD_NAMES {
+            if !tc.draw(generators::booleans()) {
+                continue;
+            }
+
+            fields.insert(SmolStr::from(name), draw_prim(tc, arena));
+            if tc.draw(generators::booleans()) {
+                optional_fields.insert(SmolStr::from(name));
+            }
+        }
+
+        let dyn_ty = tc
+            .draw(generators::booleans())
+            .then(|| draw_prim(tc, arena));
+        OutputTy::AttrSet(AttrSetTy {
+            fields,
+            dyn_ty,
+            open: tc.draw(generators::booleans()),
+            optional_fields,
+        })
+    }
+
+    /// Draws up to `MAX_MEMBERS` picks from a small pool so members repeat.
+    fn draw_members(tc: &TestCase, pool: &[OutputTy]) -> Vec<OutputTy> {
+        let len = tc.draw(generators::integers::<usize>().max_value(MAX_MEMBERS));
+        let picks = generators::integers::<usize>().max_value(pool.len() - 1);
+        (0..len).map(|_| pool[tc.draw(&picks)].clone()).collect()
+    }
+
+    /// Pairwise reference for `absorb_subsumed_union_members`.
+    fn absorb_oracle(members: Vec<OutputTy>) -> Vec<OutputTy> {
+        let mut subsumed = vec![false; members.len()];
+        for i in 0..members.len() {
+            let OutputTy::AttrSet(a) = &members[i] else {
+                continue;
+            };
+            if subsumed[i] {
+                continue;
+            }
+
+            for j in 0..members.len() {
+                let OutputTy::AttrSet(b) = &members[j] else {
+                    continue;
+                };
+                if i == j || subsumed[j] {
+                    continue;
+                }
+
+                subsumed[j] = a.open
+                    && b.open
+                    && (a.dyn_ty.is_none() || a.dyn_ty == b.dyn_ty)
+                    && a.fields
+                        .keys()
+                        .all(|k| a.optional_fields.contains(k) || b.fields.contains_key(k));
+            }
+        }
+
+        members
+            .into_iter()
+            .zip(subsumed)
+            .filter_map(|(m, s)| (!s).then_some(m))
+            .collect()
+    }
+
+    /// Order-preserving dedup of the flattened members.
+    fn flatten_oracle(arena: &TypeArena, members: Vec<OutputTy>) -> Vec<OutputTy> {
+        let mut result = Vec::new();
+        for m in members {
+            let parts = match &m {
+                OutputTy::Union(inner) => inner.iter().map(|&r| arena[r].clone()).collect(),
+                _ => vec![m],
+            };
+            for p in parts {
+                if !result.contains(&p) {
+                    result.push(p);
+                }
+            }
+        }
+        result
+    }
+
+    #[hegel::test]
+    fn absorb_matches_pairwise_oracle(tc: TestCase) {
+        let mut arena = TypeArena::new();
+        let mut pool: Vec<OutputTy> = (0..POOL_SIZE)
+            .map(|_| draw_attrset(&tc, &mut arena))
+            .collect();
+        pool.push(OutputTy::Primitive(PrimitiveTy::Null));
+
+        let members = draw_members(&tc, &pool);
+        let expected = absorb_oracle(members.clone());
+        assert_eq!(absorb_subsumed_union_members(members), expected);
+    }
+
+    #[hegel::test]
+    fn flatten_union_matches_oracle(tc: TestCase) {
+        let mut arena = TypeArena::new();
+        let pool: Vec<OutputTy> = (0..POOL_SIZE)
+            .map(|_| {
+                let r = intern_raw(&mut arena, &tc.draw(raw_tys(DEPTH)));
+                arena[r].clone()
+            })
+            .collect();
+
+        let members = draw_members(&tc, &pool);
+        let expected = flatten_oracle(&arena, members.clone());
+        assert_eq!(flatten_union(&arena, members), expected);
     }
 }
