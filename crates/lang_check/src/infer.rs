@@ -25,7 +25,9 @@ macro_rules! log_if_slow {
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{CheckCtx, InferenceError, InferenceResult, LocatedError, Polarity, TyId};
+use super::{
+    CheckCtx, InferenceError, InferenceMode, InferenceResult, LocatedError, Polarity, TyId,
+};
 use crate::collect::{canonicalize_standalone, Collector};
 use crate::diagnostic;
 use crate::diagnostic::TixDiagnostic;
@@ -109,7 +111,16 @@ impl CheckCtx<'_> {
         self,
         groups: GroupedDefs,
     ) -> (InferenceResult, Vec<TixDiagnostic>, bool) {
-        self.infer_prog_impl(groups, None)
+        self.infer_prog_impl(groups, None, InferenceMode::Full)
+    }
+
+    /// [`infer_prog_partial`] with a choice of how much to canonicalize.
+    pub fn infer_prog_with_mode(
+        self,
+        groups: GroupedDefs,
+        mode: InferenceMode,
+    ) -> (InferenceResult, Vec<TixDiagnostic>, bool) {
+        self.infer_prog_impl(groups, None, mode)
     }
 
     /// Like [`infer_prog_partial`], but stops after the given SCC group and
@@ -120,7 +131,8 @@ impl CheckCtx<'_> {
         groups: GroupedDefs,
         stop_after_group: usize,
     ) -> (InferenceResult, Vec<TixDiagnostic>) {
-        let (result, diagnostics, _bailed) = self.infer_prog_impl(groups, Some(stop_after_group));
+        let (result, diagnostics, _bailed) =
+            self.infer_prog_impl(groups, Some(stop_after_group), InferenceMode::Full);
         (result, diagnostics)
     }
 
@@ -128,6 +140,7 @@ impl CheckCtx<'_> {
         mut self,
         groups: GroupedDefs,
         stop_after_group: Option<usize>,
+        mode: InferenceMode,
     ) -> (InferenceResult, Vec<TixDiagnostic>, bool) {
         // Pre-allocate TyIds for all names and expressions so they can be
         // referenced before they are inferred (needed for recursive definitions).
@@ -243,11 +256,15 @@ impl CheckCtx<'_> {
         let bailed_out = self.should_bail();
 
         let mut collector = Collector::new(self);
-        let result = log_if_slow!(50, collector.finalize_inference(), |elapsed| log::info!(
-            "canonicalization took {:.1}ms (RSS: {:.0}MB)",
-            elapsed.as_secs_f64() * 1000.0,
-            rss_mb(),
-        ));
+        let result = log_if_slow!(
+            50,
+            collector.finalize_inference(mode),
+            |elapsed| log::info!(
+                "canonicalization took {:.1}ms (RSS: {:.0}MB)",
+                elapsed.as_secs_f64() * 1000.0,
+                rss_mb(),
+            )
+        );
         (result, diagnostics, bailed_out)
     }
 

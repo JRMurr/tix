@@ -296,6 +296,7 @@ pub fn resolve_imports_phase_b(
             imported_type_exports,
             typeof_import_types,
             file_base_dir: file_dir.clone(),
+            mode: lang_check::InferenceMode::Full,
         },
         import_targets: import_targets.clone(),
     };
@@ -739,6 +740,7 @@ impl AnalysisState {
                 imported_type_exports: HashMap::default(),
                 typeof_import_types: HashMap::default(),
                 file_base_dir: file_dir.clone(),
+                mode: lang_check::InferenceMode::Full,
             },
             import_targets: import_targets.clone(),
         };

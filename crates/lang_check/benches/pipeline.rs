@@ -4,9 +4,10 @@
 //! mechanism each. Run with `cargo bench -p lang_check`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use lang_check::aliases::TypeAliasRegistry;
-use lang_check::check_source_with_aliases;
+use lang_check::{check_source_with_aliases, CheckBuilder, InferenceMode};
 use lang_ty::simplify::simplify;
 use lang_ty::{AttrSetTy, OutputTy, PrimitiveTy, TyRef, TypeArena};
 
@@ -76,6 +77,23 @@ fn load_lib_registry(bencher: divan::Bencher) {
 fn strings_fixture(bencher: divan::Bencher) {
     let registry = lib_registry();
     bencher.bench_local(|| check(STRINGS_NIX, &registry));
+}
+
+/// `strings_fixture` via `CheckBuilder` in each `InferenceMode`: the gap is
+/// the cost of canonicalizing every name and expression.
+#[divan::bench(sample_count = 20, args = [InferenceMode::Full, InferenceMode::SignatureOnly])]
+fn strings_fixture_mode(bencher: divan::Bencher, mode: InferenceMode) {
+    let registry = Arc::new(lib_registry());
+    bencher.bench_local(|| {
+        CheckBuilder::from_source(
+            STRINGS_NIX,
+            Arc::clone(&registry),
+            Default::default(),
+            Arc::default(),
+        )
+        .mode(mode)
+        .run()
+    });
 }
 
 // ------------------------------------------------------------------------------

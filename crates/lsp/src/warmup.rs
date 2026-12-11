@@ -224,6 +224,7 @@ pub fn run_batch_warmup(
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
             file_base_dir: None,
+            mode: lang_check::InferenceMode::Full,
         };
 
         let check_result = lang_check::run_inference(&inputs);

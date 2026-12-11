@@ -16,7 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{CheckCtx, InferenceResult, Polarity, TyId};
+use super::{CheckCtx, InferenceMode, InferenceResult, Polarity, TyId};
 use crate::storage::{TypeEntry, TypeStorage};
 use lang_ty::{
     arena::import_from_arena,
@@ -1537,8 +1537,12 @@ impl<'db> Collector<'db> {
     }
 
     #[tracing::instrument(level = "info", skip_all, name = "canonicalize")]
-    pub fn finalize_inference(&mut self) -> InferenceResult {
+    pub fn finalize_inference(&mut self, mode: InferenceMode) -> InferenceResult {
         let bailed_out = self.ctx.bailed_out;
+
+        if mode == InferenceMode::SignatureOnly {
+            return self.finalize_signature_only();
+        }
 
         let name_tys: Vec<_> = self
             .ctx
@@ -1674,17 +1678,7 @@ impl<'db> Collector<'db> {
         // standalone two-pass canonicalization which detects co-occurring
         // variables within this specific type graph.
         let file_sig_ty = if !bailed_out {
-            let entry_ty = self.ctx.ty_for_expr(self.ctx.module.entry_expr);
-            let (sig_arena, sig_ref) = canonicalize_standalone_with_deadline(
-                &self.ctx.types.storage,
-                entry_ty,
-                Positive,
-                canon_deadline,
-            );
-            let mut import_cache = FxHashMap::default();
-            let imported = import_from_arena(&mut arena, &sig_arena, sig_ref, &mut import_cache);
-            let normalized = arena.normalize_vars(imported);
-            Some(normalized)
+            Some(self.file_sig_ty(&mut arena, canon_deadline))
         } else {
             None
         };
@@ -1695,6 +1689,40 @@ impl<'db> Collector<'db> {
             expr_ty_map,
             file_sig_ty,
         }
+    }
+
+    /// Canonicalize only the file signature; name/expr maps stay empty.
+    /// When bailed out there is no signature, matching `Full`.
+    fn finalize_signature_only(&mut self) -> InferenceResult {
+        let mut arena = TypeArena::new();
+        let file_sig_ty = if self.ctx.bailed_out {
+            None
+        } else {
+            Some(self.file_sig_ty(&mut arena, None))
+        };
+
+        InferenceResult {
+            arena: std::sync::Arc::new(arena),
+            name_ty_map: ArenaMap::new(),
+            expr_ty_map: ArenaMap::new(),
+            file_sig_ty,
+        }
+    }
+
+    /// Co-occurring-aware canonicalization of the entry expression, imported
+    /// into `arena`. Uses the standalone two-pass canonicalization which
+    /// detects co-occurring variables within this specific type graph.
+    fn file_sig_ty(&self, arena: &mut TypeArena, deadline: Option<Instant>) -> TyRef {
+        let entry_ty = self.ctx.ty_for_expr(self.ctx.module.entry_expr);
+        let (sig_arena, sig_ref) = canonicalize_standalone_with_deadline(
+            &self.ctx.types.storage,
+            entry_ty,
+            Positive,
+            deadline,
+        );
+        let mut import_cache = FxHashMap::default();
+        let imported = import_from_arena(arena, &sig_arena, sig_ref, &mut import_cache);
+        arena.normalize_vars(imported)
     }
 }
 

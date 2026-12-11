@@ -415,6 +415,7 @@ impl InferenceCoordinator {
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
             file_base_dir: None,
+            mode: crate::InferenceMode::Full,
         };
 
         let binding_types = crate::run_partial_inference(&inputs, max_group, &typeof_targets);
@@ -566,6 +567,7 @@ impl InferenceCoordinator {
             imported_type_exports,
             typeof_import_types,
             file_base_dir: Some(base_dir.to_path_buf()),
+            mode: crate::InferenceMode::SignatureOnly,
         };
 
         let check_result = run_inference(&inputs);
@@ -864,6 +866,21 @@ mod tests {
 
         // b should now be cached.
         assert!(coord.get_signature(&b_path).is_some());
+    }
+
+    /// Demand inference only needs the signature, so it skips per-expr types.
+    #[test]
+    fn demand_file_is_signature_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_nix(dir.path(), "a.nix", "let f = x: x; in f 1");
+
+        let provider = TestSyntaxProvider::new();
+        let coord = InferenceCoordinator::new();
+
+        let result = coord.demand_file(&path, &provider).unwrap();
+        let inference = result.check_result.inference.unwrap();
+        assert!(inference.expr_ty_map.iter().next().is_none());
+        assert_eq!(result.signature.unwrap().root_ty.to_string(), "int");
     }
 
     #[test]

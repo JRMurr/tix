@@ -125,6 +125,7 @@ fn infer_bundle(
         imported_type_exports: rustc_hash::FxHashMap::default(),
         typeof_import_types: rustc_hash::FxHashMap::default(),
         file_base_dir: None,
+        mode: lang_check::InferenceMode::SignatureOnly,
     };
 
     let check_result = lang_check::run_inference(&inputs);

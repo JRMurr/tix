@@ -28,6 +28,7 @@ mod let_bridged_export;
 mod partial;
 mod predicate;
 mod signature;
+mod signature_only;
 mod stub_compose;
 mod type_ops;
 

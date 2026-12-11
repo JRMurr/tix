@@ -9637,6 +9637,7 @@ fn run_partial_inference_basic() {
         imported_type_exports: HashMap::default(),
         typeof_import_types: HashMap::default(),
         file_base_dir: None,
+        mode: crate::InferenceMode::Full,
     };
 
     let mut target_names = HashSet::default();

@@ -583,6 +583,18 @@ pub struct SyntaxBundle {
     pub context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
 }
 
+/// How much of the inferred type graph to canonicalize into `OutputTy`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InferenceMode {
+    /// Canonicalize every name and expression (hover, inlay hints, inspect).
+    #[default]
+    Full,
+    /// Canonicalize only the file signature (`file_sig_ty`). `name_ty_map`
+    /// and `expr_ty_map` stay empty. For importers and batch checking, which
+    /// need only the exported type and diagnostics.
+    SignatureOnly,
+}
+
 // ==============================================================================
 // InferenceInputs: precomputed data for running inference
 // ==============================================================================
@@ -616,6 +628,7 @@ pub struct InferenceInputs {
     pub typeof_import_types: HashMap<std::path::PathBuf, OwnedTy>,
     /// Base directory for resolving relative paths in type annotations.
     pub file_base_dir: Option<std::path::PathBuf>,
+    pub mode: InferenceMode,
 }
 
 /// Run type inference using precomputed syntax data. Does not need the
@@ -704,6 +717,7 @@ pub struct CheckBuilder {
     imported_type_exports: HashMap<PathBuf, HashMap<smol_str::SmolStr, ParsedTy>>,
     typeof_import_types: HashMap<PathBuf, OwnedTy>,
     file_base_dir: Option<PathBuf>,
+    mode: InferenceMode,
 }
 
 impl CheckBuilder {
@@ -728,6 +742,7 @@ impl CheckBuilder {
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
             file_base_dir: None,
+            mode: InferenceMode::Full,
         }
     }
 
@@ -753,6 +768,7 @@ impl CheckBuilder {
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
             file_base_dir: None,
+            mode: InferenceMode::Full,
         }
     }
 
@@ -771,12 +787,19 @@ impl CheckBuilder {
             imported_type_exports: inputs.imported_type_exports.clone(),
             typeof_import_types: inputs.typeof_import_types.clone(),
             file_base_dir: inputs.file_base_dir.clone(),
+            mode: inputs.mode,
         }
     }
 
     /// Set an RSS limit in MB for memory-pressure early exit.
     pub fn rss_limit(mut self, limit_mb: Option<f64>) -> Self {
         self.rss_limit_mb = limit_mb;
+        self
+    }
+
+    /// Choose how much of the result to canonicalize.
+    pub fn mode(mut self, mode: InferenceMode) -> Self {
+        self.mode = mode;
         self
     }
 
@@ -804,7 +827,8 @@ impl CheckBuilder {
         if !self.typeof_import_types.is_empty() {
             check = check.with_typeof_import_types(self.typeof_import_types);
         }
-        let (inference, mut diagnostics, bailed_out) = check.infer_prog_partial(self.grouped_defs);
+        let (inference, mut diagnostics, bailed_out) =
+            check.infer_prog_with_mode(self.grouped_defs, self.mode);
 
         let lower_diags = diagnostic::lower_diagnostics_to_tix(
             &self.module.lower_diagnostics,
