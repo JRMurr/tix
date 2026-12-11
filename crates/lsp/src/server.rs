@@ -725,24 +725,20 @@ fn spawn_analysis_loop(
                     .collect();
 
                 // Extract root type and update ephemeral stub. If the stub
-                // changed, schedule re-analysis for all dependents.
-                // Build an OwnedTy from the TyRef + the inference arena so the
-                // type is self-contained (valid across file boundaries).
-                let root_ty: Option<lang_ty::OwnedTy> =
-                    check_result.inference.as_ref().and_then(|inf| {
-                        inf.expr_ty_map
-                            .get(inference_inputs.core.module.entry_expr)
-                            .map(|&ty_ref| {
-                                lang_ty::OwnedTy::new(std::sync::Arc::clone(&inf.arena), ty_ref)
-                            })
-                    });
+                // changed, schedule re-analysis for all dependents. Must match
+                // what demand inference exports, or opening a file flips its
+                // signature and spuriously re-analyzes importers.
+                let signature = lang_check::extract_file_signature(
+                    &check_result,
+                    inference_inputs.core.module.entry_expr,
+                );
 
                 let mut reanalyze_paths = Vec::new();
                 {
                     let mut st = state.lock();
                     st.record_import_deps(path, &import_paths);
-                    if let Some(owned_ty) = root_ty {
-                        if st.update_ephemeral_stub(path, owned_ty) {
+                    if let Some(sig) = signature {
+                        if st.update_ephemeral_stub(path, sig.root_ty) {
                             reanalyze_paths = st.get_dependents(path);
                         }
                     }

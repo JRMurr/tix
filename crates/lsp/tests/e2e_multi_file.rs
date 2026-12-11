@@ -396,3 +396,51 @@ async fn import_reanalysis_survives_rapid_edits() {
 
     h.shutdown().await;
 }
+
+/// Opening an imported file must export the same signature that demand
+/// inference produced for it. Otherwise the importer is re-analyzed and
+/// sees a less polymorphic type.
+#[tokio::test]
+async fn opening_import_keeps_polymorphic_signature() {
+    /// How long to watch for a spurious re-analysis of a.nix.
+    const REANALYSIS_WINDOW: Duration = Duration::from_secs(2);
+    const POLY_SIG: &str = "{ param?: a } -> a | null";
+
+    let mut h = LspTestHarness::new(&[
+        ("b.nix", "{ param ? null }: param"),
+        (
+            "a.nix",
+            indoc! {"
+                let f = import ./b.nix;
+                #   ^1
+                in f { param = 1; }
+            "},
+        ),
+    ])
+    .await;
+
+    let m = h.markers("a.nix");
+    let markup = |hover: Option<Hover>| match hover.expect("hover on f").contents {
+        HoverContents::Markup(c) => c.value,
+        other => panic!("expected MarkupContent, got {other:?}"),
+    };
+
+    // a.nix demand-infers b.nix.
+    h.open_and_wait("a.nix").await;
+    let before = markup(h.hover("a.nix", m[&1].line, m[&1].character).await);
+    assert!(before.contains(POLY_SIG), "before: {before}");
+
+    // Don't wait on b.nix: that would swallow a.nix diagnostics published
+    // in the same quiescence flush.
+    h.open("b.nix").await;
+    let reanalyzed = h.wait_for_diagnostics("a.nix", REANALYSIS_WINDOW).await;
+    assert!(
+        reanalyzed.is_none(),
+        "opening b.nix re-analyzed a.nix: {reanalyzed:?}"
+    );
+
+    let after = markup(h.hover("a.nix", m[&1].line, m[&1].character).await);
+    assert!(after.contains(POLY_SIG), "after: {after}");
+
+    h.shutdown().await;
+}
