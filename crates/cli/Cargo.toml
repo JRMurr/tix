@@ -31,6 +31,10 @@ tracing-subscriber = { workspace = true }
 memory-stats = "1"
 dhat = { version = "0.3", optional = true }
 
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+# glibc malloc held twice the memory jemalloc does on large workspaces.
+tikv-jemallocator = "0.6"
+
 
 [dev-dependencies]
 indoc = { workspace = true }

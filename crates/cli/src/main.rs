@@ -43,6 +43,10 @@ use rowan::ast::AstNode;
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
+#[cfg(all(not(feature = "dhat-heap"), not(target_env = "msvc")))]
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 // =============================================================================
 // CLI Argument Parsing
 // =============================================================================

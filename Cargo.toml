@@ -65,3 +65,7 @@ strip = true
 opt-level = 1
 
 
+
+# Nix's fortify hardening breaks jemalloc's configure checks at -O0.
+[profile.dev.package.tikv-jemalloc-sys]
+opt-level = 1
