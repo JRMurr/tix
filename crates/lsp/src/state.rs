@@ -11,7 +11,8 @@ use lang_ast::{
     NameId, NameResolution,
 };
 use lang_check::CheckResult;
-use lang_ty::OutputTy;
+use lang_ty::OwnedTy;
+
 use smol_str::SmolStr;
 
 use crate::convert::LineIndex;
@@ -36,11 +37,7 @@ pub struct SyntaxData {
     pub scopes: Arc<ModuleScopes>,
     pub import_targets: HashMap<ExprId, PathBuf>,
     pub name_to_import: HashMap<NameId, PathBuf>,
-    pub context_arg_types: HashMap<SmolStr, OutputTy>,
-    /// Arena that owns all TyRef indices inside `context_arg_types`. These two
-    /// fields must always be kept in sync — TyRef values from context_arg_types
-    /// are only valid when indexed against this arena.
-    pub context_arg_arena: Arc<lang_ty::TypeArena>,
+    pub context_arg_types: HashMap<SmolStr, OwnedTy>,
 }
 
 /// Type inference results from a completed analysis pass.

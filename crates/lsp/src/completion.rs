@@ -29,7 +29,7 @@ use std::sync::Arc;
 use lang_ast::nameres::{self, ResolveResult};
 use lang_ast::{AstPtr, Expr, ExprId, NameKind};
 use lang_check::aliases::DocIndex;
-use lang_ty::{OutputTy, TyRef};
+use lang_ty::{OutputTy, OwnedTy};
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionResponse, Documentation, MarkupContent,
     MarkupKind, Position,
@@ -147,7 +147,7 @@ pub fn completion(
             .into_iter()
             .map(|(name, ty)| CompletionItem {
                 label: name.to_string(),
-                kind: Some(completion_kind_for_ty(None, ty)),
+                kind: Some(completion_kind_for_ty(ty.as_ref())),
                 detail: None,
                 ..Default::default()
             })
@@ -207,9 +207,8 @@ fn find_name_type_by_text(
     analysis: &FileSnapshot,
     inference: &lang_check::InferenceResult,
     name_text: &str,
-) -> Option<OutputTy> {
-    let arena = &*inference.arena;
-    let mut best: Option<OutputTy> = None;
+) -> Option<OwnedTy> {
+    let mut best: Option<OwnedTy> = None;
 
     for (name_id, name) in analysis.syntax.module.names() {
         if name.text != name_text {
@@ -218,13 +217,13 @@ fn find_name_type_by_text(
 
         // Try direct name_ty_map lookup.
         if let Some(&ty_ref) = inference.name_ty_map.get(name_id) {
-            let ty = &arena[ty_ref];
-            if !collect_attrset_fields(arena, ty).is_empty() {
-                return Some(ty.clone());
+            let ty = ty_at(&inference.arena, ty_ref);
+            if !collect_attrset_fields(&ty).is_empty() {
+                return Some(ty);
             }
             // Remember this as a fallback even if it has no attrset fields.
             if best.is_none() {
-                best = Some(ty.clone());
+                best = Some(ty);
             }
         }
 
@@ -234,17 +233,16 @@ fn find_name_type_by_text(
                 analysis.syntax.module_indices.param_to_lambda.get(&name_id)
             {
                 if let Some(&lambda_ty_ref) = inference.expr_ty_map.get(lambda_expr_id) {
-                    let lambda_ty = &arena[lambda_ty_ref];
-                    if let Some(param_ty) = extract_lambda_param(arena, lambda_ty) {
+                    let lambda_ty = ty_at(&inference.arena, lambda_ty_ref);
+                    if let Some(param_ty) = extract_lambda_param(&lambda_ty) {
                         let resolved = if name.kind == NameKind::PatField {
                             // PatField: extract the specific field from the param type.
-                            let fields = collect_attrset_fields(arena, &param_ty);
-                            fields.get(&name.text).map(|&f| arena[f].clone())
+                            collect_attrset_fields(&param_ty).remove(&name.text)
                         } else {
                             Some(param_ty)
                         };
                         if let Some(ref ty) = resolved {
-                            if !collect_attrset_fields(arena, ty).is_empty() {
+                            if !collect_attrset_fields(ty).is_empty() {
                                 return resolved;
                             }
                             if best.is_none() {
@@ -295,10 +293,8 @@ fn try_dot_completion(
         .expr_for_node(base_ptr)
         .and_then(|eid| resolve_base_type(analysis, inference, eid));
 
-    let arena = &*inference.arena;
-
     let (base_ty, alias) = if let Some(ty) = precise_ty {
-        let alias = extract_alias_name(&ty).cloned();
+        let alias = extract_alias_name(&ty);
         (ty, alias)
     } else {
         // Fallback: name-text lookup (works when source_map can't find the
@@ -315,15 +311,15 @@ fn try_dot_completion(
     // If segment resolution fails (e.g. the type doesn't have the expected
     // field, or error-recovery injected a bogus segment), fall back to just
     // showing the base type's fields.
-    let resolved_ty = resolve_through_segments(arena, &base_ty, &typed_segments).unwrap_or(base_ty);
+    let resolved_ty = resolve_through_segments(&base_ty, &typed_segments).unwrap_or(base_ty);
 
     let doc_ctx = alias
         .as_ref()
         .map(|a| (docs, a.as_str(), typed_segments.as_slice()));
 
     // Extract fields from the resolved type and build completion items.
-    let fields = collect_attrset_fields(arena, &resolved_ty);
-    Some(fields_to_completion_items(arena, &fields, doc_ctx))
+    let fields = collect_attrset_fields(&resolved_ty);
+    Some(fields_to_completion_items(&fields, doc_ctx))
 }
 
 /// Resolve the type of a base expression for dot completion.
@@ -339,14 +335,16 @@ fn resolve_base_type(
     analysis: &FileSnapshot,
     inference: &lang_check::InferenceResult,
     base_expr_id: ExprId,
-) -> Option<OutputTy> {
-    let arena = &*inference.arena;
+) -> Option<OwnedTy> {
+    let expr_ty = || {
+        let &ty_ref = inference.expr_ty_map.get(base_expr_id)?;
+        Some(ty_at(&inference.arena, ty_ref))
+    };
 
     // Primary: direct expr_ty_map lookup.
-    if let Some(&ty_ref) = inference.expr_ty_map.get(base_expr_id) {
-        let ty = &arena[ty_ref];
-        if !collect_attrset_fields(arena, ty).is_empty() {
-            return Some(ty.clone());
+    if let Some(ty) = expr_ty() {
+        if !collect_attrset_fields(&ty).is_empty() {
+            return Some(ty);
         }
     }
 
@@ -357,18 +355,15 @@ fn resolve_base_type(
         _ => {
             // For `with` expressions, try the expr_ty_map type even if it
             // has no attrset fields (it may still be useful after segment resolution).
-            return inference
-                .expr_ty_map
-                .get(base_expr_id)
-                .map(|&ty_ref| arena[ty_ref].clone());
+            return expr_ty();
         }
     };
 
     // Check name_ty_map for a concrete type.
     if let Some(&name_ty_ref) = inference.name_ty_map.get(name_id) {
-        let name_ty = &arena[name_ty_ref];
-        if !collect_attrset_fields(arena, name_ty).is_empty() {
-            return Some(name_ty.clone());
+        let name_ty = ty_at(&inference.arena, name_ty_ref);
+        if !collect_attrset_fields(&name_ty).is_empty() {
+            return Some(name_ty);
         }
     }
 
@@ -379,20 +374,20 @@ fn resolve_base_type(
         if let Some(&lambda_expr_id) = analysis.syntax.module_indices.param_to_lambda.get(&name_id)
         {
             if let Some(&lambda_ty_ref) = inference.expr_ty_map.get(lambda_expr_id) {
-                let lambda_ty = &arena[lambda_ty_ref];
+                let lambda_ty = ty_at(&inference.arena, lambda_ty_ref);
                 log::debug!(
-                    "dot_completion fallback: lambda ty={lambda_ty:?} for param {:?}",
+                    "dot_completion fallback: lambda ty={lambda_ty} for param {:?}",
                     name.text
                 );
-                if let Some(param_ty) = extract_lambda_param(arena, lambda_ty) {
+                if let Some(param_ty) = extract_lambda_param(&lambda_ty) {
                     // For PatField names (e.g. `pkgs` in `{ pkgs, ... }: body`),
                     // the lambda param type is the whole pattern attrset
                     // `{ pkgs: T, ... }`. We need the specific field's type `T`,
                     // not the entire attrset.
                     if name.kind == NameKind::PatField {
-                        let fields = collect_attrset_fields(arena, &param_ty);
-                        if let Some(&field_ty_ref) = fields.get(&name.text) {
-                            return Some(arena[field_ty_ref].clone());
+                        if let Some(field_ty) = collect_attrset_fields(&param_ty).remove(&name.text)
+                        {
+                            return Some(field_ty);
                         }
                     }
                     return Some(param_ty);
@@ -402,10 +397,7 @@ fn resolve_base_type(
     }
 
     // Last resort: return whatever expr_ty_map has, even if it's a TyVar.
-    inference
-        .expr_ty_map
-        .get(base_expr_id)
-        .map(|&ty_ref| arena[ty_ref].clone())
+    expr_ty()
 }
 
 /// Collect the attrpath segments that have already been typed (i.e. that have
@@ -455,7 +447,7 @@ fn collect_typed_segments(
 use crate::ty_nav::{
     collect_attrset_fields, collect_parent_attrpath_context, collect_union_all_fields,
     extract_alias_name, extract_lambda_param, get_module_config_type, get_str_literal,
-    resolve_through_segments,
+    resolve_through_segments, ty_at,
 };
 
 // ==============================================================================
@@ -518,26 +510,15 @@ fn try_attrpath_key_completion(
     // Find the module config type: scan the root lambda's pattern fields for
     // one whose type contains the first path segment as a field.
     let first_segment = full_path.first()?;
-    // get_module_config_type returns (config_ty, is_from_context):
-    // when is_from_context=true, TyRef children belong to context_arg_arena;
-    // when false, they belong to inference.arena. Use the matching arena for
-    // all subsequent navigation to avoid index-out-of-bounds panics.
-    let (config_ty, is_from_context) = get_module_config_type(
+    let config_ty = get_module_config_type(
         analysis,
         inference,
         first_segment,
         &analysis.syntax.context_arg_types,
-        &analysis.syntax.context_arg_arena,
     )?;
-    let config_arena: std::sync::Arc<lang_ty::TypeArena> = if is_from_context {
-        std::sync::Arc::clone(&analysis.syntax.context_arg_arena)
-    } else {
-        std::sync::Arc::clone(&inference.arena)
-    };
-    let arena: &lang_ty::TypeArena = &config_arena;
 
     // Extract the alias name before unwrap_or moves config_ty.
-    let alias = extract_alias_name(&config_ty).cloned();
+    let alias = extract_alias_name(&config_ty);
 
     log::debug!(
         "attrpath_key_completion: config_ty alias={:?}, full_path={:?}",
@@ -546,15 +527,15 @@ fn try_attrpath_key_completion(
     );
 
     // Walk the config type through the full path.
-    let resolved_ty = resolve_through_segments(arena, &config_ty, &full_path).unwrap_or(config_ty);
+    let resolved_ty = resolve_through_segments(&config_ty, &full_path).unwrap_or(config_ty);
 
     let doc_ctx = alias
         .as_ref()
         .map(|a| (docs, a.as_str(), full_path.as_slice()));
 
     // Extract fields and return completion items.
-    let fields = collect_attrset_fields(arena, &resolved_ty);
-    Some(fields_to_completion_items(arena, &fields, doc_ctx))
+    let fields = collect_attrset_fields(&resolved_ty);
+    Some(fields_to_completion_items(&fields, doc_ctx))
 }
 
 // ==============================================================================
@@ -624,8 +605,6 @@ fn try_callsite_completion(
     // Get the function expression from the Apply.
     let fun_expr = apply_node.lambda()?;
 
-    let arena = &*inference.arena;
-
     // Try source_map lookup first (precise, works when analysis is current).
     // Fall back to name-text lookup when analysis is stale (source_map can't
     // find the Apply node from the fresh tree).
@@ -636,7 +615,7 @@ fn try_callsite_completion(
     {
         Some(fun_expr_id) => {
             let &ty_ref = inference.expr_ty_map.get(fun_expr_id)?;
-            arena[ty_ref].clone()
+            ty_at(&inference.arena, ty_ref)
         }
         None => {
             let fun_name_text = extract_ident_text(&fun_expr)?;
@@ -644,13 +623,13 @@ fn try_callsite_completion(
         }
     };
 
-    log::debug!("callsite_completion: fun_ty={fun_ty:?}");
+    log::debug!("callsite_completion: fun_ty={fun_ty}");
 
     // Extract the parameter type from the function type.
-    let param_ty = extract_lambda_param(arena, &fun_ty)?;
+    let param_ty = extract_lambda_param(&fun_ty)?;
 
     // Get expected fields from the parameter type.
-    let expected_fields = collect_attrset_fields(arena, &param_ty);
+    let expected_fields = collect_attrset_fields(&param_ty);
     if expected_fields.is_empty() {
         return None;
     }
@@ -661,16 +640,18 @@ fn try_callsite_completion(
     );
 
     // Return only the fields that haven't been written yet.
-    let remaining: BTreeMap<SmolStr, TyRef> = expected_fields
+    let remaining: BTreeMap<SmolStr, OwnedTy> = expected_fields
         .into_iter()
         .filter(|(k, _)| !existing.contains(k))
         .collect();
 
     // Try to surface docs for the parameter type's alias (e.g. Derivation fields).
     let alias = extract_alias_name(&param_ty);
-    let doc_ctx = alias.map(|a| (docs, a.as_str(), &[] as &[SmolStr]));
+    let doc_ctx = alias
+        .as_ref()
+        .map(|a| (docs, a.as_str(), &[] as &[SmolStr]));
 
-    Some(fields_to_completion_items(arena, &remaining, doc_ctx))
+    Some(fields_to_completion_items(&remaining, doc_ctx))
 }
 
 /// Collect field names already present in an attrset literal, using the lowered
@@ -806,27 +787,17 @@ fn collect_expected_type_path(
 
 /// Resolve the expected type at the cursor by walking DOWN through the
 /// function's parameter type following the collected path steps.
-fn resolve_expected_type(
-    arena: &lang_ty::TypeArena,
-    param_ty: &lang_ty::OutputTy,
-    steps: &[ExpectedTypeStep],
-) -> Option<lang_ty::OutputTy> {
+fn resolve_expected_type(param_ty: &OwnedTy, steps: &[ExpectedTypeStep]) -> Option<OwnedTy> {
     use crate::ty_nav::extract_list_element_ty;
 
     let mut current = param_ty.clone();
 
     // Steps are bottom-up; walk them in reverse (outermost first).
     for step in steps.iter().rev() {
-        match step {
-            ExpectedTypeStep::FieldValue(name) => {
-                let fields = collect_attrset_fields(arena, &current);
-                let field_ref = fields.get(name)?;
-                current = arena[*field_ref].clone();
-            }
-            ExpectedTypeStep::ListElement => {
-                current = extract_list_element_ty(arena, &current)?;
-            }
-        }
+        current = match step {
+            ExpectedTypeStep::FieldValue(name) => collect_attrset_fields(&current).remove(name)?,
+            ExpectedTypeStep::ListElement => extract_list_element_ty(&current)?,
+        };
     }
 
     Some(current)
@@ -849,7 +820,6 @@ fn try_expected_type_completion(
     }
 
     let fun_expr = path.apply.lambda()?;
-    let arena = &*inference.arena;
 
     // Resolve the function type (same pattern as try_callsite_completion).
     let fun_ty = match analysis
@@ -859,7 +829,7 @@ fn try_expected_type_completion(
     {
         Some(fun_expr_id) => {
             let &ty_ref = inference.expr_ty_map.get(fun_expr_id)?;
-            arena[ty_ref].clone()
+            ty_at(&inference.arena, ty_ref)
         }
         None => {
             let fun_name_text = extract_ident_text(&fun_expr)?;
@@ -867,14 +837,14 @@ fn try_expected_type_completion(
         }
     };
 
-    let param_ty = extract_lambda_param(arena, &fun_ty)?;
-    let expected_ty = resolve_expected_type(arena, &param_ty, &path.steps)?;
+    let param_ty = extract_lambda_param(&fun_ty)?;
+    let expected_ty = resolve_expected_type(&param_ty, &path.steps)?;
 
-    log::debug!("expected_type_completion: expected_ty={expected_ty:?}");
+    log::debug!("expected_type_completion: expected_ty={expected_ty}");
 
     // Collect fields from the expected type. For unions, include fields
     // from ALL variants (the user can construct any variant).
-    let mut fields = collect_union_all_fields(arena, &expected_ty);
+    let mut fields = collect_union_all_fields(&expected_ty);
     if fields.is_empty() {
         return None;
     }
@@ -894,9 +864,11 @@ fn try_expected_type_completion(
     }
 
     let alias = extract_alias_name(&expected_ty);
-    let doc_ctx = alias.map(|a| (docs, a.as_str(), &[] as &[SmolStr]));
+    let doc_ctx = alias
+        .as_ref()
+        .map(|a| (docs, a.as_str(), &[] as &[SmolStr]));
 
-    Some(fields_to_completion_items(arena, &fields, doc_ctx))
+    Some(fields_to_completion_items(&fields, doc_ctx))
 }
 
 // ==============================================================================
@@ -974,47 +946,23 @@ fn try_binding_type_completion(
         _ => return None,
     };
 
-    // Try to get expected fields from the doc comment annotation directly.
-    // This is the authoritative source of "what fields should be here".
-    let (expected_fields, anno_arena) =
-        resolve_annotation_fields(analysis, &binding_name, file_path).unzip();
-
-    // Fall back to the inferred type if no annotation found.
-    let inference_arena = &*inference.arena;
-    let (expected_fields, display_arena): (BTreeMap<SmolStr, TyRef>, &lang_ty::TypeArena) =
-        if let (Some(fields), Some(ref arena)) = (&expected_fields, &anno_arena) {
-            if !fields.is_empty() {
-                (fields.clone(), arena)
-            } else {
-                // Annotation parsed but had no fields — try inferred type
-                let binding_ty = analysis
-                    .syntax
-                    .module
-                    .names()
-                    .find(|(_, name)| name.text == binding_name.as_str())
-                    .and_then(|(name_id, _)| inference.name_ty_map.get(name_id))
-                    .map(|&ty_ref| inference_arena[ty_ref].clone())?;
-                let fields = collect_attrset_fields(inference_arena, &binding_ty);
-                (fields, inference_arena)
-            }
-        } else {
-            // No annotation — try inferred type
-            let binding_ty = analysis
+    // Expected fields: from the doc comment annotation (the authoritative
+    // source of "what fields should be here"), else from the inferred type.
+    let annotated = resolve_annotation_fields(analysis, &binding_name, file_path);
+    let expected_fields = match annotated {
+        Some(fields) => fields,
+        None => {
+            let (name_id, _) = analysis
                 .syntax
                 .module
                 .names()
-                .find(|(_, name)| name.text == binding_name.as_str())
-                .and_then(|(name_id, _)| inference.name_ty_map.get(name_id))
-                .map(|&ty_ref| inference_arena[ty_ref].clone())?;
-            let fields = collect_attrset_fields(inference_arena, &binding_ty);
-            (fields, inference_arena)
-        };
+                .find(|(_, name)| name.text == binding_name.as_str())?;
+            let &ty_ref = inference.name_ty_map.get(name_id)?;
+            collect_attrset_fields(&ty_at(&inference.arena, ty_ref))
+        }
+    };
 
-    if expected_fields.is_empty() {
-        return None;
-    }
-
-    let remaining: BTreeMap<SmolStr, TyRef> = expected_fields
+    let remaining: BTreeMap<SmolStr, OwnedTy> = expected_fields
         .into_iter()
         .filter(|(k, _)| !existing.contains(k))
         .collect();
@@ -1023,12 +971,12 @@ fn try_binding_type_completion(
         return None;
     }
 
-    Some(fields_to_completion_items(display_arena, &remaining, None))
+    Some(fields_to_completion_items(&remaining, None))
 }
 
 /// Resolve annotation fields directly from doc comments when the inferred type
 /// doesn't have fields (e.g., annotation applied after early-canonical snapshot).
-/// Returns the fields and a temporary arena containing their types.
+/// `None` when there is no annotation or it has no fields.
 ///
 /// `file_path` is needed to resolve `import("./path.nix").TypeName` annotations
 /// relative to the current file's directory.
@@ -1036,7 +984,7 @@ fn resolve_annotation_fields(
     analysis: &FileSnapshot,
     binding_name: &str,
     file_path: Option<&std::path::Path>,
-) -> Option<(BTreeMap<SmolStr, TyRef>, Arc<lang_ty::TypeArena>)> {
+) -> Option<BTreeMap<SmolStr, OwnedTy>> {
     // Find the NameId for this binding.
     let (name_id, _) = analysis
         .syntax
@@ -1078,14 +1026,13 @@ fn resolve_annotation_fields(
     let output_ty =
         lang_check::aliases::parsed_ty_to_output_ty(effective_ty, &registry, &mut arena, 0);
     let root = arena.intern(output_ty);
-    let arena = Arc::new(arena);
 
-    let fields = collect_attrset_fields(&arena, arena.get(root));
+    let fields = collect_attrset_fields(&ty_at(&Arc::new(arena), root));
     if fields.is_empty() {
         return None;
     }
 
-    Some((fields, arena))
+    Some(fields)
 }
 
 /// Resolve a `ParsedTy::ImportType(path, name)` by reading the target file
@@ -1154,7 +1101,7 @@ fn try_inherit_completion(
         })
         .collect();
 
-    let arena = &*inference.arena;
+    let dc = lang_ty::DisplayConfig::completion();
 
     if let Some(from) = inherit_node.from() {
         // `inherit (expr) ▊;` — suggest fields from the expression's type.
@@ -1162,17 +1109,15 @@ fn try_inherit_completion(
         let expr_ptr = AstPtr::new(expr_node.syntax());
         let expr_id = analysis.syntax.source_map.expr_for_node(expr_ptr)?;
         let &ty_ref = inference.expr_ty_map.get(expr_id)?;
-        let ty = &arena[ty_ref];
-        let fields = collect_attrset_fields(arena, ty);
+        let fields = collect_attrset_fields(&ty_at(&inference.arena, ty_ref));
 
-        let dc = lang_ty::DisplayConfig::completion();
         let items = fields
             .iter()
             .filter(|(name, _)| !existing.contains(name))
-            .map(|(name, &field_ty_ref)| CompletionItem {
+            .map(|(name, field_ty)| CompletionItem {
                 label: name.to_string(),
                 kind: Some(CompletionItemKind::FIELD),
-                detail: Some(arena.display_truncated(field_ty_ref, &dc)),
+                detail: Some(field_ty.display_truncated(&dc)),
                 ..Default::default()
             })
             .collect();
@@ -1199,14 +1144,13 @@ fn try_inherit_completion(
         let scope_id = analysis.syntax.scopes.scope_for_expr(enclosing_expr_id)?;
         let visible = collect_visible_names(analysis, inference, scope_id);
 
-        let dc = lang_ty::DisplayConfig::completion();
         let items = visible
             .iter()
             .filter(|(name, _)| !existing.contains(name))
-            .map(|(name, &ty)| CompletionItem {
+            .map(|(name, ty)| CompletionItem {
                 label: name.to_string(),
-                kind: Some(completion_kind_for_ty(Some(arena), ty)),
-                detail: ty.map(|t| arena.display_truncated(t, &dc)),
+                kind: Some(completion_kind_for_ty(ty.as_ref())),
+                detail: ty.as_ref().map(|ty| ty.display_truncated(&dc)),
                 ..Default::default()
             })
             .collect();
@@ -1224,17 +1168,16 @@ fn try_identifier_completion(
     inference: &lang_check::InferenceResult,
     token: &rowan::SyntaxToken<rnix::NixLanguage>,
 ) -> Option<Vec<CompletionItem>> {
-    let arena = &*inference.arena;
     let scope_id = scope_at_token(analysis, token)?;
     let visible = collect_visible_names(analysis, inference, scope_id);
 
     let dc = lang_ty::DisplayConfig::completion();
     let items: Vec<CompletionItem> = visible
         .iter()
-        .map(|(name, &ty)| CompletionItem {
+        .map(|(name, ty)| CompletionItem {
             label: name.to_string(),
-            kind: Some(completion_kind_for_ty(Some(arena), ty)),
-            detail: ty.map(|t| arena.display_truncated(t, &dc)),
+            kind: Some(completion_kind_for_ty(ty.as_ref())),
+            detail: ty.as_ref().map(|ty| ty.display_truncated(&dc)),
             ..Default::default()
         })
         .collect();
@@ -1289,24 +1232,24 @@ fn collect_visible_names(
     analysis: &FileSnapshot,
     inference: &lang_check::InferenceResult,
     scope_id: nameres::ScopeId,
-) -> BTreeMap<SmolStr, Option<TyRef>> {
-    let arena = &*inference.arena;
-    let mut result: BTreeMap<SmolStr, Option<TyRef>> = BTreeMap::new();
+) -> BTreeMap<SmolStr, Option<OwnedTy>> {
+    let mut result: BTreeMap<SmolStr, Option<OwnedTy>> = BTreeMap::new();
 
     for scope_data in analysis.syntax.scopes.ancestors(scope_id) {
         if let Some(defs) = scope_data.as_definitions() {
             for (name, name_id) in defs {
-                result
-                    .entry(name.clone())
-                    .or_insert_with(|| inference.name_ty_map.get(*name_id).copied());
+                result.entry(name.clone()).or_insert_with(|| {
+                    let &ty_ref = inference.name_ty_map.get(*name_id)?;
+                    Some(ty_at(&inference.arena, ty_ref))
+                });
             }
         } else if let Some(with_expr_id) = scope_data.as_with() {
             // The With expression's env is the first child.
             if let Expr::With { env, .. } = &analysis.syntax.module[with_expr_id] {
                 if let Some(&env_ty_ref) = inference.expr_ty_map.get(*env) {
-                    let env_ty = &arena[env_ty_ref];
-                    for (field_name, field_ty_ref) in collect_attrset_fields(arena, env_ty) {
-                        result.entry(field_name).or_insert(Some(field_ty_ref));
+                    let env_ty = ty_at(&inference.arena, env_ty_ref);
+                    for (field_name, field_ty) in collect_attrset_fields(&env_ty) {
+                        result.entry(field_name).or_insert(Some(field_ty));
                     }
                 }
             }
@@ -1333,25 +1276,26 @@ fn collect_visible_names(
 fn collect_visible_names_no_inference(
     analysis: &FileSnapshot,
     scope_id: nameres::ScopeId,
-) -> BTreeMap<SmolStr, Option<TyRef>> {
-    let mut result: BTreeMap<SmolStr, Option<TyRef>> = BTreeMap::new();
+) -> BTreeMap<SmolStr, Option<OwnedTy>> {
+    let mut result: BTreeMap<SmolStr, Option<OwnedTy>> = BTreeMap::new();
     let inference = analysis.inference_result();
 
     for scope_data in analysis.syntax.scopes.ancestors(scope_id) {
         if let Some(defs) = scope_data.as_definitions() {
             for (name, name_id) in defs {
                 result.entry(name.clone()).or_insert_with(|| {
-                    inference.and_then(|inf| inf.name_ty_map.get(*name_id).copied())
+                    let inf = inference?;
+                    let &ty_ref = inf.name_ty_map.get(*name_id)?;
+                    Some(ty_at(&inf.arena, ty_ref))
                 });
             }
         } else if let Some(with_expr_id) = scope_data.as_with() {
             if let Some(inf) = inference {
-                let arena = &*inf.arena;
                 if let Expr::With { env, .. } = &analysis.syntax.module[with_expr_id] {
                     if let Some(&env_ty_ref) = inf.expr_ty_map.get(*env) {
-                        let env_ty = &arena[env_ty_ref];
-                        for (field_name, field_ty_ref) in collect_attrset_fields(arena, env_ty) {
-                            result.entry(field_name).or_insert(Some(field_ty_ref));
+                        let env_ty = ty_at(&inf.arena, env_ty_ref);
+                        for (field_name, field_ty) in collect_attrset_fields(&env_ty) {
+                            result.entry(field_name).or_insert(Some(field_ty));
                         }
                     }
                 }
@@ -1371,27 +1315,19 @@ fn collect_visible_names_no_inference(
 }
 
 /// Map a type to the appropriate LSP CompletionItemKind.
-fn completion_kind_for_ty(
-    arena: Option<&lang_ty::TypeArena>,
-    ty: Option<TyRef>,
-) -> CompletionItemKind {
-    match (arena, ty) {
-        (Some(a), Some(t)) => {
-            if is_function_ty(a, t) {
-                CompletionItemKind::FUNCTION
-            } else {
-                CompletionItemKind::VARIABLE
-            }
-        }
+fn completion_kind_for_ty(ty: Option<&OwnedTy>) -> CompletionItemKind {
+    match ty {
+        Some(ty) if is_function_ty(ty) => CompletionItemKind::FUNCTION,
         _ => CompletionItemKind::VARIABLE,
     }
 }
 
 /// Check if a type is a function (Lambda), unwrapping Named wrappers.
-fn is_function_ty(arena: &lang_ty::TypeArena, ty: TyRef) -> bool {
-    match &arena[ty] {
+fn is_function_ty(ty: &OwnedTy) -> bool {
+    let ty = ty.through_externs();
+    match ty.get() {
         OutputTy::Lambda { .. } => true,
-        OutputTy::Named(_, inner) => is_function_ty(arena, *inner),
+        OutputTy::Named(_, inner) => is_function_ty(&ty_at(&ty.arena, *inner)),
         _ => false,
     }
 }
@@ -1413,14 +1349,13 @@ fn is_function_ty(arena: &lang_ty::TypeArena, ty: TyRef) -> bool {
 /// prefix `["programs"]`, so field "steam" looks up
 /// `field_doc("NixosConfig", &["programs", "steam"])`.
 fn fields_to_completion_items(
-    arena: &lang_ty::TypeArena,
-    fields: &BTreeMap<SmolStr, TyRef>,
+    fields: &BTreeMap<SmolStr, OwnedTy>,
     doc_ctx: Option<(&DocIndex, &str, &[SmolStr])>,
 ) -> Vec<CompletionItem> {
     let dc = lang_ty::DisplayConfig::completion();
     fields
         .iter()
-        .map(|(name, &ty_ref)| {
+        .map(|(name, ty)| {
             let documentation = doc_ctx.and_then(|(docs, alias, prefix)| {
                 let mut path: Vec<SmolStr> = prefix.to_vec();
                 path.push(name.clone());
@@ -1443,7 +1378,7 @@ fn fields_to_completion_items(
             CompletionItem {
                 label: name.to_string(),
                 kind: Some(CompletionItemKind::FIELD),
-                detail: Some(arena.display_truncated(ty_ref, &dc)),
+                detail: Some(ty.display_truncated(&dc)),
                 documentation,
                 data,
                 ..Default::default()

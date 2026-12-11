@@ -12,11 +12,34 @@ use rustc_hash::FxHashMap as HashMap;
 use std::sync::Arc;
 
 use lang_ast::Expr;
-use lang_ty::{OutputTy, TyRef, TypeArena};
+use lang_ty::{OutputTy, OwnedTy, TyRef, TypeArena};
 use rowan::ast::AstNode;
 use smol_str::SmolStr;
 
 use crate::state::FileSnapshot;
+
+// Navigation hands types around as `OwnedTy` (arena + root), not bare
+// `TyRef`s: an imported type is an `Extern` into the import's arena, so
+// following a field can switch arenas.
+
+/// `ty` in `arena`.
+pub(crate) fn ty_at(arena: &Arc<TypeArena>, ty: TyRef) -> OwnedTy {
+    OwnedTy::new(Arc::clone(arena), ty)
+}
+
+/// `child`, a node of `parent`'s arena.
+fn child_of(parent: &OwnedTy, child: TyRef) -> OwnedTy {
+    ty_at(&parent.arena, child)
+}
+
+/// The structural type under any `Named` and `Extern` wrappers.
+pub(crate) fn structural(ty: &OwnedTy) -> OwnedTy {
+    let mut ty = ty.through_externs();
+    while let OutputTy::Named(_, inner) = ty.get() {
+        ty = child_of(&ty, *inner).through_externs();
+    }
+    ty
+}
 
 /// Extract a plain string literal from an rnix Str node (no interpolation).
 pub(crate) fn get_str_literal(s: &rnix::ast::Str) -> Option<SmolStr> {
@@ -32,16 +55,10 @@ pub(crate) fn get_str_literal(s: &rnix::ast::Str) -> Option<SmolStr> {
 }
 
 /// Walk a type through a series of field names, resolving each one.
-pub(crate) fn resolve_through_segments(
-    arena: &TypeArena,
-    ty: &OutputTy,
-    segments: &[SmolStr],
-) -> Option<OutputTy> {
+pub(crate) fn resolve_through_segments(ty: &OwnedTy, segments: &[SmolStr]) -> Option<OwnedTy> {
     let mut current = ty.clone();
     for seg in segments {
-        let fields = collect_attrset_fields(arena, &current);
-        let field_ty = fields.get(seg)?;
-        current = arena[*field_ty].clone();
+        current = collect_attrset_fields(&current).remove(seg)?;
     }
     Some(current)
 }
@@ -60,18 +77,13 @@ pub(crate) fn resolve_through_segments(
 /// without any function.
 ///
 /// Returns `None` when no pattern field or context arg type contains the
-/// given segment. On success, returns `(config_ty, is_from_context)`:
-/// - `is_from_context = false`: the type lives in `inference.arena`.
-/// - `is_from_context = true`: the type lives in `context_arg_arena`.
-///   Callers must use the matching arena for all subsequent navigation of the
-///   returned type.
+/// given segment.
 pub(crate) fn get_module_config_type(
     analysis: &FileSnapshot,
     inference: &lang_check::InferenceResult,
     first_segment: &SmolStr,
-    context_arg_types: &HashMap<SmolStr, OutputTy>,
-    context_arena: &Arc<TypeArena>,
-) -> Option<(OutputTy, bool)> {
+    context_arg_types: &HashMap<SmolStr, OwnedTy>,
+) -> Option<OwnedTy> {
     // Escape hatch: a `/** no-module */` comment at the top of the file
     // opts out of all module-aware hover/completion. Useful for files that
     // match a tix.toml glob but aren't actually NixOS/HM modules.
@@ -79,8 +91,6 @@ pub(crate) fn get_module_config_type(
         return None;
     }
 
-    // Pattern-field types live in inference.arena.
-    let inference_arena = &*inference.arena;
     let root_expr_id = analysis.syntax.module.entry_expr;
 
     match &analysis.syntax.module[root_expr_id] {
@@ -90,11 +100,9 @@ pub(crate) fn get_module_config_type(
             for (name_id, _default) in pat.fields.iter() {
                 let Some(name_id) = name_id else { continue };
                 if let Some(&tyref) = inference.name_ty_map.get(*name_id) {
-                    let ty = &inference_arena[tyref];
-                    let fields = collect_attrset_fields(inference_arena, ty);
-                    if fields.contains_key(first_segment) {
-                        // `false` = type lives in inference.arena
-                        return Some((ty.clone(), false));
+                    let ty = ty_at(&inference.arena, tyref);
+                    if collect_attrset_fields(&ty).contains_key(first_segment) {
+                        return Some(ty);
                     }
                 }
             }
@@ -115,22 +123,15 @@ pub(crate) fn get_module_config_type(
         _ => {}
     }
 
-    // Fallback: check context arg types. TyRef children in these OutputTy
-    // values belong to context_arena — NOT inference.arena.
-    // Covers two cases:
+    // Fallback: check context arg types. Covers two cases:
     // 1. Lambda with `...` where `config` isn't destructured
     //    (e.g. `{ pkgs, ... }:`)
     // 2. Plain attrset module with no lambda wrapper
     //    (e.g. `{ services.openssh.enable = true; }`)
-    for ty in context_arg_types.values() {
-        let fields = collect_attrset_fields(context_arena.as_ref(), ty);
-        if fields.contains_key(first_segment) {
-            // `true` = type lives in context_arena (context_arg_arena)
-            return Some((ty.clone(), true));
-        }
-    }
-
-    None
+    context_arg_types
+        .values()
+        .find(|ty| collect_attrset_fields(ty).contains_key(first_segment))
+        .cloned()
 }
 
 /// Check whether the file has a `no-module` directive in its leading comments.
@@ -215,19 +216,24 @@ pub(crate) fn collect_parent_attrpath_context(attrset_node: &rnix::ast::AttrSet)
 
 /// Extract attrset fields from a type, unwrapping Named, Intersection, and Union
 /// wrappers as appropriate.
-pub(crate) fn collect_attrset_fields(arena: &TypeArena, ty: &OutputTy) -> BTreeMap<SmolStr, TyRef> {
-    match ty {
-        OutputTy::AttrSet(attr) => attr.fields.clone(),
+pub(crate) fn collect_attrset_fields(ty: &OwnedTy) -> BTreeMap<SmolStr, OwnedTy> {
+    let ty = ty.through_externs();
+    match ty.get() {
+        OutputTy::AttrSet(attr) => attr
+            .fields
+            .iter()
+            .map(|(name, &field)| (name.clone(), child_of(&ty, field)))
+            .collect(),
 
         // Named wraps an alias around an inner type — look through it.
-        OutputTy::Named(_, inner) => collect_attrset_fields(arena, &arena[*inner]),
+        OutputTy::Named(_, inner) => collect_attrset_fields(&child_of(&ty, *inner)),
 
         // Intersection of attrsets: merge all fields (a field present in any
         // member is available).
         OutputTy::Intersection(members) => {
             let mut merged = BTreeMap::new();
             for &m in members {
-                for (k, v) in collect_attrset_fields(arena, &arena[m]) {
+                for (k, v) in collect_attrset_fields(&child_of(&ty, m)) {
                     merged.entry(k).or_insert(v);
                 }
             }
@@ -241,9 +247,9 @@ pub(crate) fn collect_attrset_fields(arena: &TypeArena, ty: &OutputTy) -> BTreeM
             let Some(&first) = iter.next() else {
                 return BTreeMap::new();
             };
-            let mut common = collect_attrset_fields(arena, &arena[first]);
+            let mut common = collect_attrset_fields(&child_of(&ty, first));
             for &m in iter {
-                let member_fields = collect_attrset_fields(arena, &arena[m]);
+                let member_fields = collect_attrset_fields(&child_of(&ty, m));
                 common.retain(|k, _| member_fields.contains_key(k));
             }
             common
@@ -254,44 +260,32 @@ pub(crate) fn collect_attrset_fields(arena: &TypeArena, ty: &OutputTy) -> BTreeM
 }
 
 /// Extract the parameter type from a function type.
-pub(crate) fn extract_lambda_param(arena: &TypeArena, ty: &OutputTy) -> Option<OutputTy> {
-    match ty {
-        OutputTy::Lambda { param, .. } => Some(arena[*param].clone()),
-        OutputTy::Named(_, inner) => extract_lambda_param(arena, &arena[*inner]),
+pub(crate) fn extract_lambda_param(ty: &OwnedTy) -> Option<OwnedTy> {
+    let ty = ty.through_externs();
+    match ty.get() {
+        OutputTy::Lambda { param, .. } => Some(child_of(&ty, *param)),
+        OutputTy::Named(_, inner) => extract_lambda_param(&child_of(&ty, *inner)),
         // For an intersection of lambdas (overloaded function), try the first
-        // member that's a lambda.
-        OutputTy::Intersection(members) => {
-            for &m in members {
-                if let Some(param) = extract_lambda_param(arena, &arena[m]) {
-                    return Some(param);
-                }
-            }
-            None
-        }
-        // For a union of lambdas (e.g. canonicalization produced
-        // `(A→B) | (A→C)`), extract the param from the first lambda member.
-        // The param types are typically identical across union members.
-        OutputTy::Union(members) => {
-            for &m in members {
-                if let Some(param) = extract_lambda_param(arena, &arena[m]) {
-                    return Some(param);
-                }
-            }
-            None
-        }
+        // member that's a lambda. For a union of lambdas (e.g.
+        // canonicalization produced `(A→B) | (A→C)`), the param types are
+        // typically identical across members.
+        OutputTy::Intersection(members) | OutputTy::Union(members) => members
+            .iter()
+            .find_map(|&m| extract_lambda_param(&child_of(&ty, m))),
         _ => None,
     }
 }
 
 /// Extract the element type from a list type, unwrapping Named and
 /// Union/Intersection wrappers as needed.
-pub(crate) fn extract_list_element_ty(arena: &TypeArena, ty: &OutputTy) -> Option<OutputTy> {
-    match ty {
-        OutputTy::List(elem) => Some(arena[*elem].clone()),
-        OutputTy::Named(_, inner) => extract_list_element_ty(arena, &arena[*inner]),
+pub(crate) fn extract_list_element_ty(ty: &OwnedTy) -> Option<OwnedTy> {
+    let ty = ty.through_externs();
+    match ty.get() {
+        OutputTy::List(elem) => Some(child_of(&ty, *elem)),
+        OutputTy::Named(_, inner) => extract_list_element_ty(&child_of(&ty, *inner)),
         OutputTy::Intersection(members) | OutputTy::Union(members) => members
             .iter()
-            .find_map(|&m| extract_list_element_ty(arena, &arena[m])),
+            .find_map(|&m| extract_list_element_ty(&child_of(&ty, m))),
         _ => None,
     }
 }
@@ -302,41 +296,30 @@ pub(crate) fn extract_list_element_ty(arena: &TypeArena, ty: &OutputTy) -> Optio
 /// fields common to ALL variants), this function merges fields from ALL variants.
 /// Used for expected-type completion where the user is constructing a value and
 /// can choose ANY variant of a union.
-pub(crate) fn collect_union_all_fields(
-    arena: &TypeArena,
-    ty: &OutputTy,
-) -> BTreeMap<SmolStr, TyRef> {
-    match ty {
-        OutputTy::Union(members) => {
-            let mut merged = BTreeMap::new();
-            for &m in members {
-                for (k, v) in collect_union_all_fields(arena, &arena[m]) {
-                    merged.entry(k).or_insert(v);
-                }
-            }
-            merged
-        }
-        // Unwrap Named and Intersection so that a union inside gets the
+pub(crate) fn collect_union_all_fields(ty: &OwnedTy) -> BTreeMap<SmolStr, OwnedTy> {
+    let ty = ty.through_externs();
+    match ty.get() {
+        // Intersection merges too, so that a union inside gets the
         // all-variants treatment rather than falling through to
         // collect_attrset_fields (which intersects union members).
-        OutputTy::Named(_, inner) => collect_union_all_fields(arena, &arena[*inner]),
-        OutputTy::Intersection(members) => {
+        OutputTy::Union(members) | OutputTy::Intersection(members) => {
             let mut merged = BTreeMap::new();
             for &m in members {
-                for (k, v) in collect_union_all_fields(arena, &arena[m]) {
+                for (k, v) in collect_union_all_fields(&child_of(&ty, m)) {
                     merged.entry(k).or_insert(v);
                 }
             }
             merged
         }
-        other => collect_attrset_fields(arena, other),
+        OutputTy::Named(_, inner) => collect_union_all_fields(&child_of(&ty, *inner)),
+        _ => collect_attrset_fields(&ty),
     }
 }
 
-/// Extract the type alias name from an OutputTy, if it's a Named type.
-pub(crate) fn extract_alias_name(ty: &OutputTy) -> Option<&SmolStr> {
-    match ty {
-        OutputTy::Named(name, _) => Some(name),
+/// The type's alias name, if it's a Named type.
+pub(crate) fn extract_alias_name(ty: &OwnedTy) -> Option<SmolStr> {
+    match ty.through_externs().get() {
+        OutputTy::Named(name, _) => Some(name.clone()),
         _ => None,
     }
 }
@@ -344,20 +327,25 @@ pub(crate) fn extract_alias_name(ty: &OutputTy) -> Option<&SmolStr> {
 // Re-export from lang_check::aliases for backward compatibility within the LSP crate.
 pub(crate) use lang_check::aliases::parsed_ty_to_output_ty;
 
-/// Convert context args (from tix.toml) to OutputTy, sharing a single arena.
+/// Convert context args (from tix.toml) to types sharing a single arena.
 pub(crate) fn convert_context_args(
     context_args: &HashMap<SmolStr, comment_parser::ParsedTy>,
     registry: &lang_check::aliases::TypeAliasRegistry,
-) -> (HashMap<SmolStr, OutputTy>, Arc<TypeArena>) {
+) -> HashMap<SmolStr, OwnedTy> {
     let mut arena = TypeArena::new();
-    let types = context_args
+    let roots: Vec<(SmolStr, TyRef)> = context_args
         .iter()
         .map(|(name, parsed_ty)| {
             let output_ty = parsed_ty_to_output_ty(parsed_ty, registry, &mut arena, 0);
-            (name.clone(), output_ty)
+            (name.clone(), arena.intern(output_ty))
         })
         .collect();
-    (types, Arc::new(arena))
+
+    let arena = Arc::new(arena);
+    roots
+        .into_iter()
+        .map(|(name, root)| (name, ty_at(&arena, root)))
+        .collect()
 }
 
 /// Collect attrpath segments from an Attrpath node, relative to a boundary position.
@@ -406,6 +394,16 @@ mod tests {
     use super::*;
     use lang_ty::{AttrSetTy, OutputTy, PrimitiveTy, TypeArena};
 
+    /// `node`, whose children live in `arena`, as a navigable type.
+    fn owned(mut arena: TypeArena, node: OutputTy) -> OwnedTy {
+        let root = arena.intern(node);
+        ty_at(&Arc::new(arena), root)
+    }
+
+    fn prim(ty: &OwnedTy) -> OutputTy {
+        ty.get().clone()
+    }
+
     // Build primitive TyRef helpers to avoid repeated arena.intern() calls.
     fn mk_int(arena: &mut TypeArena) -> TyRef {
         arena.intern(OutputTy::Primitive(PrimitiveTy::Int))
@@ -431,11 +429,12 @@ mod tests {
         let int = mk_int(&mut arena);
         let str_ = mk_string(&mut arena);
         let ty_ref = mk_attrset(&mut arena, &[("x", int), ("y", str_)]);
-        let ty = arena[ty_ref].clone();
-        let fields = collect_attrset_fields(&arena, &ty);
+        let node = arena[ty_ref].clone();
+        let ty = owned(arena, node);
+        let fields = collect_attrset_fields(&ty);
         assert_eq!(fields.len(), 2);
-        assert_eq!(arena[fields["x"]], OutputTy::Primitive(PrimitiveTy::Int));
-        assert_eq!(arena[fields["y"]], OutputTy::Primitive(PrimitiveTy::String));
+        assert_eq!(prim(&fields["x"]), OutputTy::Primitive(PrimitiveTy::Int));
+        assert_eq!(prim(&fields["y"]), OutputTy::Primitive(PrimitiveTy::String));
     }
 
     #[test]
@@ -444,10 +443,11 @@ mod tests {
         let int = mk_int(&mut arena);
         let inner = mk_attrset(&mut arena, &[("x", int)]);
         let ty_ref = arena.intern(OutputTy::Named(SmolStr::from("Foo"), inner));
-        let ty = arena[ty_ref].clone();
-        let fields = collect_attrset_fields(&arena, &ty);
+        let node = arena[ty_ref].clone();
+        let ty = owned(arena, node);
+        let fields = collect_attrset_fields(&ty);
         assert_eq!(fields.len(), 1);
-        assert_eq!(arena[fields["x"]], OutputTy::Primitive(PrimitiveTy::Int));
+        assert_eq!(prim(&fields["x"]), OutputTy::Primitive(PrimitiveTy::Int));
     }
 
     #[test]
@@ -457,8 +457,8 @@ mod tests {
         let str_ = mk_string(&mut arena);
         let a = mk_attrset(&mut arena, &[("x", int)]);
         let b = mk_attrset(&mut arena, &[("y", str_)]);
-        let ty = OutputTy::Intersection(vec![a, b]);
-        let fields = collect_attrset_fields(&arena, &ty);
+        let ty = owned(arena, OutputTy::Intersection(vec![a, b]));
+        let fields = collect_attrset_fields(&ty);
         assert_eq!(fields.len(), 2);
         assert!(fields.contains_key("x"));
         assert!(fields.contains_key("y"));
@@ -473,8 +473,8 @@ mod tests {
         // {x: int, y: str} | {x: int, z: bool} → common field is x
         let a = mk_attrset(&mut arena, &[("x", int), ("y", str_)]);
         let b = mk_attrset(&mut arena, &[("x", int), ("z", bool_)]);
-        let ty = OutputTy::Union(vec![a, b]);
-        let fields = collect_attrset_fields(&arena, &ty);
+        let ty = owned(arena, OutputTy::Union(vec![a, b]));
+        let fields = collect_attrset_fields(&ty);
         assert_eq!(fields.len(), 1, "only common field x should remain");
         assert!(fields.contains_key("x"));
     }
@@ -485,8 +485,8 @@ mod tests {
         let mut arena = TypeArena::new();
         let int = mk_int(&mut arena);
         let str_ = mk_string(&mut arena);
-        let ty = OutputTy::Union(vec![int, str_]);
-        let fields = collect_attrset_fields(&arena, &ty);
+        let ty = owned(arena, OutputTy::Union(vec![int, str_]));
+        let fields = collect_attrset_fields(&ty);
         assert!(fields.is_empty());
     }
 
@@ -499,11 +499,32 @@ mod tests {
         let inner = mk_attrset(&mut arena, &[("x", int)]);
         let named_ref = arena.intern(OutputTy::Named(SmolStr::from("A"), inner));
         let attrset_ref = mk_attrset(&mut arena, &[("y", str_)]);
-        let ty = OutputTy::Intersection(vec![named_ref, attrset_ref]);
-        let fields = collect_attrset_fields(&arena, &ty);
+        let ty = owned(arena, OutputTy::Intersection(vec![named_ref, attrset_ref]));
+        let fields = collect_attrset_fields(&ty);
         assert_eq!(fields.len(), 2);
         assert!(fields.contains_key("x"));
         assert!(fields.contains_key("y"));
+    }
+
+    /// An imported type is an `Extern` into another arena; its fields
+    /// resolve there.
+    #[test]
+    fn collect_fields_through_extern() {
+        let mut imported = TypeArena::new();
+        let int = mk_int(&mut imported);
+        let inner = mk_attrset(&mut imported, &[("val", int)]);
+        let node = imported[inner].clone();
+        let imported = owned(imported, node);
+
+        let mut arena = TypeArena::new();
+        mk_string(&mut arena);
+        let ext = arena.intern(OutputTy::Extern(imported));
+        let outer = mk_attrset(&mut arena, &[("a", ext)]);
+        let node = arena[outer].clone();
+        let ty = owned(arena, node);
+
+        let val = resolve_through_segments(&ty, &["a".into(), "val".into()]).expect("val");
+        assert_eq!(prim(&val), OutputTy::Primitive(PrimitiveTy::Int));
     }
 
     fn make_lambda(arena: &mut TypeArena, param: TyRef, body: TyRef) -> TyRef {
@@ -516,8 +537,9 @@ mod tests {
         let int_ref = mk_int(&mut arena);
         let str_ref = mk_string(&mut arena);
         let lam_ref = make_lambda(&mut arena, int_ref, str_ref);
-        let ty = arena[lam_ref].clone();
-        let result = extract_lambda_param(&arena, &ty);
+        let node = arena[lam_ref].clone();
+        let ty = owned(arena, node);
+        let result = extract_lambda_param(&ty).map(|ty| prim(&ty));
         assert_eq!(result, Some(OutputTy::Primitive(PrimitiveTy::Int)));
     }
 
@@ -528,8 +550,9 @@ mod tests {
         let str_ref = mk_string(&mut arena);
         let lam_ref = make_lambda(&mut arena, int_ref, str_ref);
         let named_ref = arena.intern(OutputTy::Named(SmolStr::from("F"), lam_ref));
-        let ty = arena[named_ref].clone();
-        let result = extract_lambda_param(&arena, &ty);
+        let node = arena[named_ref].clone();
+        let ty = owned(arena, node);
+        let result = extract_lambda_param(&ty).map(|ty| prim(&ty));
         assert_eq!(result, Some(OutputTy::Primitive(PrimitiveTy::Int)));
     }
 
@@ -542,8 +565,8 @@ mod tests {
         let str_ref = mk_string(&mut arena);
         let lam1 = make_lambda(&mut arena, int_ref, str_ref);
         let lam2 = make_lambda(&mut arena, bool_ref, str_ref);
-        let ty = OutputTy::Intersection(vec![lam1, lam2]);
-        let result = extract_lambda_param(&arena, &ty);
+        let ty = owned(arena, OutputTy::Intersection(vec![lam1, lam2]));
+        let result = extract_lambda_param(&ty).map(|ty| prim(&ty));
         assert_eq!(result, Some(OutputTy::Primitive(PrimitiveTy::Int)));
     }
 
@@ -555,8 +578,8 @@ mod tests {
         let str_ref = mk_string(&mut arena);
         let lam1 = make_lambda(&mut arena, int_ref, str_ref);
         let lam2 = make_lambda(&mut arena, int_ref, bool_ref);
-        let ty = OutputTy::Union(vec![lam1, lam2]);
-        let result = extract_lambda_param(&arena, &ty);
+        let ty = owned(arena, OutputTy::Union(vec![lam1, lam2]));
+        let result = extract_lambda_param(&ty).map(|ty| prim(&ty));
         assert_eq!(result, Some(OutputTy::Primitive(PrimitiveTy::Int)));
     }
 
@@ -569,9 +592,10 @@ mod tests {
         let mut arena = TypeArena::new();
         let str_ref = mk_string(&mut arena);
         let list_ref = arena.intern(OutputTy::List(str_ref));
-        let ty = arena[list_ref].clone();
+        let node = arena[list_ref].clone();
+        let ty = owned(arena, node);
         assert_eq!(
-            extract_list_element_ty(&arena, &ty),
+            extract_list_element_ty(&ty).map(|ty| prim(&ty)),
             Some(OutputTy::Primitive(PrimitiveTy::String))
         );
     }
@@ -582,9 +606,10 @@ mod tests {
         let int_ref = mk_int(&mut arena);
         let list_ref = arena.intern(OutputTy::List(int_ref));
         let named_ref = arena.intern(OutputTy::Named(SmolStr::from("MyList"), list_ref));
-        let ty = arena[named_ref].clone();
+        let node = arena[named_ref].clone();
+        let ty = owned(arena, node);
         assert_eq!(
-            extract_list_element_ty(&arena, &ty),
+            extract_list_element_ty(&ty).map(|ty| prim(&ty)),
             Some(OutputTy::Primitive(PrimitiveTy::Int))
         );
     }
@@ -593,8 +618,9 @@ mod tests {
     fn extract_list_element_non_list() {
         let mut arena = TypeArena::new();
         let int_ref = mk_int(&mut arena);
-        let ty = arena[int_ref].clone();
-        assert_eq!(extract_list_element_ty(&arena, &ty), None);
+        let node = arena[int_ref].clone();
+        let ty = owned(arena, node);
+        assert_eq!(extract_list_element_ty(&ty).map(|ty| prim(&ty)), None);
     }
 
     // ------------------------------------------------------------------
@@ -608,8 +634,8 @@ mod tests {
         let a = mk_attrset(&mut arena, &[("escaped", str_ref)]);
         let b = mk_attrset(&mut arena, &[("tmpfs", str_ref)]);
         let c = mk_attrset(&mut arena, &[("unescaped", str_ref)]);
-        let ty = OutputTy::Union(vec![a, b, c]);
-        let fields = collect_union_all_fields(&arena, &ty);
+        let ty = owned(arena, OutputTy::Union(vec![a, b, c]));
+        let fields = collect_union_all_fields(&ty);
         assert_eq!(fields.len(), 3);
         assert!(fields.contains_key("escaped"));
         assert!(fields.contains_key("tmpfs"));
@@ -621,8 +647,8 @@ mod tests {
         let mut arena = TypeArena::new();
         let str_ref = mk_string(&mut arena);
         let a = mk_attrset(&mut arena, &[("escaped", str_ref)]);
-        let ty = OutputTy::Union(vec![str_ref, a]);
-        let fields = collect_union_all_fields(&arena, &ty);
+        let ty = owned(arena, OutputTy::Union(vec![str_ref, a]));
+        let fields = collect_union_all_fields(&ty);
         assert_eq!(fields.len(), 1);
         assert!(fields.contains_key("escaped"));
     }
@@ -632,8 +658,9 @@ mod tests {
         let mut arena = TypeArena::new();
         let str_ref = mk_string(&mut arena);
         let attrset_ref = mk_attrset(&mut arena, &[("x", str_ref)]);
-        let ty = arena[attrset_ref].clone();
-        let fields = collect_union_all_fields(&arena, &ty);
+        let node = arena[attrset_ref].clone();
+        let ty = owned(arena, node);
+        let fields = collect_union_all_fields(&ty);
         assert_eq!(fields.len(), 1);
         assert!(fields.contains_key("x"));
     }
@@ -649,8 +676,9 @@ mod tests {
         let b = mk_attrset(&mut arena, &[("b", str_ref)]);
         let union_ref = arena.intern(OutputTy::Union(vec![a, b]));
         let named_ref = arena.intern(OutputTy::Named(SmolStr::from("Foo"), union_ref));
-        let ty = arena[named_ref].clone();
-        let fields = collect_union_all_fields(&arena, &ty);
+        let node = arena[named_ref].clone();
+        let ty = owned(arena, node);
+        let fields = collect_union_all_fields(&ty);
         assert_eq!(fields.len(), 2);
         assert!(fields.contains_key("a"));
         assert!(fields.contains_key("b"));
@@ -664,8 +692,8 @@ mod tests {
         let bool_ref = mk_bool(&mut arena);
         let a = mk_attrset(&mut arena, &[("x", int_ref), ("y", str_ref)]);
         let b = mk_attrset(&mut arena, &[("x", bool_ref), ("z", str_ref)]);
-        let ty = OutputTy::Union(vec![a, b]);
-        let fields = collect_union_all_fields(&arena, &ty);
+        let ty = owned(arena, OutputTy::Union(vec![a, b]));
+        let fields = collect_union_all_fields(&ty);
         assert_eq!(fields.len(), 3, "all 3 fields: {fields:?}");
         assert!(fields.contains_key("x"));
         assert!(fields.contains_key("y"));

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::RecvTimeoutError;
 use lang_check::CheckResult;
-use lang_ty::{OutputTy, TypeArena};
+use lang_ty::OwnedTy;
 use rustc_hash::FxHashMap as HashMap;
 use smol_str::SmolStr;
 
@@ -56,24 +56,22 @@ fn snapshot_of(db: &TixDatabase, file: SourceFile, need: Need) -> FileSnapshot {
 pub(crate) fn syntax_data(db: &dyn Db, file: SourceFile) -> Arc<SyntaxData> {
     let registry = Config::get(db).registry(db);
     let context = db::context_args(db, file);
-    let (context_arg_types, context_arg_arena) =
-        crate::ty_nav::convert_context_args(&context.0, &registry);
+    let context_arg_types = crate::ty_nav::convert_context_args(&context.0, &registry);
 
-    Arc::new(build_syntax(db, file, context_arg_types, context_arg_arena))
+    Arc::new(build_syntax(db, file, context_arg_types))
 }
 
 /// Syntax of another file, for cross-file navigation. Context arg types are
 /// left empty: converting them per importer is costly and navigation never
 /// reads them.
 fn cross_file_syntax(db: &dyn Db, file: SourceFile) -> Arc<SyntaxData> {
-    Arc::new(build_syntax(db, file, HashMap::default(), Arc::default()))
+    Arc::new(build_syntax(db, file, HashMap::default()))
 }
 
 fn build_syntax(
     db: &dyn Db,
     file: SourceFile,
-    context_arg_types: HashMap<SmolStr, OutputTy>,
-    context_arg_arena: Arc<TypeArena>,
+    context_arg_types: HashMap<SmolStr, OwnedTy>,
 ) -> SyntaxData {
     let syntax = db::syntax(db, file);
     let data = syntax.module(db);
@@ -90,7 +88,6 @@ fn build_syntax(
         import_targets: imports.targets.clone(),
         name_to_import: imports.name_to_import.clone(),
         context_arg_types,
-        context_arg_arena,
     }
 }
 
