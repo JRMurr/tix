@@ -444,3 +444,41 @@ async fn opening_import_keeps_polymorphic_signature() {
 
     h.shutdown().await;
 }
+
+/// A file re-exporting an import as a field: its signature refers to the
+/// import's instead of copying it. Inference must see through that.
+#[tokio::test]
+async fn reexported_import_field() {
+    let mut h = LspTestHarness::new(&[
+        ("a.nix", "{ val = 42; }"),
+        ("b.nix", "{ a = import ./a.nix; }"),
+        (
+            "c.nix",
+            indoc! {"
+                let b = import ./b.nix;
+                in b.a.val + 1
+                #      ^1
+            "},
+        ),
+    ])
+    .await;
+
+    let published = h.open_and_wait("c.nix").await.expect("diagnostics");
+    assert!(
+        published.diagnostics.is_empty(),
+        "{:?}",
+        published.diagnostics
+    );
+
+    let m = h.markers("c.nix");
+    let hover = h
+        .hover("c.nix", m[&1].line, m[&1].character)
+        .await
+        .expect("hover on re-exported field");
+    let HoverContents::Markup(content) = &hover.contents else {
+        panic!("expected MarkupContent, got {:?}", hover.contents);
+    };
+    assert!(content.value.contains("int"), "got: {}", content.value);
+
+    h.shutdown().await;
+}

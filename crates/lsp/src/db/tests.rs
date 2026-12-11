@@ -255,6 +255,27 @@ fn import_signatures_memoize_no_syntax() {
     }
 }
 
+/// Fields of a.nix in `reexport_shares_import_signature`.
+const IMPORTED_FIELDS: usize = 200;
+
+/// Re-exporting an import stores a reference to its signature, not a copy.
+#[test]
+fn reexport_shares_import_signature() {
+    let fields: String = (0..IMPORTED_FIELDS)
+        .map(|i| format!("f{i} = x: [x]; "))
+        .collect();
+    let imported = format!("{{ {fields}}}");
+    let mut fx = Fixture::new(&[("a.nix", &imported), ("b.nix", "{ a = import ./a.nix; }")]);
+    fx.open("b.nix");
+
+    let FileSig::Typed(sig) = file_signature(&fx.db, fx.file("b.nix")) else {
+        panic!("b has no signature");
+    };
+    let nodes = sig.ty().arena.len();
+    assert!(nodes < IMPORTED_FIELDS, "copied: {nodes} nodes");
+    assert!(sig.to_string().contains("f199"), "{sig}");
+}
+
 #[test]
 fn close_frees_check_result() {
     let mut fx = chain();

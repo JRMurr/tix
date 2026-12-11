@@ -37,6 +37,15 @@ pub struct TypeArena {
     /// Hash-consing: structurally identical types get the same index.
     /// Key is the OutputTy (which contains TyRef indices — cheap to hash).
     intern: FxHashMap<OutputTy, TyRef>,
+    form: ArenaForm,
+}
+
+/// Whether an arena's nodes are in [`Signature`] canonical form.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArenaForm {
+    Raw,
+    /// Built by [`Signature::new`]; any later allocation makes it `Raw`.
+    Signature,
 }
 
 impl TypeArena {
@@ -44,6 +53,7 @@ impl TypeArena {
         Self {
             inner: Arena::new(),
             intern: FxHashMap::default(),
+            form: ArenaForm::Raw,
         }
     }
 
@@ -62,6 +72,7 @@ impl TypeArena {
         match self.intern.entry(node) {
             std::collections::hash_map::Entry::Occupied(e) => *e.get(),
             std::collections::hash_map::Entry::Vacant(e) => {
+                self.form = ArenaForm::Raw;
                 let id = self.inner.alloc(e.key().clone());
                 *e.insert(id)
             }
@@ -856,6 +867,20 @@ impl OwnedTy {
     pub fn display_truncated(&self, config: &DisplayConfig) -> String {
         self.arena.display_truncated(self.root, config)
     }
+
+    /// The node `Extern` roots stand for.
+    pub fn through_externs(&self) -> OwnedTy {
+        let mut owned = self;
+        while let OutputTy::Extern(inner) = owned.get() {
+            owned = inner;
+        }
+        owned.clone()
+    }
+
+    /// Points into a [`Signature`]: canonical already, with its own vars.
+    fn in_signature(&self) -> bool {
+        self.arena.form == ArenaForm::Signature
+    }
 }
 
 impl fmt::Debug for OwnedTy {
@@ -916,8 +941,25 @@ impl OwnedTy {
             self.root,
             &other.arena,
             other.root,
+            ExternEq::Transparent,
             &mut FxHashSet::default(),
         )
+    }
+}
+
+/// How [`structurally_eq_inner`] compares `Extern`s.
+#[derive(Clone, Copy)]
+enum ExternEq {
+    /// Every `Extern` is the type it points to.
+    Transparent,
+    /// An `Extern` into a [`Signature`] is a var scope of its own, so it only
+    /// equals another such `Extern`.
+    Scoped,
+}
+
+impl ExternEq {
+    fn scopes(self, owned: &OwnedTy) -> bool {
+        matches!(self, Self::Scoped) && owned.in_signature()
     }
 }
 
@@ -933,6 +975,7 @@ fn structurally_eq_inner(
     a: TyRef,
     b_arena: &TypeArena,
     b: TyRef,
+    externs: ExternEq,
     visited: &mut FxHashSet<(NodeKey, NodeKey)>,
 ) -> bool {
     if !visited.insert((node_key(a_arena, a), node_key(b_arena, b))) {
@@ -945,7 +988,7 @@ fn structurally_eq_inner(
         (OutputTy::Primitive(x), OutputTy::Primitive(y)) => x == y,
         (OutputTy::Bottom, OutputTy::Bottom) | (OutputTy::Top, OutputTy::Top) => true,
         (OutputTy::List(a_inner), OutputTy::List(b_inner)) => {
-            structurally_eq_inner(a_arena, *a_inner, b_arena, *b_inner, visited)
+            structurally_eq_inner(a_arena, *a_inner, b_arena, *b_inner, externs, visited)
         }
         (
             OutputTy::Lambda {
@@ -957,8 +1000,8 @@ fn structurally_eq_inner(
                 body: bb,
             },
         ) => {
-            structurally_eq_inner(a_arena, *ap, b_arena, *bp, visited)
-                && structurally_eq_inner(a_arena, *ab, b_arena, *bb, visited)
+            structurally_eq_inner(a_arena, *ap, b_arena, *bp, externs, visited)
+                && structurally_eq_inner(a_arena, *ab, b_arena, *bb, externs, visited)
         }
         (OutputTy::AttrSet(a_attr), OutputTy::AttrSet(b_attr)) => {
             a_attr.open == b_attr.open
@@ -969,10 +1012,12 @@ fn structurally_eq_inner(
                     .fields
                     .values()
                     .zip(b_attr.fields.values())
-                    .all(|(av, bv)| structurally_eq_inner(a_arena, *av, b_arena, *bv, visited))
+                    .all(|(av, bv)| {
+                        structurally_eq_inner(a_arena, *av, b_arena, *bv, externs, visited)
+                    })
                 && match (a_attr.dyn_ty, b_attr.dyn_ty) {
                     (Some(ad), Some(bd)) => {
-                        structurally_eq_inner(a_arena, ad, b_arena, bd, visited)
+                        structurally_eq_inner(a_arena, ad, b_arena, bd, externs, visited)
                     }
                     (None, None) => true,
                     _ => false,
@@ -984,21 +1029,28 @@ fn structurally_eq_inner(
                 && am
                     .iter()
                     .zip(bm.iter())
-                    .all(|(a, b)| structurally_eq_inner(a_arena, *a, b_arena, *b, visited))
+                    .all(|(a, b)| structurally_eq_inner(a_arena, *a, b_arena, *b, externs, visited))
         }
         (OutputTy::Named(an, ai), OutputTy::Named(bn, bi)) => {
-            an == bn && structurally_eq_inner(a_arena, *ai, b_arena, *bi, visited)
+            an == bn && structurally_eq_inner(a_arena, *ai, b_arena, *bi, externs, visited)
         }
         (OutputTy::Neg(ai), OutputTy::Neg(bi)) | (OutputTy::Pred(ai), OutputTy::Pred(bi)) => {
-            structurally_eq_inner(a_arena, *ai, b_arena, *bi, visited)
+            structurally_eq_inner(a_arena, *ai, b_arena, *bi, externs, visited)
         }
-        // Extern: follow through to the external arena.
-        (OutputTy::Extern(a_owned), _) => {
-            structurally_eq_inner(&a_owned.arena, a_owned.root, b_arena, b, visited)
+        (OutputTy::Extern(a_owned), _) if !externs.scopes(a_owned) => {
+            structurally_eq_inner(&a_owned.arena, a_owned.root, b_arena, b, externs, visited)
         }
-        (_, OutputTy::Extern(b_owned)) => {
-            structurally_eq_inner(a_arena, a, &b_owned.arena, b_owned.root, visited)
+        (_, OutputTy::Extern(b_owned)) if !externs.scopes(b_owned) => {
+            structurally_eq_inner(a_arena, a, &b_owned.arena, b_owned.root, externs, visited)
         }
+        (OutputTy::Extern(a_owned), OutputTy::Extern(b_owned)) => structurally_eq_inner(
+            &a_owned.arena,
+            a_owned.root,
+            &b_owned.arena,
+            b_owned.root,
+            externs,
+            visited,
+        ),
         _ => false,
     }
 }
@@ -1020,8 +1072,12 @@ impl fmt::Display for OwnedTy {
 ///
 /// Inference orders union/intersection members by allocation order, so an
 /// edit elsewhere in a file can permute them (and, through first-appearance
-/// numbering, rename vars). [`Signature::new`] removes both: `Extern`s are
-/// inlined, set-op members sorted by structure, vars renumbered.
+/// numbering, rename vars). [`Signature::new`] removes both: set-op members
+/// sorted by structure, vars renumbered.
+///
+/// `Extern`s into other signatures (imports) are kept, not copied, and are
+/// var scopes of their own: inference instantiates them fresh at each use.
+/// Other `Extern`s are inlined.
 #[derive(Clone, Debug)]
 pub struct Signature(OwnedTy);
 
@@ -1031,7 +1087,12 @@ const MAX_TIE_ROUNDS: usize = 4;
 
 impl Signature {
     pub fn new(ty: &OwnedTy) -> Self {
-        let mut current = canonical_round(ty, SetOpOrder::Shape);
+        let ty = ty.through_externs();
+        if ty.in_signature() {
+            return Self(ty);
+        }
+
+        let mut current = canonical_round(&ty, SetOpOrder::Shape);
 
         // Members tied on shape differ only in vars; now that vars are
         // numbered, order those ties too. Renumbering can reorder them again,
@@ -1051,6 +1112,7 @@ impl Signature {
         // Stored for every file in the import closure, and never grown.
         let (mut arena, root) = current.arena.compact(current.root);
         arena.drop_index();
+        arena.form = ArenaForm::Signature;
         Self(OwnedTy::new(Arc::new(arena), root))
     }
 
@@ -1061,7 +1123,20 @@ impl Signature {
 
 impl PartialEq for Signature {
     fn eq(&self, other: &Self) -> bool {
-        self.0.structurally_eq(&other.0)
+        let (a, b) = (&self.0, &other.0);
+        if Arc::ptr_eq(&a.arena, &b.arena) && a.root == b.root {
+            return true;
+        }
+
+        let mut visited = FxHashSet::default();
+        structurally_eq_inner(
+            &a.arena,
+            a.root,
+            &b.arena,
+            b.root,
+            ExternEq::Scoped,
+            &mut visited,
+        )
     }
 }
 
@@ -1094,11 +1169,29 @@ enum SetOpOrder {
 fn canonical_round(ty: &OwnedTy, order: SetOpOrder) -> OwnedTy {
     let mut arena = TypeArena::new();
     let root = canonical_pass(&ty.arena, ty.root, &mut arena, order);
-    let root = arena.normalize_vars(root);
+    let root = renumber_vars(&mut arena, root);
     OwnedTy::new(Arc::new(arena), root)
 }
 
-/// Copy `ty` into `target`, inlining `Extern`s and sorting set-op members
+/// Number vars by first appearance from 0. Unlike
+/// [`TypeArena::normalize_vars`], vars inside `Extern`s are not counted:
+/// kept imports have their own.
+fn renumber_vars(arena: &mut TypeArena, root: TyRef) -> TyRef {
+    let mut vars = Vec::new();
+    first_vars(arena, root, &mut vars, &mut FxHashSet::default());
+    if vars.is_empty() {
+        return root;
+    }
+
+    let subs: Substitutions = vars
+        .iter()
+        .enumerate()
+        .map(|(i, &var)| (var, i as u32))
+        .collect();
+    arena.normalize_inner_cached(root, &subs, &mut FxHashMap::default())
+}
+
+/// Copy `ty` into `target`, inlining non-signature `Extern`s and sorting set-op members
 /// by `order`. Duplicate members are dropped (`a | a` is `a`). Children are
 /// rebuilt first, so nested set ops are already sorted when their parent's
 /// members are keyed.
@@ -1127,7 +1220,7 @@ struct CanonState<'a> {
     colors: VarColors,
     copied: FxHashMap<NodeKey, TyRef>,
     shape: FxHashMap<NodeKey, u64>,
-    /// Memos over `target`, which holds no `Extern`s.
+    /// Memos over `target`, whose only `Extern`s are into signatures.
     var_orders: FxHashMap<TyRef, Arc<[u32]>>,
     by_index: FxHashMap<NodeKey, u64>,
 }
@@ -1140,6 +1233,9 @@ impl CanonState<'_> {
         }
 
         let result = match &source[ty] {
+            OutputTy::Extern(owned) if owned.in_signature() => {
+                self.target.intern(OutputTy::Extern(owned.clone()))
+            }
             OutputTy::Extern(owned) => self.copy(&owned.arena, owned.root),
             node => {
                 let new_node = node.clone().map_children(&mut |child| {
@@ -1199,10 +1295,26 @@ impl CanonState<'_> {
     }
 }
 
+/// Append `ty`'s vars not yet in `vars`, in first-appearance preorder,
+/// skipping `Extern`s. Linear: a revisited node's vars are already in, and
+/// hash-consing gives each var one node.
+fn first_vars(arena: &TypeArena, ty: TyRef, vars: &mut Vec<u32>, visited: &mut FxHashSet<TyRef>) {
+    if !visited.insert(ty) {
+        return;
+    }
+
+    match &arena[ty] {
+        OutputTy::TyVar(var) => vars.push(*var),
+        node => node.for_each_child(&mut |child| {
+            crate::stack::with_stack(|| first_vars(arena, child, vars, visited));
+        }),
+    }
+}
+
 /// Distinct var indices of `ty` in first-appearance preorder, the order
 /// var numbering follows. Memoized per node: exported types share subterms
 /// heavily, and walking them as trees is exponential in nesting depth.
-/// Expects no `Extern` (they are inlined).
+/// `Extern`s are leaves: their vars are their own.
 fn var_order(arena: &TypeArena, ty: TyRef, memo: &mut FxHashMap<TyRef, Arc<[u32]>>) -> Arc<[u32]> {
     if let Some(order) = memo.get(&ty) {
         return Arc::clone(order);
@@ -1270,6 +1382,8 @@ fn collect_var_contexts(
 
     let node = &arena[ty];
     match node {
+        // Kept as is, with its own vars.
+        OutputTy::Extern(owned) if owned.in_signature() => return,
         OutputTy::Extern(owned) => {
             return collect_var_contexts(&owned.arena, owned.root, context, contexts, visited);
         }
@@ -1323,8 +1437,10 @@ fn node_key(arena: &TypeArena, ty: TyRef) -> NodeKey {
 }
 
 /// Structural hash; with [`VarHash::ByIndex`] it agrees with
-/// [`structurally_eq_inner`]. `Extern` is transparent, everything else hashes
-/// its tag, payload and child hashes. Arena graphs are DAGs (children are
+/// [`structurally_eq_inner`] under [`ExternEq::Scoped`]. An `Extern` into a
+/// signature hashes its tag and its target by index (its vars are its own),
+/// other `Extern`s are transparent; everything else hashes its tag, payload
+/// and child hashes. Arena graphs are DAGs (children are
 /// interned before parents, and `Extern` only points at finished arenas), so
 /// memoizing per node bounds the work without needing cycle handling. `memo`
 /// must only ever be used with one `vars` mode.
@@ -1342,14 +1458,19 @@ fn structural_hash(
     }
 
     let node = &arena[ty];
+    let mut hasher = rustc_hash::FxHasher::default();
+    std::mem::discriminant(node).hash(&mut hasher);
     if let OutputTy::Extern(owned) = node {
-        let result = structural_hash(&owned.arena, owned.root, vars, memo);
+        let result = if owned.in_signature() {
+            structural_hash(&owned.arena, owned.root, VarHash::ByIndex, memo).hash(&mut hasher);
+            hasher.finish()
+        } else {
+            structural_hash(&owned.arena, owned.root, vars, memo)
+        };
         memo.insert(key, result);
         return result;
     }
 
-    let mut hasher = rustc_hash::FxHasher::default();
-    std::mem::discriminant(node).hash(&mut hasher);
     match node {
         OutputTy::TyVar(var) => match vars {
             VarHash::Colored(colors) => colors.get(var).hash(&mut hasher),
@@ -1630,6 +1751,88 @@ mod tests {
         let (direct, wrapped) = (Signature::new(&direct), Signature::new(&wrapped));
         assert_eq!(direct, wrapped);
         assert_eq!(hash(&direct), hash(&wrapped));
+    }
+
+    /// `a -> a`, with `a` numbered `var`.
+    fn identity(var: u32) -> OwnedTy {
+        make_owned(|a| {
+            let var = a.intern(OutputTy::TyVar(var));
+            a.intern(OutputTy::Lambda {
+                param: var,
+                body: var,
+            })
+        })
+    }
+
+    /// `{ local: <local>, imported: Extern(<imported>) }`.
+    fn with_import(local: OwnedTy, imported: &Signature) -> OwnedTy {
+        make_owned(|a| {
+            let local = a.intern(OutputTy::Extern(local));
+            let imported = a.intern(OutputTy::Extern(imported.ty().clone()));
+            let fields = [("local".into(), local), ("imported".into(), imported)];
+            a.intern(OutputTy::AttrSet(crate::AttrSetTy::from_fields(
+                fields.into_iter().collect(),
+            )))
+        })
+    }
+
+    /// Re-exporting an import keeps a reference to its signature instead of a
+    /// copy: on nixpkgs, copies were most of the stored signature nodes.
+    #[test]
+    fn signature_shares_imported_signatures() {
+        const FIELDS: usize = 1000;
+
+        let imported = Signature::new(&make_owned(|a| {
+            let fields = (0..FIELDS as u32)
+                .map(|i| {
+                    let var = a.intern(OutputTy::TyVar(i));
+                    let field = a.intern(OutputTy::List(var));
+                    (format!("field{i}").into(), field)
+                })
+                .collect();
+            a.intern(OutputTy::AttrSet(crate::AttrSetTy::from_fields(fields)))
+        }));
+
+        let host = Signature::new(&int_to_extern(imported.ty().clone()));
+        assert!(
+            host.ty().arena.len() < FIELDS,
+            "copied {} nodes",
+            host.ty().arena.len()
+        );
+    }
+
+    /// An imported type's vars are its own: inference instantiates it fresh
+    /// at each use, so they never alias the importer's vars.
+    #[test]
+    fn signature_import_vars_scoped() {
+        let imported = Signature::new(&identity(0));
+        let collide = Signature::new(&with_import(identity(0), &imported));
+        let apart = Signature::new(&with_import(identity(7), &imported));
+        assert_eq!(collide, apart);
+        assert_eq!(hash_of(&collide), hash_of(&apart));
+
+        // `a -> ∀b. b` is not `a -> a`.
+        let scoped = Signature::new(&int_to_extern(Signature::new(&identity(0)).ty().clone()));
+        let shared = Signature::new(&make_owned(|a| {
+            let int = a.intern(OutputTy::Primitive(PrimitiveTy::Int));
+            let var = a.intern(OutputTy::TyVar(0));
+            let id = a.intern(OutputTy::Lambda {
+                param: var,
+                body: var,
+            });
+            a.intern(OutputTy::Lambda {
+                param: int,
+                body: id,
+            })
+        }));
+        assert_ne!(scoped, shared);
+    }
+
+    fn hash_of(sig: &Signature) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        sig.hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Exported types share subterms heavily (inlined imports). Tie-breaking
@@ -2118,6 +2321,50 @@ mod hegel_tests {
             &Signature::new(&owned(&raw)),
             &Signature::new(&owned(&renamed)),
         );
+    }
+
+    /// `local | Extern(imported)`: the union sorts a shared import against
+    /// local members.
+    fn union_with_import(local: &crate::raw_ty::RawTy, imported: &Signature) -> OwnedTy {
+        let mut arena = TypeArena::new();
+        let local = intern_raw(&mut arena, local);
+        let imported = arena.intern(OutputTy::Extern(imported.ty().clone()));
+        let root = arena.intern(OutputTy::Union(vec![local, imported]));
+        OwnedTy::new(Arc::new(arena), root)
+    }
+
+    /// Renaming the importer's vars can't collide with or reorder the
+    /// import's, which live in their own scope.
+    #[hegel::test]
+    fn signature_import_alpha_invariant(tc: hegel::TestCase) {
+        let imported = signature(&tc);
+        let raw = tc.draw(raw_tys(DEPTH));
+        let offset = tc.draw(hegel::generators::integers::<u32>().max_value(1000));
+        let mut num = offset as usize;
+        let renamed = raw.offset_free_vars(&mut num);
+        assert_same(
+            &Signature::new(&union_with_import(&raw, &imported)),
+            &Signature::new(&union_with_import(&renamed, &imported)),
+        );
+    }
+
+    #[hegel::test]
+    fn signature_import_permutation_invariant(tc: hegel::TestCase) {
+        let imported = signature(&tc);
+        let raw = tc.draw(raw_tys(DEPTH));
+        let mut shuffled = raw.clone();
+        shuffle_set_ops(&tc, &mut shuffled);
+        assert_same(
+            &Signature::new(&union_with_import(&raw, &imported)),
+            &Signature::new(&union_with_import(&shuffled, &imported)),
+        );
+    }
+
+    #[hegel::test]
+    fn signature_import_idempotent(tc: hegel::TestCase) {
+        let imported = signature(&tc);
+        let sig = Signature::new(&union_with_import(&tc.draw(raw_tys(DEPTH)), &imported));
+        assert_same(&Signature::new(sig.ty()), &sig);
     }
 
     #[hegel::test]
