@@ -1,0 +1,6 @@
+# Helix config for Bombadil runs. The spec parses the statusline, so its
+# layout is part of the contract with `spec.ts`: file name, `[+]` when the
+# buffer differs from disk, and `●` per diagnostic severity present.
+[editor.statusline]
+left = ["mode", "file-name", "file-modification-indicator"]
+right = ["diagnostics", "position"]

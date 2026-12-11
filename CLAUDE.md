@@ -26,6 +26,8 @@ HEGEL_TEST_CASES=1000 cargo nextest run -E 'test(hegel_tests)'  # hegel tests on
 ./scripts/cov.sh                     # Coverage report (cargo-tarpaulin)
 cargo bench -p lang_check            # divan benches: annotations + pipeline stages/inference micro-cases
 cargo build --features dhat-heap      # Build with heap profiler
+dev bombadil                         # Bombadil drives Helix + tix lsp with random edits (tools/bombadil)
+dev bombadil tools/bombadil/fixtures/chain --time-limit 10m --exit-on-violation
 nix build .#                         # Build with nix
 tixc test/basic.nix             # Type-check a local .nix file
 tixc nixpkgs:lib/strings.nix    # Type-check a nixpkgs file (requires nix)

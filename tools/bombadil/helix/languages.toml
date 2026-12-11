@@ -1,0 +1,8 @@
+# `tix` is resolved from PATH; the runner puts the binary under test first.
+[language-server.tix]
+command = "tix"
+args = ["lsp"]
+
+[[language]]
+name = "nix"
+language-servers = ["tix"]

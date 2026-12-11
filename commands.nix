@@ -60,6 +60,15 @@ in
     release = command "code-release" { } (code "release" "--release");
   };
 
+  # Bombadil drives Helix + `tix lsp` with random edits; see tools/bombadil.
+  # usage: dev bombadil [fixture-dir] [bombadil args...]
+  bombadil = command "bombadil" { } ''
+    cargo build
+    mkdir -p target/bombadil
+    TIX_BOMBADIL_TRACE="''${TIX_BOMBADIL_TRACE:-target/bombadil/trace.json}" \
+      ${import ./nix/bombadil.nix { inherit pkgs; }}/bin/tix-bombadil target/debug/tix "$@"
+  '';
+
   docs = command "docs" { } ''
     cd docs
     ${pkgs.mdbook-mermaid}/bin/mdbook-mermaid install .

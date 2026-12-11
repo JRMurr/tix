@@ -1,0 +1,190 @@
+// ==============================================================================
+// Freshness: diagnostics always reflect the latest inputs
+// ==============================================================================
+//
+// Acceptance tests for the salsa/snapshot LSP rearchitecture. Each covers a
+// way the server can show results computed from stale inputs: stale imports,
+// unobserved on-disk changes, and stale in-flight inference.
+
+mod common;
+
+use common::{LspTestHarness, TIMEOUT};
+use indoc::indoc;
+use std::time::Duration;
+
+/// Depth of the slow-inference fixture. LSP inference time grows ~3x per
+/// level in a debug build: 14 → 1.8s, 15 → 5.5s, 16 → ~16s, well past
+/// `TIMEOUT`. A release build is ~10x faster and would pass vacuously.
+const SLOW_FIXTURE_DEPTH: usize = 16;
+
+/// Time for the server to get from `didOpen` into inference of the slow
+/// fixture (parse + lower take milliseconds).
+const INFERENCE_START_GRACE: Duration = Duration::from_millis(500);
+
+/// A file whose inference is slow (exponential in `depth`; see the Lific bug
+/// on chained `//` wrappers). If that bug is fixed, this fixture must be
+/// replaced by another slow input or the cancellation test becomes vacuous.
+fn slow_fixture(depth: usize) -> String {
+    let mut src = String::from("let\n  f0 = x: { a = x; b = x; };\n");
+    for i in 1..depth {
+        let prev = i - 1;
+        src.push_str(&format!(
+            "  f{i} = x: let y = f{prev} x; in {{ a = y.a; b = y.b; c{i} = y; }} // y;\n"
+        ));
+    }
+    let last = depth - 1;
+    src.push_str(&format!("in f{last} 1\n"));
+    src
+}
+
+fn mentions(diags: &[tower_lsp::lsp_types::Diagnostic], needle: &str) -> bool {
+    diags.iter().any(|d| d.message.contains(needle))
+}
+
+/// Break an imported file's export, then revert it: the importer's error
+/// must appear and then clear, without reopening anything.
+#[tokio::test]
+async fn importer_clears_after_import_reverted() {
+    let mut h = LspTestHarness::new(&[
+        ("lib.nix", "{ x = 1; }"),
+        ("main.nix", "let lib = import ./lib.nix; in lib.x + 1"),
+    ])
+    .await;
+
+    h.open_and_wait("lib.nix").await;
+    let diags = h.open_and_wait("main.nix").await.unwrap();
+    assert!(diags.diagnostics.is_empty(), "{:?}", diags.diagnostics);
+
+    h.edit("lib.nix", "{ y = 1; }").await;
+    let diags = h
+        .wait_for_diagnostics("main.nix", TIMEOUT)
+        .await
+        .expect("main.nix diagnostics after breaking lib.nix");
+    assert!(
+        mentions(&diags.diagnostics, "x"),
+        "expected missing-field error for `x`, got: {:?}",
+        diags.diagnostics,
+    );
+
+    h.edit("lib.nix", "{ x = 1; }").await;
+    let diags = h
+        .wait_for_diagnostics("main.nix", TIMEOUT)
+        .await
+        .expect("main.nix diagnostics after reverting lib.nix");
+    assert!(
+        diags.diagnostics.is_empty(),
+        "error should clear after revert, got: {:?}",
+        diags.diagnostics,
+    );
+
+    h.shutdown().await;
+}
+
+/// main.nix (open) → mid.nix (never opened) → leaf.nix (open). Editing
+/// leaf.nix's export must reach main.nix through the closed mid.nix.
+#[tokio::test]
+async fn edit_propagates_through_closed_import() {
+    let mut h = LspTestHarness::new(&[
+        ("leaf.nix", "{ x = 1; }"),
+        ("mid.nix", "import ./leaf.nix"),
+        ("main.nix", "(import ./mid.nix).x + 1"),
+    ])
+    .await;
+
+    h.open_and_wait("leaf.nix").await;
+    let diags = h.open_and_wait("main.nix").await.unwrap();
+    assert!(diags.diagnostics.is_empty(), "{:?}", diags.diagnostics);
+
+    h.edit("leaf.nix", "{ y = 1; }").await;
+    let diags = h
+        .wait_for_diagnostics("main.nix", TIMEOUT)
+        .await
+        .expect("main.nix should be re-checked when leaf.nix changes");
+    assert!(
+        mentions(&diags.diagnostics, "x"),
+        "expected missing-field error for `x`, got: {:?}",
+        diags.diagnostics,
+    );
+
+    h.shutdown().await;
+}
+
+/// A closed import changes on disk (e.g. `git checkout`). The editor's file
+/// watcher reports it; the open importer must be re-checked.
+#[tokio::test]
+async fn watched_file_change_rechecks_importer() {
+    let mut h = LspTestHarness::new(&[
+        ("lib.nix", "{ x = 1; }"),
+        ("main.nix", "let lib = import ./lib.nix; in lib.x + 1"),
+    ])
+    .await;
+
+    let diags = h.open_and_wait("main.nix").await.unwrap();
+    assert!(diags.diagnostics.is_empty(), "{:?}", diags.diagnostics);
+
+    h.change_on_disk("lib.nix", "{ y = 1; }").await;
+    let diags = h
+        .wait_for_diagnostics("main.nix", TIMEOUT)
+        .await
+        .expect("main.nix should be re-checked after lib.nix changed on disk");
+    assert!(
+        mentions(&diags.diagnostics, "x"),
+        "expected missing-field error for `x`, got: {:?}",
+        diags.diagnostics,
+    );
+
+    h.shutdown().await;
+}
+
+/// An edit arriving during a slow inference must cancel it: diagnostics for
+/// the new text arrive promptly instead of after the stale run finishes.
+#[tokio::test]
+async fn edit_cancels_slow_inference() {
+    let mut h = LspTestHarness::new(&[("slow.nix", &slow_fixture(SLOW_FIXTURE_DEPTH))]).await;
+
+    h.open("slow.nix").await;
+    // Let the server start inferring the slow text; an edit sent right away
+    // would be coalesced with the open and the slow text never analyzed.
+    tokio::time::sleep(INFERENCE_START_GRACE).await;
+    h.edit("slow.nix", "let x = y; in x").await;
+
+    let diags = h
+        .wait_for_diagnostics("slow.nix", TIMEOUT)
+        .await
+        .expect("diagnostics for the edited text should not wait on the stale inference");
+    assert!(
+        mentions(&diags.diagnostics, "y"),
+        "expected unresolved `y` from the latest text, got: {:?}",
+        diags.diagnostics,
+    );
+
+    h.shutdown().await;
+}
+
+/// The plain single-file edit → revert cycle, with an unrelated error-free
+/// edit in between, must always end on the reverted text's diagnostics.
+#[tokio::test]
+async fn edit_then_revert_restores_diagnostics() {
+    let original = indoc! {"
+        let x = 1;
+        in x + 1
+    "};
+    let mut h = LspTestHarness::new(&[("test.nix", original)]).await;
+
+    let diags = h.open_and_wait("test.nix").await.unwrap();
+    assert!(diags.diagnostics.is_empty(), "{:?}", diags.diagnostics);
+
+    h.edit("test.nix", "let x = 1;\nin x + z\n").await;
+    let diags = h.wait_for_diagnostics("test.nix", TIMEOUT).await.unwrap();
+    assert!(mentions(&diags.diagnostics, "z"), "{:?}", diags.diagnostics);
+
+    h.edit("test.nix", original).await;
+    let diags = h.wait_for_diagnostics("test.nix", TIMEOUT).await.unwrap();
+    assert!(
+        diags.diagnostics.is_empty(),
+        "error should clear after revert, got: {:?}",
+        diags.diagnostics,
+    );
+
+    h.shutdown().await;
+}

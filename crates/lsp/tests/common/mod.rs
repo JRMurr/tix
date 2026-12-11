@@ -36,6 +36,19 @@ use tix_lsp::test_util::{parse_markers, TempProject};
 /// quiescence delay, so 5 seconds gives ample margin for CI.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 
+/// `workspace/executeCommand` name for the server's cache introspection.
+#[allow(dead_code)]
+pub const DEBUG_STATS_COMMAND: &str = "tix.debug.stats";
+
+/// Response of [`DEBUG_STATS_COMMAND`].
+#[allow(dead_code)]
+#[derive(Debug, serde::Deserialize)]
+pub struct DebugStats {
+    /// Canonical paths of files whose full check result (every expression's
+    /// type) is currently held in memory.
+    pub checked_files: Vec<PathBuf>,
+}
+
 #[allow(dead_code)]
 pub struct LspTestHarness {
     service: LspService<TixLanguageServer>,
@@ -680,6 +693,42 @@ impl LspTestHarness {
         let (_id, result) = resp.into_parts();
         let value = result.ok()?;
         serde_json::from_value::<Vec<SymbolInformation>>(value).ok()
+    }
+
+    // ==========================================================================
+    // Workspace
+    // ==========================================================================
+
+    /// Overwrite a file on disk and notify the server via
+    /// `workspace/didChangeWatchedFiles`, as an editor's file watcher would.
+    pub async fn change_on_disk(&mut self, name: &str, new_text: &str) {
+        self.workspace.write_file(name, new_text);
+        let uri = Url::from_file_path(self.workspace.path(name)).unwrap();
+
+        let notif = Request::build("workspace/didChangeWatchedFiles")
+            .params(json!({
+                "changes": [{ "uri": uri.as_str(), "type": FileChangeType::CHANGED }]
+            }))
+            .finish();
+
+        self.send_notification(notif).await;
+    }
+
+    /// Query the server's cache stats via the `tix.debug.stats` command.
+    /// Returns `Err` with the JSON-RPC error message if the server rejects it.
+    pub async fn debug_stats(&mut self) -> Result<DebugStats, String> {
+        let req = Request::build("workspace/executeCommand")
+            .params(json!({ "command": DEBUG_STATS_COMMAND, "arguments": [] }))
+            .id(self.next_id())
+            .finish();
+
+        let resp = self
+            .send_request(req)
+            .await
+            .ok_or("no response to executeCommand")?;
+        let (_id, result) = resp.into_parts();
+        let value = result.map_err(|e| e.message.to_string())?;
+        serde_json::from_value::<DebugStats>(value).map_err(|e| e.to_string())
     }
 
     // ==========================================================================
