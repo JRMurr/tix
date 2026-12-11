@@ -94,7 +94,10 @@ let
             {
               _module.check = false;
               _module.args = {
-                inherit pkgs;
+                # Override HM's own `pkgs` (misc/nixpkgs.nix), which forces `home.stateVersion`.
+                # Modules reading `pkgs` while declaring options would otherwise throw and be
+                # silently dropped by extract-options' tryEval.
+                pkgs = extendedLib.mkForce pkgs;
                 osConfig = { };
               };
             }
