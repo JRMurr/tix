@@ -14,9 +14,15 @@ use std::time::Duration;
 use common::{LspTestHarness, TIMEOUT};
 use serde_json::{json, Value};
 
-/// Depth of the slow-inference fixture: ~16 s to infer in a debug build,
-/// well past `TIMEOUT` (same fixture as e2e_freshness).
-const SLOW_FIXTURE_DEPTH: usize = 16;
+/// Bindings in the slow-inference fixture: well past `TIMEOUT` to infer in
+/// a debug build (same fixture as e2e_freshness).
+const SLOW_FIXTURE_BINDINGS: usize = 120;
+
+/// Fields of each binding's local polymorphic helper.
+const HELPER_FIELDS: usize = 60;
+
+/// Instantiations of each helper.
+const HELPER_CALLS: usize = 40;
 
 /// Time for the server to get from `didOpen` into inference of the slow
 /// fixture.
@@ -28,22 +34,26 @@ const INTERNAL_ERROR: i64 = -32603;
 
 const PANIC_COMMAND: &str = "tix.debug.panic";
 
-fn slow_fixture(depth: usize) -> String {
-    let mut src = String::from("let\n  f0 = x: { a = x; b = x; };\n");
-    for i in 1..depth {
-        let prev = i - 1;
+fn slow_fixture(bindings: usize) -> String {
+    let fields: String = (0..HELPER_FIELDS)
+        .map(|j| format!(" v{j} = [ y ]; w{j} = z: z y;"))
+        .collect();
+    let calls = " (g x).a".repeat(HELPER_CALLS);
+
+    let mut src = String::from("let\n");
+    for i in 0..bindings {
         src.push_str(&format!(
-            "  f{i} = x: let y = f{prev} x; in {{ a = y.a; b = y.b; c{i} = y; }} // y;\n"
+            "  f{i} = x: let g = y: {{ a = y;{fields} }}; in [{calls} ];\n"
         ));
     }
-    let last = depth - 1;
+    let last = bindings - 1;
     src.push_str(&format!("in f{last} 1\n"));
     src
 }
 
 /// A harness with slow.nix open and its inference running.
 async fn inferring_slow_file() -> LspTestHarness {
-    let mut h = LspTestHarness::new(&[("slow.nix", &slow_fixture(SLOW_FIXTURE_DEPTH))]).await;
+    let mut h = LspTestHarness::new(&[("slow.nix", &slow_fixture(SLOW_FIXTURE_BINDINGS))]).await;
     h.open("slow.nix").await;
     tokio::time::sleep(INFERENCE_START_GRACE).await;
     h

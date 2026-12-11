@@ -65,23 +65,34 @@ mod tests {
     use crate::diagnostic::TixDiagnosticKind;
     use crate::{CheckBuilder, CheckResult};
 
-    /// Nesting depth of `slow_fixture`. Each level roughly doubles the work.
-    const SLOW_DEPTH: usize = 12;
+    /// Bindings in `slow_fixture`; inference time is linear in it.
+    const SLOW_BINDINGS: usize = 8;
 
     /// Polls before the hook fires.
     const POLLS_BEFORE_CANCEL: usize = 3;
 
-    /// Nested let-polymorphic wrappers whose attrset types grow with depth.
+    /// Fields of each binding's local polymorphic helper.
+    const HELPER_FIELDS: usize = 60;
+
+    /// Instantiations of each helper.
+    const HELPER_CALLS: usize = 40;
+
+    /// Each binding instantiates a large local polymorphic helper many times:
+    /// heavy inference per line, linear in `bindings`.
     /// Mirrors `slow_fixture` in `lsp/tests/e2e_freshness.rs`.
-    fn slow_fixture(depth: usize) -> String {
-        let mut src = String::from("let\n  f0 = x: { a = x; b = x; };\n");
-        for i in 1..depth {
-            let prev = i - 1;
+    fn slow_fixture(bindings: usize) -> String {
+        let fields: String = (0..HELPER_FIELDS)
+            .map(|j| format!(" v{j} = [ y ]; w{j} = z: z y;"))
+            .collect();
+        let calls = " (g x).a".repeat(HELPER_CALLS);
+
+        let mut src = String::from("let\n");
+        for i in 0..bindings {
             src.push_str(&format!(
-                "  f{i} = x: let y = f{prev} x; in {{ a = y.a; b = y.b; c{i} = y; }} // y;\n"
+                "  f{i} = x: let g = y: {{ a = y;{fields} }}; in [{calls} ];\n"
             ));
         }
-        let last = depth - 1;
+        let last = bindings - 1;
         src.push_str(&format!("in f{last} 1\n"));
         src
     }
@@ -109,7 +120,7 @@ mod tests {
 
     #[test]
     fn cancel_stops_slow_inference() {
-        let src = slow_fixture(SLOW_DEPTH);
+        let src = slow_fixture(SLOW_BINDINGS);
         let (full, full_time) = run(&src, None);
         assert_eq!(full.outcome, InferOutcome::Complete);
 

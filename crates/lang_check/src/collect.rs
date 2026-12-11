@@ -2844,13 +2844,29 @@ mod tests {
     }
 
     #[test]
-    fn flatten_large_n_no_nesting_skips_dedup() {
-        // >64 members, no nesting → returns input unchanged (fast path).
+    fn flatten_large_n_dedups() {
         let a = TypeArena::new();
-        let members: Vec<OutputTy> = (0..70).map(OutputTy::TyVar).collect();
-        let result = flatten_union(&a, members.clone());
-        assert_eq!(result.len(), 70, "fast path should return all members");
-        assert_eq!(result, members);
+        let distinct: Vec<OutputTy> = (0..70).map(OutputTy::TyVar).collect();
+        let doubled = [distinct.clone(), distinct.clone()].concat();
+        assert_eq!(flatten_union(&a, doubled), distinct);
+    }
+
+    /// Nested `//` wrappers give a lambda param an intersection with 2^depth
+    /// members; a quadratic dedup made that 4^depth.
+    #[test]
+    fn flatten_wide_nested_is_linear() {
+        const MEMBERS: u32 = 1 << 16;
+        const BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let mut a = TypeArena::new();
+        let nested = isect(&mut a, (0..MEMBERS).map(OutputTy::TyVar).collect());
+
+        let t0 = Instant::now();
+        let result = flatten_intersection(&a, vec![nested, OutputTy::TyVar(0)]);
+        let elapsed = t0.elapsed();
+
+        assert_eq!(result.len(), MEMBERS as usize);
+        assert!(elapsed < BUDGET, "flattening took {elapsed:?}");
     }
 
     // -- factor_shared_from_intersection additional tests ---------------------

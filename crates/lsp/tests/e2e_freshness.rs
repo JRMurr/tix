@@ -12,27 +12,36 @@ use common::{LspTestHarness, TIMEOUT};
 use indoc::indoc;
 use std::time::Duration;
 
-/// Depth of the slow-inference fixture. LSP inference time grows ~3x per
-/// level in a debug build: 14 → 1.8s, 15 → 5.5s, 16 → ~16s, well past
-/// `TIMEOUT`. A release build is ~10x faster and would pass vacuously.
-const SLOW_FIXTURE_DEPTH: usize = 16;
+/// Bindings in the slow-inference fixture. Inference time is linear in it;
+/// 120 takes ~10s in a test build, well past `TIMEOUT`. A release build is
+/// faster and would pass vacuously.
+const SLOW_FIXTURE_BINDINGS: usize = 120;
+
+/// Fields of each binding's local polymorphic helper.
+const HELPER_FIELDS: usize = 60;
+
+/// Instantiations of each helper.
+const HELPER_CALLS: usize = 40;
 
 /// Time for the server to get from `didOpen` into inference of the slow
 /// fixture (parse + lower take milliseconds).
 const INFERENCE_START_GRACE: Duration = Duration::from_millis(500);
 
-/// A file whose inference is slow (exponential in `depth`; see the Lific bug
-/// on chained `//` wrappers). If that bug is fixed, this fixture must be
-/// replaced by another slow input or the cancellation test becomes vacuous.
-fn slow_fixture(depth: usize) -> String {
-    let mut src = String::from("let\n  f0 = x: { a = x; b = x; };\n");
-    for i in 1..depth {
-        let prev = i - 1;
+/// A file whose inference is slow: each binding instantiates a large local
+/// polymorphic helper many times, so inference is heavy per line.
+fn slow_fixture(bindings: usize) -> String {
+    let fields: String = (0..HELPER_FIELDS)
+        .map(|j| format!(" v{j} = [ y ]; w{j} = z: z y;"))
+        .collect();
+    let calls = " (g x).a".repeat(HELPER_CALLS);
+
+    let mut src = String::from("let\n");
+    for i in 0..bindings {
         src.push_str(&format!(
-            "  f{i} = x: let y = f{prev} x; in {{ a = y.a; b = y.b; c{i} = y; }} // y;\n"
+            "  f{i} = x: let g = y: {{ a = y;{fields} }}; in [{calls} ];\n"
         ));
     }
-    let last = depth - 1;
+    let last = bindings - 1;
     src.push_str(&format!("in f{last} 1\n"));
     src
 }
@@ -50,13 +59,13 @@ async fn completion_uses_last_check_while_new_check_runs() {
     h.open_and_wait("main.nix").await;
 
     // Same `foo`, plus the slow fixture's bindings; cursor after `foo.`.
-    let slow = slow_fixture(SLOW_FIXTURE_DEPTH);
+    let slow = slow_fixture(SLOW_FIXTURE_BINDINGS);
     let slow_bindings: String = slow
         .lines()
         .filter(|l| l.starts_with("  f"))
         .map(|l| format!("{l}\n"))
         .collect();
-    let last = SLOW_FIXTURE_DEPTH - 1;
+    let last = SLOW_FIXTURE_BINDINGS - 1;
     let edited =
         format!("let\n  foo = {{ bar = 1; }};\n{slow_bindings}  slow = f{last} 1;\nin foo.\n");
     let line = (edited.lines().count() - 1) as u32;
@@ -192,7 +201,7 @@ async fn watched_file_change_rechecks_importer() {
 /// the new text arrive promptly instead of after the stale run finishes.
 #[tokio::test]
 async fn edit_cancels_slow_inference() {
-    let mut h = LspTestHarness::new(&[("slow.nix", &slow_fixture(SLOW_FIXTURE_DEPTH))]).await;
+    let mut h = LspTestHarness::new(&[("slow.nix", &slow_fixture(SLOW_FIXTURE_BINDINGS))]).await;
 
     h.open("slow.nix").await;
     // Let the server start inferring the slow text; an edit sent right away

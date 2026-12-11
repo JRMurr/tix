@@ -497,26 +497,39 @@ fn deep_import_chain_grows_stack() {
 // Cancellation
 // =============================================================================
 
-/// Nesting depth of `slow_fixture`; each level roughly doubles the work.
-const SLOW_DEPTH: usize = 12;
+/// Bindings in `slow_fixture`; inference time is linear in it.
+const SLOW_BINDINGS: usize = 8;
+
+/// Fields of each binding's local polymorphic helper.
+const HELPER_FIELDS: usize = 60;
+
+/// Instantiations of each helper.
+const HELPER_CALLS: usize = 40;
+
+/// Fraction of the full check to wait before writing, so parsing is done.
+const INFERENCE_START_DIVISOR: u32 = 4;
 
 /// Same generator as `slow_fixture` in `tests/e2e_freshness.rs`.
-fn slow_fixture(depth: usize) -> String {
-    let mut src = String::from("let\n  f0 = x: { a = x; b = x; };\n");
-    for i in 1..depth {
-        let prev = i - 1;
+fn slow_fixture(bindings: usize) -> String {
+    let fields: String = (0..HELPER_FIELDS)
+        .map(|j| format!(" v{j} = [ y ]; w{j} = z: z y;"))
+        .collect();
+    let calls = " (g x).a".repeat(HELPER_CALLS);
+
+    let mut src = String::from("let\n");
+    for i in 0..bindings {
         src.push_str(&format!(
-            "  f{i} = x: let y = f{prev} x; in {{ a = y.a; b = y.b; c{i} = y; }} // y;\n"
+            "  f{i} = x: let g = y: {{ a = y;{fields} }}; in [{calls} ];\n"
         ));
     }
-    let last = depth - 1;
+    let last = bindings - 1;
     src.push_str(&format!("in f{last} 1\n"));
     src
 }
 
 #[test]
 fn write_cancels_running_check() {
-    let slow = slow_fixture(SLOW_DEPTH);
+    let slow = slow_fixture(SLOW_BINDINGS);
 
     // Uncancelled baseline.
     let mut baseline = Fixture::new(&[("slow.nix", &slow)]);
@@ -549,6 +562,10 @@ fn write_cancels_running_check() {
         std::thread::yield_now();
     }
     drop(check_key_seen);
+
+    // `check_file` parses first; a write landing there cancels at the next
+    // query boundary instead of mid-inference.
+    std::thread::sleep(full / INFERENCE_START_DIVISOR);
 
     let t0 = Instant::now();
     fx.db.change(&path, "1".into());
