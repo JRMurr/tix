@@ -53,6 +53,8 @@ Diagnostics are published for open files only, about 50 ms after the last edit, 
 
 Files that aren't open are never fully checked: an import only needs its target's exported type, which is inferred on demand. `[project] includes` in `tix.toml` doesn't make the LSP type-check files in the background (see [Project files](#project-files)).
 
+Opening a file whose imports reach a large tree pays for every file in it once. For example, a file importing nixpkgs' root (`import ../.. { }`) reaches about 16,000 files and takes about 20 seconds before its first diagnostics; files opened later reuse those exported types.
+
 ### Pull diagnostics
 
 Clients that declare `textDocument.diagnostic` (LSP 3.17, e.g. VS Code) pull diagnostics instead: the server advertises `diagnosticProvider` (identifier `tix`, inter-file dependencies, no workspace diagnostics) and stops publishing. Clients without it (e.g. Helix 25.07) keep getting pushed diagnostics.

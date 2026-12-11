@@ -124,6 +124,13 @@ Nix source → [lang_ast::lower] Parse with rnix → Tix AST
 - **Overload resolution is deferred**: operators like `+` and `*` are resolved after the SCC group is fully inferred.
 - **Recursive aliases tie the knot with a placeholder var**: `intern_alias_ref` hands back-references a fresh var and pins it to the finished `Named` (only when a List/Lambda/AttrSet guards the cycle; unguarded cycles degrade to `any`). Compaction can pin that var into a var-free cycle, so extrude has a placeholder for `Named` just like Lambda/AttrSet.
 
+### LSP architecture
+
+- `lsp/src/db/` — salsa database. Inputs: file text, config. Queries: `parse`, `syntax`, `imports`, `file_signature` (SignatureOnly inference, structural `Signature` Eq for early cutoff), `check_file` (Full inference, open files only), `diagnostics`. Import cycles fall back to ⊤.
+- `lsp/src/server/` — `lsp-server` main loop (rust-analyzer/ty style): notifications set inputs on the main thread; requests run on workers against database clones; writes cancel them via `salsa::Cancelled`, which inference polls through `CheckBuilder::cancel_check`.
+- Closed import targets are lowered without memoizing (`lower_untracked`): salsa's LRU only evicts at the next revision, so memoized syntax for a big import closure (nixpkgs: ~16k files) stays resident.
+- `tix check` doesn't use salsa: it runs `lang_check::coordinator::InferenceCoordinator`.
+
 ### Key files for type inference
 
 - `lang_check/src/infer.rs` — orchestration, SCC iteration, extrude, generalization

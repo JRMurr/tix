@@ -205,6 +205,16 @@ Writing an input cancels every query running on a database clone: salsa unwinds 
 
 Only query reads notice a pending write, so a request handler runs in two phases: it reads what it needs from queries (the outputs are `Arc`s, so nothing big is copied), then the scheduler drops its database clone and runs the feature code on that data. Slow feature code never delays an edit. Cross-file handlers (go to definition, references, rename, workspace symbols) read other files only through queries, so a write cancels them between files.
 
+### Memory
+
+What stays in memory, from largest to smallest:
+
+- **Open files**: parse tree, lowered module and source map, and the full check result. Closing a file frees its check result right away; at most 16 check results stay memoized.
+- **Import closure**: one exported type (`Signature`) per file reached through imports. Signatures are compacted and drop their hash-consing index. A closed file's syntax is lowered inside `file_signature` without memoizing, so it is freed once its signature exists; salsa's LRU only evicts at the next revision, too late to bound the peak of a first open.
+- **Workspace index**: syntax of `[project] includes` files, for references, rename and workspace symbols.
+
+`--mem-limit` bounds RSS during inference (E008 when exceeded). The binary uses jemalloc, which returns freed memory to the OS more readily than glibc malloc. `tix.debug.memory` reports memo counts per query.
+
 ## Key source files
 
 | File | Role |
@@ -224,7 +234,9 @@ Only query reads notice a pending write, so a request handler runs in two phases
 | `lang_check/src/builtins.rs` | Nix builtin type synthesis |
 | `lang_check/src/aliases.rs` | TypeAliasRegistry (loads stubs, resolves aliases) |
 | `lang_check/src/imports.rs` | Import scanning, demand-driven cross-file resolution |
-| `lang_check/src/coordinator.rs` | Concurrent multi-file inference coordinator |
+| `lang_check/src/coordinator.rs` | Concurrent multi-file inference coordinator (`tix check`) |
+| `lsp/src/db/` | Salsa database: inputs, syntax, signature, check and diagnostics queries |
+| `lsp/src/server/` | Main loop, worker scheduler, request handlers |
 
 ## References
 

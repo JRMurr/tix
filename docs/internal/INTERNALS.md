@@ -57,9 +57,9 @@ When converting from internal bounds to output types:
 - **Negative positions** (inputs, parameters): variables expand to the intersection of their upper bounds
 - Lambda params flip polarity
 
-### Salsa for incremental computation
+### Salsa for incremental computation (LSP only)
 
-Type checking results are cached via [salsa](https://github.com/salsa-rs/salsa) queries. Re-checking after an edit only recomputes what changed.
+The LSP keeps its analysis in a [salsa](https://github.com/salsa-rs/salsa) database (`lsp/src/db/`): re-checking after an edit only recomputes what changed, and stops where a file's exported type comes out equal. `lang_ast`, `lang_check` and `tix check` stay salsa-free; `tix check` uses `InferenceCoordinator`. See `docs/src/internals.md` ("LSP architecture").
 
 ### Overload resolution is deferred
 
