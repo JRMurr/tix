@@ -71,9 +71,9 @@ tix lsp --log-level trace    # maximum verbosity
 
 ### `--mem-limit`
 
-The LSP sets an RSS (resident memory) limit at startup to prevent runaway inference from consuming all system memory. The default is **80% of system RAM** (detected via `sysconf`; falls back to 3200 MiB if detection fails). A hard `RLIMIT_AS` backstop is set to 2.5× the RSS limit to accommodate virtual address space overhead.
+The LSP caps the process RSS (resident memory) that type inference may use. The default is **min(2 GiB, 25% of system RAM)** (RAM detected via `sysconf`; 2 GiB if detection fails).
 
-Override with the `--mem-limit` flag (value in MiB, sets the RSS limit directly) or the `TIX_MEM_LIMIT` environment variable:
+Override with the `--mem-limit` flag or the `TIX_MEM_LIMIT` environment variable (both in MiB; the flag wins). `0` disables the limit. An invalid `TIX_MEM_LIMIT` value is ignored with a warning.
 
 ```bash
 tix lsp --mem-limit 8192     # 8 GiB RSS limit
@@ -81,7 +81,9 @@ tix lsp --mem-limit 0        # no limit
 TIX_MEM_LIMIT=8192 tix lsp   # 8 GiB (env var, lower priority than --mem-limit)
 ```
 
-When process RSS exceeds the limit, inference bails out early — returning partial results instead of crashing. Background analysis of project files is also paused when RSS is high.
+The limit applies to every inference the server runs: open and edited files, imports inferred on demand, and background analysis of project files. When process RSS exceeds it, inference bails out with partial results and an [E008](diagnostics/e008.md) diagnostic instead of growing until the editor or OS kills the server. Background analysis also stops early when RSS is over the limit.
+
+The limit is process-wide, not per file. Inferences run concurrently, so a large inference in one file can push RSS over the limit and make an unrelated small file bail too. Editing the file re-runs inference.
 
 ## Editor setup
 

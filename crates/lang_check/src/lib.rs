@@ -300,7 +300,7 @@ pub fn run_partial_inference(
 ) -> HashMap<smol_str::SmolStr, OwnedTy> {
     let aliases = load_inline_aliases(Arc::clone(&inputs.registry), &inputs.module);
 
-    let check = CheckCtx::new(
+    let mut check = CheckCtx::new(
         &inputs.module,
         &inputs.name_res,
         &inputs.module_indices.binding_expr,
@@ -308,6 +308,9 @@ pub fn run_partial_inference(
         inputs.import_types.clone(),
         Arc::clone(&inputs.context_args),
     );
+    if let Some(limit) = inputs.rss_limit_mb {
+        check = check.with_rss_limit(limit);
+    }
 
     let (result, _diagnostics) =
         check.infer_prog_up_to_group(inputs.grouped_defs.clone(), stop_after_group);
@@ -616,8 +619,9 @@ pub struct InferenceInputs {
     pub import_diagnostics: Vec<TixDiagnostic>,
     pub context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
     /// RSS limit in MB. When process RSS exceeds this, inference bails out
-    /// with partial results to avoid OOM from RLIMIT_AS. `None` means no
-    /// RSS-based limit (CLI default).
+    /// with partial results instead of running unbounded. `None` means no
+    /// RSS-based limit (CLI default). RSS is process-wide, so concurrent
+    /// inferences count against the same limit.
     pub rss_limit_mb: Option<f64>,
     /// Polled during inference; when it fires the result is `Cancelled`.
     pub cancel_check: Option<CancelCheck>,
@@ -976,8 +980,8 @@ pub struct CheckCtx<'db> {
 
     /// Optional RSS limit in MB. When set, `should_bail()` periodically
     /// checks the process RSS and triggers early exit if it exceeds this
-    /// threshold. This prevents OOM crashes from RLIMIT_AS by bailing out
-    /// before virtual address space is exhausted (virtual >> RSS).
+    /// threshold, so the process degrades gracefully instead of being
+    /// OOM-killed.
     rss_limit_mb: Option<f64>,
 
     /// Caller-supplied cancellation hook, polled alongside the RSS check.
@@ -1084,8 +1088,7 @@ impl<'db> CheckCtx<'db> {
     }
 
     /// Set an RSS limit in MB. When RSS exceeds this threshold, inference
-    /// bails out with partial results. Used by the LSP to prevent OOM
-    /// crashes from RLIMIT_AS.
+    /// bails out with partial results. Used by the LSP to bound memory.
     pub fn with_rss_limit(mut self, limit_mb: f64) -> Self {
         self.rss_limit_mb = Some(limit_mb);
         self

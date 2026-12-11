@@ -143,7 +143,7 @@ enum Command {
 
     /// Start the Language Server (LSP) on stdin/stdout
     Lsp {
-        /// RSS memory limit in MiB (default: 80% of system RAM).
+        /// Inference RSS limit in MiB (default: min(2 GiB, 25% of RAM)).
         /// Set to 0 to disable. Overrides TIX_MEM_LIMIT env var.
         #[arg(long, value_name = "MIB")]
         mem_limit: Option<u64>,

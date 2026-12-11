@@ -98,6 +98,9 @@ pub struct InferenceCoordinator {
     /// Forward dependency index: importer → list of imported files.
     /// Used for O(old_import_count) cleanup when deps change.
     forward_deps: Mutex<HashMap<PathBuf, Vec<PathBuf>>>,
+
+    /// RSS limit (MB) for demand-driven inference. `None` disables it.
+    rss_limit_mb: Option<f64>,
 }
 
 /// State of a file's type exports in the coordinator cache.
@@ -151,11 +154,18 @@ pub struct TypeImportResolution {
 
 impl InferenceCoordinator {
     pub fn new() -> Self {
+        Self::with_rss_limit(None)
+    }
+
+    /// Coordinator whose demand-driven inferences bail out once process RSS
+    /// exceeds `rss_limit_mb`.
+    pub fn with_rss_limit(rss_limit_mb: Option<f64>) -> Self {
         Self {
             cache: DashMap::new(),
             type_export_cache: DashMap::new(),
             reverse_deps: Mutex::new(HashMap::default()),
             forward_deps: Mutex::new(HashMap::default()),
+            rss_limit_mb,
         }
     }
 
@@ -412,7 +422,7 @@ impl InferenceCoordinator {
             import_types: import_resolution.types,
             import_diagnostics: vec![],
             context_args: bundle.context_args,
-            rss_limit_mb: None,
+            rss_limit_mb: self.rss_limit_mb,
             cancel_check: None,
             file_path: Some(path.to_path_buf()),
             imported_type_exports: HashMap::default(),
@@ -565,7 +575,7 @@ impl InferenceCoordinator {
             import_types: import_resolution.types,
             import_diagnostics,
             context_args: bundle.context_args,
-            rss_limit_mb: None,
+            rss_limit_mb: self.rss_limit_mb,
             cancel_check: None,
             file_path: Some(path.to_path_buf()),
             imported_type_exports,
@@ -1028,6 +1038,24 @@ mod tests {
         let result2 = coord.demand_file(&a_path, &provider);
         assert!(result2.is_some());
         assert!(coord.get_signature(&b_path).is_some());
+    }
+
+    /// Demand-inferred imports honour the coordinator's RSS limit.
+    #[test]
+    fn demand_respects_rss_limit() {
+        // Any running process exceeds 1 MB RSS, so inference must bail.
+        const TINY_LIMIT_MB: f64 = 1.0;
+
+        let dir = tempfile::tempdir().unwrap();
+        let b_path = write_nix(dir.path(), "b.nix", "{ x = 1; y = x: x; }");
+        let a_contents = format!("import {}", b_path.display());
+        let a_path = write_nix(dir.path(), "a.nix", &a_contents);
+
+        let provider = TestSyntaxProvider::new();
+        let coord = InferenceCoordinator::with_rss_limit(Some(TINY_LIMIT_MB));
+
+        let a = coord.demand_file(&a_path, &provider).unwrap();
+        assert_eq!(a.check_result.outcome, InferOutcome::BailedOut);
     }
 
     /// Two threads demanding the same file concurrently: exactly one computes,

@@ -112,8 +112,7 @@ impl TixLanguageServer {
             .ok(); // Ignored if pool already initialized.
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let mut analysis_state = AnalysisState::new(registry);
-        analysis_state.rss_limit_mb = rss_limit_mb;
+        let analysis_state = AnalysisState::with_rss_limit(registry, rss_limit_mb);
 
         // Clone the coordinator Arc before moving analysis_state into the Mutex.
         // The analysis loop uses it outside the state lock for demand-driven
@@ -679,10 +678,9 @@ fn spawn_analysis_loop(
 
                 // Phase C: Type inference (NO mutex held). CPU-bound — runs
                 // on the blocking pool so hover/completion stay responsive.
-                // User-triggered files skip the RSS limit so editing works
-                // even when RSS is high. Background files go through warmup.
+                // Inputs carry the RSS limit: past it, inference bails with
+                // partial results and an InferenceAborted diagnostic.
                 let mut inference_inputs = inference_inputs;
-                inference_inputs.core.rss_limit_mb = None;
                 let flag = Arc::clone(&cancel_flag);
                 inference_inputs.core.cancel_check =
                     Some(lang_check::CancelCheck::new(move || {

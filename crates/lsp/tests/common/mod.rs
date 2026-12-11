@@ -60,7 +60,7 @@ pub struct DebugStats {
 /// Start the server, speaking framed LSP over `stream`.
 ///
 /// The only code that knows the server implementation and its runtime model.
-fn spawn_server(stream: StdUnixStream, registry: TypeAliasRegistry) {
+fn spawn_server(stream: StdUnixStream, registry: TypeAliasRegistry, rss_limit_mb: Option<f64>) {
     use tower_lsp::{LspService, Server};
 
     stream
@@ -71,7 +71,7 @@ fn spawn_server(stream: StdUnixStream, registry: TypeAliasRegistry) {
         .into_split();
 
     let (service, socket) =
-        LspService::new(|client| TixLanguageServer::new(client, registry, None));
+        LspService::new(|client| TixLanguageServer::new(client, registry, rss_limit_mb));
     tokio::spawn(Server::new(read, write, socket).serve(service));
 }
 
@@ -267,7 +267,17 @@ impl LspTestHarness {
             TypeAliasRegistry::with_builtins()
         };
 
-        Self::start(TempProject::new(files), registry).await
+        Self::start(TempProject::new(files), registry, None).await
+    }
+
+    /// Create a harness whose inferences bail once RSS exceeds `rss_limit_mb`.
+    pub async fn with_rss_limit(files: &[(&str, &str)], rss_limit_mb: f64) -> Self {
+        Self::start(
+            TempProject::new(files),
+            TypeAliasRegistry::new(),
+            Some(rss_limit_mb),
+        )
+        .await
     }
 
     /// Create a harness rooted at an existing directory (e.g. nixpkgs lib/).
@@ -278,14 +288,19 @@ impl LspTestHarness {
         Self::start(
             TempProject::from_existing(root),
             TypeAliasRegistry::with_builtins(),
+            None,
         )
         .await
     }
 
     /// Connect to a fresh server and run the initialize handshake.
-    async fn start(workspace: TempProject, registry: TypeAliasRegistry) -> Self {
+    async fn start(
+        workspace: TempProject,
+        registry: TypeAliasRegistry,
+        rss_limit_mb: Option<f64>,
+    ) -> Self {
         let (client_end, server_end) = StdUnixStream::pair().expect("socket pair");
-        spawn_server(server_end, registry);
+        spawn_server(server_end, registry, rss_limit_mb);
 
         client_end
             .set_nonblocking(true)

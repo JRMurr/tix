@@ -424,20 +424,27 @@ pub struct AnalysisState {
     /// for demand-driven import resolution.
     pub coordinator: Arc<InferenceCoordinator>,
     /// RSS limit in MB for inference. When process RSS exceeds this, inference
-    /// bails out with partial results to prevent OOM crashes from RLIMIT_AS.
+    /// bails out with partial results instead of running unbounded.
     pub rss_limit_mb: Option<f64>,
 }
 
 impl AnalysisState {
+    #[cfg(test)]
     pub fn new(registry: TypeAliasRegistry) -> Self {
+        Self::with_rss_limit(registry, None)
+    }
+
+    /// State whose inferences (including demand-inferred imports) bail out
+    /// once process RSS exceeds `rss_limit_mb`.
+    pub fn with_rss_limit(registry: TypeAliasRegistry, rss_limit_mb: Option<f64>) -> Self {
         Self {
             registry: Arc::new(registry),
             #[cfg(test)]
             files: HashMap::default(),
             project_config: None,
             config_dir: None,
-            coordinator: Arc::new(InferenceCoordinator::new()),
-            rss_limit_mb: None,
+            coordinator: Arc::new(InferenceCoordinator::with_rss_limit(rss_limit_mb)),
+            rss_limit_mb,
         }
     }
 
