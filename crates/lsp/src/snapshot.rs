@@ -48,8 +48,8 @@ pub fn syntax_snapshots(db: &TixDatabase, paths: &[PathBuf]) -> DashMap<PathBuf,
         .collect()
 }
 
-/// Copies the query outputs into the shape handlers read. Memoized, so the
-/// copy is made once per change of the file, not per request.
+/// The query outputs in the shape handlers read, shared (`Arc`s) rather
+/// than copied. Memoized per change of the file.
 #[salsa::tracked(returns(clone), no_eq, lru = 32)]
 fn syntax_data(db: &dyn Db, file: SourceFile) -> Arc<SyntaxData> {
     let syntax = db::syntax(db, file);
@@ -63,11 +63,11 @@ fn syntax_data(db: &dyn Db, file: SourceFile) -> Arc<SyntaxData> {
     Arc::new(SyntaxData {
         parsed: db::parse(db, file).parse().clone(),
         line_index: db::line_index(db, file).clone(),
-        module: data.module.clone(),
-        module_indices: data.indices.clone(),
-        source_map: (**syntax.source_map(db)).clone(),
-        name_res: data.name_res.clone(),
-        scopes: data.scopes.clone(),
+        module: Arc::clone(&data.module),
+        module_indices: Arc::clone(&data.indices),
+        source_map: Arc::clone(syntax.source_map(db)),
+        name_res: Arc::clone(&data.name_res),
+        scopes: Arc::clone(&data.scopes),
         import_targets: imports.targets.clone(),
         name_to_import: imports.name_to_import.clone(),
         context_arg_types,

@@ -55,13 +55,14 @@ pub fn line_index(db: &dyn Db, file: SourceFile) -> LineIndex {
 
 /// Position-independent lowering output. Compared by value, so edits that
 /// don't change the AST (whitespace, comments) stop here.
+/// Fields are `Arc`s so handler snapshots share them instead of copying.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ModuleData {
-    pub module: Module,
-    pub indices: ModuleIndices,
-    pub name_res: NameResolution,
+    pub module: Arc<Module>,
+    pub indices: Arc<ModuleIndices>,
+    pub name_res: Arc<NameResolution>,
     pub grouped_defs: GroupedDefs,
-    pub scopes: ModuleScopes,
+    pub scopes: Arc<ModuleScopes>,
 }
 
 /// Lowering output split into separately tracked fields: readers of
@@ -85,11 +86,11 @@ pub fn syntax(db: &dyn Db, file: SourceFile) -> Syntax<'_> {
         tracing::info_span!("syntax", file = %lang_ast::display_path(file.path(db))).entered();
     let r = lang_ast::run_syntax_pipeline_on(parse(db, file).tree());
     let module = ModuleData {
-        module: r.module,
-        indices: r.module_indices,
-        name_res: r.name_res,
+        module: Arc::new(r.module),
+        indices: Arc::new(r.module_indices),
+        name_res: Arc::new(r.name_res),
         grouped_defs: r.grouped_defs,
-        scopes: r.scopes,
+        scopes: Arc::new(r.scopes),
     };
     Syntax::new(db, Arc::new(module), Arc::new(r.source_map))
 }

@@ -197,9 +197,9 @@ fn base_inputs(
     mode: InferenceMode,
 ) -> InferenceInputs {
     InferenceInputs {
-        module: data.module.clone(),
-        module_indices: data.indices.clone(),
-        name_res: data.name_res.clone(),
+        module: (*data.module).clone(),
+        module_indices: (*data.indices).clone(),
+        name_res: (*data.name_res).clone(),
         grouped_defs: data.grouped_defs.clone(),
         registry: Config::get(db).registry(db),
         import_types: HashMap::default(),
