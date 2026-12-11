@@ -1,0 +1,644 @@
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use lang_check::aliases::TypeAliasRegistry;
+use lang_check::diagnostic::TixDiagnosticKind;
+use salsa::plumbing::AsId;
+use salsa::{Database, DatabaseKeyIndex};
+
+use super::*;
+use crate::test_util::TempProject;
+
+// =============================================================================
+// Helpers
+// =============================================================================
+
+const CHECK_FILE: &str = "check_file";
+const FILE_SIGNATURE: &str = "file_signature";
+const IMPORTS: &str = "imports";
+const PARSE: &str = "parse";
+const DIAGNOSTICS: &str = "diagnostics";
+
+struct Fixture {
+    project: TempProject,
+    db: TixDatabase,
+    log: EventLog,
+}
+
+impl Fixture {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let project = TempProject::new(files);
+        let (db, log) = TixDatabase::with_event_log(TypeAliasRegistry::default());
+        Self { project, db, log }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.project.root_dir().join(name)
+    }
+
+    fn open(&mut self, name: &str) -> PathBuf {
+        let path = self.path(name);
+        let text = std::fs::read_to_string(&path).expect("fixture file exists");
+        self.db.open(&path, text.into());
+        path
+    }
+
+    /// Rewrite a closed file on disk and notify the database.
+    fn write_disk(&mut self, name: &str, text: &str) {
+        self.project.write_file(name, text);
+        self.db.file_changed_on_disk(&self.path(name));
+    }
+
+    fn file(&self, name: &str) -> SourceFile {
+        self.db.vfs.get(&self.path(name)).expect("file is known")
+    }
+
+    /// Whether `query` executed for `name` since the log was last cleared.
+    fn ran(&self, events: &[DatabaseKeyIndex], query: &str, name: &str) -> bool {
+        let id = self.file(name).as_id();
+        events.iter().any(|key| {
+            key.key_index() == id && self.db.ingredient_debug_name(key.ingredient_index()) == query
+        })
+    }
+
+    /// Names of queries executed, for failure messages.
+    fn describe(&self, events: &[DatabaseKeyIndex]) -> Vec<String> {
+        events
+            .iter()
+            .map(|k| {
+                format!(
+                    "{}({:?})",
+                    self.db.ingredient_debug_name(k.ingredient_index()),
+                    k.key_index()
+                )
+            })
+            .collect()
+    }
+
+    fn diag_codes(&self, name: &str) -> Vec<String> {
+        self.db
+            .file_diagnostics(&self.path(name))
+            .iter()
+            .filter_map(|d| match &d.code {
+                Some(tower_lsp::lsp_types::NumberOrString::String(code)) => Some(code.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn has_kind(result: &CheckResult, pred: impl Fn(&TixDiagnosticKind) -> bool) -> bool {
+    result.diagnostics.iter().any(|d| pred(&d.kind))
+}
+
+const LEAF_A: &str = "{ a = 1; }";
+const MID: &str = "import ./leaf.nix";
+const MAIN_USES_A: &str = "let m = import ./mid.nix; in m.a + 1";
+
+fn chain() -> Fixture {
+    Fixture::new(&[
+        ("main.nix", MAIN_USES_A),
+        ("mid.nix", MID),
+        ("leaf.nix", LEAF_A),
+    ])
+}
+
+fn is_missing_field(kind: &TixDiagnosticKind) -> bool {
+    matches!(kind, TixDiagnosticKind::MissingField { .. })
+}
+
+// =============================================================================
+// Invalidation through closed intermediate imports
+// =============================================================================
+
+#[test]
+fn leaf_export_change_rechecks_main() {
+    let mut fx = chain();
+    let main = fx.open("main.nix");
+    let before = fx.db.check(&main).expect("main is open");
+    assert!(
+        !has_kind(&before, is_missing_field),
+        "{:?}",
+        before.diagnostics
+    );
+    fx.log.take();
+
+    fx.write_disk("leaf.nix", "{ b = 1; }");
+    let after = fx.db.check(&main).expect("main is open");
+
+    let events = fx.log.take();
+    assert!(
+        fx.ran(&events, CHECK_FILE, "main.nix"),
+        "{:?}",
+        fx.describe(&events)
+    );
+    assert!(
+        has_kind(&after, is_missing_field),
+        "{:?}",
+        after.diagnostics
+    );
+    assert!(fx.diag_codes("main.nix").contains(&"E002".to_string()));
+}
+
+#[test]
+fn leaf_body_change_keeps_main_check() {
+    let mut fx = chain();
+    let main = fx.open("main.nix");
+    fx.db.check(&main);
+    fx.log.take();
+
+    // Same exported type: `{ a: int }`.
+    fx.write_disk("leaf.nix", "{ a = 2; }");
+    fx.db.check(&main);
+
+    let events = fx.log.take();
+    assert!(
+        fx.ran(&events, FILE_SIGNATURE, "leaf.nix"),
+        "{:?}",
+        fx.describe(&events)
+    );
+    assert!(
+        !fx.ran(&events, FILE_SIGNATURE, "mid.nix"),
+        "{:?}",
+        fx.describe(&events)
+    );
+    assert!(
+        !fx.ran(&events, CHECK_FILE, "main.nix"),
+        "{:?}",
+        fx.describe(&events)
+    );
+}
+
+#[test]
+fn whitespace_edit_stops_at_parse() {
+    let mut fx = chain();
+    let main = fx.open("main.nix");
+    fx.db.check(&main);
+    fx.db.file_diagnostics(&main);
+    fx.log.take();
+
+    fx.db.change(&main, format!("  {MAIN_USES_A}\n\n").into());
+    fx.write_disk("leaf.nix", &format!("\n{LEAF_A}  "));
+    fx.db.check(&main);
+    fx.db.file_diagnostics(&main);
+
+    let events = fx.log.take();
+    let describe = fx.describe(&events);
+    assert!(fx.ran(&events, PARSE, "main.nix"), "{describe:?}");
+    assert!(fx.ran(&events, PARSE, "leaf.nix"), "{describe:?}");
+    // Byte offsets moved, so diagnostics are rebuilt.
+    assert!(fx.ran(&events, DIAGNOSTICS, "main.nix"), "{describe:?}");
+    for (query, file) in [
+        (IMPORTS, "main.nix"),
+        (IMPORTS, "leaf.nix"),
+        (FILE_SIGNATURE, "leaf.nix"),
+        (CHECK_FILE, "main.nix"),
+    ] {
+        assert!(
+            !fx.ran(&events, query, file),
+            "{query}({file}): {describe:?}"
+        );
+    }
+}
+
+// =============================================================================
+// Open/close lifecycle
+// =============================================================================
+
+#[test]
+fn imports_never_get_full_check() {
+    let mut fx = chain();
+    let main = fx.open("main.nix");
+    fx.db.check(&main);
+    fx.db.file_diagnostics(&main);
+
+    let events = fx.log.take();
+    assert!(fx.ran(&events, CHECK_FILE, "main.nix"));
+    assert!(fx.ran(&events, FILE_SIGNATURE, "leaf.nix"));
+    assert!(
+        !fx.ran(&events, CHECK_FILE, "mid.nix"),
+        "{:?}",
+        fx.describe(&events)
+    );
+    assert!(
+        !fx.ran(&events, CHECK_FILE, "leaf.nix"),
+        "{:?}",
+        fx.describe(&events)
+    );
+    assert_eq!(fx.db.live_check_files(), vec![main]);
+}
+
+#[test]
+fn close_frees_check_result() {
+    let mut fx = chain();
+    let main = fx.open("main.nix");
+    let result = Arc::downgrade(&fx.db.check(&main).expect("main is open"));
+    assert!(result.upgrade().is_some());
+
+    fx.db.close(&main);
+
+    assert!(result.upgrade().is_none(), "check result outlived close");
+    assert!(fx.db.live_check_files().is_empty());
+    assert!(fx.db.check(&main).is_none());
+    assert!(fx.db.file_diagnostics(&main).is_empty());
+}
+
+#[test]
+fn reopen_rechecks() {
+    let mut fx = chain();
+    let main = fx.open("main.nix");
+    fx.db.check(&main);
+    fx.db.close(&main);
+    fx.open("main.nix");
+
+    assert!(fx.db.check(&main).is_some());
+}
+
+#[test]
+fn buffer_wins_over_disk_while_open() {
+    let mut fx = chain();
+    let leaf = fx.open("leaf.nix");
+    fx.db.change(&leaf, "{ a = 1; b = 2; }".into());
+    fx.write_disk("leaf.nix", "{ }");
+
+    let main = fx.open("main.nix");
+    let result = fx.db.check(&main).expect("main is open");
+    assert!(
+        !has_kind(&result, is_missing_field),
+        "{:?}",
+        result.diagnostics
+    );
+
+    // Closing the leaf falls back to the disk text, which lacks `a`.
+    fx.db.close(&leaf);
+    let result = fx.db.check(&main).expect("main is open");
+    assert!(
+        has_kind(&result, is_missing_field),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+// =============================================================================
+// Missing files, cycles, deep chains
+// =============================================================================
+
+#[test]
+fn missing_import_resolves_once_created() {
+    let mut fx = Fixture::new(&[("main.nix", "(import ./leaf.nix).a + 1")]);
+    let main = fx.open("main.nix");
+
+    let result = fx.db.check(&main).expect("main is open");
+    assert!(
+        has_kind(&result, |k| matches!(
+            k,
+            TixDiagnosticKind::ImportNotFound { .. }
+        )),
+        "{:?}",
+        result.diagnostics
+    );
+
+    fx.write_disk("leaf.nix", "{ b = 1; }");
+    let result = fx.db.check(&main).expect("main is open");
+    assert!(
+        !has_kind(&result, |k| matches!(
+            k,
+            TixDiagnosticKind::ImportNotFound { .. }
+        )),
+        "{:?}",
+        result.diagnostics
+    );
+    assert!(
+        has_kind(&result, is_missing_field),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn import_cycle_is_silent_top() {
+    let mut fx = Fixture::new(&[
+        ("a.nix", "(import ./b.nix) + 1"),
+        ("b.nix", "import ./a.nix"),
+    ]);
+    let a = fx.open("a.nix");
+
+    // ⊤ for the back edge: `+ 1` on it is no error, and value-import
+    // cycles are not reported (as in the coordinator).
+    let result = fx.db.check(&a).expect("a is open");
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(*file_signature(&fx.db, fx.file("a.nix")), FileSig::Cycle);
+    assert_eq!(*file_signature(&fx.db, fx.file("b.nix")), FileSig::Cycle);
+}
+
+const TYPEOF_A: &str = "let /** type: y :: typeof import(\"./a.nix\") */ y = 1; in y";
+const TYPEOF_B: &str = "let /** type: x :: typeof import(\"./b.nix\") */ x = 1; in x";
+
+/// A type-import cycle that doesn't lead back to the checked file is not
+/// reported there; its target is just ⊤.
+#[test]
+fn foreign_type_import_cycle_is_silent() {
+    let mut fx = Fixture::new(&[
+        ("main.nix", TYPEOF_A),
+        ("a.nix", TYPEOF_B),
+        ("b.nix", TYPEOF_A),
+    ]);
+    let main = fx.open("main.nix");
+
+    let result = fx.db.check(&main).expect("main is open");
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+}
+
+#[test]
+fn type_import_cycle_reports_e016() {
+    let mut fx = Fixture::new(&[
+        (
+            "a.nix",
+            "let /** type: x :: typeof import(\"./b.nix\") */ x = 1; in x",
+        ),
+        (
+            "b.nix",
+            "let /** type: y :: typeof import(\"./a.nix\") */ y = 1; in y",
+        ),
+    ]);
+    let a = fx.open("a.nix");
+
+    let result = fx.db.check(&a).expect("a is open");
+    assert!(
+        has_kind(&result, |k| matches!(
+            k,
+            TixDiagnosticKind::CyclicTypeImport { .. }
+        )),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+/// Files in the deep-chain test.
+const CHAIN_LEN: usize = 200;
+
+/// Far below `WORKER_STACK_SIZE`: the signature recursion must grow the
+/// stack itself (it overflows here without `with_stack`).
+const SMALL_STACK: usize = 256 * 1024;
+
+#[test]
+fn deep_import_chain_grows_stack() {
+    let mut files: Vec<(String, String)> = (0..CHAIN_LEN - 1)
+        .map(|i| {
+            let next = i + 1;
+            let text = format!("(import ./f{next}.nix) // {{ f{i} = {i}; }}");
+            (format!("f{i}.nix"), text)
+        })
+        .collect();
+    files.push((format!("f{}.nix", CHAIN_LEN - 1), "{ last = true; }".into()));
+    let borrowed: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(n, t)| (n.as_str(), t.as_str()))
+        .collect();
+    let mut fx = Fixture::new(&borrowed);
+    let root = fx.open("f0.nix");
+
+    let db = fx.db.clone();
+    let result = std::thread::Builder::new()
+        .stack_size(SMALL_STACK)
+        .spawn(move || db.check(&root))
+        .expect("spawn")
+        .join()
+        .expect("deep chain overflowed or panicked")
+        .expect("root is open");
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+
+    let FileSig::Typed(sig) = file_signature(&fx.db, fx.file("f0.nix")) else {
+        panic!("f0 has no signature");
+    };
+    assert!(sig.to_string().contains("last"), "{sig}");
+}
+
+// =============================================================================
+// Cancellation
+// =============================================================================
+
+/// Nesting depth of `slow_fixture`; each level roughly doubles the work.
+const SLOW_DEPTH: usize = 12;
+
+/// Same generator as `slow_fixture` in `tests/e2e_freshness.rs`.
+fn slow_fixture(depth: usize) -> String {
+    let mut src = String::from("let\n  f0 = x: { a = x; b = x; };\n");
+    for i in 1..depth {
+        let prev = i - 1;
+        src.push_str(&format!(
+            "  f{i} = x: let y = f{prev} x; in {{ a = y.a; b = y.b; c{i} = y; }} // y;\n"
+        ));
+    }
+    let last = depth - 1;
+    src.push_str(&format!("in f{last} 1\n"));
+    src
+}
+
+#[test]
+fn write_cancels_running_check() {
+    let slow = slow_fixture(SLOW_DEPTH);
+
+    // Uncancelled baseline.
+    let mut baseline = Fixture::new(&[("slow.nix", &slow)]);
+    let path = baseline.open("slow.nix");
+    let t0 = Instant::now();
+    baseline.db.check(&path).expect("slow is open");
+    let full = t0.elapsed();
+
+    let mut fx = Fixture::new(&[("slow.nix", &slow)]);
+    let path = fx.open("slow.nix");
+    let check_key_seen = {
+        let log = fx.log.clone();
+        let db = fx.db.clone();
+        let file = fx.file("slow.nix").as_id();
+        move || {
+            log.snapshot().iter().any(|k| {
+                k.key_index() == file
+                    && db.ingredient_debug_name(k.ingredient_index()) == CHECK_FILE
+            })
+        }
+    };
+
+    let worker_db = fx.db.clone();
+    let worker_path = path.clone();
+    let worker = std::thread::spawn(move || {
+        salsa::Cancelled::catch(AssertUnwindSafe(|| worker_db.check(&worker_path)))
+    });
+
+    while !check_key_seen() {
+        std::thread::yield_now();
+    }
+    drop(check_key_seen);
+
+    let t0 = Instant::now();
+    fx.db.change(&path, "1".into());
+    let latency = t0.elapsed();
+
+    let outcome = worker
+        .join()
+        .expect("worker panicked with a non-cancel panic");
+    assert!(outcome.is_err(), "check finished instead of cancelling");
+    assert!(
+        latency * 4 < full,
+        "cancel took {latency:?}, full check {full:?}"
+    );
+    // Fresh state after the write.
+    assert!(fx.db.check(&path).is_some());
+}
+
+// =============================================================================
+// Context args and stats
+// =============================================================================
+
+#[test]
+fn context_args_come_from_preloaded_config() {
+    let mut fx = Fixture::new(&[
+        ("modules/a.nix", "{ helper, ... }: helper 1"),
+        ("other.nix", "1"),
+        ("ctx.tix", "val helper :: int -> string;"),
+    ]);
+    let cfg: ProjectConfig = toml::from_str(
+        r#"
+        [context.mods]
+        includes = ["modules/*.nix"]
+        stubs = ["./ctx.tix"]
+        "#,
+    )
+    .expect("valid tix.toml");
+    let dir = fx.project.root_dir();
+    fx.db
+        .set_config(TypeAliasRegistry::default(), Some((&cfg, &dir)));
+
+    let a = fx.db.file(&fx.path("modules/a.nix"));
+    let other = fx.db.file(&fx.path("other.nix"));
+    assert!(context_args(&fx.db, a).0.contains_key("helper"));
+    assert!(context_args(&fx.db, other).0.is_empty());
+}
+
+#[test]
+fn query_stats_count_memos() {
+    let mut fx = chain();
+    let main = fx.open("main.nix");
+    fx.db.check(&main);
+
+    let stats = fx.db.query_stats();
+    let count = |name: &str| stats.iter().find(|s| s.name == name).map_or(0, |s| s.count);
+    assert_eq!(count(CHECK_FILE), 1, "{stats:?}");
+    assert_eq!(count(FILE_SIGNATURE), 2, "{stats:?}");
+}
+
+// =============================================================================
+// Diagnostics parity with the current server pipeline
+// =============================================================================
+
+/// Diagnostics the current server publishes for `main` in `project`:
+/// phase A + demand-driven phase B + inference + `build_diagnostics`.
+fn server_diagnostics(main: &Path) -> Vec<tower_lsp::lsp_types::Diagnostic> {
+    let text = std::fs::read_to_string(main).expect("main exists");
+    let mut state = crate::state::AnalysisState::new(TypeAliasRegistry::default());
+    let provider = crate::state::LspSyntaxProvider::new(Arc::clone(&state.registry));
+    let (syntax, intermediate, _) = state.update_syntax_phase_a(main.to_path_buf(), text.clone());
+    let (inputs, _, _, _) =
+        crate::state::resolve_imports_phase_b(&state.coordinator, Some(&provider), &intermediate);
+    let (result, _) = crate::state::run_inference(&inputs);
+
+    let root = syntax.parsed.tree();
+    let src = crate::diagnostics::DiagnosticSource {
+        module: &syntax.module,
+        source_map: &syntax.source_map,
+        line_index: &syntax.line_index,
+        root: &root,
+        source_text: &text,
+    };
+    let uri = tower_lsp::lsp_types::Url::from_file_path(main).expect("absolute path");
+    crate::diagnostics::build_lsp_diagnostics(
+        &src,
+        result.diagnostics.clone(),
+        &result,
+        &uri,
+        &crate::config::DiagnosticsConfig::default(),
+    )
+}
+
+/// `(files, file to open)`. Drawn from the e2e diagnostics and multi-file
+/// tests.
+fn parity_fixtures() -> Vec<(Vec<(&'static str, &'static str)>, &'static str)> {
+    vec![
+        (vec![("main.nix", "let x = undefined_var; in x")], "main.nix"),
+        (vec![("main.nix", "let x = 1; x = 2; in x")], "main.nix"),
+        (vec![("main.nix", "let f = x: x + 1; in f \"s\"")], "main.nix"),
+        (
+            vec![(
+                "main.nix",
+                "let\n  # tix-ignore\n  x = undefined_a;\n  y = undefined_b;\nin x + y",
+            )],
+            "main.nix",
+        ),
+        (vec![("main.nix", "# tix-nocheck\nlet x = nope; in x")], "main.nix"),
+        (vec![("main.nix", "let f = x: x; y = f; in y")], "main.nix"),
+        (vec![("main.nix", "import ./missing.nix")], "main.nix"),
+        (vec![("main.nix", "import <somewhere>")], "main.nix"),
+        (
+            vec![
+                ("main.nix", "let l = import ./leaf.nix; in l.b"),
+                ("leaf.nix", "{ a = 1; }"),
+            ],
+            "main.nix",
+        ),
+        (
+            vec![
+                ("main.nix", MAIN_USES_A),
+                ("mid.nix", MID),
+                ("leaf.nix", "{ b = 1; }"),
+            ],
+            "main.nix",
+        ),
+        (
+            vec![
+                (
+                    "main.nix",
+                    "let callPackage = f: a: f {}; in (callPackage ./pkg.nix {}).name + 1",
+                ),
+                ("pkg.nix", "{ }: { name = \"n\"; }"),
+            ],
+            "main.nix",
+        ),
+        (
+            vec![
+                (
+                    "main.nix",
+                    "let /** type: x :: import(\"./types.nix\").T */ x = { a = \"s\"; }; in x",
+                ),
+                ("types.nix", "/** type T = { a: int }; */ 1"),
+            ],
+            "main.nix",
+        ),
+        (
+            vec![
+                (
+                    "main.nix",
+                    "/** type S = typeof scope; */\nlet scope = { f = x: x; }; in import ./pkg.nix scope",
+                ),
+                (
+                    "pkg.nix",
+                    "/** type: args :: import(\"./main.nix\").S */\nargs: args.f 1",
+                ),
+            ],
+            "pkg.nix",
+        ),
+    ]
+}
+
+#[test]
+fn diagnostics_match_server_pipeline() {
+    for (files, open) in parity_fixtures() {
+        let mut fx = Fixture::new(&files);
+        let path = fx.open(open);
+        let expected = server_diagnostics(&path);
+        let actual = fx.db.file_diagnostics(&path);
+        assert_eq!(*actual, expected, "fixture {files:?}");
+    }
+}

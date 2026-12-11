@@ -1,0 +1,175 @@
+// ==============================================================================
+// Syntax queries: parse, lower, imports, context args
+// ==============================================================================
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+
+use comment_parser::ParsedTy;
+use lang_ast::NameResolution;
+use lang_ast::{ExprId, GroupedDefs, Module, ModuleIndices, ModuleScopes, ModuleSourceMap, NameId};
+use lang_check::imports::{resolve_import_types_with, ImportLookup};
+use rustc_hash::FxHashMap as HashMap;
+use smol_str::SmolStr;
+
+use super::inputs::{Config, SourceFile};
+use super::Db;
+use crate::convert::LineIndex;
+
+/// A parsed file. Holds the green tree (`Send`); call [`Parsed::tree`] for
+/// an `rnix::Root` at the use site.
+#[derive(Clone)]
+pub struct Parsed(rnix::Parse<rnix::Root>);
+
+impl Parsed {
+    pub fn tree(&self) -> rnix::Root {
+        self.0.tree()
+    }
+}
+
+/// Missing files parse as empty text. At most 128 trees stay memoized;
+/// evicted ones are re-parsed on demand.
+#[salsa::tracked(returns(ref), no_eq, lru = 128)]
+pub fn parse(db: &dyn Db, file: SourceFile) -> Parsed {
+    let text = file.text(db).unwrap_or_default();
+    Parsed(rnix::Root::parse(&text))
+}
+
+/// Whether the file exists. Separate from `text` so text edits don't
+/// invalidate readers that only care about existence.
+#[salsa::tracked]
+pub fn file_exists(db: &dyn Db, file: SourceFile) -> bool {
+    file.text(db).is_some()
+}
+
+#[salsa::tracked(returns(ref), no_eq)]
+pub fn line_index(db: &dyn Db, file: SourceFile) -> LineIndex {
+    LineIndex::new(file.text(db).unwrap_or_default())
+}
+
+/// Position-independent lowering output. Compared by value, so edits that
+/// don't change the AST (whitespace, comments) stop here.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ModuleData {
+    pub module: Module,
+    pub indices: ModuleIndices,
+    pub name_res: NameResolution,
+    pub grouped_defs: GroupedDefs,
+    pub scopes: ModuleScopes,
+}
+
+/// Lowering output split into separately tracked fields: readers of
+/// `module` are only invalidated when it changes, while `source_map`
+/// (byte offsets, which shift on nearly every edit) is never compared.
+#[salsa::tracked]
+pub struct Syntax<'db> {
+    #[tracked]
+    #[returns(ref)]
+    pub module: Arc<ModuleData>,
+
+    #[tracked]
+    #[no_eq]
+    #[returns(ref)]
+    pub source_map: Arc<ModuleSourceMap>,
+}
+
+#[salsa::tracked]
+pub fn syntax(db: &dyn Db, file: SourceFile) -> Syntax<'_> {
+    let _span =
+        tracing::info_span!("syntax", file = %lang_ast::display_path(file.path(db))).entered();
+    let r = lang_ast::run_syntax_pipeline_on(parse(db, file).tree());
+    let module = ModuleData {
+        module: r.module,
+        indices: r.module_indices,
+        name_res: r.name_res,
+        grouped_defs: r.grouped_defs,
+        scopes: r.scopes,
+    };
+    Syntax::new(db, Arc::new(module), Arc::new(r.source_map))
+}
+
+/// Shorthand for the module half of [`syntax`].
+pub fn module_data(db: &dyn Db, file: SourceFile) -> &Arc<ModuleData> {
+    syntax(db, file).module(db)
+}
+
+/// Directory that relative imports of `file` resolve against.
+pub fn base_dir(db: &dyn Db, file: SourceFile) -> PathBuf {
+    file.path(db)
+        .parent()
+        .unwrap_or(Path::new("/"))
+        .to_path_buf()
+}
+
+/// Resolved value-import paths of a file. Path resolution only: no types.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FileImports {
+    /// Import sub-expressions (Apply, Reference, Literal) → target path.
+    pub targets: HashMap<ExprId, PathBuf>,
+    /// Names bound to an import → target path (Select-through-import nav).
+    pub name_to_import: HashMap<NameId, PathBuf>,
+    /// Distinct target paths, sorted.
+    pub paths: Vec<PathBuf>,
+}
+
+#[salsa::tracked(returns(ref))]
+pub fn imports(db: &dyn Db, file: SourceFile) -> Arc<FileImports> {
+    let data = module_data(db, file);
+    let dir = base_dir(db, file);
+    let registry = Config::get(db).registry(db);
+
+    let resolution = resolve_import_types_with(
+        &data.module,
+        &data.name_res,
+        &dir,
+        |_| ImportLookup::Untyped,
+        Some(&registry),
+    );
+    let name_to_import = crate::state::build_name_to_import(
+        &data.module,
+        &resolution.targets,
+        &data.grouped_defs,
+        Some(&dir),
+    );
+    let paths: BTreeSet<PathBuf> = resolution.targets.values().cloned().collect();
+
+    Arc::new(FileImports {
+        targets: resolution.targets,
+        name_to_import,
+        paths: paths.into_iter().collect(),
+    })
+}
+
+/// Context args (tix.toml `[context.*]`) for a file. Compared by pointer:
+/// the maps are shared with the preloaded config and only change with it.
+#[derive(Clone, Debug)]
+pub struct ContextArgs(pub Arc<HashMap<SmolStr, ParsedTy>>);
+
+impl Default for ContextArgs {
+    /// One shared empty map, so files without a context compare equal.
+    fn default() -> Self {
+        static EMPTY: LazyLock<Arc<HashMap<SmolStr, ParsedTy>>> = LazyLock::new(Arc::default);
+        Self(Arc::clone(&EMPTY))
+    }
+}
+
+impl PartialEq for ContextArgs {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ContextArgs {}
+
+#[salsa::tracked(returns(ref))]
+pub fn context_args(db: &dyn Db, file: SourceFile) -> ContextArgs {
+    let contexts = Config::get(db).contexts(db);
+    let Some(dir) = &contexts.config_dir else {
+        return ContextArgs::default();
+    };
+
+    crate::project_config::context_for_file(file.path(db), dir, &contexts.contexts)
+        .map(|ctx| ContextArgs(Arc::clone(&ctx.args)))
+        .unwrap_or_default()
+}

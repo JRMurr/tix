@@ -2,6 +2,7 @@ mod code_actions;
 mod completion;
 mod config;
 pub mod convert;
+pub mod db;
 mod diagnostics;
 mod document_highlight;
 mod document_link;

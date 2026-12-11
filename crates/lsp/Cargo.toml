@@ -29,6 +29,7 @@ toml = { workspace = true }
 globset = { workspace = true }
 thiserror = { workspace = true }
 dirs = { workspace = true }
+salsa = { workspace = true }
 
 [dev-dependencies]
 tix-lsp = { path = ".", features = ["test_support"] }
