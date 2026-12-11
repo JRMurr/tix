@@ -566,11 +566,8 @@ fn literal_base(pattern: &str) -> (PathBuf, Reach) {
 }
 
 /// Recursively walk `dir`, matching files against the matcher's globs using
-/// paths relative to its root.
-/// Note: `walk_dir_matching` does not follow directory symlinks recursively
-/// (it uses `read_dir` which lists entries without following symlinks for
-/// directories). This is intentional to avoid potential infinite loops from
-/// circular symlinks.
+/// paths relative to its root. Directory symlinks are not followed (circular
+/// ones would loop); file symlinks are.
 fn walk_dir_matching(
     matcher: &ProjectMatcher,
     dir: &Path,
@@ -587,7 +584,9 @@ fn walk_dir_matching(
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        // `file_type` does not follow symlinks.
+        let is_real_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_real_dir {
             // Skip excluded directories.
             if let Some(ref gs) = exclude_set {
                 let relative = path.strip_prefix(root).unwrap_or(&path);
@@ -651,6 +650,30 @@ mod tests {
         let anywhere = config_with_includes(vec!["**/*.nix"]);
         let m = ProjectMatcher::new(&anywhere, Path::new("/proj")).unwrap();
         assert!(m.may_contain(Path::new("deep/dir")));
+    }
+
+    /// Regression: circular directory symlinks made the walk loop (two
+    /// self-links give 2^40 paths before the kernel's symlink limit).
+    #[test]
+    fn walk_skips_circular_dir_symlinks() {
+        const WALK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.nix"), "1").unwrap();
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("loop1")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("loop2")).unwrap();
+
+        let config = config_with_includes(vec!["**/*.nix"]);
+        let root = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(resolve_include_globs(&config, &root));
+        });
+
+        let paths = rx
+            .recv_timeout(WALK_TIMEOUT)
+            .expect("walk should terminate");
+        assert_eq!(paths.len(), 1, "{paths:?}");
     }
 
     #[test]
