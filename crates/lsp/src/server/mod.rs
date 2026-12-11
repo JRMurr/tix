@@ -21,8 +21,10 @@
 // (`DIAGNOSTICS_DEBOUNCE`), one job computes `diagnostics(file)` for every
 // open file and the main loop publishes those that changed. Input changes
 // bump a generation counter, so results from before a change are dropped.
+// Clients that support pull diagnostics get those instead (`pull_diags`).
 
 mod handlers;
+mod pull_diags;
 mod scheduler;
 
 use std::path::{Path, PathBuf};
@@ -50,6 +52,7 @@ use crate::db::TixDatabase;
 use crate::project_config::ProjectConfig;
 use crate::store_stubs::GeneratedStubs;
 use handlers::{uri_to_path, Ctx};
+use pull_diags::{PullState, Scope};
 use scheduler::{guarded, Failure, Lane, Pool};
 
 /// `workspace/executeCommand`: canonical paths of files whose full check
@@ -93,10 +96,13 @@ pub fn run(
     rss_limit_mb: Option<f64>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (init_id, init_params) = connection.initialize_start()?;
+
+    let pull = PullState::negotiate(&init_params["capabilities"]);
     let params: InitializeParams = serde_json::from_value(init_params)
         .map_err(|e| format!("invalid initialize params: {e}"))?;
 
     let mut server = Server::new(connection.sender.clone(), registry, rss_limit_mb);
+    server.pull = pull;
     let result = server.initialize(params);
     let result = serde_json::to_value(result).expect("InitializeResult serializes");
     connection.initialize_finish(init_id, result)?;
@@ -152,6 +158,8 @@ struct Server {
     diagnostics_config: DiagnosticsConfig,
     /// The client supports dynamic `didChangeWatchedFiles` registration.
     watch_files: bool,
+    /// `Some` when the client pulls diagnostics; `None` means push.
+    pull: Option<PullState>,
 
     open: HashMap<PathBuf, OpenFile>,
     /// Last published (version, diagnostics) per open file.
@@ -191,6 +199,7 @@ impl Server {
             generated: None,
             diagnostics_config: DiagnosticsConfig::default(),
             watch_files: false,
+            pull: None,
             open: HashMap::default(),
             published: HashMap::default(),
             generation: 0,
@@ -246,8 +255,10 @@ impl Server {
         self.apply_config();
         self.watch_files = supports_watching(&params.capabilities);
 
+        let mut capabilities = capabilities();
+        capabilities.diagnostic_provider = self.pull.as_ref().map(|_| pull_diags::provider());
         InitializeResult {
-            capabilities: capabilities(),
+            capabilities,
             server_info: Some(ServerInfo {
                 name: "tix".into(),
                 version: Some(crate::VERSION.into()),
@@ -410,7 +421,7 @@ impl Server {
         self.db.set_config(registry, project);
         self.db
             .set_diagnostics_config(self.diagnostics_config.clone());
-        self.inputs_changed();
+        self.inputs_changed(Scope::Workspace);
     }
 
     /// Ask the client to watch the files the server depends on.
@@ -472,7 +483,7 @@ impl Server {
                 version: doc.version,
             },
         );
-        self.inputs_changed();
+        self.inputs_changed(Scope::Document);
     }
 
     fn did_change(&mut self, params: DidChangeTextDocumentParams) {
@@ -488,7 +499,7 @@ impl Server {
         if let Some(open) = self.open.get_mut(&path) {
             open.version = doc.version;
         }
-        self.inputs_changed();
+        self.inputs_changed(Scope::Document);
     }
 
     fn did_close(&mut self, params: DidCloseTextDocumentParams) {
@@ -497,9 +508,13 @@ impl Server {
             self.db.close(&path);
             self.open.remove(&path);
             self.published.remove(&path);
-            self.inputs_changed();
+            self.inputs_changed(Scope::Workspace);
         }
 
+        // Pull clients drop a closed document's diagnostics themselves.
+        if self.pull.is_some() {
+            return;
+        }
         self.notify::<PublishDiagnostics>(PublishDiagnosticsParams {
             uri,
             diagnostics: Vec::new(),
@@ -537,7 +552,7 @@ impl Server {
         }
         self.db
             .set_diagnostics_config(self.diagnostics_config.clone());
-        self.inputs_changed();
+        self.inputs_changed(Scope::Workspace);
     }
 
     fn did_change_watched_files(&mut self, params: DidChangeWatchedFilesParams) {
@@ -571,7 +586,7 @@ impl Server {
         } else if rescan {
             self.db.rescan_project();
         }
-        self.inputs_changed();
+        self.inputs_changed(Scope::Workspace);
     }
 
     /// tix.toml or a stub file changed: reload the project and registry.
@@ -580,7 +595,10 @@ impl Server {
         self.apply_config();
     }
 
-    fn inputs_changed(&mut self) {
+    fn inputs_changed(&mut self, scope: Scope) {
+        if let Some(pull) = &mut self.pull {
+            pull.note_change(scope, self.open.len());
+        }
         self.generation += 1;
         self.diagnostics_due = Some(Instant::now() + DIAGNOSTICS_DEBOUNCE);
     }
@@ -678,6 +696,16 @@ impl Server {
                 Normal,
                 No,
                 handlers::workspace_symbol,
+            ),
+            req::DocumentDiagnosticRequest::METHOD => self.spawn::<req::DocumentDiagnosticRequest>(
+                req,
+                Normal,
+                Yes,
+                // All work is queries, so it runs in phase 1; phase 2 just hands it back.
+                |db, ctx, params| {
+                    let report = pull_diags::document_diagnostic(db, ctx, params);
+                    Box::new(move || report)
+                },
             ),
             req::ExecuteCommand::METHOD => self.execute_command(req),
             method => {
@@ -877,10 +905,18 @@ impl Server {
     // Diagnostics
     // -------------------------------------------------------------------------
 
-    /// One job computes every open file's diagnostics on a fresh snapshot.
+    /// Pull mode: send a pending refresh. Push mode: one job computes every
+    /// open file's diagnostics on a fresh snapshot.
     /// Files are checked one at a time to bound memory.
     fn schedule_diagnostics(&mut self) {
         self.diagnostics_due = None;
+        if let Some(pull) = &mut self.pull {
+            if pull.take_refresh() {
+                self.send_request::<req::WorkspaceDiagnosticRefresh>(());
+            }
+            return;
+        }
+
         let generation = self.generation;
         let files: Vec<(PathBuf, i32)> = self
             .open

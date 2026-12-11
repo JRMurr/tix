@@ -10,8 +10,8 @@
 // Tasks on the harness side:
 // - writer: frames and writes every outgoing message, in order.
 // - reader: routes responses to their waiting request by id, buffers
-//   notifications for `wait_for_diagnostics`, and answers server→client
-//   requests with defaults so the server never blocks on us.
+//   notifications (and server→client requests) for `wait_for_*`, and answers
+//   server→client requests with defaults so the server never blocks on us.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -41,6 +41,16 @@ pub const DEBUG_STATS_COMMAND: &str = "tix.debug.stats";
 
 const CONTENT_LENGTH: &str = "Content-Length";
 const PUBLISH_DIAGNOSTICS: &str = "textDocument/publishDiagnostics";
+
+/// Diagnostics model the harness client declares at initialize.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClientDiagnostics {
+    /// No `textDocument.diagnostic` capability: the server pushes.
+    Push,
+    /// Pull diagnostics plus `workspace/diagnostic/refresh` support.
+    Pull,
+}
 
 /// Response of [`DEBUG_STATS_COMMAND`].
 #[allow(dead_code)]
@@ -187,6 +197,8 @@ fn route(
         (Some(method), Some(id)) => {
             let result = client_reply(method, &msg["params"]);
             let _ = outbox.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+            // Buffered too, so tests can observe e.g. diagnostic refreshes.
+            let _ = notifs.send(msg);
         }
         (Some(_), None) => {
             let _ = notifs.send(msg);
@@ -290,7 +302,24 @@ impl LspTestHarness {
             TypeAliasRegistry::with_builtins()
         };
 
-        Self::start(TempProject::new(files), registry, None).await
+        Self::start(
+            TempProject::new(files),
+            registry,
+            None,
+            ClientDiagnostics::Push,
+        )
+        .await
+    }
+
+    /// Create a harness whose client declares the given diagnostics model.
+    pub async fn with_diagnostics(files: &[(&str, &str)], mode: ClientDiagnostics) -> Self {
+        Self::start(
+            TempProject::new(files),
+            TypeAliasRegistry::new(),
+            None,
+            mode,
+        )
+        .await
     }
 
     /// Create a harness whose inferences bail once RSS exceeds `rss_limit_mb`.
@@ -299,6 +328,7 @@ impl LspTestHarness {
             TempProject::new(files),
             TypeAliasRegistry::new(),
             Some(rss_limit_mb),
+            ClientDiagnostics::Push,
         )
         .await
     }
@@ -312,6 +342,7 @@ impl LspTestHarness {
             TempProject::from_existing(root),
             TypeAliasRegistry::with_builtins(),
             None,
+            ClientDiagnostics::Push,
         )
         .await
     }
@@ -321,6 +352,7 @@ impl LspTestHarness {
         workspace: TempProject,
         registry: TypeAliasRegistry,
         rss_limit_mb: Option<f64>,
+        diagnostics: ClientDiagnostics,
     ) -> Self {
         let (client_end, server_end) = StdUnixStream::pair().expect("socket pair");
         spawn_server(server_end, registry, rss_limit_mb);
@@ -357,7 +389,14 @@ impl LspTestHarness {
         };
 
         let root_uri = file_uri(&harness.workspace.root_dir());
-        let init = json!({ "capabilities": {}, "rootUri": root_uri.as_str() });
+        let capabilities = match diagnostics {
+            ClientDiagnostics::Push => json!({}),
+            ClientDiagnostics::Pull => json!({
+                "textDocument": { "diagnostic": { "dynamicRegistration": false } },
+                "workspace": { "diagnostics": { "refreshSupport": true } },
+            }),
+        };
+        let init = json!({ "capabilities": capabilities, "rootUri": root_uri.as_str() });
         harness
             .request("initialize", init)
             .await
@@ -768,6 +807,34 @@ impl LspTestHarness {
     ) -> Option<PublishDiagnosticsParams> {
         let path = self.workspace.path(name);
         self.wait_for_diagnostics_abs(&path, timeout).await
+    }
+
+    /// Pull diagnostics (`textDocument/diagnostic`) for a file.
+    pub async fn pull_diagnostics(
+        &mut self,
+        name: &str,
+        previous_result_id: Option<&str>,
+    ) -> Option<DocumentDiagnosticReport> {
+        let params = json!({
+            "textDocument": { "uri": self.uri(name).as_str() },
+            "previousResultId": previous_result_id,
+        });
+        self.query("textDocument/diagnostic", params).await
+    }
+
+    /// Wait for a server→client request with the given method. Skips other
+    /// buffered messages. `false` on timeout.
+    pub async fn wait_for_server_request(&mut self, method: &str, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let Ok(Some(msg)) = tokio::time::timeout_at(deadline, self.notif_rx.recv()).await
+            else {
+                return false;
+            };
+            if msg["method"] == method && msg.get("id").is_some() {
+                return true;
+            }
+        }
     }
 
     /// Non-blocking drain of all buffered notifications. Returns all

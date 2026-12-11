@@ -53,6 +53,14 @@ Diagnostics are published for open files only, about 50 ms after the last edit, 
 
 Files that aren't open are never fully checked: an import only needs its target's exported type, which is inferred on demand. `[project] includes` in `tix.toml` doesn't make the LSP type-check files in the background (see [Project files](#project-files)).
 
+### Pull diagnostics
+
+Clients that declare `textDocument.diagnostic` (LSP 3.17, e.g. VS Code) pull diagnostics instead: the server advertises `diagnosticProvider` (identifier `tix`, inter-file dependencies, no workspace diagnostics) and stops publishing. Clients without it (e.g. Helix 25.07) keep getting pushed diagnostics.
+
+- Each `textDocument/diagnostic` response carries a `resultId` hashed from the diagnostics; a request whose `previousResultId` still matches gets `unchanged`.
+- A request interrupted by an edit is re-run on the new text, not answered with an error.
+- The client re-pulls the document it edits. When a change may affect other open files (an edit while another file is open, a closed file, a watched-file change, a config or stub reload), the server sends `workspace/diagnostic/refresh`, debounced like the push path, if the client declares `workspace.diagnostics.refreshSupport`. Without refresh support, other files update on their next pull.
+
 ### Project files
 
 The files matched by `[project] includes` in `tix.toml`, plus the open files, are the workspace for cross-file features: find references, rename and workspace symbols reach them whether they are open or not. Indexing them only parses them; it never type-checks them.
