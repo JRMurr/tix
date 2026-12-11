@@ -338,6 +338,79 @@ pub fn resolve_context_for_file(
     Ok(Arc::default())
 }
 
+/// A `[context.*]` entry with its stubs loaded and its globs compiled, so
+/// matching a file against it needs no registry mutation.
+#[derive(Debug)]
+pub struct LoadedContext {
+    includes: globset::GlobSet,
+    excludes: globset::GlobSet,
+    pub args: Arc<HashMap<SmolStr, ParsedTy>>,
+}
+
+/// Load every context's stubs up front. Mirrors the per-file stub loading of
+/// [`resolve_context_for_file`]: a failing single-stub context yields no args,
+/// a failing entry of a multi-stub context is skipped.
+pub fn load_contexts(
+    config: &ProjectConfig,
+    config_dir: &Path,
+    registry: &mut TypeAliasRegistry,
+) -> Vec<LoadedContext> {
+    config
+        .context
+        .iter()
+        .map(|(name, ctx)| {
+            let mut merged = HashMap::default();
+            for entry in &ctx.stubs {
+                match load_stub_entry(entry, config_dir, registry) {
+                    Ok(args) if ctx.stubs.len() == 1 => {
+                        return context_globs(ctx, args);
+                    }
+                    Ok(args) => merged.extend(args.iter().map(|(k, v)| (k.clone(), v.clone()))),
+                    Err(e) => log::warn!("Failed to load context '{name}' stub '{entry}': {e}"),
+                }
+            }
+            context_globs(ctx, Arc::new(merged))
+        })
+        .collect()
+}
+
+fn context_globs(ctx: &ContextConfig, args: Arc<HashMap<SmolStr, ParsedTy>>) -> LoadedContext {
+    LoadedContext {
+        includes: glob_set(&ctx.includes),
+        excludes: glob_set(&ctx.excludes),
+        args,
+    }
+}
+
+/// Compile patterns, skipping invalid ones (as `resolve_context_for_file` does).
+fn glob_set(patterns: &[String]) -> globset::GlobSet {
+    let mut builder = globset::GlobSetBuilder::new();
+    for pattern in patterns {
+        if let Ok(glob) = globset::GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+        {
+            builder.add(glob);
+        }
+    }
+    builder
+        .build()
+        .unwrap_or_else(|_| globset::GlobSet::empty())
+}
+
+/// The first loaded context whose globs match `file_path`. Pure: same order
+/// and matching rules as [`resolve_context_for_file`].
+pub fn context_for_file<'a>(
+    file_path: &Path,
+    config_dir: &Path,
+    contexts: &'a [LoadedContext],
+) -> Option<&'a LoadedContext> {
+    let relative = file_path.strip_prefix(config_dir).unwrap_or(file_path);
+    contexts
+        .iter()
+        .find(|ctx| ctx.includes.is_match(relative) && !ctx.excludes.is_match(relative))
+}
+
 /// Expand the `[project] includes` glob patterns into concrete file paths.
 ///
 /// Patterns are relative to `config_dir` (the directory containing tix.toml).

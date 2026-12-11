@@ -248,39 +248,15 @@ fn build_diagnostics(
     source_text: &str,
     dc: &DiagnosticsConfig,
 ) -> Vec<Diagnostic> {
-    if !dc.enable || syntax.module.nocheck {
-        return vec![];
-    }
     let root = syntax.parsed.tree();
-
-    let filtered = if syntax.module.ignore_lines.is_empty() {
-        diagnostics
-    } else {
-        lang_check::diagnostic::filter_ignored_diagnostics(
-            diagnostics,
-            &syntax.module.ignore_lines,
-            &syntax.source_map,
-            root.syntax(),
-            source_text,
-        )
+    let src = crate::diagnostics::DiagnosticSource {
+        module: &syntax.module,
+        source_map: &syntax.source_map,
+        line_index: &syntax.line_index,
+        root: &root,
+        source_text,
     };
-
-    let mut diags = crate::diagnostics::to_lsp_diagnostics(
-        &filtered,
-        &syntax.source_map,
-        &syntax.line_index,
-        &root,
-        uri,
-    );
-    diags.extend(crate::diagnostics::unknown_type_diagnostics(
-        check_result,
-        &syntax.module,
-        &syntax.source_map,
-        &syntax.line_index,
-        &root,
-        dc.unknown_type,
-    ));
-    diags
+    crate::diagnostics::build_lsp_diagnostics(&src, diagnostics, check_result, uri, dc)
 }
 
 /// Single analysis loop task (like rust-analyzer's `GlobalState::run()`).

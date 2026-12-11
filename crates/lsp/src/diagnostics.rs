@@ -14,8 +14,55 @@ use tower_lsp::lsp_types::{
     NumberOrString, Range, Url,
 };
 
-use crate::config::DiagnosticLevel;
+use crate::config::{DiagnosticLevel, DiagnosticsConfig};
 use crate::convert::LineIndex;
+
+/// Syntax-side inputs for [`build_lsp_diagnostics`], all from one analysis.
+pub struct DiagnosticSource<'a> {
+    pub module: &'a Module,
+    pub source_map: &'a ModuleSourceMap,
+    pub line_index: &'a LineIndex,
+    pub root: &'a rnix::Root,
+    pub source_text: &'a str,
+}
+
+/// Build the LSP diagnostics for one analyzed file: honors the diagnostics
+/// config and the module's `# tix: nocheck` directive, applies `# tix-ignore`
+/// line filtering, and appends unknown-type hints.
+pub fn build_lsp_diagnostics(
+    src: &DiagnosticSource,
+    diagnostics: Vec<TixDiagnostic>,
+    check_result: &CheckResult,
+    uri: &Url,
+    dc: &DiagnosticsConfig,
+) -> Vec<Diagnostic> {
+    if !dc.enable || src.module.nocheck {
+        return vec![];
+    }
+
+    let filtered = if src.module.ignore_lines.is_empty() {
+        diagnostics
+    } else {
+        lang_check::diagnostic::filter_ignored_diagnostics(
+            diagnostics,
+            &src.module.ignore_lines,
+            src.source_map,
+            src.root.syntax(),
+            src.source_text,
+        )
+    };
+
+    let mut diags = to_lsp_diagnostics(&filtered, src.source_map, src.line_index, src.root, uri);
+    diags.extend(unknown_type_diagnostics(
+        check_result,
+        src.module,
+        src.source_map,
+        src.line_index,
+        src.root,
+        dc.unknown_type,
+    ));
+    diags
+}
 
 /// Convert collected TixDiagnostics into LSP diagnostics.
 /// Each diagnostic is mapped to the source range of its associated expression,
