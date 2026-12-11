@@ -405,10 +405,10 @@ impl InferenceCoordinator {
         );
 
         let inputs = InferenceInputs {
-            module: bundle.module,
-            module_indices: bundle.module_indices,
-            name_res: bundle.name_res,
-            grouped_defs: bundle.grouped_defs,
+            module: Arc::new(bundle.module),
+            module_indices: Arc::new(bundle.module_indices),
+            name_res: Arc::new(bundle.name_res),
+            grouped_defs: Arc::new(bundle.grouped_defs),
             registry: bundle.registry,
             import_types: import_resolution.types,
             import_diagnostics: vec![],
@@ -555,10 +555,10 @@ impl InferenceCoordinator {
 
         // Build InferenceInputs and run inference.
         let inputs = InferenceInputs {
-            module: bundle.module,
-            module_indices: bundle.module_indices,
-            name_res: bundle.name_res,
-            grouped_defs: bundle.grouped_defs,
+            module: Arc::new(bundle.module),
+            module_indices: Arc::new(bundle.module_indices),
+            name_res: Arc::new(bundle.name_res),
+            grouped_defs: Arc::new(bundle.grouped_defs),
             registry: bundle.registry,
             import_types: import_resolution.types,
             import_diagnostics,

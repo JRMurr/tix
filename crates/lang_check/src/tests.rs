@@ -9624,10 +9624,10 @@ fn run_partial_inference_basic() {
     let r = lang_ast::run_syntax_pipeline(nix);
 
     let inputs = crate::InferenceInputs {
-        module: r.module,
-        module_indices: r.module_indices,
-        name_res: r.name_res,
-        grouped_defs: r.grouped_defs,
+        module: Arc::new(r.module),
+        module_indices: Arc::new(r.module_indices),
+        name_res: Arc::new(r.name_res),
+        grouped_defs: Arc::new(r.grouped_defs),
         registry: Arc::new(TypeAliasRegistry::default()),
         import_types: HashMap::default(),
         import_diagnostics: vec![],

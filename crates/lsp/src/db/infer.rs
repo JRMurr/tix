@@ -206,10 +206,10 @@ fn base_inputs(
     mode: InferenceMode,
 ) -> InferenceInputs {
     InferenceInputs {
-        module: (*data.module).clone(),
-        module_indices: (*data.indices).clone(),
-        name_res: (*data.name_res).clone(),
-        grouped_defs: data.grouped_defs.clone(),
+        module: Arc::clone(&data.module),
+        module_indices: Arc::clone(&data.indices),
+        name_res: Arc::clone(&data.name_res),
+        grouped_defs: Arc::clone(&data.grouped_defs),
         registry: Config::get(db).registry(db),
         import_types: HashMap::default(),
         import_diagnostics: Vec::new(),

@@ -61,7 +61,7 @@ pub struct ModuleData {
     pub module: Arc<Module>,
     pub indices: Arc<ModuleIndices>,
     pub name_res: Arc<NameResolution>,
-    pub grouped_defs: GroupedDefs,
+    pub grouped_defs: Arc<GroupedDefs>,
     pub scopes: Arc<ModuleScopes>,
 }
 
@@ -124,7 +124,7 @@ fn split(r: lang_ast::SyntaxResult) -> (ModuleData, ModuleSourceMap) {
         module: Arc::new(r.module),
         indices: Arc::new(r.module_indices),
         name_res: Arc::new(r.name_res),
-        grouped_defs: r.grouped_defs,
+        grouped_defs: Arc::new(r.grouped_defs),
         scopes: Arc::new(r.scopes),
     };
     (module, r.source_map)

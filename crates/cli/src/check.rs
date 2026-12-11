@@ -112,10 +112,10 @@ fn infer_bundle(
         lang_check::imports::import_errors_to_diagnostics(&import_resolution.errors);
 
     let inputs = lang_check::InferenceInputs {
-        module: bundle.module,
-        module_indices: bundle.module_indices,
-        name_res: bundle.name_res,
-        grouped_defs: bundle.grouped_defs,
+        module: Arc::new(bundle.module),
+        module_indices: Arc::new(bundle.module_indices),
+        name_res: Arc::new(bundle.name_res),
+        grouped_defs: Arc::new(bundle.grouped_defs),
         registry: bundle.registry,
         import_types: import_resolution.types,
         import_diagnostics,

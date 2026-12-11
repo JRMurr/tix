@@ -313,7 +313,7 @@ pub fn run_partial_inference(
     }
 
     let (result, _diagnostics) =
-        check.infer_prog_up_to_group(inputs.grouped_defs.clone(), stop_after_group);
+        check.infer_prog_up_to_group((*inputs.grouped_defs).clone(), stop_after_group);
 
     let mut binding_types = HashMap::default();
     for (name_id, &ty_ref) in result.name_ty_map.iter() {
@@ -609,10 +609,12 @@ pub enum InferenceMode {
 ///
 /// Used by the CLI's parallel multi-file check.
 pub struct InferenceInputs {
-    pub module: Module,
-    pub module_indices: lang_ast::ModuleIndices,
-    pub name_res: NameResolution,
-    pub grouped_defs: lang_ast::GroupedDefs,
+    // Shared, not owned: a large file's lowered module is ~100 MB, and
+    // callers (the LSP) keep their own.
+    pub module: Arc<Module>,
+    pub module_indices: Arc<lang_ast::ModuleIndices>,
+    pub name_res: Arc<NameResolution>,
+    pub grouped_defs: Arc<lang_ast::GroupedDefs>,
     pub registry: Arc<TypeAliasRegistry>,
     pub import_types: HashMap<ExprId, OwnedTy>,
     pub import_diagnostics: Vec<TixDiagnostic>,
@@ -712,10 +714,10 @@ pub fn extract_file_signature(
 /// — even when errors occur, bindings inferred before the error have types
 /// available (e.g. for LSP hover).
 pub struct CheckBuilder {
-    module: Module,
-    name_res: NameResolution,
-    indices: lang_ast::ModuleIndices,
-    grouped_defs: lang_ast::GroupedDefs,
+    module: Arc<Module>,
+    name_res: Arc<NameResolution>,
+    indices: Arc<lang_ast::ModuleIndices>,
+    grouped_defs: Arc<lang_ast::GroupedDefs>,
     aliases: Arc<TypeAliasRegistry>,
     import_types: HashMap<ExprId, OwnedTy>,
     context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
@@ -738,10 +740,10 @@ impl CheckBuilder {
     ) -> Self {
         let r = lang_ast::run_syntax_pipeline(src);
         Self {
-            module: r.module,
-            name_res: r.name_res,
-            indices: r.module_indices,
-            grouped_defs: r.grouped_defs,
+            module: Arc::new(r.module),
+            name_res: Arc::new(r.name_res),
+            indices: Arc::new(r.module_indices),
+            grouped_defs: Arc::new(r.grouped_defs),
             aliases,
             import_types,
             context_args,
@@ -765,10 +767,10 @@ impl CheckBuilder {
         context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
     ) -> Self {
         Self {
-            module,
-            name_res,
-            indices,
-            grouped_defs,
+            module: Arc::new(module),
+            name_res: Arc::new(name_res),
+            indices: Arc::new(indices),
+            grouped_defs: Arc::new(grouped_defs),
             aliases,
             import_types,
             context_args,
@@ -785,10 +787,10 @@ impl CheckBuilder {
     /// `run_inference`).
     pub fn from_inputs(inputs: &InferenceInputs) -> Self {
         Self {
-            module: inputs.module.clone(),
-            name_res: inputs.name_res.clone(),
-            indices: inputs.module_indices.clone(),
-            grouped_defs: inputs.grouped_defs.clone(),
+            module: Arc::clone(&inputs.module),
+            name_res: Arc::clone(&inputs.name_res),
+            indices: Arc::clone(&inputs.module_indices),
+            grouped_defs: Arc::clone(&inputs.grouped_defs),
             aliases: Arc::clone(&inputs.registry),
             import_types: inputs.import_types.clone(),
             context_args: Arc::clone(&inputs.context_args),
@@ -848,7 +850,7 @@ impl CheckBuilder {
             check = check.with_typeof_import_types(self.typeof_import_types);
         }
         let (inference, mut diagnostics, outcome) =
-            check.infer_prog_with_mode(self.grouped_defs, self.mode);
+            check.infer_prog_with_mode(Arc::unwrap_or_clone(self.grouped_defs), self.mode);
 
         let lower_diags = diagnostic::lower_diagnostics_to_tix(
             &self.module.lower_diagnostics,
