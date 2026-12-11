@@ -121,6 +121,7 @@ fn infer_bundle(
         import_diagnostics,
         context_args: bundle.context_args,
         rss_limit_mb: None,
+        cancel_check: None,
         file_path: Some(file_path.to_path_buf()),
         imported_type_exports: rustc_hash::FxHashMap::default(),
         typeof_import_types: rustc_hash::FxHashMap::default(),
@@ -138,7 +139,7 @@ fn infer_bundle(
         diagnostics: check_result.diagnostics,
         nocheck: inputs.module.nocheck,
         ignore_lines: inputs.module.ignore_lines.clone(),
-        bailed_out: check_result.bailed_out,
+        bailed_out: check_result.outcome == lang_check::InferOutcome::BailedOut,
     }
 }
 

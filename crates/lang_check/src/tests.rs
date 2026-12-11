@@ -9633,6 +9633,7 @@ fn run_partial_inference_basic() {
         import_diagnostics: vec![],
         context_args: Arc::default(),
         rss_limit_mb: None,
+        cancel_check: None,
         file_path: None,
         imported_type_exports: HashMap::default(),
         typeof_import_types: HashMap::default(),

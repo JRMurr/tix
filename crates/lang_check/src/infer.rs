@@ -26,7 +26,8 @@ macro_rules! log_if_slow {
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    CheckCtx, InferenceError, InferenceMode, InferenceResult, LocatedError, Polarity, TyId,
+    CheckCtx, InferOutcome, InferenceError, InferenceMode, InferenceResult, LocatedError, Polarity,
+    TyId,
 };
 use crate::collect::{canonicalize_standalone, Collector};
 use crate::diagnostic;
@@ -90,7 +91,7 @@ fn extract_lambda_param_fields(
 
 impl CheckCtx<'_> {
     pub fn infer_prog(self, groups: GroupedDefs) -> Result<InferenceResult, Box<TixDiagnostic>> {
-        let (result, diagnostics, _bailed_out) = self.infer_prog_partial(groups);
+        let (result, diagnostics, _outcome) = self.infer_prog_partial(groups);
         // Return the first error diagnostic (skip warnings like UnresolvedName).
         for diag in diagnostics {
             if !diag.kind.is_warning() {
@@ -105,12 +106,12 @@ impl CheckCtx<'_> {
     /// groups after a failed one still get inferred, so the LSP can show types
     /// for successfully-inferred bindings alongside error diagnostics.
     ///
-    /// Returns `(result, diagnostics, bailed_out)` where `bailed_out` is true
-    /// when inference was aborted due to memory pressure (RSS limit).
+    /// Returns `(result, diagnostics, outcome)`. On `Cancelled` the result is
+    /// incomplete and should be discarded.
     pub fn infer_prog_partial(
         self,
         groups: GroupedDefs,
-    ) -> (InferenceResult, Vec<TixDiagnostic>, bool) {
+    ) -> (InferenceResult, Vec<TixDiagnostic>, InferOutcome) {
         self.infer_prog_impl(groups, None, InferenceMode::Full)
     }
 
@@ -119,7 +120,7 @@ impl CheckCtx<'_> {
         self,
         groups: GroupedDefs,
         mode: InferenceMode,
-    ) -> (InferenceResult, Vec<TixDiagnostic>, bool) {
+    ) -> (InferenceResult, Vec<TixDiagnostic>, InferOutcome) {
         self.infer_prog_impl(groups, None, mode)
     }
 
@@ -141,7 +142,7 @@ impl CheckCtx<'_> {
         groups: GroupedDefs,
         stop_after_group: Option<usize>,
         mode: InferenceMode,
-    ) -> (InferenceResult, Vec<TixDiagnostic>, bool) {
+    ) -> (InferenceResult, Vec<TixDiagnostic>, InferOutcome) {
         // Pre-allocate TyIds for all names and expressions so they can be
         // referenced before they are inferred (needed for recursive definitions).
         let len = self.module.names().len() + self.module.exprs().len();
@@ -168,12 +169,10 @@ impl CheckCtx<'_> {
             if stop_after_group.is_some_and(|stop| i > stop) {
                 break;
             }
-            // Check memory pressure before each SCC group. Partial results
-            // (types inferred so far) are still returned.
+            // Check memory pressure / cancellation before each SCC group.
+            // Partial results (types inferred so far) are still returned.
             if self.should_bail() {
-                log::warn!(
-                    "inference bailed out (memory pressure) after {i}/{n_groups} SCC groups"
-                );
+                log::warn!("inference bailed out after {i}/{n_groups} SCC groups");
                 break;
             }
             let group_names: Vec<_> = group
@@ -255,6 +254,15 @@ impl CheckCtx<'_> {
         // Capture before self is moved into Collector.
         let bailed_out = self.should_bail();
 
+        // Cancelled results are discarded; skip canonicalization.
+        if self.cancelled {
+            return (
+                InferenceResult::empty(),
+                diagnostics,
+                InferOutcome::Cancelled,
+            );
+        }
+
         let mut collector = Collector::new(self);
         let result = log_if_slow!(
             50,
@@ -265,7 +273,13 @@ impl CheckCtx<'_> {
                 rss_mb(),
             )
         );
-        (result, diagnostics, bailed_out)
+
+        let outcome = match (collector.cancelled(), bailed_out) {
+            (true, _) => InferOutcome::Cancelled,
+            (false, true) => InferOutcome::BailedOut,
+            (false, false) => InferOutcome::Complete,
+        };
+        (result, diagnostics, outcome)
     }
 
     /// Infer SCC groups 0..=`stop_after_group` only. Skips `infer_root` and

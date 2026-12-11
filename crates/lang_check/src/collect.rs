@@ -16,7 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{CheckCtx, InferenceMode, InferenceResult, Polarity, TyId};
+use super::{CancelCheck, CheckCtx, InferenceMode, InferenceResult, Polarity, TyId};
 use crate::storage::{TypeEntry, TypeStorage};
 use lang_ty::{
     arena::import_from_arena,
@@ -134,6 +134,10 @@ struct Canonicalizer<'a> {
     /// Set when a deadline check fires. Once set, canonicalize() returns
     /// TyVar immediately for all subsequent calls.
     bailed_out: bool,
+    /// Caller-supplied cancellation hook, polled with the deadline.
+    cancel: Option<CancelCheck>,
+    /// Set when `cancel` fires. Implies `bailed_out`.
+    cancelled: bool,
     /// Variables that appear at both positive and negative polarity in the
     /// type graph. These are preserved as TyVars alongside their bounds
     /// in the canonicalized output, maintaining polymorphism for cross-file
@@ -164,6 +168,8 @@ impl<'a> Canonicalizer<'a> {
             deadline: None,
             op_counter: 0,
             bailed_out: false,
+            cancel: None,
+            cancelled: false,
             cooccurring: FxHashSet::default(),
             var_polarities: FxHashMap::default(),
             equiv,
@@ -179,6 +185,40 @@ impl<'a> Canonicalizer<'a> {
     fn with_deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
         self
+    }
+
+    fn with_cancel(mut self, cancel: Option<CancelCheck>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Periodic deadline / cancellation check. Sets `bailed_out` when either
+    /// fires.
+    fn check_limits(&mut self) -> bool {
+        if self.deadline.is_none() && self.cancel.is_none() {
+            return false;
+        }
+        self.op_counter += 1;
+        if !self
+            .op_counter
+            .is_multiple_of(CANON_DEADLINE_CHECK_INTERVAL)
+        {
+            return false;
+        }
+
+        if self.cancel.as_ref().is_some_and(CancelCheck::is_cancelled) {
+            log::info!("canonicalization cancelled");
+            self.cancelled = true;
+            self.bailed_out = true;
+            return true;
+        }
+
+        if self.deadline.is_some_and(|d| Instant::now() > d) {
+            log::warn!("canonicalization deadline exceeded, degrading remaining types");
+            self.bailed_out = true;
+            return true;
+        }
+        false
     }
 
     fn with_cooccurring(mut self, cooccurring: FxHashSet<TyId>) -> Self {
@@ -210,19 +250,10 @@ impl<'a> Canonicalizer<'a> {
             return self.arena.intern(OutputTy::TyVar(rep.0));
         }
 
-        // Periodic deadline check.
-        if self.deadline.is_some() {
-            self.op_counter += 1;
-            if self
-                .op_counter
-                .is_multiple_of(CANON_DEADLINE_CHECK_INTERVAL)
-                && self.deadline.is_some_and(|d| Instant::now() > d)
-            {
-                log::warn!("canonicalization deadline exceeded, degrading remaining types");
-                self.bailed_out = true;
-                let rep = self.rep(ty_id);
-                return self.arena.intern(OutputTy::TyVar(rep.0));
-            }
+        // Periodic deadline / cancellation check.
+        if self.check_limits() {
+            let rep = self.rep(ty_id);
+            return self.arena.intern(OutputTy::TyVar(rep.0));
         }
 
         let key = (ty_id, polarity);
@@ -737,7 +768,7 @@ pub fn canonicalize_standalone(
     ty_id: TyId,
     polarity: Polarity,
 ) -> (TypeArena, TyRef) {
-    canonicalize_standalone_with_deadline(table, ty_id, polarity, None)
+    canonicalize_standalone_with_deadline(table, ty_id, polarity, None, None)
 }
 
 pub fn canonicalize_standalone_with_deadline(
@@ -745,13 +776,15 @@ pub fn canonicalize_standalone_with_deadline(
     ty_id: TyId,
     polarity: Polarity,
     deadline: Option<Instant>,
+    cancel: Option<CancelCheck>,
 ) -> (TypeArena, TyRef) {
     // Two-pass strategy for co-occurring variable detection:
     // Pass 1: canonicalize normally, tracking variable polarities.
     // Build the DSU once and move it between passes — `equiv_pairs` is
     // stable within this call and Pass 2 benefits from Pass 1's path
     // compression.
-    let mut canon = Canonicalizer::new_with_equiv(table, EquivDsu::from_storage(table));
+    let mut canon = Canonicalizer::new_with_equiv(table, EquivDsu::from_storage(table))
+        .with_cancel(cancel.clone());
     if let Some(d) = deadline {
         canon = canon.with_deadline(d);
     }
@@ -762,8 +795,9 @@ pub fn canonicalize_standalone_with_deadline(
         (canon.arena, ty)
     } else {
         // Pass 2: re-canonicalize preserving co-occurring variables.
-        let mut canon2 =
-            Canonicalizer::new_with_equiv(table, canon.equiv).with_cooccurring(cooccurring);
+        let mut canon2 = Canonicalizer::new_with_equiv(table, canon.equiv)
+            .with_cooccurring(cooccurring)
+            .with_cancel(cancel);
         if let Some(d) = deadline {
             canon2 = canon2.with_deadline(d);
         }
@@ -1529,11 +1563,21 @@ fn merge_attrset_intersection(arena: &mut TypeArena, members: Vec<OutputTy>) -> 
 
 pub(crate) struct Collector<'db> {
     ctx: CheckCtx<'db>,
+    /// Set when the cancel hook fired during canonicalization.
+    cancelled: bool,
 }
 
 impl<'db> Collector<'db> {
     pub fn new(ctx: CheckCtx<'db>) -> Self {
-        Self { ctx }
+        Self {
+            ctx,
+            cancelled: false,
+        }
+    }
+
+    /// Whether the cancel hook fired during `finalize_inference`.
+    pub fn cancelled(&self) -> bool {
+        self.cancelled
     }
 
     #[tracing::instrument(level = "info", skip_all, name = "canonicalize")]
@@ -1573,7 +1617,8 @@ impl<'db> Collector<'db> {
         // vars are detected per-standalone call; the shared canonicalizer here
         // uses normal expansion (names prefer early canonical, and expressions
         // are call-site results that don't need co-occurring preservation).
-        let mut canon = Canonicalizer::new(&self.ctx.types.storage);
+        let mut canon =
+            Canonicalizer::new(&self.ctx.types.storage).with_cancel(self.ctx.cancel_check.clone());
         if let Some(d) = canon_deadline {
             canon = canon.with_deadline(d);
         }
@@ -1659,6 +1704,12 @@ impl<'db> Collector<'db> {
             }
         }
 
+        // Cancelled results are discarded; skip the remaining work.
+        if canon.cancelled {
+            self.cancelled = true;
+            return InferenceResult::empty();
+        }
+
         // Extract the arena from the canonicalizer and normalize vars.
         let mut arena = canon.arena;
 
@@ -1683,6 +1734,14 @@ impl<'db> Collector<'db> {
             None
         };
 
+        // The signature pass degrades silently when cancelled; re-poll so a
+        // degraded signature is never returned as complete.
+        let cancel = self.ctx.cancel_check.as_ref();
+        if cancel.is_some_and(CancelCheck::is_cancelled) {
+            self.cancelled = true;
+            return InferenceResult::empty();
+        }
+
         InferenceResult {
             arena: std::sync::Arc::new(arena),
             name_ty_map,
@@ -1700,6 +1759,14 @@ impl<'db> Collector<'db> {
         } else {
             Some(self.file_sig_ty(&mut arena, None))
         };
+
+        // Same re-poll as `finalize_inference`: never return a signature
+        // degraded by cancellation.
+        let cancel = self.ctx.cancel_check.as_ref();
+        if cancel.is_some_and(CancelCheck::is_cancelled) {
+            self.cancelled = true;
+            return InferenceResult::empty();
+        }
 
         InferenceResult {
             arena: std::sync::Arc::new(arena),
@@ -1719,6 +1786,7 @@ impl<'db> Collector<'db> {
             entry_ty,
             Positive,
             deadline,
+            self.ctx.cancel_check.clone(),
         );
         let mut import_cache = FxHashMap::default();
         let imported = import_from_arena(arena, &sig_arena, sig_ref, &mut import_cache);

@@ -201,7 +201,7 @@ Completion works responsively during editing. When a completion request arrives 
 
 ### Cancellation
 
-When a new edit arrives for a file that's currently being analyzed, the in-flight analysis is cancelled via a cooperative cancellation flag. The inference engine checks this flag between SCC groups and periodically during constraint propagation, so cancellation typically takes effect within milliseconds.
+When a new edit arrives for a file that's currently being analyzed, the in-flight analysis is cancelled via a cooperative cancellation flag. Inference takes a caller-supplied cancel hook (`CheckBuilder::cancel_check`), polled between SCC groups and bindings, every few thousand `constrain` calls, and during canonicalization, so cancellation typically takes effect within milliseconds. A cancelled run returns `InferOutcome::Cancelled` and its result is discarded.
 
 ## Key source files
 

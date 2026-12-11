@@ -29,7 +29,9 @@ use rayon::prelude::*;
 use crate::imports::{
     import_errors_to_diagnostics, resolve_import_types, ImportError, ImportErrorKind,
 };
-use crate::{run_inference, CheckResult, FileSignature, InferenceInputs, SyntaxBundle};
+use crate::{
+    run_inference, CheckResult, FileSignature, InferOutcome, InferenceInputs, SyntaxBundle,
+};
 use lang_ty::OwnedTy;
 
 // ==============================================================================
@@ -164,7 +166,7 @@ impl InferenceCoordinator {
             check_result: CheckResult {
                 inference: None,
                 diagnostics: vec![],
-                bailed_out: false,
+                outcome: InferOutcome::Complete,
             },
             signature: sig.clone(),
             import_paths: vec![],
@@ -411,6 +413,7 @@ impl InferenceCoordinator {
             import_diagnostics: vec![],
             context_args: bundle.context_args,
             rss_limit_mb: None,
+            cancel_check: None,
             file_path: Some(path.to_path_buf()),
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
@@ -563,6 +566,7 @@ impl InferenceCoordinator {
             import_diagnostics,
             context_args: bundle.context_args,
             rss_limit_mb: None,
+            cancel_check: None,
             file_path: Some(path.to_path_buf()),
             imported_type_exports,
             typeof_import_types,

@@ -292,6 +292,7 @@ pub fn resolve_imports_phase_b(
             import_diagnostics,
             context_args: intermediate.context_args.clone(),
             rss_limit_mb: intermediate.rss_limit_mb,
+            cancel_check: None,
             file_path: Some(intermediate.path.clone()),
             imported_type_exports,
             typeof_import_types,
@@ -551,7 +552,7 @@ impl AnalysisState {
 
         // If inference timed out, identify which bindings are incomplete
         // and include them in the diagnostic for actionable feedback.
-        if check_result.bailed_out {
+        if check_result.outcome == lang_check::InferOutcome::BailedOut {
             let missing_bindings: Vec<SmolStr> = r
                 .module
                 .names()
@@ -736,6 +737,7 @@ impl AnalysisState {
                 import_diagnostics,
                 context_args: intermediate.context_args.clone(),
                 rss_limit_mb: intermediate.rss_limit_mb,
+                cancel_check: None,
                 file_path: Some(intermediate.path.clone()),
                 imported_type_exports: HashMap::default(),
                 typeof_import_types: HashMap::default(),

@@ -1,6 +1,8 @@
 pub mod aliases;
 mod annotations;
 mod builtins;
+mod cancel;
+pub use cancel::{CancelCheck, InferOutcome};
 pub(crate) mod collect;
 mod constrain;
 pub mod coordinator;
@@ -552,9 +554,8 @@ pub struct CheckResult {
     /// Display-ready diagnostics (errors + warnings) with human-readable type
     /// names via OutputTy.
     pub diagnostics: Vec<TixDiagnostic>,
-    /// Whether inference was aborted due to memory pressure (RSS limit).
-    /// Consumers can use this to emit a user-visible diagnostic.
-    pub bailed_out: bool,
+    /// How inference ended: complete, bailed out (RSS limit), or cancelled.
+    pub outcome: InferOutcome,
 }
 
 // ==============================================================================
@@ -618,6 +619,8 @@ pub struct InferenceInputs {
     /// with partial results to avoid OOM from RLIMIT_AS. `None` means no
     /// RSS-based limit (CLI default).
     pub rss_limit_mb: Option<f64>,
+    /// Polled during inference; when it fires the result is `Cancelled`.
+    pub cancel_check: Option<CancelCheck>,
     /// File path for tracing span context. `None` is fine — the span field
     /// will just be omitted.
     pub file_path: Option<std::path::PathBuf>,
@@ -642,8 +645,9 @@ pub fn run_inference(inputs: &InferenceInputs) -> CheckResult {
         .diagnostics
         .extend(inputs.import_diagnostics.clone());
 
-    // If inference bailed out (RSS limit), add diagnostic.
-    if check_result.bailed_out {
+    // If inference bailed out (RSS limit), add diagnostic. Cancelled results
+    // are discarded by callers, so they get none.
+    if check_result.outcome == InferOutcome::BailedOut {
         let missing_bindings: Vec<smol_str::SmolStr> = inputs
             .module
             .names()
@@ -714,6 +718,7 @@ pub struct CheckBuilder {
     import_types: HashMap<ExprId, OwnedTy>,
     context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
     rss_limit_mb: Option<f64>,
+    cancel_check: Option<CancelCheck>,
     imported_type_exports: HashMap<PathBuf, HashMap<smol_str::SmolStr, ParsedTy>>,
     typeof_import_types: HashMap<PathBuf, OwnedTy>,
     file_base_dir: Option<PathBuf>,
@@ -739,6 +744,7 @@ impl CheckBuilder {
             import_types,
             context_args,
             rss_limit_mb: None,
+            cancel_check: None,
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
             file_base_dir: None,
@@ -765,6 +771,7 @@ impl CheckBuilder {
             import_types,
             context_args,
             rss_limit_mb: None,
+            cancel_check: None,
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
             file_base_dir: None,
@@ -784,6 +791,7 @@ impl CheckBuilder {
             import_types: inputs.import_types.clone(),
             context_args: Arc::clone(&inputs.context_args),
             rss_limit_mb: inputs.rss_limit_mb,
+            cancel_check: inputs.cancel_check.clone(),
             imported_type_exports: inputs.imported_type_exports.clone(),
             typeof_import_types: inputs.typeof_import_types.clone(),
             file_base_dir: inputs.file_base_dir.clone(),
@@ -803,6 +811,13 @@ impl CheckBuilder {
         self
     }
 
+    /// Set a hook polled during inference; when it fires, inference stops
+    /// with `InferOutcome::Cancelled`.
+    pub fn cancel_check(mut self, check: Option<CancelCheck>) -> Self {
+        self.cancel_check = check;
+        self
+    }
+
     /// Run type inference and return collected results + diagnostics.
     pub fn run(self) -> CheckResult {
         let aliases = load_inline_aliases(self.aliases, &self.module);
@@ -818,6 +833,9 @@ impl CheckBuilder {
         if let Some(limit) = self.rss_limit_mb {
             check = check.with_rss_limit(limit);
         }
+        if let Some(cancel) = self.cancel_check {
+            check = check.with_cancel_check(cancel);
+        }
         if !self.imported_type_exports.is_empty() {
             check = check.with_imported_type_exports(self.imported_type_exports);
         }
@@ -827,7 +845,7 @@ impl CheckBuilder {
         if !self.typeof_import_types.is_empty() {
             check = check.with_typeof_import_types(self.typeof_import_types);
         }
-        let (inference, mut diagnostics, bailed_out) =
+        let (inference, mut diagnostics, outcome) =
             check.infer_prog_with_mode(self.grouped_defs, self.mode);
 
         let lower_diags = diagnostic::lower_diagnostics_to_tix(
@@ -839,7 +857,7 @@ impl CheckBuilder {
         CheckResult {
             inference: Some(inference),
             diagnostics,
-            bailed_out,
+            outcome,
         }
     }
 }
@@ -962,6 +980,13 @@ pub struct CheckCtx<'db> {
     /// before virtual address space is exhausted (virtual >> RSS).
     rss_limit_mb: Option<f64>,
 
+    /// Caller-supplied cancellation hook, polled alongside the RSS check.
+    cancel_check: Option<CancelCheck>,
+
+    /// Set when `cancel_check` fires. Implies `bailed_out`, so every
+    /// short-circuit path also applies to cancellation.
+    cancelled: bool,
+
     /// Tracks which expressions have already been inferred. Prevents O(N²)
     /// re-evaluation of shared sub-expressions — e.g. `inherit (from) f1..fN`
     /// where `from` is referenced by N Select expressions.
@@ -1028,6 +1053,8 @@ impl<'db> CheckCtx<'db> {
             op_counter: 0,
             bailed_out: false,
             rss_limit_mb: None,
+            cancel_check: None,
+            cancelled: false,
             inferred_exprs: FxHashSet::default(),
             imported_type_exports: HashMap::default(),
             file_base_dir: None,
@@ -1064,14 +1091,31 @@ impl<'db> CheckCtx<'db> {
         self
     }
 
+    /// Set a cancellation hook, polled wherever the RSS limit is checked.
+    pub fn with_cancel_check(mut self, check: CancelCheck) -> Self {
+        self.cancel_check = Some(check);
+        self
+    }
+
     /// How often (in constrain ops) to check RSS. `/proc/self/statm` is a
     /// procfs read so we don't want to do it on every constrain call.
     const RSS_CHECK_INTERVAL: u32 = 4096;
 
-    /// Check whether inference should bail out due to memory pressure.
-    /// Caches a positive result in `bailed_out` so subsequent checks are O(1).
+    /// Check whether inference should bail out due to memory pressure or
+    /// cancellation. Caches a positive result in `bailed_out` so subsequent
+    /// checks are O(1).
     fn should_bail(&mut self) -> bool {
         if self.bailed_out {
+            return true;
+        }
+        if self
+            .cancel_check
+            .as_ref()
+            .is_some_and(CancelCheck::is_cancelled)
+        {
+            log::info!("inference cancelled");
+            self.cancelled = true;
+            self.bailed_out = true;
             return true;
         }
         if let Some(limit) = self.rss_limit_mb {

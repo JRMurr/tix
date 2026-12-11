@@ -1248,7 +1248,7 @@ fn run_check(
 
     // If inference timed out, identify which bindings are incomplete
     // and include them in the diagnostic for actionable feedback.
-    if result.bailed_out {
+    if result.outcome == lang_check::InferOutcome::BailedOut {
         let missing_bindings: Vec<smol_str::SmolStr> = module
             .names()
             .filter(|(_, name)| {

@@ -20,6 +20,7 @@
 //   generators therefore only check crash freedom.
 // - Path and Uri have no literal form in the generators.
 
+mod cancel;
 mod cyclic;
 mod frozen;
 mod gen;

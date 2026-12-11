@@ -17,8 +17,9 @@
 // interactive requests (hover, completion) immediately.
 //
 // Cancellation: when a new edit arrives for a file that's currently being
-// analyzed, the analysis loop checks the cancel flag between phases so it
-// can re-coalesce edits without waiting for inference to complete.
+// analyzed, the analysis loop checks the cancel flag between phases, and
+// inference polls it via its cancel hook, so the loop can re-coalesce edits
+// without waiting for inference to complete.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -82,8 +83,7 @@ pub struct TixLanguageServer {
     event_tx: mpsc::UnboundedSender<AnalysisEvent>,
     /// Shared cancel flag. `schedule_analysis()` / `did_close()` set this to
     /// true; the analysis loop resets it to false at the start of each batch.
-    /// The same flag is passed to inference, which checks it periodically via
-    /// `check_limits()`.
+    /// The same flag is passed to inference as its cancel hook.
     cancel_flag: Arc<AtomicBool>,
     /// Latest document text received via didChange/didOpen, stored immediately
     /// so completion can re-parse on the fly while analysis catches up.
@@ -683,6 +683,11 @@ fn spawn_analysis_loop(
                 // even when RSS is high. Background files go through warmup.
                 let mut inference_inputs = inference_inputs;
                 inference_inputs.core.rss_limit_mb = None;
+                let flag = Arc::clone(&cancel_flag);
+                inference_inputs.core.cancel_check =
+                    Some(lang_check::CancelCheck::new(move || {
+                        flag.load(Ordering::Relaxed)
+                    }));
                 let (inference_inputs, check_result, infer_duration) =
                     tokio::task::spawn_blocking(move || {
                         let (result, duration) = crate::state::run_inference(&inference_inputs);
@@ -690,6 +695,12 @@ fn spawn_analysis_loop(
                     })
                     .await
                     .expect("inference task panicked");
+
+                // A cancelled result is incomplete; keep the previous one.
+                if check_result.outcome == lang_check::InferOutcome::Cancelled {
+                    log::info!("{file_name}: inference cancelled");
+                    break;
+                }
 
                 let was_cancelled = cancel_flag.load(Ordering::Relaxed);
                 let total = syntax_duration + import_duration + infer_duration;

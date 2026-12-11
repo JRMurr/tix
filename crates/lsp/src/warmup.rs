@@ -220,6 +220,7 @@ pub fn run_batch_warmup(
             import_diagnostics,
             context_args: pp.context_args.clone(),
             rss_limit_mb,
+            cancel_check: None,
             file_path: Some(pp.path.clone()),
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
