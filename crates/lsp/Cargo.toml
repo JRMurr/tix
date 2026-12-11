@@ -36,8 +36,8 @@ tix-lsp = { path = ".", features = ["test_support"] }
 indoc = { workspace = true }
 hegeltest = { workspace = true }
 tempfile = "3"
-futures = "0.3"
-tower = { version = "0.4", features = ["util"] }
+# Harness transport: framed LSP over an in-memory socket pair.
+tokio = { workspace = true, features = ["net", "io-util"] }
 
 [lib]
 name = "tix_lsp"
