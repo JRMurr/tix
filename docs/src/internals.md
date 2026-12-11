@@ -211,7 +211,7 @@ Only query reads notice a pending write, so a request handler runs in two phases
 
 What stays in memory, from largest to smallest:
 
-- **Open files**: parse tree, lowered module and source map, and the full check result. Closing a file frees its check result right away; at most 16 check results stay memoized.
+- **Open files**: parse tree, lowered module and source map, and the full check result. Closing a file frees its check result right away; at most 16 check results stay memoized, and completion keeps the last complete check of at most 16 files.
 - **Import closure**: one exported type (`Signature`) per file reached through imports. Signatures are compacted and drop their hash-consing index; a re-exported import stays a reference (`Extern`) to the import's signature, not a copy. A closed file's syntax is lowered without memoizing (`with_module`), so it is freed once its signature exists; salsa's LRU only evicts at the next revision, too late to bound the peak of a first open.
 - **Workspace index**: per `[project] includes` file, only its import paths and symbol list (for references, rename and workspace symbols). Like import targets, closed files are lowered without memoizing: indexing nixpkgs' 41k `pkgs/` files holds about 250 MB.
 

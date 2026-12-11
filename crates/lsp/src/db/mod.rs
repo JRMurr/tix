@@ -83,6 +83,45 @@ pub trait Db: salsa::Database {
     fn rss_limit_mb(&self) -> Option<f64>;
 }
 
+/// Open files whose last complete check is kept. Matches `check_file`'s
+/// `lru`, so a result its memo evicted isn't kept alive here.
+pub const MAX_COMPLETE_CHECKS: usize = 16;
+
+/// Last complete checks, evicting the least recently checked file past
+/// `MAX_COMPLETE_CHECKS`.
+#[derive(Default)]
+struct RecentChecks {
+    entries: HashMap<SourceFile, (u64, CompleteCheck)>,
+    tick: u64,
+}
+
+impl RecentChecks {
+    fn insert(&mut self, file: SourceFile, check: CompleteCheck) {
+        self.tick += 1;
+        self.entries.insert(file, (self.tick, check));
+        if self.entries.len() <= MAX_COMPLETE_CHECKS {
+            return;
+        }
+
+        let oldest = self
+            .entries
+            .iter()
+            .min_by_key(|(_, (tick, _))| *tick)
+            .map(|(&file, _)| file);
+        if let Some(oldest) = oldest {
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn get(&self, file: SourceFile) -> Option<CompleteCheck> {
+        self.entries.get(&file).map(|(_, check)| check.clone())
+    }
+
+    fn remove(&mut self, file: SourceFile) {
+        self.entries.remove(&file);
+    }
+}
+
 #[salsa::db]
 #[derive(Clone)]
 pub struct TixDatabase {
@@ -90,10 +129,11 @@ pub struct TixDatabase {
     vfs: Arc<Vfs>,
     /// Slots handed out by `check_file`, for `close` and introspection.
     checks: Arc<Mutex<HashMap<SourceFile, WeakCheckSlot>>>,
-    /// Last complete check per open file. Outside salsa, which keeps no old
-    /// revisions; written only once a check finished, so cancellation never
-    /// leaves a partial entry. Dropped on close.
-    complete_checks: Arc<Mutex<HashMap<SourceFile, CompleteCheck>>>,
+    /// Last complete check per open file, for the `MAX_COMPLETE_CHECKS`
+    /// most recently checked. Outside salsa, which keeps no old revisions;
+    /// written only once a check finished, so cancellation never leaves a
+    /// partial entry. Dropped on close.
+    complete_checks: Arc<Mutex<RecentChecks>>,
     rss_limit_mb: Option<f64>,
 }
 
@@ -250,7 +290,7 @@ impl TixDatabase {
         if let Some(slot) = self.checks.lock().remove(&file).and_then(|s| s.upgrade()) {
             slot.clear();
         }
-        self.complete_checks.lock().remove(&file);
+        self.complete_checks.lock().remove(file);
     }
 
     /// The file watcher saw `path` change (or appear, or vanish). Ignored for
@@ -322,7 +362,7 @@ impl TixDatabase {
     /// Last complete check of an open file and the syntax it came from.
     /// May be older than the current text.
     pub fn last_complete_check(&self, file: SourceFile) -> Option<CompleteCheck> {
-        self.complete_checks.lock().get(&file).cloned()
+        self.complete_checks.lock().get(file)
     }
 
     /// LSP diagnostics of an open file (empty for closed files).

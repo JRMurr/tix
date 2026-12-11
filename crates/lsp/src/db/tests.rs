@@ -898,3 +898,31 @@ mod hegel_tests {
         }
     }
 }
+
+/// Last complete checks are kept for as many open files as `check_file`
+/// memoizes, not for every open file.
+#[test]
+fn complete_checks_are_bounded() {
+    const OPEN: usize = MAX_COMPLETE_CHECKS + 4;
+
+    let names: Vec<String> = (0..OPEN).map(|i| format!("f{i}.nix")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "1")).collect();
+    let mut fx = Fixture::new(&files);
+
+    for name in &names {
+        let path = fx.open(name);
+        fx.db.file_diagnostics(&path);
+    }
+
+    let kept: Vec<&String> = names
+        .iter()
+        .filter(|n| fx.db.last_complete_check(fx.file(n)).is_some())
+        .collect();
+    assert_eq!(kept.len(), MAX_COMPLETE_CHECKS);
+    // The least recently checked go first.
+    assert!(fx.db.last_complete_check(fx.file(&names[0])).is_none());
+    assert!(fx
+        .db
+        .last_complete_check(fx.file(&names[OPEN - 1]))
+        .is_some());
+}
