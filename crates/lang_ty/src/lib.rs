@@ -11,7 +11,9 @@ pub mod hegel_gen;
 pub mod raw_ty;
 
 pub use arc_ty::{DisplayConfig, OutputTy, Substitutions, TyRef, PRED_ANON_SUBJECT};
-pub use arena::{import_from_arena, import_node_from_arena, OwnedTy, TypeArena, TypeDisplay};
+pub use arena::{
+    import_from_arena, import_node_from_arena, OwnedTy, Signature, TypeArena, TypeDisplay,
+};
 pub use attrset::AttrSetTy;
 use derive_more::Debug;
 pub use primitive::PrimitiveTy;

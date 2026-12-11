@@ -27,6 +27,7 @@ mod interpolation;
 mod let_bridged_export;
 mod partial;
 mod predicate;
+mod signature;
 mod stub_compose;
 mod type_ops;
 

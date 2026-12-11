@@ -22,6 +22,9 @@ mod tests;
 #[cfg(test)]
 mod pbt;
 
+#[cfg(test)]
+mod signature_tests;
+
 use aliases::TypeAliasRegistry;
 use comment_parser::{ParsedTy, TypeVarValue};
 use derive_more::Debug;
