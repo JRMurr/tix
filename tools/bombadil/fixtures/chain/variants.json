@@ -1,0 +1,14 @@
+{
+  "leaf.nix": [
+    "{ y = 1; }",
+    "{ x = \"s\"; }",
+    "{ x = 1.5; y = 2; }",
+    "1"
+  ],
+  "main.nix": [
+    "(import ./mid.nix).y",
+    "(import ./mid.nix).x + \"s\"",
+    "(import ./leaf.nix).x * 2",
+    "z"
+  ]
+}

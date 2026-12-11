@@ -1,0 +1,14 @@
+{
+  "lib.nix": [
+    "{ y = 1; }",
+    "{ x = \"s\"; }",
+    "{ x = 1; y = z; }",
+    "[ 1 ]"
+  ],
+  "main.nix": [
+    "let lib = import ./lib.nix; in lib.y",
+    "let lib = import ./lib.nix; in lib.x + \"s\"",
+    "let lib = import ./lib.nix; in lib",
+    "let lib = import ./lib.nix; in lib.x lib"
+  ]
+}

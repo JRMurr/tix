@@ -38,6 +38,7 @@ pkgs.writeShellApplication {
     pkgs.helix
     pkgs.coreutils
     pkgs.findutils
+    pkgs.jq
   ];
   text = ''
     exec ${../tools/bombadil}/run.sh "$@"
