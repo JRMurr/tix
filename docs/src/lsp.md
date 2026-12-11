@@ -19,11 +19,11 @@ Communicates over stdin/stdout. Stubs are loaded from `tix.toml` (auto-discovere
 | **Signature Help** | Parameter names and types when calling functions; highlights the active parameter for curried calls |
 | **Go to Definition** | Jump to let bindings, lambda params, imports, cross-file field definitions (including `callPackage`-style patterns and transitive barrel re-exports), any path literal (including directory→`default.nix` resolution), and NixOS/Home Manager config option definitions via `@source` annotations |
 | **Go to Type Definition** | Jump to the `.tix` stub file where a type alias is declared, or to the original source of a config field via `@source`. Works on any name or expression whose inferred type is a named alias (e.g. `Derivation`, `Lib`). Only available for stubs loaded from disk. |
-| **Find References** | All uses of a name in the file, plus cross-file usages (`x.name` in open files that import this file) |
-| **Rename** | Refactor bindings and their references; cross-file rename updates `x.field` select expressions in open files that import the renamed file |
+| **Find References** | All uses of a name in the file, plus cross-file usages (`x.name` in files that import this file, following pass-through barrels; see [Project files](#project-files)) |
+| **Rename** | Refactor bindings and their references; cross-file rename updates `x.field` / `x ? field` in files that import the renamed file, open or not |
 | **Inlay Hints** | Inline type annotations after binding names |
 | **Document Symbols** | Outline of let bindings and lambda params |
-| **Workspace Symbols** | Search for symbols across all open files |
+| **Workspace Symbols** | Search for symbols across project files and open files |
 | **Document Links** | Clickable `import` and `callPackage` paths |
 | **Semantic Tokens** | Syntax highlighting based on name kind |
 | **Selection Range** | Smart expand/shrink selection |
@@ -51,11 +51,19 @@ Import errors appear at the `import` expression so you can see which import fail
 
 Diagnostics are published for open files only, about 50 ms after the last edit, and only when they changed. Editing a file re-checks every open file that depends on it, directly or through files that aren't open. A newer edit cancels a check in progress, so a slow file never delays diagnostics for newer text.
 
-Files that aren't open are never fully checked: an import only needs its target's exported type, which is inferred on demand. `[project] includes` in `tix.toml` no longer makes the LSP analyze files in the background; it only selects files for `tix check`.
+Files that aren't open are never fully checked: an import only needs its target's exported type, which is inferred on demand. `[project] includes` in `tix.toml` doesn't make the LSP type-check files in the background (see [Project files](#project-files)).
+
+### Project files
+
+The files matched by `[project] includes` in `tix.toml`, plus the open files, are the workspace for cross-file features: find references, rename and workspace symbols reach them whether they are open or not. Indexing them only parses them; it never type-checks them.
+
+### Completion while a check runs
+
+Completion waits briefly for the check of the newest text. If that check is slow, it answers from the file's last finished check instead, matched to the newest text by name, so typing in a slow file still gets completions.
 
 ### File watching
 
-If the editor supports it, the server asks to be told about changes to `**/*.nix`, `**/tix.toml` and `**/*.tix` on disk (e.g. after `git checkout`). A changed import re-checks the open files that use it; a changed `tix.toml` or stub file reloads the project configuration. Open files always use the editor's buffer, not the disk.
+If the editor supports it, the server asks to be told about changes to `**/*.nix`, `**/tix.toml` and `**/*.tix` on disk (e.g. after `git checkout`). A changed import re-checks the open files that use it; a created or deleted file joins or leaves the project files; a changed `tix.toml` or stub file reloads the project configuration. Open files always use the editor's buffer, not the disk.
 
 ## Debug commands
 

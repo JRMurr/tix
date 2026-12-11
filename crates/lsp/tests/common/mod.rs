@@ -711,6 +711,18 @@ impl LspTestHarness {
         );
     }
 
+    /// Create a file on disk and report it as created via
+    /// `workspace/didChangeWatchedFiles`.
+    pub async fn create_on_disk(&mut self, name: &str, text: &str) {
+        self.workspace.write_file(name, text);
+        let uri = self.uri(name);
+
+        self.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": [{ "uri": uri.as_str(), "type": FileChangeType::CREATED }] }),
+        );
+    }
+
     /// Query the server's cache stats via the `tix.debug.stats` command.
     /// Returns `Err` with the JSON-RPC error message if the server rejects it.
     pub async fn debug_stats(&mut self) -> Result<DebugStats, String> {

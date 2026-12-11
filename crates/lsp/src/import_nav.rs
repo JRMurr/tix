@@ -4,6 +4,9 @@
 //
 // Shared logic for following import chains transitively (goto-def) and
 // finding field references across importing files (find-all-references).
+// Other files are read through a `SyntaxSource`: the server's reads go
+// through database queries, so open buffers win over the disk and a pending
+// edit cancels the search.
 
 use rustc_hash::FxHashSet as HashSet;
 use std::path::{Path, PathBuf};
@@ -11,7 +14,6 @@ use std::sync::Arc;
 
 use lang_ast::nameres::ResolveResult;
 use lang_ast::{Expr, ExprId, Literal, Module, NameId};
-use lang_check::imports::resolve_import_types;
 use lsp_types::{Location, Position, Range, Url};
 use rowan::ast::AstNode;
 
@@ -20,19 +22,39 @@ use crate::state::SyntaxData;
 /// Maximum depth for transitive import resolution to prevent infinite loops.
 const MAX_DEPTH: usize = 8;
 
-/// Source text of files other than the one a request is about.
-pub trait SourceReader {
-    fn read(&self, path: &Path) -> Option<Arc<str>>;
+/// Other files' syntax and the reverse import index.
+pub trait SyntaxSource {
+    /// Syntax of the file at `path`; `None` if it doesn't exist.
+    fn syntax(&self, path: &Path) -> Option<Arc<SyntaxData>>;
+
+    /// Workspace files (project includes + open files) that directly
+    /// import `path`.
+    fn importers(&self, path: &Path) -> Vec<PathBuf>;
 }
 
-/// Reads straight from disk (unit tests; the server reads through the db).
+/// Reads straight from disk through a throwaway database, with no
+/// workspace (no importers). For unit tests.
 #[cfg(test)]
 pub struct Disk;
 
 #[cfg(test)]
-impl SourceReader for Disk {
-    fn read(&self, path: &Path) -> Option<Arc<str>> {
-        std::fs::read_to_string(path).ok().map(Arc::from)
+impl SyntaxSource for Disk {
+    fn syntax(&self, path: &Path) -> Option<Arc<SyntaxData>> {
+        let db = crate::db::TixDatabase::new(lang_check::aliases::TypeAliasRegistry::new());
+        crate::snapshot::DbSources(&db).syntax(path)
+    }
+
+    fn importers(&self, _path: &Path) -> Vec<PathBuf> {
+        Vec::new()
+    }
+}
+
+/// `dir/default.nix` for a directory import, else `path`.
+fn import_file(path: PathBuf) -> PathBuf {
+    if path.is_dir() {
+        path.join("default.nix")
+    } else {
+        path
     }
 }
 
@@ -49,101 +71,79 @@ impl SourceReader for Disk {
 /// - The target file has no matching name → returns Location at file start
 /// - Depth limit reached → returns Location of last found name
 pub fn resolve_field_transitively(
-    sources: &dyn SourceReader,
+    sources: &dyn SyntaxSource,
     target_path: &Path,
     field_name: &str,
 ) -> Option<Location> {
-    let mut current_path = if target_path.is_dir() {
-        target_path.join("default.nix")
-    } else {
-        target_path.to_path_buf()
-    };
+    let mut current_path = import_file(target_path.to_path_buf());
 
     for depth in 0..MAX_DEPTH {
         log::debug!(
             "resolve_field_transitively: depth={depth}, path={}, field={field_name}",
             current_path.display()
         );
-        let target_contents = sources.read(&current_path)?;
-        let r = lang_ast::run_syntax_pipeline_for_file(&current_path, &target_contents);
-        let target_root = rnix::Root::parse(&target_contents).tree();
+        let syntax = sources.syntax(&current_path)?;
 
         // Find a name in the target module matching the field name.
-        let found = r.module.names().find(|(_, name)| name.text == field_name);
+        let found = syntax
+            .module
+            .names()
+            .find(|(_, name)| name.text == field_name);
 
-        let base_dir = current_path.parent().unwrap_or(Path::new("/"));
-
-        let (target_name_id, _) = match found {
-            Some(hit) => hit,
-            None => {
-                // No matching name in this file. Check if the file's return value
-                // is a pass-through reference to an import (e.g. `let res = import ./x.nix; in res`).
-                // If so, follow through to the imported file and look for the field there.
-                let import_resolution =
-                    resolve_import_types(&r.module, &r.name_res, base_dir, |_| None, None);
-                if let Some(next_path) = resolve_return_value_import(
-                    &r.module,
-                    &r.name_res,
-                    &r.module_indices,
-                    &import_resolution.targets,
-                ) {
-                    log::debug!(
-                        "resolve_field_transitively: file returns import pass-through -> {}",
-                        next_path.display()
-                    );
-                    current_path = if next_path.is_dir() {
-                        next_path.join("default.nix")
-                    } else {
-                        next_path
-                    };
-                    continue;
-                }
-
-                // Truly no match — jump to file start.
-                let target_uri = Url::from_file_path(&current_path).ok()?;
-                return Some(Location::new(
-                    target_uri,
-                    Range::new(Position::new(0, 0), Position::new(0, 0)),
-                ));
+        let Some((target_name_id, _)) = found else {
+            // No matching name in this file. Check if the file's return value
+            // is a pass-through reference to an import (e.g. `let res = import ./x.nix; in res`).
+            // If so, follow through to the imported file and look for the field there.
+            if let Some(next_path) = resolve_return_value_import(
+                &syntax.module,
+                &syntax.name_res,
+                &syntax.module_indices,
+                &syntax.import_targets,
+            ) {
+                log::debug!(
+                    "resolve_field_transitively: file returns import pass-through -> {}",
+                    next_path.display()
+                );
+                current_path = import_file(next_path);
+                continue;
             }
+
+            // Truly no match — jump to file start.
+            return file_start(&current_path);
         };
 
-        // Cheap import resolution — only resolves paths, no type inference.
-        let import_resolution =
-            resolve_import_types(&r.module, &r.name_res, base_dir, |_| None, None);
-
         // Check if the binding expression for this name is an import.
-        if let Some(&binding_expr) = r.module_indices.binding_expr.get(&target_name_id) {
+        if let Some(&binding_expr) = syntax.module_indices.binding_expr.get(&target_name_id) {
             if let Some(next_path) =
-                chase_import_target(&r.module, &import_resolution.targets, binding_expr)
+                chase_import_target(&syntax.module, &syntax.import_targets, binding_expr)
             {
                 log::debug!(
                     "resolve_field_transitively: field {field_name} is re-export -> {}",
                     next_path.display()
                 );
                 // This name is a re-export — follow through to the import target.
-                current_path = if next_path.is_dir() {
-                    next_path.join("default.nix")
-                } else {
-                    next_path.clone()
-                };
+                current_path = import_file(next_path);
                 continue;
             }
         }
 
         // Not an import — this is the actual definition. Return its location.
-        let target_ptr = r.source_map.nodes_for_name(target_name_id).next()?;
+        let target_ptr = syntax.source_map.nodes_for_name(target_name_id).next()?;
+        let target_root = syntax.parsed.tree();
         let target_node = target_ptr.to_node(target_root.syntax());
-        let target_line_index = crate::convert::LineIndex::new(Arc::clone(&target_contents));
-        let target_range = target_line_index.range(target_node.text_range());
+        let target_range = syntax.line_index.range(target_node.text_range());
         let target_uri = Url::from_file_path(&current_path).ok()?;
         return Some(Location::new(target_uri, target_range));
     }
 
     // Depth limit reached — jump to last file.
-    let target_uri = Url::from_file_path(&current_path).ok()?;
+    file_start(&current_path)
+}
+
+fn file_start(path: &Path) -> Option<Location> {
+    let uri = Url::from_file_path(path).ok()?;
     Some(Location::new(
-        target_uri,
+        uri,
         Range::new(Position::new(0, 0), Position::new(0, 0)),
     ))
 }
@@ -154,24 +154,22 @@ pub fn resolve_field_transitively(
 
 /// Find references to `field_name` across files that import `origin_path`.
 ///
-/// Scans all analyzed files that import `origin_path` for Select expressions
-/// like `lib.field_name` where `lib` is bound to the import.
+/// Scans the workspace files that import `origin_path` (project includes and
+/// open files, open or not) for Select expressions like `lib.field_name`
+/// where `lib` is bound to the import.
 ///
-/// When a dependent is a pass-through barrel (imports origin_path and returns
+/// When an importer is a pass-through barrel (imports origin_path and returns
 /// the result directly without accessing the field), recursively searches
-/// the barrel's own dependents.
-///
-/// Only searches files in `snapshots` (the open files).
-// TODO: use the project index's reverse imports instead of open files only.
+/// the barrel's own importers.
 pub fn find_cross_file_field_references(
-    snapshots: &dashmap::DashMap<PathBuf, crate::state::FileSnapshot>,
+    sources: &dyn SyntaxSource,
     origin_path: &Path,
     field_name: &str,
 ) -> Vec<Location> {
     let mut locations = Vec::new();
     let mut visited = HashSet::default();
     find_cross_file_field_references_inner(
-        snapshots,
+        sources,
         origin_path,
         field_name,
         &mut locations,
@@ -181,7 +179,7 @@ pub fn find_cross_file_field_references(
 }
 
 fn find_cross_file_field_references_inner(
-    snapshots: &dashmap::DashMap<PathBuf, crate::state::FileSnapshot>,
+    sources: &dyn SyntaxSource,
     origin_path: &Path,
     field_name: &str,
     locations: &mut Vec<Location>,
@@ -191,56 +189,29 @@ fn find_cross_file_field_references_inner(
         return;
     }
 
-    let dependents = importers_of(snapshots, origin_path);
+    for importer_path in sources.importers(origin_path) {
+        let Some(syntax) = sources.syntax(&importer_path) else {
+            continue;
+        };
+        let refs = scan_file_for_field_references(&syntax, origin_path, field_name, &importer_path);
+        if !refs.is_empty() {
+            locations.extend(refs);
+            continue;
+        }
 
-    for importer_path in &dependents {
-        if let Some(snap) = snapshots.get(importer_path) {
-            let refs = scan_file_for_field_references(
-                &snap.syntax,
-                origin_path,
+        // No direct field references in this file. If it's a pass-through
+        // barrel that re-exports origin_path's value, files importing it
+        // might access the field.
+        if is_passthrough_of(&syntax, origin_path) {
+            find_cross_file_field_references_inner(
+                sources,
+                &importer_path,
                 field_name,
-                importer_path,
+                locations,
+                visited,
             );
-
-            if refs.is_empty() {
-                // No direct field references in this file. Check if it's a
-                // pass-through barrel that re-exports origin_path's value.
-                // If so, files importing THIS file might access the field.
-                if is_passthrough_of(&snap.syntax, origin_path) {
-                    find_cross_file_field_references_inner(
-                        snapshots,
-                        importer_path,
-                        field_name,
-                        locations,
-                        visited,
-                    );
-                }
-            } else {
-                locations.extend(refs);
-            }
         }
     }
-}
-
-/// Files in `snapshots` that import `origin_path`.
-fn importers_of(
-    snapshots: &dashmap::DashMap<PathBuf, crate::state::FileSnapshot>,
-    origin_path: &Path,
-) -> Vec<PathBuf> {
-    let origin = origin_path
-        .canonicalize()
-        .unwrap_or_else(|_| origin_path.to_path_buf());
-    snapshots
-        .iter()
-        .filter(|entry| {
-            entry
-                .syntax
-                .import_targets
-                .values()
-                .any(|target| *target == origin)
-        })
-        .map(|entry| entry.key().clone())
-        .collect()
 }
 
 /// Check if a file is a pass-through barrel for the given origin path.

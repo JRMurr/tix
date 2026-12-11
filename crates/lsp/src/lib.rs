@@ -31,6 +31,7 @@ pub mod store_stubs;
 pub mod test_util;
 mod ty_nav;
 mod type_def;
+#[cfg(test)]
 mod workspace_symbols;
 
 use lang_check::aliases::TypeAliasRegistry;

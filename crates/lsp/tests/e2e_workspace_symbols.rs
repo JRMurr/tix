@@ -3,6 +3,36 @@ mod common;
 use common::LspTestHarness;
 use indoc::indoc;
 
+/// Workspace symbols search the project index, including files never
+/// opened and files created on disk later (reported by the file watcher).
+#[tokio::test]
+async fn symbols_from_closed_and_created_project_files() {
+    let mut h = LspTestHarness::new(&[
+        ("tix.toml", "[project]\nincludes = [\"**/*.nix\"]\n"),
+        ("user.nix", "let onlyInUser = 2; in onlyInUser"),
+    ])
+    .await;
+
+    let found = h.workspace_symbols("onlyInUser").await.unwrap_or_default();
+    assert!(
+        found.iter().any(|s| s.name == "onlyInUser"),
+        "expected symbol from never-opened user.nix, got: {found:?}"
+    );
+
+    h.create_on_disk("sub/extra.nix", "let createdLater = 1; in createdLater")
+        .await;
+    let found = h
+        .workspace_symbols("createdLater")
+        .await
+        .unwrap_or_default();
+    assert!(
+        found.iter().any(|s| s.name == "createdLater"),
+        "expected symbol from created sub/extra.nix, got: {found:?}"
+    );
+
+    h.shutdown().await;
+}
+
 /// Workspace symbols returns symbols from both open files.
 #[tokio::test]
 async fn symbols_across_files() {

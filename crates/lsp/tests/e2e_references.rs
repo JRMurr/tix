@@ -3,6 +3,43 @@ mod common;
 use common::LspTestHarness;
 use indoc::indoc;
 
+/// tix.toml including every .nix file, so never-opened files are indexed.
+const PROJECT_TOML: &str = "[project]\nincludes = [\"**/*.nix\"]\n";
+
+/// Importers come from the project index: a never-opened project file's
+/// use of an export is found.
+#[tokio::test]
+async fn cross_file_references_in_closed_project_file() {
+    let mut h = LspTestHarness::new(&[
+        ("tix.toml", PROJECT_TOML),
+        (
+            "lib.nix",
+            indoc! {"
+                { helper = x: x + 1; }
+                # ^1
+            "},
+        ),
+        ("user.nix", "let lib = import ./lib.nix; in lib.helper 42"),
+    ])
+    .await;
+
+    h.open_and_wait("lib.nix").await;
+
+    let m = h.markers("lib.nix");
+    let refs = h
+        .references("lib.nix", m[&1].line, m[&1].character, false)
+        .await
+        .expect("references should return results");
+
+    let user_uri = lsp_types::Url::from_file_path(h.workspace.path("user.nix")).unwrap();
+    assert!(
+        refs.iter().any(|loc| loc.uri == user_uri),
+        "expected a reference in never-opened user.nix, got: {refs:?}"
+    );
+
+    h.shutdown().await;
+}
+
 /// Find references with includeDeclaration returns definition + all uses.
 #[tokio::test]
 async fn references_include_declaration() {

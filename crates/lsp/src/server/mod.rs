@@ -63,6 +63,11 @@ pub const DEBUG_MEMORY_COMMAND: &str = "tix.debug.memory";
 #[cfg(feature = "test_support")]
 pub const DEBUG_PANIC_COMMAND: &str = "tix.debug.panic";
 
+/// `workspace/executeCommand [uri, millis]`: a handler whose feature phase
+/// sleeps (test builds only).
+#[cfg(feature = "test_support")]
+pub const DEBUG_SLEEP_COMMAND: &str = "tix.debug.sleep";
+
 /// Registration id of the file watchers.
 const WATCHERS_REGISTRATION_ID: &str = "tix-watched-files";
 
@@ -71,6 +76,7 @@ const WATCHED_GLOBS: [&str; 3] = ["**/*.nix", "**/tix.toml", "**/*.tix"];
 
 const PROJECT_CONFIG_FILE: &str = "tix.toml";
 const STUB_EXTENSION: &str = "tix";
+const NIX_EXTENSION: &str = "nix";
 
 /// Upper bound on workers serving the normal lane. Each running check can
 /// hold a large inference, so more threads mostly buy memory.
@@ -536,6 +542,7 @@ impl Server {
 
     fn did_change_watched_files(&mut self, params: DidChangeWatchedFilesParams) {
         let mut reload = false;
+        let mut rescan = false;
         for change in params.changes {
             let Some(path) = uri_to_path(&change.uri) else {
                 continue;
@@ -544,13 +551,25 @@ impl Server {
                 reload = true;
                 continue;
             }
+            // A directory came or went (or a deleted path we can't tell
+            // apart): re-glob the project rather than guess its files.
+            if is_directory_event(&path) {
+                rescan = true;
+                continue;
+            }
+            if change.typ != FileChangeType::CHANGED {
+                self.db.project_path_changed(&path);
+            }
             // Created, changed or deleted: re-read the disk (a deleted file
             // becomes missing). Open files keep their buffer.
             self.db.file_changed_on_disk(&path);
         }
 
         if reload {
+            // Re-globs the project too.
             self.reload_project();
+        } else if rescan {
+            self.db.rescan_project();
         }
         self.inputs_changed();
     }
@@ -678,7 +697,7 @@ impl Server {
         req: Request,
         lane: Lane,
         retry: Retry,
-        handler: fn(&TixDatabase, &Ctx, R::Params) -> R::Result,
+        handler: fn(&TixDatabase, &Ctx, R::Params) -> handlers::Deferred<R::Result>,
     ) where
         R: LspRequest,
         R::Params: Send + 'static,
@@ -711,9 +730,11 @@ impl Server {
                 return;
             }
 
-            let outcome = guarded(|| handler(&db, &ctx, params));
-            // Drop the snapshot before reporting: a pending write waits on it.
+            let deferred = guarded(|| handler(&db, &ctx, params));
+            // Drop the snapshot before the feature code: a pending write
+            // waits on it.
             drop(db);
+            let outcome = deferred.and_then(guarded);
 
             let id = req.id.clone();
             let task = match outcome {
@@ -739,9 +760,7 @@ impl Server {
 
     fn ctx(&self) -> Ctx {
         Ctx {
-            open: self.open.keys().cloned().collect(),
             inlay_hints: self.editor.inlay_hints.enable,
-            client: self.client.clone(),
         }
     }
 
@@ -771,6 +790,16 @@ impl Server {
                     Lane::Normal,
                     Retry::No,
                     handlers::debug_panic,
+                );
+                return;
+            }
+            #[cfg(feature = "test_support")]
+            DEBUG_SLEEP_COMMAND => {
+                self.spawn::<req::ExecuteCommand>(
+                    req,
+                    Lane::Normal,
+                    Retry::No,
+                    handlers::debug_sleep,
                 );
                 return;
             }
@@ -944,6 +973,14 @@ fn supports_watching(caps: &ClientCapabilities) -> bool {
         .unwrap_or(false)
 }
 
+/// An existing directory, or a vanished path that wasn't a .nix file.
+fn is_directory_event(path: &Path) -> bool {
+    if path.exists() {
+        return path.is_dir();
+    }
+    path.extension().is_none_or(|e| e != NIX_EXTENSION)
+}
+
 fn is_config_file(path: &Path) -> bool {
     path.file_name().is_some_and(|n| n == PROJECT_CONFIG_FILE)
         || path.extension().is_some_and(|e| e == STUB_EXTENSION)
@@ -954,6 +991,8 @@ fn capabilities() -> ServerCapabilities {
     let mut commands = vec![DEBUG_STATS_COMMAND.into(), DEBUG_MEMORY_COMMAND.into()];
     #[cfg(feature = "test_support")]
     commands.push(DEBUG_PANIC_COMMAND.into());
+    #[cfg(feature = "test_support")]
+    commands.push(DEBUG_SLEEP_COMMAND.into());
 
     ServerCapabilities {
         // Full document sync: the editor sends the entire file on each change.

@@ -22,12 +22,12 @@ use lsp_types::{Location, Position, Range, Url};
 use rowan::ast::AstNode;
 use smol_str::SmolStr;
 
-use crate::import_nav::SourceReader;
+use crate::import_nav::SyntaxSource;
 use crate::state::FileSnapshot;
 
 /// Try to find the definition location for the symbol at the given cursor position.
 pub fn goto_definition(
-    sources: &dyn SourceReader,
+    sources: &dyn SyntaxSource,
     registry: &lang_check::aliases::TypeAliasRegistry,
     analysis: &FileSnapshot,
     pos: Position,
@@ -223,7 +223,7 @@ pub(crate) fn resolve_source_location(
 ///   module's top-level names. Nested scopes with the same name may cause
 ///   incorrect jumps.
 fn try_resolve_select_field(
-    sources: &dyn SourceReader,
+    sources: &dyn SyntaxSource,
     analysis: &FileSnapshot,
     field_node: &rowan::SyntaxNode<rnix::NixLanguage>,
     field_name: &str,

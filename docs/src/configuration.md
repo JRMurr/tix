@@ -100,7 +100,7 @@ includes = ["lib/*.nix", "pkgs/**/*.nix"]
 excludes = ["result", ".direnv", "vendor/**"]
 ```
 
-- **includes** — glob patterns for files `tix check` checks. The LSP does not use them: it checks open files and infers the types of their imports on demand.
+- **includes** — glob patterns for files `tix check` checks. The LSP never type-checks them (it checks open files and infers the types of their imports on demand), but indexes their syntax for find references, rename and workspace symbols.
 - **excludes** — glob patterns for files/directories to skip during `tix check`. Excluded files are fully skipped from discovery. Hardcoded ignores (`.git`, `node_modules`, `result`, `.direnv`, `target`) are always applied.
 
 `tix check` checks the files matching `includes` plus every file matching a `[context.*]`'s globs. Without `includes`, it checks every `.nix` file under the config directory.

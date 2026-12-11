@@ -60,6 +60,58 @@ fn error_code(resp: &Value) -> Option<i64> {
     resp["error"]["code"].as_i64()
 }
 
+const SLEEP_COMMAND: &str = "tix.debug.sleep";
+
+/// How long the sleep command's feature phase takes.
+const FEATURE_SLEEP: Duration = Duration::from_secs(3);
+
+/// Time for the sleep command to snapshot the file and start sleeping.
+const SNAPSHOT_GRACE: Duration = Duration::from_millis(300);
+
+/// Feature code runs after the handler dropped its database handle: an
+/// edit during slow feature code applies at once, and the next request
+/// sees the new text without waiting for the slow one.
+#[tokio::test]
+async fn slow_feature_code_does_not_delay_edits() {
+    let mut h = LspTestHarness::new(&[("main.nix", "let x = 1; in x")]).await;
+    h.open_and_wait("main.nix").await;
+
+    let uri = h.position("main.nix", 0, 0)["textDocument"]["uri"].clone();
+    let params = json!({
+        "command": SLEEP_COMMAND,
+        "arguments": [uri, FEATURE_SLEEP.as_millis() as u64],
+    });
+    let (_, sleep_rx) = h.start_request("workspace/executeCommand", params);
+    tokio::time::sleep(SNAPSHOT_GRACE).await;
+
+    let start = std::time::Instant::now();
+    h.edit("main.nix", "let x = \"s\"; in x").await;
+    let hover = h.hover("main.nix", 0, 4).await.expect("hover on x");
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < FEATURE_SLEEP / 2,
+        "edit + hover took {elapsed:?}: blocked by the sleeping handler"
+    );
+    assert!(
+        format!("{:?}", hover.contents).contains("string"),
+        "hover should see the edited text, got: {:?}",
+        hover.contents
+    );
+
+    let resp = response_within(sleep_rx, FEATURE_SLEEP + TIMEOUT).await;
+    assert_eq!(error_code(&resp), None, "{resp}");
+
+    h.shutdown().await;
+}
+
+async fn response_within(rx: tokio::sync::oneshot::Receiver<Value>, timeout: Duration) -> Value {
+    tokio::time::timeout(timeout, rx)
+        .await
+        .expect("response within timeout")
+        .expect("connection open")
+}
+
 /// A hover blocked on a slow inference is retried on the edited text
 /// instead of waiting for (or failing with) the stale inference.
 #[tokio::test]

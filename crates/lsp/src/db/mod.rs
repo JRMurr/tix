@@ -37,6 +37,8 @@ use salsa::{Durability, Setter};
 
 use crate::config::DiagnosticsConfig;
 use crate::project_config::ProjectConfig;
+use crate::snapshot::CompleteCheck;
+use crate::state::SyntaxData;
 
 pub use diags::diagnostics;
 use infer::WeakCheckSlot;
@@ -53,6 +55,7 @@ pub use source::{
 pub use symbols::{
     file_symbols, outline, workspace_symbols, FileSymbol, OutlineSource, MAX_WORKSPACE_SYMBOLS,
 };
+#[cfg(test)]
 pub(crate) use symbols::{match_quality, MatchQuality};
 
 #[salsa::db]
@@ -67,6 +70,15 @@ pub trait Db: salsa::Database {
     /// Record a freshly computed check so `close` can free it.
     fn note_check(&self, file: SourceFile, slot: &CheckSlot);
 
+    /// Record a complete check of `file` with the syntax it was computed
+    /// from, for completion's stale fallback (see `last_complete_check`).
+    fn note_complete_check(
+        &self,
+        file: SourceFile,
+        syntax: Arc<SyntaxData>,
+        check: Arc<CheckResult>,
+    );
+
     /// RSS limit (MiB) past which inference bails with partial results.
     fn rss_limit_mb(&self) -> Option<f64>;
 }
@@ -78,6 +90,10 @@ pub struct TixDatabase {
     vfs: Arc<Vfs>,
     /// Slots handed out by `check_file`, for `close` and introspection.
     checks: Arc<Mutex<HashMap<SourceFile, WeakCheckSlot>>>,
+    /// Last complete check per open file. Outside salsa, which keeps no old
+    /// revisions; written only once a check finished, so cancellation never
+    /// leaves a partial entry. Dropped on close.
+    complete_checks: Arc<Mutex<HashMap<SourceFile, CompleteCheck>>>,
     rss_limit_mb: Option<f64>,
 }
 
@@ -102,6 +118,18 @@ impl Db for TixDatabase {
 
     fn note_check(&self, file: SourceFile, slot: &CheckSlot) {
         self.checks.lock().insert(file, slot.downgrade());
+    }
+
+    fn note_complete_check(
+        &self,
+        file: SourceFile,
+        syntax: Arc<SyntaxData>,
+        check: Arc<CheckResult>,
+    ) {
+        // Recording a closed file would pin its result.
+        if file.open(self) {
+            self.complete_checks.lock().insert(file, (syntax, check));
+        }
     }
 
     fn rss_limit_mb(&self) -> Option<f64> {
@@ -164,6 +192,7 @@ impl TixDatabase {
             storage,
             vfs: Arc::default(),
             checks: Arc::default(),
+            complete_checks: Arc::default(),
             rss_limit_mb: None,
         };
         let _config = Config::builder(
@@ -221,6 +250,7 @@ impl TixDatabase {
         if let Some(slot) = self.checks.lock().remove(&file).and_then(|s| s.upgrade()) {
             slot.clear();
         }
+        self.complete_checks.lock().remove(&file);
     }
 
     /// The file watcher saw `path` change (or appear, or vanish). Ignored for
@@ -287,6 +317,12 @@ impl TixDatabase {
     pub fn check(&self, path: &Path) -> Option<Arc<CheckResult>> {
         let file = self.vfs.get(path)?;
         check_file(self, file).get()
+    }
+
+    /// Last complete check of an open file and the syntax it came from.
+    /// May be older than the current text.
+    pub fn last_complete_check(&self, file: SourceFile) -> Option<CompleteCheck> {
+        self.complete_checks.lock().get(&file).cloned()
     }
 
     /// LSP diagnostics of an open file (empty for closed files).

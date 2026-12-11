@@ -4,15 +4,21 @@
 //
 // Feature handlers (hover, completion, ...) read a `FileSnapshot`. This module
 // builds one from the salsa database: syntax from `syntax`/`imports`/
-// `context_args`, inference from `check_file` (open files only).
+// `context_args`, inference from `check_file` (open files only). Snapshots
+// share the query outputs (`Arc`s), so building one copies no AST.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
+use crossbeam_channel::RecvTimeoutError;
+use lang_check::CheckResult;
+use lang_ty::{OutputTy, TypeArena};
+use rustc_hash::FxHashMap as HashMap;
+use smol_str::SmolStr;
 
 use crate::db::{self, Config, Db, SourceFile, TixDatabase};
-use crate::import_nav::SourceReader;
+use crate::import_nav::SyntaxSource;
 use crate::state::{FileSnapshot, InferenceData, SyntaxData};
 
 /// What a handler needs from a file.
@@ -25,42 +31,55 @@ pub enum Need {
 
 /// Handler view of one file. Closed files have no inference.
 pub fn file_snapshot(db: &TixDatabase, path: &Path, need: Need) -> FileSnapshot {
-    let file = db.file(path);
+    snapshot_of(db, db.file(path), need)
+}
+
+fn snapshot_of(db: &TixDatabase, file: SourceFile, need: Need) -> FileSnapshot {
+    let syntax = syntax_data(db, file);
     let inference = match need {
         Need::Syntax => None,
-        Need::Inference => db::check_file(db, file)
-            .get()
-            .map(|check_result| InferenceData { check_result }),
+        Need::Inference => db::check_file(db, file).get(),
     };
 
+    if let Some(check) = &inference {
+        db.note_complete_check(file, Arc::clone(&syntax), Arc::clone(check));
+    }
     FileSnapshot {
-        syntax: syntax_data(db, file),
-        inference,
+        syntax,
+        inference: inference.map(|check_result| InferenceData { check_result }),
     }
 }
 
-/// Syntax snapshots of `paths`, for cross-file handlers.
-// TODO: use the project index instead of open files only.
-pub fn syntax_snapshots(db: &TixDatabase, paths: &[PathBuf]) -> DashMap<PathBuf, FileSnapshot> {
-    paths
-        .iter()
-        .map(|path| (path.clone(), file_snapshot(db, path, Need::Syntax)))
-        .collect()
-}
-
-/// The query outputs in the shape handlers read, shared (`Arc`s) rather
-/// than copied. Memoized per change of the file.
+/// Memoized, so a snapshot is built once per change of the file, not per
+/// request.
 #[salsa::tracked(returns(clone), no_eq, lru = 32)]
-fn syntax_data(db: &dyn Db, file: SourceFile) -> Arc<SyntaxData> {
-    let syntax = db::syntax(db, file);
-    let data = syntax.module(db);
-    let imports = db::imports(db, file);
+pub(crate) fn syntax_data(db: &dyn Db, file: SourceFile) -> Arc<SyntaxData> {
     let registry = Config::get(db).registry(db);
     let context = db::context_args(db, file);
     let (context_arg_types, context_arg_arena) =
         crate::ty_nav::convert_context_args(&context.0, &registry);
 
-    Arc::new(SyntaxData {
+    Arc::new(build_syntax(db, file, context_arg_types, context_arg_arena))
+}
+
+/// Syntax of another file, for cross-file navigation. Context arg types are
+/// left empty: converting them per importer is costly and navigation never
+/// reads them.
+fn cross_file_syntax(db: &dyn Db, file: SourceFile) -> Arc<SyntaxData> {
+    Arc::new(build_syntax(db, file, HashMap::default(), Arc::default()))
+}
+
+fn build_syntax(
+    db: &dyn Db,
+    file: SourceFile,
+    context_arg_types: HashMap<SmolStr, OutputTy>,
+    context_arg_arena: Arc<TypeArena>,
+) -> SyntaxData {
+    let syntax = db::syntax(db, file);
+    let data = syntax.module(db);
+    let imports = db::imports(db, file);
+
+    SyntaxData {
         parsed: db::parse(db, file).parse().clone(),
         line_index: db::line_index(db, file).clone(),
         module: Arc::clone(&data.module),
@@ -72,14 +91,95 @@ fn syntax_data(db: &dyn Db, file: SourceFile) -> Arc<SyntaxData> {
         name_to_import: imports.name_to_import.clone(),
         context_arg_types,
         context_arg_arena,
-    })
+    }
 }
 
+// =============================================================================
+// Completion: newest check, or the last complete one
+// =============================================================================
+
+/// Last complete check of an open file and the syntax it was computed from.
+pub type CompleteCheck = (Arc<SyntaxData>, Arc<CheckResult>);
+
+/// How long completion waits for the check of the newest text before
+/// falling back to the last complete check.
+const NEWEST_CHECK_WAIT: Duration = Duration::from_millis(150);
+
+/// How often that wait polls for a pending write.
+const CANCEL_POLL: Duration = Duration::from_millis(10);
+
+/// Snapshot for completion: the newest syntax and check if the check is
+/// ready within `NEWEST_CHECK_WAIT`; else the last complete check with the
+/// syntax it was computed from (completion maps it onto the newest tree);
+/// else the newest syntax without inference.
+pub fn completion_snapshot(db: &TixDatabase, path: &Path) -> FileSnapshot {
+    let file = db.file(path);
+    if let Some(snap) = newest_check(db, file) {
+        return snap;
+    }
+
+    if let Some((syntax, check_result)) = db.last_complete_check(file) {
+        return FileSnapshot {
+            syntax,
+            inference: Some(InferenceData { check_result }),
+        };
+    }
+    FileSnapshot {
+        syntax: syntax_data(db, file),
+        inference: None,
+    }
+}
+
+/// The newest check, if it finishes within `NEWEST_CHECK_WAIT`. It runs on
+/// its own thread so the wait can give up; past the deadline it keeps
+/// running, warming the memo, until done or cancelled by an edit.
+fn newest_check(db: &TixDatabase, file: SourceFile) -> Option<FileSnapshot> {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let worker_db = db.clone();
+    std::thread::Builder::new()
+        .name("tix-completion-check".into())
+        .stack_size(lang_ty::stack::WORKER_STACK_SIZE)
+        .spawn(move || {
+            // Cancellation unwinds out of this thread; the waiter falls back.
+            let snap = snapshot_of(&worker_db, file, Need::Inference);
+            let _ = tx.send(snap);
+        })
+        .ok()?;
+
+    let deadline = Instant::now() + NEWEST_CHECK_WAIT;
+    loop {
+        // An edit cancels the request (completion is retried on new text).
+        salsa::Database::unwind_if_revision_cancelled(db);
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        match rx.recv_timeout(CANCEL_POLL.min(deadline - now)) {
+            Ok(snap) => return snap.inference.is_some().then_some(snap),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+// =============================================================================
+// Cross-file syntax through the database
+// =============================================================================
+
 /// Reads other files through the database, so open buffers win over disk.
+/// Query reads only: a pending edit cancels the reader.
 pub struct DbSources<'db>(pub &'db TixDatabase);
 
-impl SourceReader for DbSources<'_> {
-    fn read(&self, path: &Path) -> Option<Arc<str>> {
-        self.0.file(path).text(self.0)
+impl SyntaxSource for DbSources<'_> {
+    fn syntax(&self, path: &Path) -> Option<Arc<SyntaxData>> {
+        let file = self.0.file(path);
+        if !db::file_exists(self.0, file) {
+            return None;
+        }
+        Some(cross_file_syntax(self.0, file))
+    }
+
+    fn importers(&self, path: &Path) -> Vec<PathBuf> {
+        self.0.importer_paths(path)
     }
 }

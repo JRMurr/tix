@@ -11,6 +11,7 @@ use super::inputs::{Config, SourceFile};
 use super::source::{line_index, parse, syntax};
 use super::Db;
 use crate::diagnostics::{build_lsp_diagnostics, DiagnosticSource};
+use crate::snapshot::syntax_data;
 
 /// Compared by value, so an edit that leaves the diagnostics unchanged
 /// doesn't count as a change to them.
@@ -31,6 +32,7 @@ pub fn diagnostics(db: &dyn Db, file: SourceFile) -> Arc<Vec<Diagnostic>> {
     let Some(result) = check_file(db, file).get() else {
         return Arc::default();
     };
+    db.note_complete_check(file, syntax_data(db, file), Arc::clone(&result));
 
     let root = parse(db, file).tree();
     let text = file.text(db).unwrap_or_default();

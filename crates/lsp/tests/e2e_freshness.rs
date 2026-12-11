@@ -37,6 +37,58 @@ fn slow_fixture(depth: usize) -> String {
     src
 }
 
+/// Upper bound on a completion answered from the last complete check. Far
+/// below the slow fixture's check time.
+const STALE_COMPLETION_BUDGET: Duration = Duration::from_secs(2);
+
+/// While the newest text's check is slow, completion answers from the last
+/// complete check (mapped onto the newest tree) instead of waiting.
+#[tokio::test]
+async fn completion_uses_last_check_while_new_check_runs() {
+    let fast = "let\n  foo = { bar = 1; };\nin foo.bar\n";
+    let mut h = LspTestHarness::new(&[("main.nix", fast)]).await;
+    h.open_and_wait("main.nix").await;
+
+    // Same `foo`, plus the slow fixture's bindings; cursor after `foo.`.
+    let slow = slow_fixture(SLOW_FIXTURE_DEPTH);
+    let slow_bindings: String = slow
+        .lines()
+        .filter(|l| l.starts_with("  f"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let last = SLOW_FIXTURE_DEPTH - 1;
+    let edited =
+        format!("let\n  foo = {{ bar = 1; }};\n{slow_bindings}  slow = f{last} 1;\nin foo.\n");
+    let line = (edited.lines().count() - 1) as u32;
+    h.edit("main.nix", &edited).await;
+    tokio::time::sleep(INFERENCE_START_GRACE).await;
+
+    let start = std::time::Instant::now();
+    let items = h
+        .complete("main.nix", line, "in foo.".len() as u32)
+        .await
+        .expect("completion response");
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < STALE_COMPLETION_BUDGET,
+        "completion waited {elapsed:?} for the new check"
+    );
+    let labels: Vec<String> = match items {
+        lsp_types::CompletionResponse::Array(items) => items,
+        lsp_types::CompletionResponse::List(list) => list.items,
+    }
+    .into_iter()
+    .map(|i| i.label)
+    .collect();
+    assert!(
+        labels.iter().any(|l| l == "bar"),
+        "expected `bar` from the last check, got: {labels:?}"
+    );
+
+    h.shutdown().await;
+}
+
 fn mentions(diags: &[lsp_types::Diagnostic], needle: &str) -> bool {
     diags.iter().any(|d| d.message.contains(needle))
 }

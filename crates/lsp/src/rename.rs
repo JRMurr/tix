@@ -3,20 +3,20 @@
 // ==============================================================================
 //
 // Renames a name across all its definition and reference sites within a single
-// file. When the renamed binding is a top-level export (attrset field) and
-// other open files import the current file, cross-file rename produces edits
-// for `x.oldName` -> `x.newName` select expressions in those files. If
-// importers exist but aren't open (so we can't update them), we attach a
-// warning annotation to the workspace edit.
+// file. When the renamed binding is a top-level export (attrset field),
+// cross-file rename also edits `x.oldName` / `x ? oldName` in every workspace
+// file (project includes + open files) that imports the current file, open in
+// the editor or not.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::Path;
 
 use lang_ast::{Expr, ExprId, Literal, NameId};
 use lsp_types::*;
 use rowan::ast::AstNode;
 
-use crate::state::FileSnapshot;
+use crate::import_nav::SyntaxSource;
+use crate::state::{FileSnapshot, SyntaxData};
 
 /// Verify that the cursor is on a renameable name and return its range.
 pub fn prepare_rename(
@@ -48,28 +48,25 @@ pub fn prepare_rename(
     })
 }
 
-/// Result of a rename operation, including cross-file information.
-pub struct RenameResult {
-    pub edit: WorkspaceEdit,
-    /// Warning message if importers exist that we couldn't fully update.
-    pub warning: Option<String>,
+/// Where cross-file rename looks for importers of the renamed file.
+pub struct CrossFile<'a> {
+    pub sources: &'a dyn SyntaxSource,
+    /// Canonical path of the file being renamed in.
+    pub path: &'a Path,
 }
 
 /// Rename a name at the given position to `new_name`, producing a workspace edit.
 ///
-/// When `state` and `current_path` are provided, also scans other open files
-/// for import-site references (Select expressions like `lib.oldName`) and
-/// includes cross-file edits. If some importers aren't open, a warning is
-/// returned so the LSP can show it to the user.
+/// With `cross_file`, a top-level export is also renamed at its import sites
+/// (`lib.oldName`) in the files importing this one.
 pub fn rename(
     analysis: &FileSnapshot,
     pos: Position,
     new_name: &str,
     uri: &Url,
     root: &rnix::Root,
-    snapshots: Option<&dashmap::DashMap<PathBuf, FileSnapshot>>,
-    current_path: Option<&PathBuf>,
-) -> Option<RenameResult> {
+    cross_file: Option<CrossFile>,
+) -> Option<WorkspaceEdit> {
     let target = crate::references::name_at_position(analysis, pos, root)?;
 
     let mut edits = Vec::new();
@@ -103,33 +100,16 @@ pub fn rename(
     let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
     changes.insert(uri.clone(), edits);
 
-    // ==============================================================================
-    // Cross-file rename: update Select expressions in importing files
-    // ==============================================================================
-    //
-    // If this binding is a top-level export (a field in the file's root attrset)
-    // and other open files import this file, we can update `importer.oldName`
-    // references in those files. We also warn when importers exist but aren't
-    // open for editing.
-
-    let old_name = analysis.syntax.module[target].text.as_str();
-    let warning = if let (Some(snapshots), Some(current_path)) = (snapshots, current_path) {
-        let is_top_level = is_top_level_export(analysis, target);
-        if is_top_level {
-            collect_cross_file_edits(snapshots, current_path, old_name, new_name, &mut changes)
-        } else {
-            None
+    if let Some(cross_file) = cross_file {
+        if is_top_level_export(analysis, target) {
+            let old_name = analysis.syntax.module[target].text.as_str();
+            collect_cross_file_edits(&cross_file, old_name, new_name, &mut changes);
         }
-    } else {
-        None
-    };
+    }
 
-    Some(RenameResult {
-        edit: WorkspaceEdit {
-            changes: Some(changes),
-            ..Default::default()
-        },
-        warning,
+    Some(WorkspaceEdit {
+        changes: Some(changes),
+        ..Default::default()
     })
 }
 
@@ -163,125 +143,82 @@ fn fields_of_root_attrset(module: &lang_ast::Module, expr_id: ExprId) -> Option<
     }
 }
 
-/// Scan all open files for imports pointing at `current_path`, and collect
-/// TextEdits that rename Select field references from `old_name` to `new_name`.
-///
-/// Returns a warning message if we detect that some files on disk import the
-/// current file but aren't currently open in the editor.
+/// Edits renaming `old_name` to `new_name` in Select/HasAttr expressions
+/// (`lib.oldName`, `lib ? oldName`) whose base is bound to an import of
+/// the renamed file, in every file importing it.
 fn collect_cross_file_edits(
-    snapshots: &dashmap::DashMap<PathBuf, FileSnapshot>,
-    current_path: &PathBuf,
+    cross_file: &CrossFile,
     old_name: &str,
     new_name: &str,
     changes: &mut HashMap<Url, Vec<TextEdit>>,
-) -> Option<String> {
-    let mut updated_file_count = 0;
-
-    // Walk every open file's name_to_import map looking for entries that
-    // point to the file being edited.
-    for entry in snapshots.iter() {
-        let (other_path, other_snap) = (entry.key(), entry.value());
-        // Skip the file itself — its edits are already collected above.
-        if other_path == current_path {
+) {
+    for importer in cross_file.sources.importers(cross_file.path) {
+        // Its own edits are already collected.
+        if importer == cross_file.path {
             continue;
         }
-        let other_analysis = &other_snap.syntax;
-
-        // Collect NameIds in this file that are bound to imports of the target file.
-        let importing_names: Vec<NameId> = other_analysis
-            .name_to_import
-            .iter()
-            .filter(|(_, path)| *path == current_path)
-            .map(|(name_id, _)| *name_id)
-            .collect();
-
-        if importing_names.is_empty() {
+        let Some(syntax) = cross_file.sources.syntax(&importer) else {
+            continue;
+        };
+        let file_edits = import_site_edits(&syntax, cross_file.path, old_name, new_name);
+        if file_edits.is_empty() {
             continue;
         }
-
-        // Find Select expressions in this file that:
-        //  1. Have a base expression resolving to one of the importing_names
-        //  2. Have a first attrpath segment matching old_name
-        let other_root = other_analysis.parsed.tree();
-        let mut file_edits = Vec::new();
-
-        for (_expr_id, expr) in other_analysis.module.exprs() {
-            if let Expr::Select { set, attrpath, .. } = expr {
-                // Resolve the Select's base to a NameId.
-                if let Some(base_name) =
-                    resolve_to_name(&other_analysis.module, &other_analysis.name_res, *set)
-                {
-                    if importing_names.contains(&base_name) {
-                        // Check the first attrpath segment.
-                        if let Some(&first_attr_expr) = attrpath.first() {
-                            if matches!(
-                                &other_analysis.module[first_attr_expr],
-                                Expr::Literal(Literal::String(s)) if s.as_str() == old_name
-                            ) {
-                                if let Some(ptr) =
-                                    other_analysis.source_map.node_for_expr(first_attr_expr)
-                                {
-                                    let node = ptr.to_node(other_root.syntax());
-                                    let range = other_analysis.line_index.range(node.text_range());
-                                    file_edits.push(TextEdit {
-                                        range,
-                                        new_text: new_name.to_string(),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Also check HasAttr expressions (`x ? oldName`), which reference
-            // field names the same way Select does.
-            if let Expr::HasAttr { set, attrpath } = expr {
-                if let Some(base_name) =
-                    resolve_to_name(&other_analysis.module, &other_analysis.name_res, *set)
-                {
-                    if importing_names.contains(&base_name) {
-                        if let Some(&first_attr_expr) = attrpath.first() {
-                            if matches!(
-                                &other_analysis.module[first_attr_expr],
-                                Expr::Literal(Literal::String(s)) if s.as_str() == old_name
-                            ) {
-                                if let Some(ptr) =
-                                    other_analysis.source_map.node_for_expr(first_attr_expr)
-                                {
-                                    let node = ptr.to_node(other_root.syntax());
-                                    let range = other_analysis.line_index.range(node.text_range());
-                                    file_edits.push(TextEdit {
-                                        range,
-                                        new_text: new_name.to_string(),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if !file_edits.is_empty() {
-            updated_file_count += 1;
-            if let Ok(other_uri) = Url::from_file_path(other_path) {
-                changes.entry(other_uri).or_default().extend(file_edits);
-            }
+        if let Ok(uri) = Url::from_file_path(&importer) {
+            changes.entry(uri).or_default().extend(file_edits);
         }
     }
+}
 
-    // Emit a warning when cross-file edits were produced, since there may be
-    // additional files on disk (not open in the editor) that also import this
-    // file. We can't detect those, so we warn proactively.
-    if updated_file_count > 0 {
-        Some(format!(
-            "Renamed '{old_name}' to '{new_name}' across {updated_file_count} other open file(s). \
-             Files not open in the editor that import this file won't be updated."
-        ))
-    } else {
-        None
+/// Renames of `old_name` accessed on names bound to imports of `target` in
+/// one importing file.
+fn import_site_edits(
+    syntax: &SyntaxData,
+    target: &Path,
+    old_name: &str,
+    new_name: &str,
+) -> Vec<TextEdit> {
+    let importing_names: Vec<NameId> = syntax
+        .name_to_import
+        .iter()
+        .filter(|(_, path)| path.as_path() == target)
+        .map(|(name_id, _)| *name_id)
+        .collect();
+    if importing_names.is_empty() {
+        return Vec::new();
     }
+
+    let root = syntax.parsed.tree();
+    let mut edits = Vec::new();
+    for (_, expr) in syntax.module.exprs() {
+        let (Expr::Select { set, attrpath, .. } | Expr::HasAttr { set, attrpath }) = expr else {
+            continue;
+        };
+        let Some(base_name) = resolve_to_name(&syntax.module, &syntax.name_res, *set) else {
+            continue;
+        };
+        if !importing_names.contains(&base_name) {
+            continue;
+        }
+        let Some(&first_attr) = attrpath.first() else {
+            continue;
+        };
+        if !matches!(
+            &syntax.module[first_attr],
+            Expr::Literal(Literal::String(s)) if s.as_str() == old_name
+        ) {
+            continue;
+        }
+        let Some(ptr) = syntax.source_map.node_for_expr(first_attr) else {
+            continue;
+        };
+        let node = ptr.to_node(root.syntax());
+        edits.push(TextEdit {
+            range: syntax.line_index.range(node.text_range()),
+            new_text: new_name.to_string(),
+        });
+    }
+    edits
 }
 
 /// Chase a set expression to the NameId it ultimately references.
@@ -289,9 +226,6 @@ fn collect_cross_file_edits(
 /// Handles the common patterns:
 ///   - `lib.field`  where `lib` is a Reference -> resolves to lib's NameId
 ///   - `(import ./foo.nix).field` -> no NameId (returns None)
-///
-/// Takes `Module` and `NameResolution` directly so it works with both
-/// `FileSnapshot` (same-file) and `FileAnalysis` (cross-file) contexts.
 fn resolve_to_name(
     module: &lang_ast::Module,
     name_res: &lang_ast::NameResolution,
@@ -320,7 +254,7 @@ mod tests {
         let analysis = t.snapshot();
         let uri = t.uri();
         let pos = analysis.syntax.line_index.position(offset);
-        rename(&analysis, pos, new_name, &uri, &t.root, None, None).map(|r| r.edit)
+        rename(&analysis, pos, new_name, &uri, &t.root, None)
     }
 
     fn edit_count(edit: &WorkspaceEdit) -> usize {
@@ -401,27 +335,23 @@ mod tests {
     // Cross-file rename tests
     // ==========================================================================
 
-    /// Helper: set up a multi-file project, analyze all files, then rename at
-    /// a marker in the first file. Returns the RenameResult.
+    /// Helper: set up a multi-file project with every file open, then
+    /// rename at a marker in `rename_file`.
     fn cross_file_rename(
         files: &[(&str, &str)],
         rename_file: &str,
         marker: u32,
         new_name: &str,
-    ) -> Option<RenameResult> {
+    ) -> Option<WorkspaceEdit> {
         let project = TempProject::new(files);
-
-        // Analyze all files into a snapshots map (the production shape).
-        let mut state = crate::state::AnalysisState::new(TypeAliasRegistry::default());
-        let snapshots = dashmap::DashMap::new();
+        let mut db = crate::db::TixDatabase::new(TypeAliasRegistry::default());
         for (name, contents) in files {
-            let path = project.path(name);
-            state.update_file(path.clone(), contents.to_string());
-            snapshots.insert(path.clone(), state.get_file(&path).unwrap().to_snapshot());
+            db.open(&project.path(name), (*contents).into());
         }
 
         let rename_path = project.path(rename_file);
-        let analysis = state.get_file(&rename_path).unwrap().to_snapshot();
+        let analysis =
+            crate::snapshot::file_snapshot(&db, &rename_path, crate::snapshot::Need::Syntax);
         let root = analysis.syntax.parsed.tree();
 
         // Parse markers from the rename file's source.
@@ -435,15 +365,12 @@ mod tests {
         let pos = analysis.syntax.line_index.position(offset);
         let uri = Url::from_file_path(&rename_path).unwrap();
 
-        rename(
-            &analysis,
-            pos,
-            new_name,
-            &uri,
-            &root,
-            Some(&snapshots),
-            Some(&rename_path),
-        )
+        let sources = crate::snapshot::DbSources(&db);
+        let cross_file = CrossFile {
+            sources: &sources,
+            path: &rename_path,
+        };
+        rename(&analysis, pos, new_name, &uri, &root, Some(cross_file))
     }
 
     #[test]
@@ -469,8 +396,7 @@ mod tests {
             "qux",
         );
 
-        let result = result.expect("should produce rename result");
-        let edit = &result.edit;
+        let edit = &result.expect("should produce rename result");
 
         // lib.nix: 1 edit (the definition of `foo`)
         // main.nix: 1 edit (the `foo` in `lib.foo`)
@@ -485,12 +411,6 @@ mod tests {
         assert_eq!(
             file_count, 2,
             "should have edits in 2 files, got {file_count}"
-        );
-
-        // Should produce a warning about potentially un-updated files.
-        assert!(
-            result.warning.is_some(),
-            "should warn about cross-file rename"
         );
     }
 
@@ -517,7 +437,7 @@ mod tests {
         );
 
         let result = result.expect("should produce rename result");
-        let total = edit_count(&result.edit);
+        let total = edit_count(&result);
         assert_eq!(
             total, 3,
             "1 def + 2 cross-file references = 3 edits, got {total}"
@@ -545,13 +465,9 @@ mod tests {
         );
 
         let result = result.expect("should produce rename result");
-        let total = edit_count(&result.edit);
+        let total = edit_count(&result);
         // Only local edits: definition of `helper` + reference in `{ foo = helper; }`
         assert_eq!(total, 2, "should only rename locally, got {total}");
-        assert!(
-            result.warning.is_none(),
-            "should not warn for non-export rename"
-        );
     }
 
     #[test]
@@ -575,7 +491,7 @@ mod tests {
         );
 
         let result = result.expect("should produce rename result");
-        let total = edit_count(&result.edit);
+        let total = edit_count(&result);
         // lib.nix: definition of `foo` + reference to `foo` (there's no local ref, just def)
         // main.nix: `foo` in `lib.foo`
         assert_eq!(total, 2, "1 def + 1 cross-file = 2 edits, got {total}");
@@ -601,7 +517,7 @@ mod tests {
         );
 
         let result = result.expect("should produce rename result");
-        let total = edit_count(&result.edit);
+        let total = edit_count(&result);
         // Only the definition of `foo` in lib.nix — no cross-file edits.
         assert_eq!(total, 1, "should only rename definition, got {total}");
     }
@@ -629,7 +545,7 @@ mod tests {
         );
 
         let result = result.expect("should produce rename result");
-        let total = edit_count(&result.edit);
+        let total = edit_count(&result);
         // 1 def in lib.nix + 2 cross-file (lib ? foo + lib.foo) = 3
         assert_eq!(
             total, 3,
