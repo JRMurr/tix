@@ -1095,6 +1095,8 @@ fn canonical_pass(
         colors: var_colors(source, ty),
         copied: FxHashMap::default(),
         shape: FxHashMap::default(),
+        var_orders: FxHashMap::default(),
+        by_index: FxHashMap::default(),
     };
     state.copy(source, ty)
 }
@@ -1106,6 +1108,9 @@ struct CanonState<'a> {
     colors: VarColors,
     copied: FxHashMap<NodeKey, TyRef>,
     shape: FxHashMap<NodeKey, u64>,
+    /// Memos over `target`, which holds no `Extern`s.
+    var_orders: FxHashMap<TyRef, Arc<[u32]>>,
+    by_index: FxHashMap<NodeKey, u64>,
 }
 
 impl CanonState<'_> {
@@ -1134,9 +1139,25 @@ impl CanonState<'_> {
             return self.target.intern(node);
         };
 
-        members.sort_by_cached_key(|&member| self.sort_key(member));
+        // Var keys cost a walk of the member, so only shape ties pay for them.
+        let mut keyed: Vec<(u64, TyRef)> = members
+            .iter()
+            .map(|&member| (self.shape_key(member), member))
+            .collect();
+        keyed.sort_by_key(|&(shape, _)| shape);
+        if let SetOpOrder::ShapeThenVars = self.order {
+            let tied_runs = keyed.chunk_by_mut(|a, b| a.0 == b.0);
+            for tied in tied_runs.filter(|run| run.len() > 1) {
+                tied.sort_by_cached_key(|&(_, member)| self.var_key(member));
+            }
+        }
+
         let mut seen = FxHashSet::default();
-        members.retain(|member| seen.insert(*member));
+        *members = keyed
+            .into_iter()
+            .map(|(_, member)| member)
+            .filter(|member| seen.insert(*member))
+            .collect();
         if let [single] = members[..] {
             return single;
         }
@@ -1144,26 +1165,45 @@ impl CanonState<'_> {
         self.target.intern(node)
     }
 
-    fn sort_key(&mut self, member: TyRef) -> (u64, Vec<u32>) {
+    /// Structure with vars by color.
+    fn shape_key(&mut self, member: TyRef) -> u64 {
         let colored = VarHash::Colored(&self.colors);
-        let shape = structural_hash(self.target, member, colored, &mut self.shape);
-        let mut vars = Vec::new();
-        if let SetOpOrder::ShapeThenVars = self.order {
-            var_sequence(self.target, member, &mut vars);
-        }
-        (shape, vars)
+        structural_hash(self.target, member, colored, &mut self.shape)
+    }
+
+    /// Tie-break for equal shapes: var order, then a by-index hash for
+    /// members whose vars repeat differently (`a -> b -> a` vs `a -> b -> b`).
+    fn var_key(&mut self, member: TyRef) -> (Arc<[u32]>, u64) {
+        let vars = var_order(self.target, member, &mut self.var_orders);
+        let by_index = structural_hash(self.target, member, VarHash::ByIndex, &mut self.by_index);
+        (vars, by_index)
     }
 }
 
-/// Var indices of `ty` in preorder. Expects no `Extern` (they are inlined).
-fn var_sequence(arena: &TypeArena, ty: TyRef, out: &mut Vec<u32>) {
-    if let OutputTy::TyVar(var) = arena[ty] {
-        out.push(var);
-        return;
+/// Distinct var indices of `ty` in first-appearance preorder, the order
+/// var numbering follows. Memoized per node: exported types share subterms
+/// heavily, and walking them as trees is exponential in nesting depth.
+/// Expects no `Extern` (they are inlined).
+fn var_order(arena: &TypeArena, ty: TyRef, memo: &mut FxHashMap<TyRef, Arc<[u32]>>) -> Arc<[u32]> {
+    if let Some(order) = memo.get(&ty) {
+        return Arc::clone(order);
     }
-    arena[ty].for_each_child(&mut |child| {
-        crate::stack::with_stack(|| var_sequence(arena, child, out));
-    });
+
+    let order: Arc<[u32]> = match &arena[ty] {
+        OutputTy::TyVar(var) => Arc::from([*var]),
+        node => {
+            let mut out = Vec::new();
+            let mut seen = FxHashSet::default();
+            node.for_each_child(&mut |child| {
+                let child_order = crate::stack::with_stack(|| var_order(arena, child, memo));
+                out.extend(child_order.iter().filter(|var| seen.insert(**var)));
+            });
+            out.into()
+        }
+    };
+
+    memo.insert(ty, Arc::clone(&order));
+    order
 }
 
 /// How [`structural_hash`] treats type variables.
@@ -1562,6 +1602,31 @@ mod tests {
         let (direct, wrapped) = (Signature::new(&direct), Signature::new(&wrapped));
         assert_eq!(direct, wrapped);
         assert_eq!(hash(&direct), hash(&wrapped));
+    }
+
+    /// Exported types share subterms heavily (inlined imports). Tie-breaking
+    /// walked set-op members as trees, so each level of sharing tripled the
+    /// work: this hung for hours instead of finishing instantly.
+    #[test]
+    fn signature_shared_dag_linear() {
+        const DEPTH: usize = 24;
+
+        let sig_ty = make_owned(|a| {
+            let (x, y) = (a.intern(OutputTy::TyVar(0)), a.intern(OutputTy::TyVar(1)));
+            let mut ty = a.intern(OutputTy::Union(vec![x, y]));
+            for _ in 0..DEPTH {
+                let lambda = a.intern(OutputTy::Lambda {
+                    param: ty,
+                    body: ty,
+                });
+                let list = a.intern(OutputTy::List(ty));
+                ty = a.intern(OutputTy::Union(vec![lambda, list]));
+            }
+            ty
+        });
+
+        let sig = Signature::new(&sig_ty);
+        assert_eq!(sig, Signature::new(sig.ty()));
     }
 
     /// Truncation cuts at a byte budget; a multibyte field name straddling the
