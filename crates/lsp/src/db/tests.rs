@@ -19,6 +19,7 @@ const CHECK_FILE: &str = "check_file";
 const FILE_SIGNATURE: &str = "file_signature";
 const IMPORTS: &str = "imports";
 const PARSE: &str = "parse";
+const SYNTAX: &str = "syntax";
 const DIAGNOSTICS: &str = "diagnostics";
 
 struct Fixture {
@@ -187,13 +188,14 @@ fn whitespace_edit_stops_at_parse() {
     let events = fx.log.take();
     let describe = fx.describe(&events);
     assert!(fx.ran(&events, PARSE, "main.nix"), "{describe:?}");
-    assert!(fx.ran(&events, PARSE, "leaf.nix"), "{describe:?}");
+    // Closed files have no memoized syntax, so the signature itself re-runs;
+    // it compares equal, so importers stop there.
+    assert!(fx.ran(&events, FILE_SIGNATURE, "leaf.nix"), "{describe:?}");
     // Byte offsets moved, so diagnostics are rebuilt.
     assert!(fx.ran(&events, DIAGNOSTICS, "main.nix"), "{describe:?}");
     for (query, file) in [
         (IMPORTS, "main.nix"),
-        (IMPORTS, "leaf.nix"),
-        (FILE_SIGNATURE, "leaf.nix"),
+        (FILE_SIGNATURE, "mid.nix"),
         (CHECK_FILE, "main.nix"),
     ] {
         assert!(
@@ -228,6 +230,29 @@ fn imports_never_get_full_check() {
         fx.describe(&events)
     );
     assert_eq!(fx.db.live_check_files(), vec![main]);
+}
+
+/// Opening a file that imports nixpkgs reaches ~16k files. Their syntax is
+/// only needed to compute their signatures, so it must not stay memoized:
+/// salsa's LRU only evicts at the next revision, too late for the peak.
+#[test]
+fn import_signatures_memoize_no_syntax() {
+    let mut fx = chain();
+    let main = fx.open("main.nix");
+    fx.db.check(&main);
+    fx.db.file_diagnostics(&main);
+
+    let events = fx.log.take();
+    let describe = fx.describe(&events);
+    assert!(fx.ran(&events, FILE_SIGNATURE, "leaf.nix"), "{describe:?}");
+    for query in [PARSE, SYNTAX] {
+        for file in ["mid.nix", "leaf.nix"] {
+            assert!(
+                !fx.ran(&events, query, file),
+                "{query}({file}): {describe:?}"
+            );
+        }
+    }
 }
 
 #[test]

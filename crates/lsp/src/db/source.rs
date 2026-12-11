@@ -84,7 +84,20 @@ pub struct Syntax<'db> {
 pub fn syntax(db: &dyn Db, file: SourceFile) -> Syntax<'_> {
     let _span =
         tracing::info_span!("syntax", file = %lang_ast::display_path(file.path(db))).entered();
-    let r = lang_ast::run_syntax_pipeline_on(parse(db, file).tree());
+    let (module, source_map) = split(lang_ast::run_syntax_pipeline_on(parse(db, file).tree()));
+    Syntax::new(db, Arc::new(module), Arc::new(source_map))
+}
+
+/// Lowers `text` outside salsa, so nothing stays memoized. For files whose
+/// syntax is needed once: see `file_signature`.
+pub fn lower_untracked(text: &str) -> ModuleData {
+    split(lang_ast::run_syntax_pipeline_on(
+        rnix::Root::parse(text).tree(),
+    ))
+    .0
+}
+
+fn split(r: lang_ast::SyntaxResult) -> (ModuleData, ModuleSourceMap) {
     let module = ModuleData {
         module: Arc::new(r.module),
         indices: Arc::new(r.module_indices),
@@ -92,7 +105,7 @@ pub fn syntax(db: &dyn Db, file: SourceFile) -> Syntax<'_> {
         grouped_defs: r.grouped_defs,
         scopes: Arc::new(r.scopes),
     };
-    Syntax::new(db, Arc::new(module), Arc::new(r.source_map))
+    (module, r.source_map)
 }
 
 /// Shorthand for the module half of [`syntax`].
