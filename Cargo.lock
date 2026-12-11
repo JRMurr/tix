@@ -994,6 +994,7 @@ name = "lang_ty"
 version = "0.2.0"
 dependencies = [
  "derive_more",
+ "hashbrown 0.17.1",
  "hegeltest",
  "la-arena",
  "rustc-hash 2.1.0",

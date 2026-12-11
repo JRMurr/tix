@@ -17,8 +17,10 @@ use crate::arc_ty::{
     PRED_ANON_SUBJECT, UNKNOWN_TYVAR,
 };
 use crate::{AttrSetTy, OutputTy, PrimitiveTy, Substitutions};
+use hashbrown::HashTable;
 use la_arena::{Arena, Idx};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::hash::BuildHasher;
 
 /// Compact 4-byte index into a TypeArena. Copy, no atomic refcounting.
 pub type TyRef = Idx<OutputTy>;
@@ -30,14 +32,19 @@ pub type TyRef = Idx<OutputTy>;
 /// Arena-allocated output type storage with hash-consing.
 ///
 /// All OutputTy nodes are stored in a contiguous Vec (via la_arena::Arena).
-/// The `intern` map ensures structurally identical nodes get the same index.
+/// The `index` ensures structurally identical nodes get the same index.
 #[derive(Clone)]
 pub struct TypeArena {
     inner: Arena<OutputTy>,
-    /// Hash-consing: structurally identical types get the same index.
-    /// Key is the OutputTy (which contains TyRef indices — cheap to hash).
-    intern: FxHashMap<OutputTy, TyRef>,
+    /// Hash-consing: structurally identical types get the same index. Holds
+    /// each node's hash and index, not a copy of the node: an attrset node
+    /// owns its field map, and copying those doubled an arena's size.
+    index: HashTable<(u64, TyRef)>,
     form: ArenaForm,
+}
+
+fn node_hash(node: &OutputTy) -> u64 {
+    rustc_hash::FxBuildHasher.hash_one(node)
 }
 
 /// Whether an arena's nodes are in [`Signature`] canonical form.
@@ -52,7 +59,7 @@ impl TypeArena {
     pub fn new() -> Self {
         Self {
             inner: Arena::new(),
-            intern: FxHashMap::default(),
+            index: HashTable::new(),
             form: ArenaForm::Raw,
         }
     }
@@ -61,28 +68,38 @@ impl TypeArena {
     /// node already exists, otherwise allocates and returns new index.
     pub fn intern(&mut self, node: OutputTy) -> TyRef {
         // Every node is allocated here, so a short index was dropped.
-        if self.intern.len() < self.inner.len() {
-            self.intern = self
-                .inner
-                .iter()
-                .map(|(id, node)| (node.clone(), id))
-                .collect();
+        if self.index.len() < self.inner.len() {
+            self.rebuild_index();
         }
 
-        match self.intern.entry(node) {
-            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                self.form = ArenaForm::Raw;
-                let id = self.inner.alloc(e.key().clone());
-                *e.insert(id)
-            }
+        let hash = node_hash(&node);
+        let nodes = &self.inner;
+        if let Some(&(_, id)) = self.index.find(hash, |&(entry_hash, id)| {
+            entry_hash == hash && nodes[id] == node
+        }) {
+            return id;
+        }
+
+        self.form = ArenaForm::Raw;
+        let id = self.inner.alloc(node);
+        self.index
+            .insert_unique(hash, (hash, id), |&(entry_hash, _)| entry_hash);
+        id
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index = HashTable::with_capacity(self.inner.len());
+        for (id, node) in self.inner.iter() {
+            let hash = node_hash(node);
+            self.index
+                .insert_unique(hash, (hash, id), |&(entry_hash, _)| entry_hash);
         }
     }
 
-    /// Frees the hash-consing index, a second copy of every node, for
-    /// arenas that are done growing. Interning again rebuilds it.
+    /// Frees the hash-consing index for arenas that are done growing.
+    /// Interning again rebuilds it.
     pub fn drop_index(&mut self) {
-        self.intern = FxHashMap::default();
+        self.index = HashTable::new();
         self.inner.shrink_to_fit();
     }
 
