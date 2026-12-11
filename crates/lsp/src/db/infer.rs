@@ -33,9 +33,7 @@ use rustc_hash::FxHashMap as HashMap;
 use smol_str::SmolStr;
 
 use super::inputs::{Config, SourceFile};
-use super::source::{
-    base_dir, context_args, file_exists, lower_untracked, module_data, ModuleData,
-};
+use super::source::{base_dir, context_args, file_exists, module_data, with_module, ModuleData};
 use super::Db;
 
 /// A file's exported type, as seen by importers.
@@ -56,19 +54,12 @@ pub fn file_signature(db: &dyn Db, file: SourceFile) -> FileSig {
         return FileSig::Missing;
     }
 
-    // Closed files are lowered without memoizing: importing nixpkgs reaches
-    // ~16k files, whose syntax would otherwise stay resident. Open files are
-    // memoized anyway, and reusing that keeps whitespace edits from re-running
-    // the signature.
-    let lowered;
-    let data = if file.open(db) {
-        module_data(db, file).as_ref()
-    } else {
-        lowered = lower_untracked(&file.text(db).unwrap_or_default());
-        &lowered
-    };
-
-    let inputs = inference_inputs(db, file, data, InferenceMode::SignatureOnly);
+    // Importing nixpkgs reaches ~16k files: their syntax must not stay
+    // memoized. For open files, reusing the memo keeps whitespace edits from
+    // re-running the signature.
+    let inputs = with_module(db, file, |data| {
+        inference_inputs(db, file, data, InferenceMode::SignatureOnly)
+    });
     let result = lang_check::run_inference(&inputs);
     match lang_check::extract_file_signature(&result, inputs.module.entry_expr) {
         Some(sig) => FileSig::Typed(Signature::new(&sig.root_ty)),

@@ -15,7 +15,7 @@ use smol_str::SmolStr;
 
 use super::inputs::SourceFile;
 use super::project::workspace_files;
-use super::source::{line_index, parse, syntax};
+use super::source::{line_index, parse, syntax, syntax_untracked};
 use super::Db;
 use crate::convert::LineIndex;
 
@@ -44,17 +44,31 @@ pub struct FileSymbol {
 
 #[salsa::tracked(returns(ref))]
 pub fn file_symbols(db: &dyn Db, file: SourceFile) -> Arc<[FileSymbol]> {
-    let syntax = syntax(db, file);
-    let root = parse(db, file).tree();
-    let src = OutlineSource {
-        module: &syntax.module(db).module,
-        source_map: syntax.source_map(db),
-        line_index: line_index(db, file),
-        root: &root,
-    };
+    if file.open(db) {
+        let syntax = syntax(db, file);
+        let root = parse(db, file).tree();
+        return symbols_of(&OutlineSource {
+            module: &syntax.module(db).module,
+            source_map: syntax.source_map(db),
+            line_index: line_index(db, file),
+            root: &root,
+        });
+    }
 
+    // Closed project files: nothing memoized but the symbols (see `with_module`).
+    let text = file.text(db).unwrap_or_default();
+    let syntax = syntax_untracked(&text);
+    symbols_of(&OutlineSource {
+        module: &syntax.module.module,
+        source_map: &syntax.source_map,
+        line_index: &LineIndex::new(text),
+        root: &syntax.root,
+    })
+}
+
+fn symbols_of(src: &OutlineSource) -> Arc<[FileSymbol]> {
     let mut out = Vec::new();
-    flatten(&outline(&src), None, &mut out);
+    flatten(&outline(src), None, &mut out);
     out.into()
 }
 

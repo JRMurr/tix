@@ -305,6 +305,30 @@ fn file_symbols_rerun_only_for_edited_file() {
     assert!(!p.ran_for(&events, "file_symbols", "b.nix"));
 }
 
+/// Indexing a big `[project] includes` must not leave every file's syntax
+/// memoized: salsa's LRU only evicts at the next revision.
+#[test]
+fn index_memoizes_no_syntax_for_closed_files() {
+    let mut p = abc();
+    p.open("a.nix");
+    p.log.take();
+
+    assert_eq!(p.importer_names("c.nix"), ["a.nix", "b.nix"]);
+    assert!(!workspace_symbols(&p.db, "x").is_empty());
+
+    let events = p.log.take();
+    let names = p.query_names(&events);
+    assert!(p.ran_for(&events, IMPORTS, "b.nix"), "{names:?}");
+    for query in ["parse", "syntax", "line_index"] {
+        for file in ["b.nix", "c.nix"] {
+            assert!(
+                !p.ran_for(&events, query, file),
+                "{query}({file}): {names:?}"
+            );
+        }
+    }
+}
+
 // =============================================================================
 // Scale: nixpkgs lib/
 // =============================================================================

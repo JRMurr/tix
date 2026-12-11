@@ -88,13 +88,35 @@ pub fn syntax(db: &dyn Db, file: SourceFile) -> Syntax<'_> {
     Syntax::new(db, Arc::new(module), Arc::new(source_map))
 }
 
-/// Lowers `text` outside salsa, so nothing stays memoized. For files whose
-/// syntax is needed once: see `file_signature`.
-pub fn lower_untracked(text: &str) -> ModuleData {
-    split(lang_ast::run_syntax_pipeline_on(
-        rnix::Root::parse(text).tree(),
-    ))
-    .0
+/// Syntax built outside salsa, so nothing stays memoized.
+pub struct UntrackedSyntax {
+    pub root: rnix::Root,
+    pub module: ModuleData,
+    pub source_map: ModuleSourceMap,
+}
+
+pub fn syntax_untracked(text: &str) -> UntrackedSyntax {
+    let root = rnix::Root::parse(text).tree();
+    let (module, source_map) = split(lang_ast::run_syntax_pipeline_on(root.clone()));
+    UntrackedSyntax {
+        root,
+        module,
+        source_map,
+    }
+}
+
+/// A file's module, for queries that read many files once: the import
+/// closure (`file_signature`) and the project index (`imports`). Open files
+/// use the memoized [`syntax`]; closed files are lowered outside salsa and
+/// freed after `f`, because memoized syntax for thousands of files would
+/// stay resident (salsa's LRU only evicts at the next revision).
+pub fn with_module<R>(db: &dyn Db, file: SourceFile, f: impl FnOnce(&ModuleData) -> R) -> R {
+    if file.open(db) {
+        return f(module_data(db, file));
+    }
+
+    let text = file.text(db).unwrap_or_default();
+    f(&syntax_untracked(&text).module)
 }
 
 fn split(r: lang_ast::SyntaxResult) -> (ModuleData, ModuleSourceMap) {
@@ -134,7 +156,10 @@ pub struct FileImports {
 
 #[salsa::tracked(returns(ref))]
 pub fn imports(db: &dyn Db, file: SourceFile) -> Arc<FileImports> {
-    let data = module_data(db, file);
+    with_module(db, file, |data| file_imports(db, file, data))
+}
+
+fn file_imports(db: &dyn Db, file: SourceFile, data: &ModuleData) -> Arc<FileImports> {
     let dir = base_dir(db, file);
     let registry = Config::get(db).registry(db);
 

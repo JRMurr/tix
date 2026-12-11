@@ -210,8 +210,8 @@ Only query reads notice a pending write, so a request handler runs in two phases
 What stays in memory, from largest to smallest:
 
 - **Open files**: parse tree, lowered module and source map, and the full check result. Closing a file frees its check result right away; at most 16 check results stay memoized.
-- **Import closure**: one exported type (`Signature`) per file reached through imports. Signatures are compacted and drop their hash-consing index. A closed file's syntax is lowered inside `file_signature` without memoizing, so it is freed once its signature exists; salsa's LRU only evicts at the next revision, too late to bound the peak of a first open.
-- **Workspace index**: syntax of `[project] includes` files, for references, rename and workspace symbols.
+- **Import closure**: one exported type (`Signature`) per file reached through imports. Signatures are compacted and drop their hash-consing index. A closed file's syntax is lowered without memoizing (`with_module`), so it is freed once its signature exists; salsa's LRU only evicts at the next revision, too late to bound the peak of a first open.
+- **Workspace index**: per `[project] includes` file, only its import paths and symbol list (for references, rename and workspace symbols). Like import targets, closed files are lowered without memoizing: indexing nixpkgs' 41k `pkgs/` files holds about 250 MB.
 
 `--mem-limit` bounds RSS during inference (E008 when exceeded). The binary uses jemalloc, which returns freed memory to the OS more readily than glibc malloc. `tix.debug.memory` reports memo counts per query.
 
