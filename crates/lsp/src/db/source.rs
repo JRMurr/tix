@@ -86,8 +86,17 @@ pub struct Syntax<'db> {
 pub fn syntax(db: &dyn Db, file: SourceFile) -> Syntax<'_> {
     let _span =
         tracing::info_span!("syntax", file = %lang_ast::display_path(file.path(db))).entered();
-    let (module, source_map) = split(lang_ast::run_syntax_pipeline_on(parse(db, file).tree()));
+    let (module, source_map) = split(lower(db, parse(db, file).tree()));
     Syntax::new(db, Arc::new(module), Arc::new(source_map))
+}
+
+/// Syntax pipeline on `root`, polling the database's cancel hook, so a
+/// pending write needn't wait for a big file's lowering.
+fn lower(db: &dyn Db, root: rnix::Root) -> lang_ast::SyntaxResult {
+    match lang_ast::try_syntax_pipeline_on(root, db.cancel_check()) {
+        Ok(result) => result,
+        Err(lang_ast::Cancelled) => unreachable!("the database's cancel hook unwinds"),
+    }
 }
 
 /// Syntax built outside salsa, so nothing stays memoized.
@@ -97,9 +106,9 @@ pub struct UntrackedSyntax {
     pub source_map: ModuleSourceMap,
 }
 
-pub fn syntax_untracked(text: &str) -> UntrackedSyntax {
+pub fn syntax_untracked(db: &dyn Db, text: &str) -> UntrackedSyntax {
     let root = rnix::Root::parse(text).tree();
-    let (module, source_map) = split(lang_ast::run_syntax_pipeline_on(root.clone()));
+    let (module, source_map) = split(lower(db, root.clone()));
     UntrackedSyntax {
         root,
         module,
@@ -118,7 +127,7 @@ pub fn with_module<R>(db: &dyn Db, file: SourceFile, f: impl FnOnce(&ModuleData)
     }
 
     let text = file.text(db).unwrap_or_default();
-    f(&syntax_untracked(&text).module)
+    f(&syntax_untracked(db, &text).module)
 }
 
 fn split(r: lang_ast::SyntaxResult) -> (ModuleData, ModuleSourceMap) {

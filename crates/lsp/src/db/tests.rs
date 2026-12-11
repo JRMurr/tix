@@ -583,6 +583,68 @@ fn write_cancels_running_check() {
     assert!(fx.db.check(&path).is_some());
 }
 
+/// Elements of `big_list`. Lowering it takes about a second in a test build.
+const BIG_LIST_LEN: usize = 100_000;
+
+/// A file with little inference but a lot to lower.
+fn big_list() -> String {
+    let items = "{ a = 1; b = x: x; } ".repeat(BIG_LIST_LEN);
+    format!("[ {items}]")
+}
+
+/// A write during lowering of an open file cancels it without waiting for
+/// lowering to finish.
+#[test]
+fn write_cancels_lowering() {
+    let src = big_list();
+
+    // Uncancelled lowering time, parse excluded.
+    let baseline = Fixture::new(&[("big.nix", &src)]);
+    let file = baseline.db.file(&baseline.path("big.nix"));
+    let _ = parse(&baseline.db, file);
+    let t0 = Instant::now();
+    let _ = module_data(&baseline.db, file);
+    let lowering = t0.elapsed();
+
+    let mut fx = Fixture::new(&[("big.nix", &src)]);
+    let path = fx.open("big.nix");
+    let syntax_seen = {
+        let log = fx.log.clone();
+        let db = fx.db.clone();
+        let file = fx.file("big.nix").as_id();
+        move || {
+            log.snapshot().iter().any(|k| {
+                k.key_index() == file && db.ingredient_debug_name(k.ingredient_index()) == SYNTAX
+            })
+        }
+    };
+
+    let worker_db = fx.db.clone();
+    let worker_path = path.clone();
+    let worker = std::thread::spawn(move || {
+        salsa::Cancelled::catch(AssertUnwindSafe(|| worker_db.check(&worker_path)))
+    });
+
+    while !syntax_seen() {
+        std::thread::yield_now();
+    }
+    drop(syntax_seen);
+    std::thread::sleep(lowering / INFERENCE_START_DIVISOR);
+
+    let t0 = Instant::now();
+    fx.db.change(&path, "1".into());
+    let latency = t0.elapsed();
+
+    let outcome = worker
+        .join()
+        .expect("worker panicked with a non-cancel panic");
+    assert!(outcome.is_err(), "check finished instead of cancelling");
+    assert!(
+        latency * 4 < lowering,
+        "cancel took {latency:?}, lowering {lowering:?}"
+    );
+}
+
 // =============================================================================
 // Context args and stats
 // =============================================================================

@@ -57,7 +57,7 @@ pub fn file_symbols(db: &dyn Db, file: SourceFile) -> Arc<[FileSymbol]> {
 
     // Closed project files: nothing memoized but the symbols (see `with_module`).
     let text = file.text(db).unwrap_or_default();
-    let syntax = syntax_untracked(&text);
+    let syntax = syntax_untracked(db, &text);
     symbols_of(&OutlineSource {
         module: &syntax.module.module,
         source_map: &syntax.source_map,

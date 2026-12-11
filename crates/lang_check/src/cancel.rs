@@ -1,5 +1,5 @@
 // ==============================================================================
-// Caller-supplied cancellation for inference
+// Caller-supplied cancellation for inference (hook type: `lang_ast`)
 // ==============================================================================
 //
 // Inference polls the hook in `constrain` (every `RSS_CHECK_INTERVAL` ops),
@@ -10,25 +10,7 @@
 
 use std::sync::Arc;
 
-/// Cancellation hook. Returns `true` when inference should stop.
-#[derive(Clone)]
-pub struct CancelCheck(Arc<dyn Fn() -> bool + Send + Sync>);
-
-impl CancelCheck {
-    pub fn new(f: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        Self(Arc::new(f))
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        (self.0)()
-    }
-}
-
-impl std::fmt::Debug for CancelCheck {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CancelCheck")
-    }
-}
+pub use lang_ast::CancelCheck;
 
 /// How an inference run ended.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

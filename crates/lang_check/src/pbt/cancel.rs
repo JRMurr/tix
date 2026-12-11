@@ -3,7 +3,8 @@
 // ==============================================================================
 //
 // A cancel hook that never fires must be invisible: inference with it gives
-// the same types, diagnostics and outcome as inference without it.
+// the same types, diagnostics and outcome as inference without it, and the
+// syntax pipeline the same result.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -58,4 +59,19 @@ fn test_idle_cancel_is_noop(tc: TestCase) {
     let hooked = check(&src, Some(CancelCheck::new(|| false)));
 
     assert_eq!(render(&plain), render(&hooked), "source: {src}");
+}
+
+#[hegel::test(test_cases = 256)]
+fn test_idle_cancel_syntax_noop(tc: TestCase) {
+    let (_, src) = tc.draw(gen::nix_texts(DEPTH));
+    let root = || rnix::Root::parse(&src).tree();
+
+    let plain = lang_ast::run_syntax_pipeline_on(root());
+    let hooked = lang_ast::try_syntax_pipeline_on(root(), CancelCheck::new(|| false));
+
+    assert_eq!(
+        format!("{plain:?}"),
+        format!("{:?}", hooked.unwrap()),
+        "source: {src}"
+    );
 }

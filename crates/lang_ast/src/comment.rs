@@ -6,6 +6,7 @@ use rnix::{
 };
 use rowan::ast::AstNode;
 
+use crate::cancel::Poller;
 use crate::{AstPtr, DocComment, DocComments};
 
 fn doc_text(comment: &rnix::ast::Comment) -> Option<DocComment> {
@@ -64,11 +65,15 @@ impl DocCommentCtx {
 
 /// First pass: walk all tokens in the file, and figure out which doc comments
 /// should be attached to which node.
-pub fn gather_doc_comments(root: &Root) -> DocCommentCtx {
+pub(crate) fn gather_doc_comments(root: &Root, poller: &mut Poller) -> DocCommentCtx {
     let mut out = DocCommentCtx::default();
 
     let mut pending_doc_comments: Vec<String> = Vec::new();
     for event in root.syntax().preorder_with_tokens() {
+        if poller.tick() {
+            break;
+        }
+
         match event {
             WalkEvent::Enter(NodeOrToken::Token(ref token)) => {
                 match_ast! { match token {
@@ -132,8 +137,12 @@ pub fn line_of_offset(source: &str, byte_offset: usize) -> u32 {
 }
 
 /// Returns `true` if the file contains a `# tix-nocheck` comment anywhere.
-pub fn has_nocheck_directive(root: &Root) -> bool {
+pub(crate) fn has_nocheck_directive(root: &Root, poller: &mut Poller) -> bool {
     for event in root.syntax().preorder_with_tokens() {
+        if poller.tick() {
+            break;
+        }
+
         if let WalkEvent::Enter(NodeOrToken::Token(ref token)) = event {
             match_ast! { match token {
                 ast::Comment(it) => {
@@ -153,9 +162,13 @@ pub fn has_nocheck_directive(root: &Root) -> bool {
 ///
 /// For each `# tix-ignore` comment on line N, the *next* line (N+1) is added
 /// to the returned set.
-pub fn gather_ignore_lines(root: &Root, source: &str) -> HashSet<u32> {
+pub(crate) fn gather_ignore_lines(root: &Root, source: &str, poller: &mut Poller) -> HashSet<u32> {
     let mut ignored = HashSet::default();
     for event in root.syntax().preorder_with_tokens() {
+        if poller.tick() {
+            break;
+        }
+
         if let WalkEvent::Enter(NodeOrToken::Token(ref token)) = event {
             match_ast! { match token {
                 ast::Comment(it) => {
@@ -188,32 +201,32 @@ mod tests {
     #[test]
     fn nocheck_detected_at_top() {
         let root = parse("# tix-nocheck\n42");
-        assert!(has_nocheck_directive(&root));
+        assert!(has_nocheck_directive(&root, &mut Poller::default()));
     }
 
     #[test]
     fn nocheck_detected_in_middle() {
         let root = parse("let x = 1;\n# tix-nocheck\nin x");
-        assert!(has_nocheck_directive(&root));
+        assert!(has_nocheck_directive(&root, &mut Poller::default()));
     }
 
     #[test]
     fn nocheck_not_present() {
         let root = parse("let x = 1; in x");
-        assert!(!has_nocheck_directive(&root));
+        assert!(!has_nocheck_directive(&root, &mut Poller::default()));
     }
 
     #[test]
     fn nocheck_not_triggered_by_partial_match() {
         // "tix-nocheck-extra" should not match
         let root = parse("# tix-nocheck-extra\n42");
-        assert!(!has_nocheck_directive(&root));
+        assert!(!has_nocheck_directive(&root, &mut Poller::default()));
     }
 
     #[test]
     fn nocheck_with_extra_whitespace() {
         let root = parse("#   tix-nocheck  \n42");
-        assert!(has_nocheck_directive(&root));
+        assert!(has_nocheck_directive(&root, &mut Poller::default()));
     }
 
     // =========================================================================
@@ -224,7 +237,7 @@ mod tests {
     fn ignore_collects_next_line() {
         let src = "# tix-ignore\n1 + \"a\"\n";
         let root = parse(src);
-        let lines = gather_ignore_lines(&root, src);
+        let lines = gather_ignore_lines(&root, src, &mut Poller::default());
         assert_eq!(lines, HashSet::from_iter([1]));
     }
 
@@ -232,7 +245,7 @@ mod tests {
     fn ignore_multiple_lines() {
         let src = "# tix-ignore\nfoo\nbar\n# tix-ignore\nbaz\n";
         let root = parse(src);
-        let lines = gather_ignore_lines(&root, src);
+        let lines = gather_ignore_lines(&root, src, &mut Poller::default());
         assert_eq!(lines, HashSet::from_iter([1, 4]));
     }
 
@@ -240,7 +253,7 @@ mod tests {
     fn ignore_empty_when_no_directives() {
         let src = "let x = 1; in x";
         let root = parse(src);
-        let lines = gather_ignore_lines(&root, src);
+        let lines = gather_ignore_lines(&root, src, &mut Poller::default());
         assert!(lines.is_empty());
     }
 
@@ -248,7 +261,7 @@ mod tests {
     fn ignore_not_triggered_by_partial_match() {
         let src = "# tix-ignore-all\nfoo\n";
         let root = parse(src);
-        let lines = gather_ignore_lines(&root, src);
+        let lines = gather_ignore_lines(&root, src, &mut Poller::default());
         assert!(lines.is_empty());
     }
 
@@ -256,7 +269,7 @@ mod tests {
     fn ignore_with_extra_whitespace() {
         let src = "#   tix-ignore  \nfoo\n";
         let root = parse(src);
-        let lines = gather_ignore_lines(&root, src);
+        let lines = gather_ignore_lines(&root, src, &mut Poller::default());
         assert_eq!(lines, HashSet::from_iter([1]));
     }
 
