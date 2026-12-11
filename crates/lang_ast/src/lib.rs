@@ -51,9 +51,11 @@ pub fn display_path(p: &Path) -> String {
 /// Parse Nix source and lower to the Tix AST with source maps.
 #[instrument(level = "info", skip_all, name = "parse+lower")]
 pub fn parse_and_lower(contents: &str) -> (Module, ModuleSourceMap) {
-    let parsed = rnix::Root::parse(contents);
-    let root = parsed.tree();
+    lower_root(rnix::Root::parse(contents).tree())
+}
 
+/// Lower an already-parsed tree to the Tix AST with source maps.
+pub fn lower_root(root: rnix::Root) -> (Module, ModuleSourceMap) {
     let nocheck = has_nocheck_directive(&root);
     let source_text = root.syntax().text().to_string();
     let ignore_lines = gather_ignore_lines(&root, &source_text);
@@ -136,7 +138,15 @@ pub struct SyntaxResult {
 /// Run the full syntax pipeline: parse → lower → module indices → scopes →
 /// name resolution → SCC grouping.
 pub fn run_syntax_pipeline(contents: &str) -> SyntaxResult {
-    let (module, source_map) = parse_and_lower(contents);
+    syntax_pipeline_from_lowered(parse_and_lower(contents))
+}
+
+/// Like [`run_syntax_pipeline`], for an already-parsed tree.
+pub fn run_syntax_pipeline_on(root: rnix::Root) -> SyntaxResult {
+    syntax_pipeline_from_lowered(lower_root(root))
+}
+
+fn syntax_pipeline_from_lowered((module, source_map): (Module, ModuleSourceMap)) -> SyntaxResult {
     let module_indices = compute_module_indices(&module);
     let scopes = compute_scopes(&module);
     let name_res = compute_name_resolution(&module, &scopes);

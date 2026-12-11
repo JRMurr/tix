@@ -391,6 +391,54 @@ pub fn resolve_import_types<F>(
 where
     F: Fn(&Path) -> Option<OwnedTy>,
 {
+    resolve_import_types_with(
+        module,
+        name_res,
+        base_dir,
+        |path| match lookup(path) {
+            Some(ty) => ImportLookup::Found(ty),
+            None if path.exists() => ImportLookup::Unanalyzed,
+            None => ImportLookup::Missing,
+        },
+        registry,
+    )
+}
+
+/// What a lookup knows about an import target.
+pub enum ImportLookup {
+    Found(OwnedTy),
+    /// Not on disk: reported as `ImportNotFound`.
+    Missing,
+    /// On disk but not analyzed: reported as `ImportUnresolved`.
+    Unanalyzed,
+    /// No usable type (e.g. the target is part of an import cycle). Not
+    /// reported; the import stays ⊤.
+    Untyped,
+}
+
+impl ImportLookup {
+    fn into_error(self, path: PathBuf, at_expr: ExprId) -> Option<ImportError> {
+        let kind = match self {
+            ImportLookup::Found(_) | ImportLookup::Untyped => return None,
+            ImportLookup::Missing => ImportErrorKind::FileNotFound(path),
+            ImportLookup::Unanalyzed => ImportErrorKind::NoStubAvailable(path),
+        };
+        Some(ImportError { kind, at_expr })
+    }
+}
+
+/// Like [`resolve_import_types`], but the lookup decides how a target
+/// without a type is reported instead of probing the filesystem.
+pub fn resolve_import_types_with<F>(
+    module: &Module,
+    name_res: &NameResolution,
+    base_dir: &Path,
+    lookup: F,
+    registry: Option<&TypeAliasRegistry>,
+) -> ImportResolution
+where
+    F: Fn(&Path) -> ImportLookup,
+{
     let scanned = scan_literal_imports(module, name_res, base_dir);
     let callpackage_imports = scan_callpackage_imports(module, base_dir);
 
@@ -454,24 +502,11 @@ where
         targets.insert(apply_expr_id, target_path.clone());
 
         // Look up type via the provided lookup function.
-        if let Some(stub_ty) = lookup(&target_path) {
-            types.insert(apply_expr_id, stub_ty);
-            continue;
-        }
-
-        // No type available. If the file doesn't exist on disk either,
-        // report FileNotFound. If it exists but hasn't been analyzed,
-        // report ImportUnresolved as a hint.
-        if !target_path.exists() {
-            errors.push(ImportError {
-                kind: ImportErrorKind::FileNotFound(target_path),
-                at_expr: apply_expr_id,
-            });
-        } else {
-            errors.push(ImportError {
-                kind: ImportErrorKind::NoStubAvailable(target_path),
-                at_expr: apply_expr_id,
-            });
+        match lookup(&target_path) {
+            ImportLookup::Found(stub_ty) => {
+                types.insert(apply_expr_id, stub_ty);
+            }
+            other => errors.extend(other.into_error(target_path, apply_expr_id)),
         }
     }
 
@@ -497,23 +532,12 @@ where
         targets.insert(inner_apply_id, target_path.clone());
 
         // Look up type via the provided lookup function.
-        if let Some(stub_ty) = lookup(&target_path) {
-            types.insert(inner_apply_id, stub_ty.clone());
-            types.insert(outer_apply_id, extract_return_type(&stub_ty));
-            continue;
-        }
-
-        // No type — report FileNotFound or ImportUnresolved.
-        if !target_path.exists() {
-            errors.push(ImportError {
-                kind: ImportErrorKind::FileNotFound(target_path),
-                at_expr: outer_apply_id,
-            });
-        } else {
-            errors.push(ImportError {
-                kind: ImportErrorKind::NoStubAvailable(target_path),
-                at_expr: outer_apply_id,
-            });
+        match lookup(&target_path) {
+            ImportLookup::Found(stub_ty) => {
+                types.insert(outer_apply_id, extract_return_type(&stub_ty));
+                types.insert(inner_apply_id, stub_ty);
+            }
+            other => errors.extend(other.into_error(target_path, outer_apply_id)),
         }
     }
 
@@ -634,6 +658,33 @@ pub fn scan_type_import_anchors(
     anchors
 }
 
+/// Paths referenced by `typeof import("path")` in a module's doc comments and
+/// inline type aliases: the subset of [`scan_type_import_paths`] that needs
+/// the target's inferred type rather than only its declared exports.
+pub fn scan_typeof_import_paths(module: &Module) -> HashSet<String> {
+    let mut paths = HashSet::default();
+    let mut add = |ty: &ParsedTy| collect_typeof_import_paths(ty, &mut paths);
+
+    for alias_source in &module.inline_type_aliases {
+        if let Some((_name, body)) = comment_parser::parse_inline_type_alias(alias_source) {
+            add(&body);
+        }
+    }
+    let docs = module
+        .type_dec_map
+        .expr_docs()
+        .map(|(_, d)| d)
+        .chain(module.type_dec_map.name_docs().map(|(_, d)| d));
+    for doc in docs.flatten() {
+        if let Ok(decls) = comment_parser::parse_and_collect(doc) {
+            for decl in &decls {
+                add(&decl.type_expr);
+            }
+        }
+    }
+    paths
+}
+
 fn paths_in_docs(docs: &[String]) -> HashSet<String> {
     let mut paths = HashSet::default();
     for doc in docs {
@@ -647,37 +698,53 @@ fn paths_in_docs(docs: &[String]) -> HashSet<String> {
 }
 
 fn collect_import_paths_from_parsed_ty(ty: &ParsedTy, out: &mut HashSet<String>) {
-    match ty {
+    collect_paths(ty, &mut |t| match t {
         ParsedTy::ImportType(path, _) | ParsedTy::TypeOfImport(path) => {
             out.insert(path.clone());
         }
+        _ => {}
+    });
+}
+
+fn collect_typeof_import_paths(ty: &ParsedTy, out: &mut HashSet<String>) {
+    collect_paths(ty, &mut |t| {
+        if let ParsedTy::TypeOfImport(path) = t {
+            out.insert(path.clone());
+        }
+    });
+}
+
+/// Visit every node of a parsed type.
+fn collect_paths(ty: &ParsedTy, visit: &mut impl FnMut(&ParsedTy)) {
+    visit(ty);
+    match ty {
         ParsedTy::Param(inner)
         | ParsedTy::Return(inner)
         | ParsedTy::Pred(inner)
         | ParsedTy::FieldAccess(inner, _) => {
-            collect_import_paths_from_parsed_ty(&inner.0, out);
+            collect_paths(&inner.0, visit);
         }
         ParsedTy::Lambda { param, body } => {
-            collect_import_paths_from_parsed_ty(&param.0, out);
-            collect_import_paths_from_parsed_ty(&body.0, out);
+            collect_paths(&param.0, visit);
+            collect_paths(&body.0, visit);
         }
         ParsedTy::List(inner) => {
-            collect_import_paths_from_parsed_ty(&inner.0, out);
+            collect_paths(&inner.0, visit);
         }
         ParsedTy::AttrSet(attr) => {
             for val in attr.fields.values() {
-                collect_import_paths_from_parsed_ty(&val.0, out);
+                collect_paths(&val.0, visit);
             }
             if let Some(dyn_ty) = &attr.dyn_ty {
-                collect_import_paths_from_parsed_ty(&dyn_ty.0, out);
+                collect_paths(&dyn_ty.0, visit);
             }
         }
         ParsedTy::Union(members) | ParsedTy::Intersection(members) => {
             for m in members {
-                collect_import_paths_from_parsed_ty(&m.0, out);
+                collect_paths(&m.0, visit);
             }
         }
-        // TypeOf(name) references a local binding, not a file path
+        // Leaves (TypeOf(name) references a local binding, not a file path).
         _ => {}
     }
 }
