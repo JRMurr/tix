@@ -363,20 +363,51 @@ fn missing_import_resolves_once_created() {
     );
 }
 
+const CYCLE_A: &str = "{ x = 1; y = (import ./b.nix).z; }";
+const CYCLE_B: &str = "{ z = \"s\"; w = (import ./a.nix).x; }";
+
+/// Signatures of a.nix and b.nix after checking `first`.
+fn cycle_signatures(first: &str) -> (FileSig, FileSig) {
+    let mut fx = Fixture::new(&[("a.nix", CYCLE_A), ("b.nix", CYCLE_B)]);
+    let opened = fx.open(first);
+
+    // Value-import cycles are not reported (as in the coordinator).
+    let result = fx.db.check(&opened).expect("opened");
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+
+    let a = file_signature(&fx.db, fx.file("a.nix")).clone();
+    let b = file_signature(&fx.db, fx.file("b.nix")).clone();
+    (a, b)
+}
+
+/// Each file in a cycle sees the others' real types, whichever is checked
+/// first.
 #[test]
-fn import_cycle_is_silent_top() {
+fn import_cycle_sees_real_types() {
+    let (a, b) = cycle_signatures("a.nix");
+    let FileSig::Typed(a_sig) = &a else {
+        panic!("a: {a:?}");
+    };
+    let FileSig::Typed(b_sig) = &b else {
+        panic!("b: {b:?}");
+    };
+    assert_eq!(a_sig.to_string(), "{ x: int, y: string }");
+    assert_eq!(b_sig.to_string(), "{ w: int, z: string }");
+
+    assert_eq!(cycle_signatures("b.nix"), (a, b));
+}
+
+/// A cycle whose types grow every round (`a.b.a.b...`) stops at ⊤.
+#[test]
+fn divergent_import_cycle_terminates() {
     let mut fx = Fixture::new(&[
-        ("a.nix", "(import ./b.nix) + 1"),
-        ("b.nix", "import ./a.nix"),
+        ("a.nix", "{ b = import ./b.nix; }"),
+        ("b.nix", "{ a = import ./a.nix; }"),
     ]);
     let a = fx.open("a.nix");
 
-    // ⊤ for the back edge: `+ 1` on it is no error, and value-import
-    // cycles are not reported (as in the coordinator).
     let result = fx.db.check(&a).expect("a is open");
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
-    assert_eq!(*file_signature(&fx.db, fx.file("a.nix")), FileSig::Cycle);
-    assert_eq!(*file_signature(&fx.db, fx.file("b.nix")), FileSig::Cycle);
 }
 
 const TYPEOF_A: &str = "let /** type: y :: typeof import(\"./a.nix\") */ y = 1; in y";
@@ -751,5 +782,102 @@ fn diagnostics_match_golden() {
             .map(|d| render_diag(d).replace(&root, "$ROOT"))
             .collect();
         assert_eq!(actual, golden.expected, "fixture {:?}", golden.files);
+    }
+}
+
+/// A file importing itself (`override = args: import ./self.nix args`)
+/// sees itself as ⊤ instead of iterating a cycle whose type grows every
+/// round.
+#[test]
+fn self_import_is_top() {
+    let mut fx = Fixture::new(&[("a.nix", "{ x = 1; self = import ./a.nix; }")]);
+    let a = fx.open("a.nix");
+
+    let result = fx.db.check(&a).expect("a is open");
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+
+    let FileSig::Typed(sig) = file_signature(&fx.db, fx.file("a.nix")) else {
+        panic!("not typed");
+    };
+    assert!(sig.to_string().contains("x: int"), "{sig}");
+}
+
+mod hegel_tests {
+    use hegel::generators;
+    use hegel::TestCase;
+
+    use super::*;
+
+    const CASES: u64 = 64;
+    const MAX_RING: usize = 4;
+
+    /// A literal and its inferred type.
+    const LITERALS: [(&str, &str); 4] = [
+        ("1", "int"),
+        ("\"s\"", "string"),
+        ("true", "bool"),
+        ("1.5", "float"),
+    ];
+
+    fn ring_file(index: usize) -> String {
+        format!("f{index}.nix")
+    }
+
+    /// Signatures of every file in the ring, opening `first`.
+    fn ring_signatures(files: &[(String, String)], first: usize) -> Vec<String> {
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(n, s)| (n.as_str(), s.as_str()))
+            .collect();
+        let mut fx = Fixture::new(&refs);
+        let opened = fx.open(&ring_file(first));
+        let result = fx.db.check(&opened).expect("opened");
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+
+        files
+            .iter()
+            .map(|(name, _)| match file_signature(&fx.db, fx.file(name)) {
+                FileSig::Typed(sig) => sig.to_string(),
+                other => panic!("{name}: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// A ring of files, each reading a literal field of the next: every
+    /// file gets its neighbour's real type, whichever file is opened first.
+    #[hegel::test(test_cases = CASES)]
+    fn import_ring_order_independent(tc: TestCase) {
+        let len = tc.draw(
+            generators::integers::<usize>()
+                .min_value(2)
+                .max_value(MAX_RING),
+        );
+        let kinds: Vec<usize> = (0..len)
+            .map(|_| tc.draw(generators::integers::<usize>().max_value(LITERALS.len() - 1)))
+            .collect();
+
+        let files: Vec<(String, String)> = (0..len)
+            .map(|i| {
+                let next = (i + 1) % len;
+                let src = format!(
+                    "{{ lit = {}; next = (import ./{}).lit; }}",
+                    LITERALS[kinds[i]].0,
+                    ring_file(next)
+                );
+                (ring_file(i), src)
+            })
+            .collect();
+
+        let first = tc.draw(generators::integers::<usize>().max_value(len - 1));
+        let sigs = ring_signatures(&files, first);
+
+        for (i, sig) in sigs.iter().enumerate() {
+            let next = (i + 1) % len;
+            let expected = format!(
+                "{{ lit: {}, next: {} }}",
+                LITERALS[kinds[i]].1, LITERALS[kinds[next]].1
+            );
+            assert_eq!(*sig, expected, "{}", files[i].0);
+        }
     }
 }

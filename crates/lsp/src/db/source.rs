@@ -9,7 +9,9 @@ use std::sync::{Arc, LazyLock};
 use comment_parser::ParsedTy;
 use lang_ast::NameResolution;
 use lang_ast::{ExprId, GroupedDefs, Module, ModuleIndices, ModuleScopes, ModuleSourceMap, NameId};
-use lang_check::imports::{resolve_import_types_with, ImportLookup};
+use lang_check::imports::{
+    resolve_import_types_with, scan_type_import_anchors, scan_typeof_import_paths, ImportLookup,
+};
 use rustc_hash::FxHashMap as HashMap;
 use smol_str::SmolStr;
 
@@ -152,6 +154,20 @@ pub struct FileImports {
     pub name_to_import: HashMap<NameId, PathBuf>,
     /// Distinct target paths, sorted.
     pub paths: Vec<PathBuf>,
+    /// Doc-comment type imports (`import("x").T`, `typeof import("x")`).
+    pub type_imports: Vec<TypeImport>,
+    /// Whether the file's type exports need inference (`typeof` targets),
+    /// which depends on its value imports.
+    pub exports_infer: bool,
+}
+
+/// A doc-comment type import's target and what it needs of it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TypeImport {
+    pub path: PathBuf,
+    /// `typeof import(...)`: needs the target's signature, not just its
+    /// type exports.
+    pub needs_signature: bool,
 }
 
 #[salsa::tracked(returns(ref))]
@@ -177,12 +193,37 @@ fn file_imports(db: &dyn Db, file: SourceFile, data: &ModuleData) -> Arc<FileImp
         Some(&dir),
     );
     let paths: BTreeSet<PathBuf> = resolution.targets.values().cloned().collect();
+    let exports = lang_check::extract_type_exports(&data.module);
 
     Arc::new(FileImports {
         targets: resolution.targets,
         name_to_import,
         paths: paths.into_iter().collect(),
+        type_imports: type_import_targets(&dir, data),
+        exports_infer: !lang_check::find_typeof_targets(&exports).is_empty(),
     })
+}
+
+/// Doc-comment type import targets, sorted by path.
+fn type_import_targets(dir: &Path, data: &ModuleData) -> Vec<TypeImport> {
+    let anchors = scan_type_import_anchors(&data.module, &data.indices.binding_expr);
+    let typeof_paths = scan_typeof_import_paths(&data.module);
+
+    let mut targets: Vec<TypeImport> = anchors
+        .into_keys()
+        .map(|path_str| TypeImport {
+            needs_signature: typeof_paths.contains(&path_str),
+            path: type_import_path(dir, &path_str),
+        })
+        .collect();
+    targets.sort_by(|a, b| a.path.cmp(&b.path));
+    targets
+}
+
+/// Canonical path of a doc-comment type import.
+pub fn type_import_path(dir: &Path, path_str: &str) -> PathBuf {
+    let resolved = dir.join(path_str);
+    resolved.canonicalize().unwrap_or(resolved)
 }
 
 /// Context args (tix.toml `[context.*]`) for a file. Compared by pointer:

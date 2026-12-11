@@ -9,12 +9,14 @@
 // inputs changed, and `Signature` equality cuts off propagation when an
 // edit leaves a file's exported type unchanged.
 //
-// Cycles (A imports B imports A) are broken by salsa's immediate fallback:
-// every query in the cycle yields `FileSig::Cycle` / `TypeExports::Cycle`,
-// which importers treat as ⊤. The fallback applies to all participants, so
-// the result doesn't depend on which file was checked first. As in the
-// coordinator, value-import cycles are silent; a doc-comment type import
-// whose cycle leads back to the checked file reports E016.
+// Cycles (A imports B imports A) are solved by salsa's fixpoint iteration:
+// the first round sees the back edge as `FileSig::Cycle` / `TypeExports::Cycle`
+// (⊤ / no exports), and rounds repeat until every signature in the cycle is
+// unchanged, so each file sees the others' real types. A cycle that doesn't
+// converge within `MAX_CYCLE_ROUNDS` (types that grow every round, like
+// `{ b = import ./b.nix; }` ↔ `{ a = import ./a.nix; }`) falls back to ⊤.
+// As in the coordinator, value-import cycles are silent; a doc-comment type
+// import whose inference leads back to the checked file reports E016.
 
 use std::path::Path;
 use std::sync::{Arc, Weak};
@@ -29,11 +31,14 @@ use lang_check::{CheckResult, InferenceInputs, InferenceMode};
 use lang_ty::stack::with_stack;
 use lang_ty::Signature;
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use smol_str::SmolStr;
 
 use super::inputs::{Config, SourceFile};
-use super::source::{base_dir, context_args, file_exists, module_data, with_module, ModuleData};
+use super::source::{
+    base_dir, context_args, file_exists, imports, module_data, type_import_path, with_module,
+    ModuleData,
+};
 use super::Db;
 
 /// A file's exported type, as seen by importers.
@@ -41,14 +46,19 @@ use super::Db;
 pub enum FileSig {
     /// Not on disk.
     Missing,
-    /// Part of an import cycle; importers see ⊤.
+    /// An import cycle's first round, or one that didn't converge;
+    /// importers see ⊤.
     Cycle,
     /// Inference produced no root type.
     Untyped,
     Typed(Signature),
 }
 
-#[salsa::tracked(returns(ref), cycle_result = sig_cycle)]
+/// Fixpoint rounds before a cycle falls back to ⊤. Cycles whose types don't
+/// grow converge in two or three.
+const MAX_CYCLE_ROUNDS: u32 = 4;
+
+#[salsa::tracked(returns(ref), cycle_initial = sig_initial, cycle_fn = sig_recover)]
 pub fn file_signature(db: &dyn Db, file: SourceFile) -> FileSig {
     if !file_exists(db, file) {
         return FileSig::Missing;
@@ -67,7 +77,25 @@ pub fn file_signature(db: &dyn Db, file: SourceFile) -> FileSig {
     }
 }
 
-fn sig_cycle(_db: &dyn Db, _id: salsa::Id, _file: SourceFile) -> FileSig {
+fn sig_initial(
+    _db: &dyn Db,
+    _id: salsa::Id,
+    _last: Option<&FileSig>,
+    _file: SourceFile,
+) -> FileSig {
+    FileSig::Cycle
+}
+
+fn sig_recover(
+    _db: &dyn Db,
+    cycle: &salsa::Cycle,
+    _last: &FileSig,
+    value: FileSig,
+    _file: SourceFile,
+) -> FileSig {
+    if cycle.iteration() < MAX_CYCLE_ROUNDS {
+        return value;
+    }
     FileSig::Cycle
 }
 
@@ -75,12 +103,13 @@ fn sig_cycle(_db: &dyn Db, _id: salsa::Id, _file: SourceFile) -> FileSig {
 /// `typeof name` resolved by partial inference.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeExports {
-    /// Part of a cycle through `typeof` exports; importers see none.
+    /// A cycle's first round through `typeof` exports, or one that didn't
+    /// converge; importers see none.
     Cycle,
     Exports(Arc<HashMap<SmolStr, ParsedTy>>),
 }
 
-#[salsa::tracked(returns(ref), cycle_result = exports_cycle)]
+#[salsa::tracked(returns(ref), cycle_initial = exports_initial, cycle_fn = exports_recover)]
 pub fn type_exports(db: &dyn Db, file: SourceFile) -> TypeExports {
     if !file_exists(db, file) {
         return TypeExports::Exports(Arc::default());
@@ -113,7 +142,25 @@ pub fn type_exports(db: &dyn Db, file: SourceFile) -> TypeExports {
     )))
 }
 
-fn exports_cycle(_db: &dyn Db, _id: salsa::Id, _file: SourceFile) -> TypeExports {
+fn exports_initial(
+    _db: &dyn Db,
+    _id: salsa::Id,
+    _last: Option<&TypeExports>,
+    _file: SourceFile,
+) -> TypeExports {
+    TypeExports::Cycle
+}
+
+fn exports_recover(
+    _db: &dyn Db,
+    cycle: &salsa::Cycle,
+    _last: &TypeExports,
+    value: TypeExports,
+    _file: SourceFile,
+) -> TypeExports {
+    if cycle.iteration() < MAX_CYCLE_ROUNDS {
+        return value;
+    }
     TypeExports::Cycle
 }
 
@@ -224,17 +271,25 @@ fn base_inputs(
     }
 }
 
-/// Value imports typed by their targets' signatures.
+/// Value imports typed by their targets' signatures. A self-import is ⊤:
+/// its type would grow every fixpoint round (`override = args: import
+/// ./self.nix args`) without ever converging.
 fn value_imports(db: &dyn Db, file: SourceFile, data: &ModuleData) -> ImportResolution {
     let registry = Config::get(db).registry(db);
+    let own_path = file.path(db);
     resolve_import_types_with(
         &data.module,
         &data.name_res,
         &base_dir(db, file),
-        |path| match signature_of(db, path) {
-            FileSig::Typed(sig) => ImportLookup::Found(sig.ty().clone()),
-            FileSig::Missing => ImportLookup::Missing,
-            FileSig::Cycle | FileSig::Untyped => ImportLookup::Untyped,
+        |path| {
+            if path == own_path {
+                return ImportLookup::Untyped;
+            }
+            match signature_of(db, path) {
+                FileSig::Typed(sig) => ImportLookup::Found(sig.ty().clone()),
+                FileSig::Missing => ImportLookup::Missing,
+                FileSig::Cycle | FileSig::Untyped => ImportLookup::Untyped,
+            }
         },
         Some(&registry),
     )
@@ -268,32 +323,29 @@ fn type_imports(
     let mut res = TypeImportResolution::default();
 
     for (path_str, at_expr) in anchors {
-        let resolved = dir.join(&path_str);
-        let canonical = resolved.canonicalize().unwrap_or(resolved);
+        let canonical = type_import_path(&dir, &path_str);
         let target = db.file(&canonical);
-        let mut cyclic = false;
+        let needs_signature = typeof_paths.contains(&path_str);
 
-        match with_stack(|| type_exports(db, target)) {
-            TypeExports::Cycle => cyclic = true,
-            TypeExports::Exports(exports) if !exports.is_empty() => {
+        if let TypeExports::Exports(exports) = with_stack(|| type_exports(db, target)) {
+            if !exports.is_empty() {
                 res.imported_type_exports
                     .insert(canonical.clone(), (**exports).clone());
             }
-            TypeExports::Exports(_) => {}
         }
 
-        if typeof_paths.contains(&path_str) {
-            match signature_of(db, &canonical) {
-                FileSig::Typed(sig) => {
-                    res.typeof_import_types
-                        .insert(canonical.clone(), sig.ty().clone());
-                }
-                FileSig::Cycle => cyclic = true,
-                FileSig::Missing | FileSig::Untyped => {}
+        if needs_signature {
+            if let FileSig::Typed(sig) = signature_of(db, &canonical) {
+                res.typeof_import_types
+                    .insert(canonical.clone(), sig.ty().clone());
             }
         }
 
-        if cyclic && matches!(report, CycleReport::Report) && in_cycle(db, file) {
+        let need = match needs_signature {
+            true => Need::Signature,
+            false => Need::Exports,
+        };
+        if matches!(report, CycleReport::Report) && leads_back(db, target, need, file) {
             res.errors.push(ImportError {
                 kind: ImportErrorKind::CyclicTypeImport(canonical),
                 at_expr,
@@ -303,11 +355,44 @@ fn type_imports(
     res
 }
 
-/// Whether `file` itself is part of an import cycle. A cycle reached through
-/// one of its type imports leads back to it exactly when its own signature
-/// or type exports fell back. Only asked for cyclic targets, so the extra
-/// signature inference is rare.
-fn in_cycle(db: &dyn Db, file: SourceFile) -> bool {
-    matches!(file_signature(db, file), FileSig::Cycle)
-        || matches!(type_exports(db, file), TypeExports::Cycle)
+/// What an importer needs of a file: the queries that make up the import
+/// graph.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Need {
+    Signature,
+    Exports,
+}
+
+/// Whether computing `need` of `start` depends on `file`'s own signature or
+/// exports. Mirrors the queries' dependencies on the memoized import edges.
+fn leads_back(db: &dyn Db, start: SourceFile, need: Need, file: SourceFile) -> bool {
+    let mut seen = HashSet::default();
+    let mut stack = vec![(start, need)];
+
+    while let Some((current, need)) = stack.pop() {
+        if current == file {
+            return true;
+        }
+        if !seen.insert((current, need)) {
+            continue;
+        }
+
+        let edges = imports(db, current);
+        if need == Need::Exports && !edges.exports_infer {
+            continue;
+        }
+        stack.extend(edges.paths.iter().map(|p| (db.file(p), Need::Signature)));
+        if need == Need::Exports {
+            continue;
+        }
+
+        for import in &edges.type_imports {
+            let target = db.file(&import.path);
+            stack.push((target, Need::Exports));
+            if import.needs_signature {
+                stack.push((target, Need::Signature));
+            }
+        }
+    }
+    false
 }

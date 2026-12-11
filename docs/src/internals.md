@@ -197,6 +197,8 @@ Negation types are normalized during canonicalization using standard Boolean alg
 
 All analysis lives in a [salsa](https://github.com/salsa-rs/salsa) database (`lsp/src/db/`): file texts and configuration are inputs; parsing, lowering, import resolution, file signatures (exported types, for importers), full checks (open files only) and diagnostics are memoized queries. An edit re-runs exactly the queries whose inputs changed, through any chain of imports, and stops where a result comes out equal (e.g. an edit that leaves a file's exported type unchanged).
 
+Import cycles use salsa's fixpoint iteration, like the coordinator's cyclic SCCs: the first round sees the back edge as `⊤`, later rounds the previous round's signatures, until they stop changing (up to 4 rounds, then `⊤`). A file importing itself sees itself as `⊤` without iterating: its type would grow every round.
+
 The server (`lsp/src/server/`) follows rust-analyzer and ty: an `lsp-server` connection and one main thread that owns the database. Notifications that change inputs (`didOpen`, `didChange`, `didClose`, watched files, configuration) are applied on the main thread. Requests run on a worker pool, each against a clone of the database; hover, completion, signature help and document highlight have their own worker so they never queue behind a slow check. Diagnostics for all open files are computed by one job 50 ms after the last input change and published when they changed.
 
 ### Cancellation
