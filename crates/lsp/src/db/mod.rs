@@ -5,8 +5,9 @@
 // Inputs: one `SourceFile` per path (text + open flag) and a singleton
 // `Config` (registry, preloaded tix.toml contexts, diagnostics settings).
 // Queries derive everything else: parse → syntax → imports / context args →
-// file_signature (SignatureOnly, for importers) → check_file (Full, open
-// files only) → diagnostics.
+// file_signature (for importers) and check_file (Full, open files only) →
+// diagnostics. A closed file's signature comes from SignatureOnly inference,
+// an open file's from its check, so open files are inferred once.
 //
 // Import targets are discovered lazily: queries map a path to its
 // `SourceFile` through the `Vfs` side table, which creates the input (reading
@@ -42,7 +43,7 @@ use crate::state::SyntaxData;
 
 pub use diags::diagnostics;
 use infer::WeakCheckSlot;
-pub use infer::{check_file, file_signature, type_exports, CheckSlot, FileSig, TypeExports};
+pub use infer::{file_signature, full_check, type_exports, CheckSlot, FileSig, TypeExports};
 pub use inputs::{normalize_path, Config, ProjectContexts, SourceFile, Vfs};
 use project::OpenState;
 pub use project::{
@@ -356,7 +357,7 @@ impl TixDatabase {
     /// Full check of an open file. `None` for closed or unknown files.
     pub fn check(&self, path: &Path) -> Option<Arc<CheckResult>> {
         let file = self.vfs.get(path)?;
-        check_file(self, file).get()
+        full_check(self, file).get()
     }
 
     /// Last complete check of an open file and the syntax it came from.

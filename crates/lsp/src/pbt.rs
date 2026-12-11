@@ -202,7 +202,7 @@ fn leaf(tc: &TestCase) -> String {
 
 /// All leaf forms, with ~30% wrapped in a let-binding for one level of nesting.
 #[hegel::composite]
-fn nix_source(tc: &TestCase) -> String {
+pub(crate) fn nix_source(tc: &TestCase) -> String {
     let inner = leaf(tc);
     if tc.draw(generators::weighted_booleans(0.3)) {
         let id = ident(tc);

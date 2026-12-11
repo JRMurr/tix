@@ -38,7 +38,7 @@ fn snapshot_of(db: &TixDatabase, file: SourceFile, need: Need) -> FileSnapshot {
     let syntax = syntax_data(db, file);
     let inference = match need {
         Need::Syntax => None,
-        Need::Inference => db::check_file(db, file).get(),
+        Need::Inference => db::full_check(db, file).get(),
     };
 
     if let Some(check) = &inference {

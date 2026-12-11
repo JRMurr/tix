@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use lsp_types::{Diagnostic, Url};
 
-use super::infer::check_file;
+use super::infer::full_check;
 use super::inputs::{Config, SourceFile};
 use super::source::{line_index, parse, syntax};
 use super::Db;
@@ -29,7 +29,7 @@ pub fn diagnostics(db: &dyn Db, file: SourceFile) -> Arc<Vec<Diagnostic>> {
         return Arc::default();
     }
 
-    let Some(result) = check_file(db, file).get() else {
+    let Some(result) = full_check(db, file).get() else {
         return Arc::default();
     };
     db.note_complete_check(file, syntax_data(db, file), Arc::clone(&result));

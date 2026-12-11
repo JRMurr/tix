@@ -64,14 +64,27 @@ pub fn file_signature(db: &dyn Db, file: SourceFile) -> FileSig {
         return FileSig::Missing;
     }
 
+    // An open file's full check has its signature too.
+    if file.open(db) {
+        let entry = module_data(db, file).module.entry_expr;
+        return match check_file(db, file).get() {
+            Some(result) => sig_of_result(&result, entry),
+            None => FileSig::Untyped,
+        };
+    }
+
     // Importing nixpkgs reaches ~16k files: their syntax must not stay
     // memoized. For open files, reusing the memo keeps whitespace edits from
     // re-running the signature.
     let inputs = with_module(db, file, |data| {
         inference_inputs(db, file, data, InferenceMode::SignatureOnly)
     });
-    let result = lang_check::run_inference(&inputs);
-    match lang_check::extract_file_signature(&result, inputs.module.entry_expr) {
+    let result = infer(db, file, &inputs);
+    sig_of_result(&result, inputs.module.entry_expr)
+}
+
+fn sig_of_result(result: &CheckResult, entry: lang_ast::ExprId) -> FileSig {
+    match lang_check::extract_file_signature(result, entry) {
         Some(sig) => FileSig::Typed(Signature::new(&sig.root_ty)),
         None => FileSig::Untyped,
     }
@@ -200,11 +213,24 @@ impl WeakCheckSlot {
     }
 }
 
+/// Full check of `file`; an empty slot for closed files.
+///
+/// Asks for the signature first: an open file's signature comes from its
+/// check, so an import cycle through `file` then re-enters `file_signature`,
+/// which recovers from cycles, never `check_file`, which can't.
+pub fn full_check(db: &dyn Db, file: SourceFile) -> CheckSlot {
+    if file.open(db) {
+        let _ = file_signature(db, file);
+    }
+    check_file(db, file)
+}
+
 /// Full inference for an open file. Closed files (import targets) get an
 /// empty slot: importers only ever need `file_signature`. At most 16 results
-/// stay memoized.
+/// stay memoized (keep in step with `MAX_COMPLETE_CHECKS`). Reached only
+/// through `file_signature` (see `full_check`).
 #[salsa::tracked(returns(clone), no_eq, lru = 16)]
-pub fn check_file(db: &dyn Db, file: SourceFile) -> CheckSlot {
+fn check_file(db: &dyn Db, file: SourceFile) -> CheckSlot {
     // Reading `open` also makes a reopen re-execute after `close` emptied
     // the slot.
     if !file.open(db) || !file_exists(db, file) {
@@ -212,9 +238,41 @@ pub fn check_file(db: &dyn Db, file: SourceFile) -> CheckSlot {
     }
 
     let inputs = inference_inputs(db, file, module_data(db, file), InferenceMode::Full);
-    let slot = CheckSlot::filled(lang_check::run_inference(&inputs));
+    let slot = CheckSlot::filled(infer(db, file, &inputs));
     db.note_check(file, &slot);
     slot
+}
+
+/// Runs inference of `file`. Tests record each run.
+fn infer(db: &dyn Db, file: SourceFile, inputs: &InferenceInputs) -> CheckResult {
+    #[cfg(test)]
+    inference_log::record(file.path(db), inputs.mode);
+    #[cfg(not(test))]
+    let _ = (db, file);
+
+    lang_check::run_inference(inputs)
+}
+
+/// Inference runs on this thread, for tests.
+#[cfg(test)]
+pub(crate) mod inference_log {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    use lang_check::InferenceMode;
+
+    thread_local! {
+        static RUNS: RefCell<Vec<(PathBuf, InferenceMode)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(path: &Path, mode: InferenceMode) {
+        RUNS.with(|runs| runs.borrow_mut().push((path.to_path_buf(), mode)));
+    }
+
+    /// Runs since the last call.
+    pub(crate) fn take() -> Vec<(PathBuf, InferenceMode)> {
+        RUNS.with(|runs| std::mem::take(&mut *runs.borrow_mut()))
+    }
 }
 
 /// Inputs for inference of `file`, with value and type imports resolved

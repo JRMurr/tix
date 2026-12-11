@@ -621,7 +621,8 @@ fn query_stats_count_memos() {
     let stats = fx.db.query_stats();
     let count = |name: &str| stats.iter().find(|s| s.name == name).map_or(0, |s| s.count);
     assert_eq!(count(CHECK_FILE), 1, "{stats:?}");
-    assert_eq!(count(FILE_SIGNATURE), 2, "{stats:?}");
+    // main's own signature too: an open file's comes from its check.
+    assert_eq!(count(FILE_SIGNATURE), 3, "{stats:?}");
 }
 
 // =============================================================================
@@ -819,6 +820,26 @@ fn self_import_is_top() {
     assert!(sig.to_string().contains("x: int"), "{sig}");
 }
 
+/// Open files in an import cycle get real types from their full checks.
+#[test]
+fn open_import_cycle_sees_real_types() {
+    let mut fx = Fixture::new(&[("a.nix", CYCLE_A), ("b.nix", CYCLE_B)]);
+    let a = fx.open("a.nix");
+    let b = fx.open("b.nix");
+
+    for path in [&a, &b] {
+        let result = fx.db.check(path).expect("open");
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    }
+
+    let sig = |name: &str| match file_signature(&fx.db, fx.file(name)) {
+        FileSig::Typed(sig) => sig.to_string(),
+        other => panic!("{name}: {other:?}"),
+    };
+    assert_eq!(sig("a.nix"), "{ x: int, y: string }");
+    assert_eq!(sig("b.nix"), "{ w: int, z: string }");
+}
+
 mod hegel_tests {
     use hegel::generators;
     use hegel::TestCase;
@@ -826,6 +847,26 @@ mod hegel_tests {
     use super::*;
 
     const CASES: u64 = 64;
+    const SOURCE: &str = "src.nix";
+
+    /// Signature of `src.nix` through the database.
+    fn signature(fx: &Fixture) -> FileSig {
+        let file = fx.db.file(&fx.path(SOURCE));
+        file_signature(&fx.db, file).clone()
+    }
+
+    /// A file's signature is the same whether it comes from SignatureOnly
+    /// inference (closed) or its full check (open).
+    #[hegel::test(test_cases = CASES)]
+    fn open_signature_matches_closed(tc: TestCase) {
+        let src = tc.draw(crate::pbt::nix_source());
+        let mut fx = Fixture::new(&[(SOURCE, src.as_str())]);
+        let closed = signature(&fx);
+
+        fx.open(SOURCE);
+        assert_eq!(signature(&fx), closed, "{src}");
+    }
+
     const MAX_RING: usize = 4;
 
     /// A literal and its inferred type.
@@ -925,4 +966,23 @@ fn complete_checks_are_bounded() {
         .db
         .last_complete_check(fx.file(&names[OPEN - 1]))
         .is_some());
+}
+
+/// An open file imported by another open file is inferred once: its
+/// signature comes from its full check.
+#[test]
+fn open_import_inferred_once() {
+    let mut fx = chain();
+    let main = fx.open("main.nix");
+    let mid = fx.open("mid.nix");
+    super::infer::inference_log::take();
+
+    fx.db.check(&main).expect("main is open");
+    fx.db.check(&mid).expect("mid is open");
+
+    let mid_runs = super::infer::inference_log::take()
+        .into_iter()
+        .filter(|(path, _)| *path == mid)
+        .count();
+    assert_eq!(mid_runs, 1);
 }
