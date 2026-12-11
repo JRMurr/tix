@@ -50,6 +50,15 @@ impl TypeArena {
     /// Intern a type node. Returns existing index if structurally identical
     /// node already exists, otherwise allocates and returns new index.
     pub fn intern(&mut self, node: OutputTy) -> TyRef {
+        // Every node is allocated here, so a short index was dropped.
+        if self.intern.len() < self.inner.len() {
+            self.intern = self
+                .inner
+                .iter()
+                .map(|(id, node)| (node.clone(), id))
+                .collect();
+        }
+
         match self.intern.entry(node) {
             std::collections::hash_map::Entry::Occupied(e) => *e.get(),
             std::collections::hash_map::Entry::Vacant(e) => {
@@ -57,6 +66,13 @@ impl TypeArena {
                 *e.insert(id)
             }
         }
+    }
+
+    /// Frees the hash-consing index, a second copy of every node, for
+    /// arenas that are done growing. Interning again rebuilds it.
+    pub fn drop_index(&mut self) {
+        self.intern = FxHashMap::default();
+        self.inner.shrink_to_fit();
     }
 
     /// Look up a type by index.
@@ -1032,7 +1048,10 @@ impl Signature {
             }
         }
 
-        Self(current.compact())
+        // Stored for every file in the import closure, and never grown.
+        let (mut arena, root) = current.arena.compact(current.root);
+        arena.drop_index();
+        Self(OwnedTy::new(Arc::new(arena), root))
     }
 
     pub fn ty(&self) -> &OwnedTy {
@@ -1551,6 +1570,15 @@ mod tests {
             let body = a.intern(OutputTy::Extern(ext));
             a.intern(OutputTy::Lambda { param, body })
         })
+    }
+
+    #[test]
+    fn intern_after_drop_index_dedups() {
+        let mut arena = TypeArena::new();
+        let int = arena.intern(OutputTy::Primitive(PrimitiveTy::Int));
+        arena.drop_index();
+        assert_eq!(arena.intern(OutputTy::Primitive(PrimitiveTy::Int)), int);
+        assert_eq!(arena.len(), 1);
     }
 
     /// Visited pairs keyed by index alone collide across arenas: comparing
