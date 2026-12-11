@@ -225,9 +225,8 @@ fn nix_source(tc: &TestCase) -> String {
 fn pbt_hover_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     let docs = DocIndex::default();
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
@@ -239,10 +238,9 @@ fn pbt_hover_no_crash(tc: TestCase) {
 fn pbt_goto_definition_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
     let uri = t.uri();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
         let _ = goto_definition(
@@ -260,10 +258,9 @@ fn pbt_goto_definition_no_crash(tc: TestCase) {
 fn pbt_completion_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
     let docs = DocIndex::default();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
         let _ = completion(
@@ -281,10 +278,9 @@ fn pbt_completion_no_crash(tc: TestCase) {
 fn pbt_references_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
     let uri = t.uri();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
         let _ = find_references(&snapshot, pos, &uri, &t.root, true);
@@ -295,9 +291,8 @@ fn pbt_references_no_crash(tc: TestCase) {
 fn pbt_document_highlight_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
         let _ = document_highlight(&snapshot, pos, &t.root);
@@ -308,9 +303,8 @@ fn pbt_document_highlight_no_crash(tc: TestCase) {
 fn pbt_prepare_rename_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
         let _ = prepare_rename(&snapshot, pos, &t.root);
@@ -321,9 +315,8 @@ fn pbt_prepare_rename_no_crash(tc: TestCase) {
 fn pbt_signature_help_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
         let _ = signature_help(&snapshot, pos, &t.root);
@@ -334,9 +327,8 @@ fn pbt_signature_help_no_crash(tc: TestCase) {
 fn pbt_selection_range_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
         let _ = selection_ranges(&snapshot, vec![pos], &t.root);
@@ -385,9 +377,8 @@ fn pbt_document_links_no_crash(tc: TestCase) {
 fn pbt_code_actions_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
         let range = Range::new(pos, pos);

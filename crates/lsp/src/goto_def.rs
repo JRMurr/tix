@@ -375,15 +375,14 @@ fn find_field_in_bindings(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::AnalysisState;
-    use crate::test_util::{find_offset, parse_markers, TempProject, TestAnalysis};
+    use crate::test_util::{find_offset, parse_markers, TempProject, TestAnalysis, TestDb};
     use indoc::indoc;
     use lang_check::aliases::TypeAliasRegistry;
     use std::path::PathBuf;
 
-    /// Build an AnalysisState and analyze a file, returning everything needed
+    /// Open a file in a TestDb, returning everything needed
     /// to call goto_definition.
-    fn analyze(state: &mut AnalysisState, path: &PathBuf) -> (Url, String) {
+    fn analyze(state: &mut TestDb, path: &PathBuf) -> (Url, String) {
         let contents = std::fs::read_to_string(path).expect("read file");
         state.update_file(path.clone(), contents.clone());
         let uri = Url::from_file_path(path).expect("path to uri");
@@ -404,9 +403,9 @@ mod tests {
         let project = TempProject::new(&[("ref.nix", src)]);
         let path = project.path("ref.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &path);
-        let analysis = state.get_file(&path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on the trailing `x` (the reference).
@@ -436,9 +435,9 @@ mod tests {
         let main_path = project.path("main.nix");
         let lib_path = project.path("lib.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on `import` keyword.
@@ -470,9 +469,9 @@ mod tests {
         let main_path = project.path("main.nix");
         let lib_path = project.path("lib.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on the path literal `./lib.nix`.
@@ -506,9 +505,9 @@ mod tests {
         let main_path = project.path("main.nix");
         let lib_path = project.path("lib.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on `x` in `lib.x` (the field name after the dot).
@@ -553,9 +552,9 @@ mod tests {
         let main_path = project.path("main.nix");
         let lib_path = project.path("lib.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on `name` in `attrs.name`.
@@ -600,9 +599,9 @@ mod tests {
         let main_path = project.path("main.nix");
         let pkg_path = project.path("pkg.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on `name` in `x.name`.
@@ -645,9 +644,9 @@ mod tests {
         let main_path = project.path("main.nix");
         let pkg_path = project.path("pkg/default.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on `name` in `x.name`.
@@ -691,9 +690,9 @@ mod tests {
         let main_path = project.path("main.nix");
         let real_path = project.path("real.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
@@ -735,9 +734,9 @@ mod tests {
         let main_path = project.path("main.nix");
         let real_path = project.path("real.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
@@ -766,9 +765,9 @@ mod tests {
         let project = TempProject::new(&[("lit.nix", "42")]);
         let path = project.path("lit.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &path);
-        let analysis = state.get_file(&path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = Position::new(0, 0);
@@ -798,9 +797,9 @@ mod tests {
         let main_path = project.path("main.nix");
         let lib_path = project.path("lib.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on the path literal `./lib.nix`.
@@ -835,9 +834,9 @@ mod tests {
         let main_path = project.path("main.nix");
         let pkg_default = project.path("pkg/default.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on the path literal `./pkg`.
@@ -886,9 +885,9 @@ mod tests {
         let project = TempProject::new(&[("main.nix", src)]);
         let main_path = project.path("main.nix");
 
-        let mut state = AnalysisState::new(registry);
+        let mut state = TestDb::new(registry);
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on `mkDerivation` — an unresolved name backed by a stub val.
@@ -933,9 +932,9 @@ mod tests {
         let project = TempProject::new(&[("main.nix", src)]);
         let main_path = project.path("main.nix");
 
-        let mut state = AnalysisState::new(registry);
+        let mut state = TestDb::new(registry);
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on `id` in `lib.id`.
@@ -982,9 +981,9 @@ mod tests {
         let project = TempProject::new(&[("main.nix", src)]);
         let main_path = project.path("main.nix");
 
-        let mut state = AnalysisState::new(registry);
+        let mut state = TestDb::new(registry);
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
@@ -1030,9 +1029,9 @@ mod tests {
         let project = TempProject::new(&[("main.nix", src)]);
         let main_path = project.path("main.nix");
 
-        let mut state = AnalysisState::new(registry);
+        let mut state = TestDb::new(registry);
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
@@ -1078,9 +1077,9 @@ mod tests {
         let project = TempProject::new(&[("main.nix", src)]);
         let main_path = project.path("main.nix");
 
-        let mut state = AnalysisState::new(registry);
+        let mut state = TestDb::new(registry);
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
@@ -1114,9 +1113,9 @@ mod tests {
         let project = TempProject::new(&[("main.nix", src)]);
         let main_path = project.path("main.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
@@ -1163,9 +1162,9 @@ mod tests {
         let project = TempProject::new(&[("main.nix", src)]);
         let main_path = project.path("main.nix");
 
-        let mut state = AnalysisState::new(registry);
+        let mut state = TestDb::new(registry);
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
@@ -1207,9 +1206,9 @@ mod tests {
         let project = TempProject::new(&[("main.nix", src)]);
         let main_path = project.path("main.nix");
 
-        let mut state = AnalysisState::new(registry);
+        let mut state = TestDb::new(registry);
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);

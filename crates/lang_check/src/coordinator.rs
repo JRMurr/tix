@@ -133,15 +133,6 @@ fn take_cycle_hit(path: &Path) -> bool {
     CYCLE_HITS.with(|s| s.borrow_mut().remove(path))
 }
 
-/// How `resolve_type_imports` obtains the root type for `typeof import(...)`.
-#[derive(Clone, Copy, Debug)]
-pub enum TypeofLookup {
-    /// Infer the file on demand if it is not cached.
-    Demand,
-    /// Use the coordinator cache only.
-    CacheOnly,
-}
-
 /// Resolved cross-file type references for one file.
 #[derive(Default)]
 pub struct TypeImportResolution {
@@ -462,7 +453,6 @@ impl InferenceCoordinator {
         module: &lang_ast::Module,
         binding_exprs: &HashMap<lang_ast::NameId, lang_ast::ExprId>,
         syntax_provider: Option<&dyn SyntaxProvider>,
-        typeof_lookup: TypeofLookup,
     ) -> TypeImportResolution {
         let base_dir = path.parent().unwrap_or(Path::new("/"));
         let anchors = crate::imports::scan_type_import_anchors(module, binding_exprs);
@@ -487,8 +477,7 @@ impl InferenceCoordinator {
 
             if let Some(sig) = self.get_signature(&canonical) {
                 res.typeof_import_types.insert(canonical.clone(), sig);
-            } else if let (TypeofLookup::Demand, Some(provider)) = (typeof_lookup, syntax_provider)
-            {
+            } else if let Some(provider) = syntax_provider {
                 if let Some(dep) = self.demand_file(&canonical, provider) {
                     if let Some(sig) = dep.signature {
                         res.typeof_import_types
@@ -559,7 +548,6 @@ impl InferenceCoordinator {
             &bundle.module,
             &bundle.module_indices.binding_expr,
             Some(syntax_provider),
-            TypeofLookup::Demand,
         );
         import_diagnostics.extend(import_errors_to_diagnostics(&type_imports.errors));
         let imported_type_exports = type_imports.imported_type_exports;
@@ -726,12 +714,6 @@ impl InferenceCoordinator {
         for path in paths {
             self.cache.remove(path.as_path());
         }
-    }
-
-    /// Remove a file's signature and return its dependents (for didClose).
-    pub fn remove_signature(&self, path: &Path) -> Vec<PathBuf> {
-        self.cache.remove(path);
-        self.get_dependents(path)
     }
 
     /// Clear all cached state (used on registry reload).

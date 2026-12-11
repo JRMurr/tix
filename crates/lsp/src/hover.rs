@@ -207,13 +207,11 @@ pub fn hover(
 pub(crate) struct AttrpathKeyResolution {
     pub(crate) full_path: Vec<smol_str::SmolStr>,
     pub(crate) alias_name: Option<smol_str::SmolStr>,
-    #[allow(dead_code)]
     pub(crate) config_ty: OutputTy,
     /// The arena that owns TyRef indices inside `config_ty`. This is either
     /// `inference.arena` (for pattern-field types) or `context_arg_arena`
     /// (for context-arg fallback types). All navigation of `config_ty` must
     /// use this arena — do NOT substitute `inference.arena` here.
-    #[allow(dead_code)]
     pub(crate) config_arena: std::sync::Arc<lang_ty::TypeArena>,
 }
 

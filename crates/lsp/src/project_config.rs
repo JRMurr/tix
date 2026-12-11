@@ -173,9 +173,8 @@ pub struct DiagnosticsProjectConfig {
 /// The `[project]` section of `tix.toml`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ProjectSection {
-    /// Glob patterns for files to include in analysis. When the LSP starts,
-    /// these files are analyzed in the background and their inferred types
-    /// become ephemeral stubs available to all open files.
+    /// Glob patterns for the files `tix check` checks. They do not affect
+    /// LSP types or diagnostics.
     /// Patterns are relative to the tix.toml directory.
     ///
     /// Example: `includes = ["lib/*.nix", "pkgs/**/*.nix"]`
@@ -257,8 +256,7 @@ fn load_stub_entry(
 
     // Warn on silent misconfiguration: a stub file with only type aliases
     // (no top-level `val` or `module` blocks) produces no context args.
-    // `load_stub_entry` is called per-file during warmup + on every edit,
-    // so dedupe the warning by entry name to avoid log spam.
+    // `load_stub_entry` runs on every config load, so dedupe the warning by entry name to avoid log spam.
     if result.is_empty() && warn_empty_context_once(entry) {
         log::warn!(
             "Context stub '{entry}' loaded 0 context args. Add top-level `val` declarations \

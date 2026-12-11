@@ -607,8 +607,7 @@ pub enum InferenceMode {
 /// nameres, SCC grouping). This bundle is `Send + Sync` so inference can run on
 /// a thread pool.
 ///
-/// Shared between the CLI (parallel multi-file check) and the LSP (which wraps
-/// this in `LspInferenceInputs` with additional presentation fields).
+/// Used by the CLI's parallel multi-file check.
 pub struct InferenceInputs {
     pub module: Module,
     pub module_indices: lang_ast::ModuleIndices,
@@ -683,8 +682,7 @@ pub fn run_inference(inputs: &InferenceInputs) -> CheckResult {
 /// Extract a compacted `FileSignature` from a `CheckResult`. Returns `None`
 /// if inference failed or the root expression has no type.
 ///
-/// This is the shared logic used by both `tix check` (CLI) and the LSP batch
-/// warmup to build the `OwnedTy` that gets cached in `InferenceCoordinator`.
+/// `tix check` uses it to build the `OwnedTy` cached in `InferenceCoordinator`.
 pub fn extract_file_signature(
     check_result: &CheckResult,
     entry_expr: lang_ast::ExprId,

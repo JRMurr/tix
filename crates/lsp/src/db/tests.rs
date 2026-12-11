@@ -1,5 +1,5 @@
 use std::panic::AssertUnwindSafe;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -531,93 +531,150 @@ fn query_stats_count_memos() {
 }
 
 // =============================================================================
-// Diagnostics parity with the current server pipeline
+// Diagnostics golden tests
 // =============================================================================
 
-/// Diagnostics the current server publishes for `main` in `project`:
-/// phase A + demand-driven phase B + inference + `build_diagnostics`.
-fn server_diagnostics(main: &Path) -> Vec<lsp_types::Diagnostic> {
-    let text = std::fs::read_to_string(main).expect("main exists");
-    let mut state = crate::state::AnalysisState::new(TypeAliasRegistry::default());
-    let provider = crate::state::LspSyntaxProvider::new(Arc::clone(&state.registry));
-    let (syntax, intermediate, _) = state.update_syntax_phase_a(main.to_path_buf(), text.clone());
-    let (inputs, _, _, _) =
-        crate::state::resolve_imports_phase_b(&state.coordinator, Some(&provider), &intermediate);
-    let (result, _) = crate::state::run_inference(&inputs);
-
-    let root = syntax.parsed.tree();
-    let src = crate::diagnostics::DiagnosticSource {
-        module: &syntax.module,
-        source_map: &syntax.source_map,
-        line_index: &syntax.line_index,
-        root: &root,
-        source_text: &text,
+/// `"line:col-line:col SEVERITY [code] message"`, plus related info.
+fn render_diag(d: &lsp_types::Diagnostic) -> String {
+    let r = d.range;
+    let code = match &d.code {
+        Some(lsp_types::NumberOrString::String(c)) => c.clone(),
+        Some(lsp_types::NumberOrString::Number(n)) => n.to_string(),
+        None => "-".to_string(),
     };
-    let uri = lsp_types::Url::from_file_path(main).expect("absolute path");
-    crate::diagnostics::build_lsp_diagnostics(
-        &src,
-        result.diagnostics.clone(),
-        &result,
-        &uri,
-        &crate::config::DiagnosticsConfig::default(),
-    )
+    let mut out = format!(
+        "{}:{}-{}:{} {:?} [{code}] {}",
+        r.start.line,
+        r.start.character,
+        r.end.line,
+        r.end.character,
+        d.severity.expect("severity set"),
+        d.message
+    );
+    for rel in d.related_information.iter().flatten() {
+        let rr = rel.location.range;
+        out += &format!(
+            " | related {}:{}-{}:{} {}",
+            rr.start.line, rr.start.character, rr.end.line, rr.end.character, rel.message
+        );
+    }
+    if let Some(tags) = &d.tags {
+        out += &format!(" | tags {tags:?}");
+    }
+    out
 }
 
-/// `(files, file to open)`. Drawn from the e2e diagnostics and multi-file
-/// tests.
-fn parity_fixtures() -> Vec<(Vec<(&'static str, &'static str)>, &'static str)> {
+/// One file set, the file opened in the editor, and its expected
+/// diagnostics (`render_diag`, with the project dir as `$ROOT`).
+struct Golden {
+    files: Vec<(&'static str, &'static str)>,
+    open: &'static str,
+    expected: &'static [&'static str],
+}
+
+/// Drawn from the e2e diagnostics and multi-file tests. The expectations
+/// were captured from the pre-salsa server pipeline, which these matched.
+fn golden_fixtures() -> Vec<Golden> {
     vec![
-        (vec![("main.nix", "let x = undefined_var; in x")], "main.nix"),
-        (vec![("main.nix", "let x = 1; x = 2; in x")], "main.nix"),
-        (vec![("main.nix", "let f = x: x + 1; in f \"s\"")], "main.nix"),
-        (
-            vec![(
+        Golden {
+            files: vec![("main.nix", "let x = undefined_var; in x")],
+            open: "main.nix",
+            expected: &[
+                "0:8-0:21 Warning [E005] unresolved name `undefined_var`",
+                "0:4-0:5 Hint [E014] type of `x` could not be inferred — consider adding a type annotation or stub",
+            ],
+        },
+        Golden {
+            files: vec![("main.nix", "let x = 1; x = 2; in x")],
+            open: "main.nix",
+            expected: &[
+                "0:11-0:12 Warning [E006] duplicate key `x` in binding set | related 0:4-0:5 first defined here",
+            ],
+        },
+        Golden {
+            files: vec![("main.nix", "let f = x: x + 1; in f \"s\"")],
+            open: "main.nix",
+            expected: &["0:23-0:26 Error [E001] type mismatch: expected `number`, got `string`"],
+        },
+        Golden {
+            files: vec![(
                 "main.nix",
                 "let\n  # tix-ignore\n  x = undefined_a;\n  y = undefined_b;\nin x + y",
             )],
-            "main.nix",
-        ),
-        (vec![("main.nix", "# tix-nocheck\nlet x = nope; in x")], "main.nix"),
-        (vec![("main.nix", "let f = x: x; y = f; in y")], "main.nix"),
-        (vec![("main.nix", "import ./missing.nix")], "main.nix"),
-        (vec![("main.nix", "import <somewhere>")], "main.nix"),
-        (
-            vec![
+            open: "main.nix",
+            expected: &[
+                "3:6-3:17 Warning [E005] unresolved name `undefined_b`",
+                "2:2-2:3 Hint [E014] type of `x` could not be inferred — consider adding a type annotation or stub",
+                "3:2-3:3 Hint [E014] type of `y` could not be inferred — consider adding a type annotation or stub",
+            ],
+        },
+        Golden {
+            files: vec![("main.nix", "# tix-nocheck\nlet x = nope; in x")],
+            open: "main.nix",
+            expected: &[],
+        },
+        Golden {
+            files: vec![("main.nix", "let f = x: x; y = f; in y")],
+            open: "main.nix",
+            expected: &[],
+        },
+        Golden {
+            files: vec![("main.nix", "import ./missing.nix")],
+            open: "main.nix",
+            expected: &["0:0-0:20 Warning [E007] import target not found: $ROOT/./missing.nix"],
+        },
+        Golden {
+            files: vec![("main.nix", "import <somewhere>")],
+            open: "main.nix",
+            expected: &[
+                "0:0-0:18 Warning [E012] cannot resolve angle bracket import `<somewhere>` — add a type annotation or stub",
+            ],
+        },
+        Golden {
+            files: vec![
                 ("main.nix", "let l = import ./leaf.nix; in l.b"),
                 ("leaf.nix", "{ a = 1; }"),
             ],
-            "main.nix",
-        ),
-        (
-            vec![
+            open: "main.nix",
+            expected: &[
+                "0:32-0:33 Error [E002] missing field `b`, did you mean `a`? (available fields: `a`)",
+            ],
+        },
+        Golden {
+            files: vec![
                 ("main.nix", MAIN_USES_A),
                 ("mid.nix", MID),
                 ("leaf.nix", "{ b = 1; }"),
             ],
-            "main.nix",
-        ),
-        (
-            vec![
+            open: "main.nix",
+            expected: &[
+                "0:31-0:32 Error [E002] missing field `a`, did you mean `b`? (available fields: `b`)",
+            ],
+        },
+        Golden {
+            files: vec![
                 (
                     "main.nix",
                     "let callPackage = f: a: f {}; in (callPackage ./pkg.nix {}).name + 1",
                 ),
                 ("pkg.nix", "{ }: { name = \"n\"; }"),
             ],
-            "main.nix",
-        ),
-        (
-            vec![
+            open: "main.nix",
+            expected: &["0:67-0:68 Error [E003] cannot apply `+` to `string` and `int`"],
+        },
+        Golden {
+            files: vec![
                 (
                     "main.nix",
                     "let /** type: x :: import(\"./types.nix\").T */ x = { a = \"s\"; }; in x",
                 ),
                 ("types.nix", "/** type T = { a: int }; */ 1"),
             ],
-            "main.nix",
-        ),
-        (
-            vec![
+            open: "main.nix",
+            expected: &["0:50-0:62 Error [E001] type mismatch: expected `int`, got `string`"],
+        },
+        Golden {
+            files: vec![
                 (
                     "main.nix",
                     "/** type S = typeof scope; */\nlet scope = { f = x: x; }; in import ./pkg.nix scope",
@@ -627,18 +684,26 @@ fn parity_fixtures() -> Vec<(Vec<(&'static str, &'static str)>, &'static str)> {
                     "/** type: args :: import(\"./main.nix\").S */\nargs: args.f 1",
                 ),
             ],
-            "pkg.nix",
-        ),
+            open: "pkg.nix",
+            expected: &[
+                "1:0-1:14 Warning [E016] type import of `$ROOT/main.nix` is cyclic — it leads back to this file; the imported type is unconstrained",
+            ],
+        },
     ]
 }
 
 #[test]
-fn diagnostics_match_server_pipeline() {
-    for (files, open) in parity_fixtures() {
-        let mut fx = Fixture::new(&files);
-        let path = fx.open(open);
-        let expected = server_diagnostics(&path);
-        let actual = fx.db.file_diagnostics(&path);
-        assert_eq!(*actual, expected, "fixture {files:?}");
+fn diagnostics_match_golden() {
+    for golden in golden_fixtures() {
+        let mut fx = Fixture::new(&golden.files);
+        let path = fx.open(golden.open);
+        let root = fx.project.root_dir().display().to_string();
+        let actual: Vec<String> = fx
+            .db
+            .file_diagnostics(&path)
+            .iter()
+            .map(|d| render_diag(d).replace(&root, "$ROOT"))
+            .collect();
+        assert_eq!(actual, golden.expected, "fixture {:?}", golden.files);
     }
 }

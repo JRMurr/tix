@@ -39,7 +39,7 @@ When diagnostics are enabled (`"diagnostics": { "enable": true }`), tix reports:
 - **Type errors** (ERROR): type mismatches ([E001](./diagnostics/e001.md)), invalid operators ([E003](./diagnostics/e003.md)), invalid attrset merges ([E004](./diagnostics/e004.md))
 - **Missing fields** (ERROR): accessing a field that doesn't exist on a closed attrset ([E002](./diagnostics/e002.md))
 - **Unresolved names** (WARNING): references to names that can't be resolved ([E005](./diagnostics/e005.md))
-- **Import errors** (WARNING): `import ./missing.nix` where the target file doesn't exist ([E007](./diagnostics/e007.md)), angle bracket imports like `<nixpkgs>` ([E012](./diagnostics/e012.md)), or files that haven't been analyzed ([E013](./diagnostics/e013.md))
+- **Import errors** (WARNING): `import ./missing.nix` where the target file doesn't exist ([E007](./diagnostics/e007.md)) or angle bracket imports like `<nixpkgs>` ([E012](./diagnostics/e012.md))
 - **Inference aborted** (WARNING): when type inference is aborted due to memory pressure ([E008](./diagnostics/e008.md))
 - **Unknown type** (configurable): bindings whose type is `?` ([E014](./diagnostics/e014.md)) — default severity: hint
 

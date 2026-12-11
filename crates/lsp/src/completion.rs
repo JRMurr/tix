@@ -1462,8 +1462,7 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::project_config::{ContextConfig, ProjectConfig};
-    use crate::state::AnalysisState;
-    use crate::test_util::{find_offset, parse_markers, TestAnalysis};
+    use crate::test_util::{find_offset, parse_markers, TestAnalysis, TestDb};
     use indoc::indoc;
     use lang_check::aliases::TypeAliasRegistry;
 
@@ -2227,10 +2226,10 @@ mod tests {
         let app_path = temp_dir.join("app.nix");
         std::fs::write(&app_path, app_src).unwrap();
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         state.update_file(app_path.clone(), app_src.to_string());
 
-        let analysis = state.get_file(&app_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&app_path);
         let root = rnix::Root::parse(app_src).tree();
         let markers = parse_markers(app_src);
         let docs = &state.registry.docs;
@@ -3305,11 +3304,11 @@ mod tests {
     // ------------------------------------------------------------------
 
     /// A temporary project directory with tix.toml, .tix stubs, and .nix
-    /// module files. Configures `AnalysisState` with project-level context
+    /// module files. Configures a `TestDb` with project-level context
     /// so that attrpath key completion resolves through the stub types.
     struct NixosFixtureProject {
         temp_dir: std::path::PathBuf,
-        state: AnalysisState,
+        state: TestDb,
     }
 
     fn next_fixture_id() -> u32 {
@@ -3347,14 +3346,13 @@ mod tests {
             );
         }
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
-        state.project_config = Some(ProjectConfig {
+        let config = ProjectConfig {
             stubs: Default::default(),
             context: context_map,
             project: None,
             diagnostics: None,
-        });
-        state.config_dir = Some(temp_dir.clone());
+        };
+        let state = TestDb::with_project(TypeAliasRegistry::default(), &config, &temp_dir);
 
         NixosFixtureProject { temp_dir, state }
     }
@@ -3396,14 +3394,13 @@ mod tests {
             );
         }
 
-        let mut state = AnalysisState::new(registry);
-        state.project_config = Some(ProjectConfig {
+        let config = ProjectConfig {
             stubs: Default::default(),
             context: context_map,
             project: None,
             diagnostics: None,
-        });
-        state.config_dir = Some(temp_dir.clone());
+        };
+        let state = TestDb::with_project(registry, &config, &temp_dir);
 
         NixosFixtureProject { temp_dir, state }
     }
@@ -3424,11 +3421,7 @@ mod tests {
         fn complete_at_markers(&self, relative_path: &str) -> BTreeMap<u32, Vec<CompletionItem>> {
             let path = self.temp_dir.join(relative_path);
             let src = std::fs::read_to_string(&path).unwrap();
-            let analysis = self
-                .state
-                .get_file(&path)
-                .expect("file not loaded")
-                .to_snapshot();
+            let analysis = self.state.snapshot(&path);
             let root = rnix::Root::parse(&src).tree();
             let markers = parse_markers(&src);
             let docs = &self.state.registry.docs;
@@ -3842,14 +3835,13 @@ mod tests {
         std::fs::create_dir_all(&temp_dir).unwrap();
         let temp_dir = temp_dir.canonicalize().unwrap();
 
-        let mut state = AnalysisState::new(registry);
-        state.project_config = Some(ProjectConfig {
+        let config = ProjectConfig {
             stubs: Default::default(),
             context: context_map,
             project: None,
             diagnostics: None,
-        });
-        state.config_dir = Some(temp_dir.clone());
+        };
+        let mut state = TestDb::with_project(registry, &config, &temp_dir);
 
         let src = indoc! {"
             { config, ... }: { programs. }
@@ -3859,7 +3851,7 @@ mod tests {
         std::fs::write(&nix_path, src).unwrap();
         state.update_file(nix_path.clone(), src.to_string());
 
-        let analysis = state.get_file(&nix_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&nix_path);
         let root = rnix::Root::parse(src).tree();
         let docs = &state.registry.docs;
         let markers = parse_markers(src);
@@ -3985,14 +3977,13 @@ mod tests {
                 stubs: vec!["@nixos".to_string()],
             },
         );
-        let mut state = AnalysisState::new(registry);
-        state.project_config = Some(ProjectConfig {
+        let config = ProjectConfig {
             stubs: Default::default(),
             context: context_map,
             project: None,
             diagnostics: None,
-        });
-        state.config_dir = Some(temp_dir.clone());
+        };
+        let mut state = TestDb::with_project(registry, &config, &temp_dir);
 
         let src = indoc! {"
             { pkgs, ... }: let foo = pkgs. ; in foo
@@ -4002,7 +3993,7 @@ mod tests {
         std::fs::write(&nix_path, src).unwrap();
         state.update_file(nix_path.clone(), src.to_string());
 
-        let analysis = state.get_file(&nix_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&nix_path);
         let root = rnix::Root::parse(src).tree();
         let docs = &state.registry.docs;
         let markers = parse_markers(src);
@@ -4076,14 +4067,13 @@ mod tests {
                 stubs: vec!["@nixos".to_string()],
             },
         );
-        let mut state = AnalysisState::new(registry);
-        state.project_config = Some(ProjectConfig {
+        let config = ProjectConfig {
             stubs: Default::default(),
             context: context_map,
             project: None,
             diagnostics: None,
-        });
-        state.config_dir = Some(temp_dir.clone());
+        };
+        let mut state = TestDb::with_project(registry, &config, &temp_dir);
 
         let src = indoc! {"
             { pkgs, ... }: let foo = pkgs. ; in foo
@@ -4093,7 +4083,7 @@ mod tests {
         std::fs::write(&nix_path, src).unwrap();
         state.update_file(nix_path.clone(), src.to_string());
 
-        let analysis = state.get_file(&nix_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&nix_path);
         let root = rnix::Root::parse(src).tree();
         let docs = &state.registry.docs;
         let markers = parse_markers(src);
@@ -4168,14 +4158,13 @@ mod tests {
                 stubs: vec!["@nixos".to_string()],
             },
         );
-        let mut state = AnalysisState::new(registry);
-        state.project_config = Some(ProjectConfig {
+        let config = ProjectConfig {
             stubs: Default::default(),
             context: context_map,
             project: None,
             diagnostics: None,
-        });
-        state.config_dir = Some(temp_dir.clone());
+        };
+        let mut state = TestDb::with_project(registry, &config, &temp_dir);
 
         let src = indoc! {"
             { pkgs, ... }: let foo = pkgs. ; in foo
@@ -4185,7 +4174,7 @@ mod tests {
         std::fs::write(&nix_path, src).unwrap();
         state.update_file(nix_path.clone(), src.to_string());
 
-        let analysis = state.get_file(&nix_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&nix_path);
         let root = rnix::Root::parse(src).tree();
         let docs = &state.registry.docs;
         let markers = parse_markers(src);
@@ -4224,13 +4213,13 @@ mod tests {
     // completion through the full pipeline: tix.toml discovery -> stub
     // loading -> context injection -> completion.
 
-    /// Set up an AnalysisState pointing at the test/nixos_fixture/ directory.
+    /// Set up a TestDb pointing at the test/nixos_fixture/ directory.
     ///
     /// Loads the fixture's tix.toml and configures the state so that
     /// context resolution works for files under the fixture directory.
     /// Uses `with_builtins()` so that Lib/Pkgs from `stubs/lib.tix` resolve
     /// when context stubs reference them.
-    fn fixture_state() -> (AnalysisState, PathBuf) {
+    fn fixture_state() -> (TestDb, PathBuf) {
         let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../test/nixos_fixture")
             .canonicalize()
@@ -4240,9 +4229,7 @@ mod tests {
         let config = crate::project_config::load_config(&config_path)
             .expect("fixture tix.toml should parse");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::with_builtins());
-        state.project_config = Some(config);
-        state.config_dir = Some(fixture_dir.clone());
+        let state = TestDb::with_project(TypeAliasRegistry::with_builtins(), &config, &fixture_dir);
 
         (state, fixture_dir)
     }
@@ -4258,7 +4245,7 @@ mod tests {
         assert!(!markers.is_empty(), "no markers in {rel_path}");
 
         state.update_file(file_path.clone(), src.clone());
-        let analysis = state.get_file(&file_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&file_path);
         let root = rnix::Root::parse(&src).tree();
         let docs = &state.registry.docs;
 

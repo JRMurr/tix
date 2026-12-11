@@ -105,10 +105,10 @@ The CLI prints binding types and the root expression type. The LSP serves the `I
 When a file contains `import ./other.nix`, tix resolves it demand-driven:
 
 1. **Import scanning** — `scan_literal_imports()` finds literal `import <path>` patterns. Dynamic imports (where the path is computed) remain unconstrained.
-2. **Demand-driven analysis** — an `InferenceCoordinator` manages concurrent file inference. When file A imports file B, B is inferred first (with cycle detection). The coordinator handles parallelism via rayon for batch project checking (`tix check`).
+2. **Demand-driven analysis** — when file A imports file B, B is inferred first (with cycle detection). In `tix check`, an `InferenceCoordinator` manages this and runs files in parallel via rayon; the LSP uses the salsa `file_signature` query instead (see [LSP architecture](#lsp-architecture)).
 3. **Type integration** — the imported file's root `OutputTy` is wrapped in a `Ty::Frozen(Arc<OutputTy>)` — a single TyId that lazily materializes fields on demand. When the importer accesses `lib.strings`, only that field's type is interned; the other 493 fields remain frozen. This prevents O(N) TyId allocations for large imports. For `callPackage ./file.nix {}` patterns, tix recognizes the convention and peels the outer lambda layer.
 
-Files outside the project scope (e.g. transitive nixpkgs imports) get `⊤` — inference stays local to the project boundary.
+In `tix check`, files outside the checked set (e.g. transitive nixpkgs imports) get `⊤` ([E013](./diagnostics/e013.md)) — inference stays local to the project boundary. The LSP infers any import target on disk.
 
 ### Layered inference in `tix check`
 

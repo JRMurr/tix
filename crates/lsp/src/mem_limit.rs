@@ -1,7 +1,7 @@
 //! RSS limit for LSP inference.
 //!
-//! Every inference the server runs (edited files, demand-inferred imports,
-//! warmup) checks process RSS against this limit and bails out with partial
+//! Every inference the server runs (open files, demand-inferred imports)
+//! checks process RSS against this limit and bails out with partial
 //! results and an `InferenceAborted` diagnostic when it is exceeded.
 //!
 //! The limit is process-wide, not per inference: inferences run concurrently,

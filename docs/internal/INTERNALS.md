@@ -12,7 +12,7 @@ Five crates under `crates/`, listed in pipeline order:
 | `lang_ty` | Type representation: `Ty<R, VarType>` during inference, `OutputTy` for output |
 | `comment_parser` | Parse type annotations from doc comments and `.tix` files (pest grammar) |
 | `lang_check` | SimpleSub type inference engine |
-| `lsp` | tower-lsp language server |
+| `lsp` | Language server (`lsp-server` + salsa database) |
 | `cli` | Binary entry points |
 
 ## Pipeline

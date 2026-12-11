@@ -133,7 +133,7 @@ impl Drop for TempProject {
 }
 
 // ==============================================================================
-// Unit-test-only helpers (depend on #[cfg(test)] APIs in state.rs)
+// Unit-test-only helpers: FileSnapshots built through the salsa database
 // ==============================================================================
 
 // Re-export internal types for unit tests. Placed before the module definition
@@ -144,24 +144,72 @@ pub use internal::*;
 #[cfg(test)]
 mod internal {
     use rustc_hash::FxHashSet as HashSet;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use lang_ast::Expr;
     use lsp_types::Url;
     use rowan::ast::AstNode;
+    use salsa::Setter;
 
+    use crate::db::{Config, TixDatabase};
     use crate::project_config::{ContextConfig, ProjectConfig};
-    use crate::state::{AnalysisState, FileAnalysis, FileSnapshot};
+    use crate::snapshot::{file_snapshot, Need};
+    use crate::state::FileSnapshot;
     use lang_check::aliases::{DocIndex, TypeAliasRegistry};
 
     use super::temp_path;
 
+    /// A `TixDatabase` that tests open files in and read snapshots from, the
+    /// way the server does.
+    pub struct TestDb {
+        pub db: TixDatabase,
+        /// The database's registry (context stubs loaded). Mutate it with
+        /// `Arc::make_mut`; the next `update_file` pushes it to the database.
+        pub registry: Arc<TypeAliasRegistry>,
+    }
+
+    impl TestDb {
+        pub fn new(registry: TypeAliasRegistry) -> Self {
+            Self::from_db(TixDatabase::new(registry))
+        }
+
+        /// Database configured with a tix.toml living in `config_dir`.
+        pub fn with_project(
+            registry: TypeAliasRegistry,
+            config: &ProjectConfig,
+            config_dir: &Path,
+        ) -> Self {
+            let mut db = TixDatabase::new(TypeAliasRegistry::default());
+            db.set_config(registry, Some((config, config_dir)));
+            Self::from_db(db)
+        }
+
+        fn from_db(db: TixDatabase) -> Self {
+            let registry = Config::get(&db).registry(&db);
+            Self { db, registry }
+        }
+
+        /// Open (or change) `path` with `contents`, as the editor would.
+        pub fn update_file(&mut self, path: PathBuf, contents: String) {
+            let config = Config::get(&self.db);
+            if !Arc::ptr_eq(&config.registry(&self.db), &self.registry) {
+                config
+                    .set_registry(&mut self.db)
+                    .to(Arc::clone(&self.registry));
+            }
+            self.db.open(&path, contents.into());
+        }
+
+        /// Snapshot with inference, as request handlers see it.
+        pub fn snapshot(&self, path: &Path) -> FileSnapshot {
+            file_snapshot(&self.db, path, Need::Inference)
+        }
+    }
+
     /// Single-file analysis setup for LSP tests.
-    ///
-    /// Encapsulates the common pattern of creating a temp file, initializing
-    /// `AnalysisState`, parsing, and providing access to `FileAnalysis`.
     pub struct TestAnalysis {
-        pub state: AnalysisState,
+        pub state: TestDb,
         pub path: PathBuf,
         pub root: rnix::Root,
     }
@@ -173,18 +221,14 @@ mod internal {
 
         pub fn with_registry(src: &str, registry: TypeAliasRegistry) -> Self {
             let path = temp_path("test.nix");
-            let mut state = AnalysisState::new(registry);
+            let mut state = TestDb::new(registry);
             state.update_file(path.clone(), src.to_string());
-            let root = state.get_file(&path).unwrap().parsed.tree();
+            let root = state.snapshot(&path).syntax.parsed.tree();
             Self { state, path, root }
         }
 
-        pub fn analysis(&self) -> &FileAnalysis {
-            self.state.get_file(&self.path).unwrap()
-        }
-
         pub fn snapshot(&self) -> FileSnapshot {
-            self.analysis().to_snapshot()
+            self.state.snapshot(&self.path)
         }
 
         pub fn uri(&self) -> Url {
@@ -198,7 +242,7 @@ mod internal {
     /// Creates a temp directory with the stubs file, configures a ProjectConfig
     /// that matches all `.nix` files, runs analysis, and cleans up on drop.
     pub struct ContextTestSetup {
-        pub state: AnalysisState,
+        pub state: TestDb,
         pub nix_path: PathBuf,
         temp_dir: PathBuf,
     }
@@ -213,7 +257,6 @@ mod internal {
             std::fs::write(&stubs_path, context_stubs).unwrap();
 
             let nix_path = temp_dir.join("test.nix");
-            let mut state = AnalysisState::new(TypeAliasRegistry::default());
 
             // Configure project context: all .nix files get our test context stubs.
             let mut context = rustc_hash::FxHashMap::default();
@@ -225,14 +268,13 @@ mod internal {
                     stubs: vec!["test_context.tix".to_string()],
                 },
             );
-            state.project_config = Some(ProjectConfig {
+            let config = ProjectConfig {
                 stubs: Default::default(),
                 context,
                 project: None,
                 diagnostics: None,
-            });
-            state.config_dir = Some(temp_dir.clone());
-
+            };
+            let mut state = TestDb::with_project(TypeAliasRegistry::default(), &config, &temp_dir);
             state.update_file(nix_path.clone(), src.to_string());
 
             Self {
@@ -242,12 +284,8 @@ mod internal {
             }
         }
 
-        pub fn analysis(&self) -> &FileAnalysis {
-            self.state.get_file(&self.nix_path).unwrap()
-        }
-
         pub fn snapshot(&self) -> FileSnapshot {
-            self.analysis().to_snapshot()
+            self.state.snapshot(&self.nix_path)
         }
 
         pub fn docs(&self) -> &DocIndex {
@@ -255,7 +293,7 @@ mod internal {
         }
 
         pub fn root(&self) -> rnix::Root {
-            self.analysis().parsed.tree()
+            self.snapshot().syntax.parsed.tree()
         }
     }
 
@@ -296,9 +334,10 @@ mod internal {
     /// positions that would exercise different LSP code paths (hover, goto-def,
     /// completion, etc.). Deduplicates by byte offset.
     pub fn interesting_positions(
-        analysis: &FileAnalysis,
+        snapshot: &FileSnapshot,
         root: &rnix::Root,
     ) -> Vec<InterestingPosition> {
+        let analysis = &snapshot.syntax;
         let mut seen = HashSet::default();
         let mut positions = Vec::new();
 
