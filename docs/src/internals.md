@@ -199,7 +199,7 @@ All analysis lives in a [salsa](https://github.com/salsa-rs/salsa) database (`ls
 
 Import cycles use salsa's fixpoint iteration, like the coordinator's cyclic SCCs: the first round sees the back edge as `⊤`, later rounds the previous round's signatures, until they stop changing (up to 4 rounds, then `⊤`). A file importing itself sees itself as `⊤` without iterating: its type would grow every round.
 
-The server (`lsp/src/server/`) follows rust-analyzer and ty: an `lsp-server` connection and one main thread that owns the database. Notifications that change inputs (`didOpen`, `didChange`, `didClose`, watched files, configuration) are applied on the main thread. Requests run on a worker pool, each against a clone of the database; hover, completion, signature help and document highlight have their own worker so they never queue behind a slow check. Diagnostics for all open files are computed by one job 50 ms after the last input change and published when they changed.
+The server (`lsp/src/server/`) follows rust-analyzer and ty: an `lsp-server` connection and one main thread that owns the database. Notifications that change inputs (`didOpen`, `didChange`, `didClose`, watched files, configuration) are applied on the main thread. Requests run on a worker pool, each against a clone of the database; hover, completion, signature help and document highlight have their own worker so they never queue behind a slow check. Completion queues the check of the newest text on the pool and waits for it at most 150 ms, then answers from the file's last complete check. Diagnostics for all open files are computed by one job 50 ms after the last input change and published when they changed.
 
 ### Cancellation
 

@@ -789,6 +789,7 @@ impl Server {
     fn ctx(&self) -> Ctx {
         Ctx {
             inlay_hints: self.editor.inlay_hints.enable,
+            background: self.pool.background(),
         }
     }
 

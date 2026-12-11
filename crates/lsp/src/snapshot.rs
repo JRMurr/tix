@@ -105,13 +105,16 @@ const NEWEST_CHECK_WAIT: Duration = Duration::from_millis(150);
 /// How often that wait polls for a pending write.
 const CANCEL_POLL: Duration = Duration::from_millis(10);
 
+/// Runs a job on another thread (the server's worker pool).
+pub type Spawn<'a> = &'a dyn Fn(Box<dyn FnOnce() + Send>);
+
 /// Snapshot for completion: the newest syntax and check if the check is
 /// ready within `NEWEST_CHECK_WAIT`; else the last complete check with the
 /// syntax it was computed from (completion maps it onto the newest tree);
 /// else the newest syntax without inference.
-pub fn completion_snapshot(db: &TixDatabase, path: &Path) -> FileSnapshot {
+pub fn completion_snapshot(db: &TixDatabase, path: &Path, spawn: Spawn) -> FileSnapshot {
     let file = db.file(path);
-    if let Some(snap) = newest_check(db, file) {
+    if let Some(snap) = newest_check(db, file, spawn) {
         return snap;
     }
 
@@ -127,21 +130,17 @@ pub fn completion_snapshot(db: &TixDatabase, path: &Path) -> FileSnapshot {
     }
 }
 
-/// The newest check, if it finishes within `NEWEST_CHECK_WAIT`. It runs on
-/// its own thread so the wait can give up; past the deadline it keeps
+/// The newest check, if it finishes within `NEWEST_CHECK_WAIT`. It runs as
+/// a `spawn`ed job so the wait can give up; past the deadline it keeps
 /// running, warming the memo, until done or cancelled by an edit.
-fn newest_check(db: &TixDatabase, file: SourceFile) -> Option<FileSnapshot> {
+fn newest_check(db: &TixDatabase, file: SourceFile, spawn: Spawn) -> Option<FileSnapshot> {
     let (tx, rx) = crossbeam_channel::bounded(1);
     let worker_db = db.clone();
-    std::thread::Builder::new()
-        .name("tix-completion-check".into())
-        .stack_size(lang_ty::stack::WORKER_STACK_SIZE)
-        .spawn(move || {
-            // Cancellation unwinds out of this thread; the waiter falls back.
-            let snap = snapshot_of(&worker_db, file, Need::Inference);
-            let _ = tx.send(snap);
-        })
-        .ok()?;
+    spawn(Box::new(move || {
+        // Cancellation unwinds out of the job; the waiter falls back.
+        let snap = snapshot_of(&worker_db, file, Need::Inference);
+        let _ = tx.send(snap);
+    }));
 
     let deadline = Instant::now() + NEWEST_CHECK_WAIT;
     loop {
@@ -178,5 +177,66 @@ impl SyntaxSource for DbSources<'_> {
 
     fn importers(&self, path: &Path) -> Vec<PathBuf> {
         self.0.importer_paths(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lang_check::aliases::TypeAliasRegistry;
+
+    use super::*;
+    use crate::test_util::TempProject;
+
+    const OLD: &str = "{ a = 1; }";
+    const NEW: &str = "{ b = 1; }";
+
+    /// An open file checked at `OLD`, then edited to `NEW`.
+    fn edited() -> (TempProject, TixDatabase, PathBuf) {
+        let project = TempProject::new(&[("main.nix", OLD)]);
+        let path = project.root_dir().join("main.nix");
+        let mut db = TixDatabase::new(TypeAliasRegistry::default());
+        db.open(&path, OLD.into());
+        file_snapshot(&db, &path, Need::Inference);
+        db.change(&path, NEW.into());
+        (project, db, path)
+    }
+
+    fn root_type(snap: &FileSnapshot) -> String {
+        let check = &snap.inference.as_ref().expect("inference").check_result;
+        let inf = check.inference.as_ref().expect("inference result");
+        let entry = snap.syntax.module.entry_expr;
+        inf.arena.display(inf.expr_ty_map[entry]).to_string()
+    }
+
+    #[test]
+    fn completion_uses_newest_check() {
+        let (_project, db, path) = edited();
+
+        let snap = completion_snapshot(&db, &path, &|job| job());
+
+        assert!(root_type(&snap).contains('b'), "{}", root_type(&snap));
+    }
+
+    /// A check job still queued at the deadline (busy pool): the last
+    /// complete check.
+    #[test]
+    fn completion_falls_back_when_queued() {
+        let (_project, db, path) = edited();
+        let queued = parking_lot::Mutex::new(Vec::new());
+
+        let snap = completion_snapshot(&db, &path, &|job| queued.lock().push(job));
+
+        assert!(root_type(&snap).contains('a'), "{}", root_type(&snap));
+    }
+
+    /// A check job that ended without a result (cancelled): the last
+    /// complete check, without waiting.
+    #[test]
+    fn completion_falls_back_when_dropped() {
+        let (_project, db, path) = edited();
+
+        let snap = completion_snapshot(&db, &path, &drop);
+
+        assert!(root_type(&snap).contains('a'), "{}", root_type(&snap));
     }
 }

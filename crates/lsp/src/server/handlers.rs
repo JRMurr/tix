@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use lsp_types::*;
 use rowan::ast::AstNode;
 
+use super::scheduler::Background;
 use crate::db::{Config, TixDatabase};
 use crate::snapshot::{completion_snapshot, file_snapshot, DbSources, Need};
 use crate::state::FileSnapshot;
@@ -38,6 +39,7 @@ fn ready<T: Send + 'static>(value: T) -> Deferred<T> {
 /// Server state a handler may read, copied from the main loop at dispatch.
 pub struct Ctx {
     pub inlay_hints: bool,
+    pub background: Background,
 }
 
 /// Canonical path of a `file://` URI. Falls back to the raw path for files
@@ -137,7 +139,7 @@ pub fn goto_type_definition(
 /// `completion_snapshot`), always with the newest tree.
 pub fn completion(
     db: &TixDatabase,
-    _: &Ctx,
+    ctx: &Ctx,
     params: CompletionParams,
 ) -> Deferred<Option<CompletionResponse>> {
     let pos = params.text_document_position;
@@ -145,7 +147,7 @@ pub fn completion(
         return ready(None);
     };
     let newest = file_snapshot(db, &path, Need::Syntax).syntax;
-    let analysis = completion_snapshot(db, &path);
+    let analysis = completion_snapshot(db, &path, &|job| ctx.background.spawn(job));
     let registry = Config::get(db).registry(db);
 
     Box::new(move || {

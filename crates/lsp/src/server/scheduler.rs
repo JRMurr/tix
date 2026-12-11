@@ -51,6 +51,27 @@ impl Pool {
         // Workers only exit once the pool is dropped.
         queue.send(Box::new(job)).expect("worker pool is alive");
     }
+
+    pub fn background(&self) -> Background {
+        Background(self.normal.clone())
+    }
+}
+
+/// Queues work from a handler onto the normal lane.
+#[derive(Clone)]
+pub struct Background(Sender<Job>);
+
+impl Background {
+    /// Cancellation ends `job` quietly; a panic is logged.
+    pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        let job = move || {
+            if let Err(Failure::Panicked(message)) = guarded(job) {
+                log::error!("background job panicked: {message}");
+            }
+        };
+        // Workers only exit once the pool is dropped.
+        self.0.send(Box::new(job)).expect("worker pool is alive");
+    }
 }
 
 fn spawn_worker(name: String, latency: Receiver<Job>, normal: Option<Receiver<Job>>) {
@@ -154,5 +175,19 @@ mod tests {
 
         assert_eq!(done_rx.recv_timeout(RECV_TIMEOUT), Ok(Lane::Latency));
         drop(block_tx);
+    }
+
+    /// A panicking or cancelled background job leaves its worker serving.
+    #[test]
+    fn background_job_failure_keeps_worker() {
+        let pool = Pool::new(1);
+        let background = pool.background();
+        let (done_tx, done_rx) = unbounded::<()>();
+
+        background.spawn(|| panic!("job bug"));
+        background.spawn(|| std::panic::resume_unwind(Box::new(salsa::Cancelled::PendingWrite)));
+        background.spawn(move || done_tx.send(()).unwrap());
+
+        assert_eq!(done_rx.recv_timeout(RECV_TIMEOUT), Ok(()));
     }
 }
