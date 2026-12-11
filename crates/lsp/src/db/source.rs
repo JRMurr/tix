@@ -26,6 +26,11 @@ impl Parsed {
     pub fn tree(&self) -> rnix::Root {
         self.0.tree()
     }
+
+    /// The underlying parse (cheap to clone: shares the green tree).
+    pub fn parse(&self) -> &rnix::Parse<rnix::Root> {
+        &self.0
+    }
 }
 
 /// Missing files parse as empty text. At most 128 trees stay memoized;

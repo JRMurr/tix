@@ -2,7 +2,7 @@ mod common;
 
 use common::LspTestHarness;
 use indoc::indoc;
-use tower_lsp::lsp_types::*;
+use lsp_types::*;
 
 /// Let-bindings produce a nested DocumentSymbol tree.
 #[tokio::test]

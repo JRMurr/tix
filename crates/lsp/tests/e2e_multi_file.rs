@@ -2,8 +2,8 @@ mod common;
 
 use common::{LspTestHarness, TIMEOUT};
 use indoc::indoc;
+use lsp_types::*;
 use std::time::Duration;
-use tower_lsp::lsp_types::*;
 
 /// Cross-file hover: A.nix defines a value, B.nix imports it, hover shows the type.
 #[tokio::test]

@@ -2,7 +2,7 @@ mod common;
 
 use common::{LspTestHarness, TIMEOUT};
 use indoc::indoc;
-use tower_lsp::lsp_types::*;
+use lsp_types::*;
 
 /// Full-document range for requesting all inlay hints.
 fn full_range() -> Range {

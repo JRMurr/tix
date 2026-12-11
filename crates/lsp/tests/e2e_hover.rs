@@ -2,7 +2,7 @@ mod common;
 
 use common::{LspTestHarness, TIMEOUT};
 use indoc::indoc;
-use tower_lsp::lsp_types::*;
+use lsp_types::*;
 
 /// Hover after analysis shows the binding's type.
 #[tokio::test]

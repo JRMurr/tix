@@ -183,12 +183,10 @@ async fn edited_file_respects_rss_limit() {
     h.edit("test.nix", "let x = 1; f = y: y; in f x").await;
     let diags = h.wait_for_diagnostics("test.nix", TIMEOUT).await.unwrap();
 
-    let aborted = diags.diagnostics.iter().any(|d| {
-        d.code
-            == Some(tower_lsp::lsp_types::NumberOrString::String(
-                INFERENCE_ABORTED.into(),
-            ))
-    });
+    let aborted = diags
+        .diagnostics
+        .iter()
+        .any(|d| d.code == Some(lsp_types::NumberOrString::String(INFERENCE_ABORTED.into())));
     assert!(
         aborted,
         "expected InferenceAborted, got: {:?}",

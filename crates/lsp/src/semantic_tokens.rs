@@ -8,8 +8,8 @@
 
 use lang_ast::nameres::ResolveResult;
 use lang_ast::{AstPtr, Expr, NameKind};
+use lsp_types::*;
 use rowan::ast::AstNode;
-use tower_lsp::lsp_types::*;
 
 use crate::state::FileSnapshot;
 

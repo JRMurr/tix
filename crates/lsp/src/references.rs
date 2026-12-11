@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use dashmap::DashMap;
 use lang_ast::nameres::ResolveResult;
 use lang_ast::{AstPtr, Expr, Literal, NameId};
+use lsp_types::{Location, Position, Url};
 use rowan::ast::AstNode;
-use tower_lsp::lsp_types::{Location, Position, Url};
 
 use crate::state::FileSnapshot;
 
@@ -119,7 +119,7 @@ pub fn find_references(
 /// - If the cursor is on a Select field literal (e.g. `helper` in `lib.helper`),
 ///   resolves to the target file's definition and finds all references from there.
 pub fn find_references_cross_file(
-    coordinator: &lang_check::coordinator::InferenceCoordinator,
+    sources: &dyn crate::import_nav::SourceReader,
     snapshots: &DashMap<PathBuf, FileSnapshot>,
     analysis: &FileSnapshot,
     pos: Position,
@@ -137,12 +137,8 @@ pub fn find_references_cross_file(
         };
         let name_text = &analysis.syntax.module[target_name_id].text;
 
-        let cross_file = crate::import_nav::find_cross_file_field_references(
-            coordinator,
-            snapshots,
-            &file_path,
-            name_text,
-        );
+        let cross_file =
+            crate::import_nav::find_cross_file_field_references(snapshots, &file_path, name_text);
         locations.extend(cross_file);
 
         return locations;
@@ -154,7 +150,7 @@ pub fn find_references_cross_file(
         resolve_select_field_at_position(analysis, pos, root)
     {
         return references_for_field_in_file(
-            coordinator,
+            sources,
             snapshots,
             &target_file_path,
             &field_name,
@@ -218,7 +214,7 @@ fn resolve_select_field_at_position(
 /// Find all references to a field defined in a specific file.
 /// Returns the declaration in the target file + cross-file usages.
 fn references_for_field_in_file(
-    coordinator: &lang_check::coordinator::InferenceCoordinator,
+    sources: &dyn crate::import_nav::SourceReader,
     snapshots: &DashMap<PathBuf, FileSnapshot>,
     target_file_path: &std::path::Path,
     field_name: &str,
@@ -228,7 +224,8 @@ fn references_for_field_in_file(
 
     // Resolve transitively through barrels to find the actual definition file.
     // This reuses the same logic as goto-def.
-    let resolved = crate::import_nav::resolve_field_transitively(target_file_path, field_name);
+    let resolved =
+        crate::import_nav::resolve_field_transitively(sources, target_file_path, field_name);
 
     // Add the declaration site if requested.
     if include_declaration {
@@ -244,12 +241,8 @@ fn references_for_field_in_file(
         .unwrap_or_else(|| target_file_path.to_path_buf());
 
     // Find cross-file references from the definition file.
-    let cross_file = crate::import_nav::find_cross_file_field_references(
-        coordinator,
-        snapshots,
-        &def_file_path,
-        field_name,
-    );
+    let cross_file =
+        crate::import_nav::find_cross_file_field_references(snapshots, &def_file_path, field_name);
     locations.extend(cross_file);
 
     locations

@@ -2,7 +2,7 @@ mod common;
 
 use common::LspTestHarness;
 use indoc::indoc;
-use tower_lsp::lsp_types::*;
+use lsp_types::*;
 
 /// A project with tix.toml stubs should resolve types from those stubs.
 #[tokio::test]

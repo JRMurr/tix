@@ -6,7 +6,7 @@
 // the root, collecting progressively larger ranges. The editor uses this to
 // implement "Expand Selection" (Ctrl+Shift+→ in VS Code).
 
-use tower_lsp::lsp_types::{Position, SelectionRange};
+use lsp_types::{Position, SelectionRange};
 
 use crate::state::FileSnapshot;
 
@@ -38,7 +38,7 @@ fn build_selection_range(
         Some(t) => t,
         None => {
             return SelectionRange {
-                range: tower_lsp::lsp_types::Range::new(pos, pos),
+                range: lsp_types::Range::new(pos, pos),
                 parent: None,
             }
         }
@@ -95,7 +95,7 @@ mod tests {
     use crate::test_util::{parse_markers, TestAnalysis};
     use indoc::indoc;
 
-    fn get_ranges_at_marker(src: &str, marker: u32) -> Vec<tower_lsp::lsp_types::Range> {
+    fn get_ranges_at_marker(src: &str, marker: u32) -> Vec<lsp_types::Range> {
         let markers = parse_markers(src);
         let offset = markers[&marker];
         let t = TestAnalysis::new(src);

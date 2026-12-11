@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use tower_lsp::lsp_types::{Diagnostic, Url};
+use lsp_types::{Diagnostic, Url};
 
 use super::infer::check_file;
 use super::inputs::{Config, SourceFile};

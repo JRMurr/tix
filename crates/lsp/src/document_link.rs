@@ -6,8 +6,8 @@
 // `import ./path.nix` expressions.
 
 use lang_ast::Expr;
+use lsp_types::{DocumentLink, Url};
 use rowan::ast::AstNode;
-use tower_lsp::lsp_types::{DocumentLink, Url};
 
 use crate::state::FileSnapshot;
 

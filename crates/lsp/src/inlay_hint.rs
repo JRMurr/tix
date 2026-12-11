@@ -8,8 +8,8 @@
 // (e.g. `let x = 42` — int is obvious).
 
 use lang_ast::{Expr, ExprId, Literal, NameId, NameKind};
+use lsp_types::*;
 use rowan::ast::AstNode;
-use tower_lsp::lsp_types::*;
 
 use crate::state::FileSnapshot;
 

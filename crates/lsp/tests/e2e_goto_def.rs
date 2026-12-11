@@ -2,7 +2,7 @@ mod common;
 
 use common::LspTestHarness;
 use indoc::indoc;
-use tower_lsp::lsp_types::*;
+use lsp_types::*;
 
 /// Go-to-definition on a let-binding reference resolves to the definition site.
 #[tokio::test]

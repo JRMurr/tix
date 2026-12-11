@@ -7,7 +7,7 @@
 // outline view and breadcrumbs.
 
 use lang_ast::{BindingValue, Expr, ExprId, NameId};
-use tower_lsp::lsp_types::{DocumentSymbol, Range, SymbolKind};
+use lsp_types::{DocumentSymbol, Range, SymbolKind};
 
 use crate::state::FileSnapshot;
 

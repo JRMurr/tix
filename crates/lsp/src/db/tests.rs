@@ -82,7 +82,7 @@ impl Fixture {
             .file_diagnostics(&self.path(name))
             .iter()
             .filter_map(|d| match &d.code {
-                Some(tower_lsp::lsp_types::NumberOrString::String(code)) => Some(code.clone()),
+                Some(lsp_types::NumberOrString::String(code)) => Some(code.clone()),
                 _ => None,
             })
             .collect()
@@ -536,7 +536,7 @@ fn query_stats_count_memos() {
 
 /// Diagnostics the current server publishes for `main` in `project`:
 /// phase A + demand-driven phase B + inference + `build_diagnostics`.
-fn server_diagnostics(main: &Path) -> Vec<tower_lsp::lsp_types::Diagnostic> {
+fn server_diagnostics(main: &Path) -> Vec<lsp_types::Diagnostic> {
     let text = std::fs::read_to_string(main).expect("main exists");
     let mut state = crate::state::AnalysisState::new(TypeAliasRegistry::default());
     let provider = crate::state::LspSyntaxProvider::new(Arc::clone(&state.registry));
@@ -553,7 +553,7 @@ fn server_diagnostics(main: &Path) -> Vec<tower_lsp::lsp_types::Diagnostic> {
         root: &root,
         source_text: &text,
     };
-    let uri = tower_lsp::lsp_types::Url::from_file_path(main).expect("absolute path");
+    let uri = lsp_types::Url::from_file_path(main).expect("absolute path");
     crate::diagnostics::build_lsp_diagnostics(
         &src,
         result.diagnostics.clone(),

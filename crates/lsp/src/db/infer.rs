@@ -205,8 +205,7 @@ fn base_inputs(
         import_types: HashMap::default(),
         import_diagnostics: Vec::new(),
         context_args: Arc::clone(&context_args(db, file).0),
-        // TODO: memory budget; owned by the server wiring step.
-        rss_limit_mb: None,
+        rss_limit_mb: db.rss_limit_mb(),
         cancel_check: Some(db.cancel_check()),
         file_path: Some(file.path(db).clone()),
         imported_type_exports: HashMap::default(),

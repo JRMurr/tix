@@ -2,7 +2,7 @@ mod common;
 
 use common::LspTestHarness;
 use indoc::indoc;
-use tower_lsp::lsp_types::*;
+use lsp_types::*;
 
 /// Go-to-type-definition on a name with a Named alias type should jump to the
 /// `.tix` file where the alias is declared.

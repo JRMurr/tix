@@ -13,8 +13,6 @@
 // the disk once) the first time a path is seen. The mapping never changes,
 // so the lookup needs no dependency edge; reads of the input's fields carry
 // it. Later disk changes come in through `file_changed_on_disk`.
-//
-// Not yet wired into the server: the server still runs `AnalysisState`.
 
 mod diags;
 mod infer;
@@ -28,10 +26,10 @@ use std::sync::Arc;
 
 use lang_check::aliases::TypeAliasRegistry;
 use lang_check::{CancelCheck, CheckResult};
+use lsp_types::Diagnostic;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap as HashMap;
 use salsa::{Durability, Setter};
-use tower_lsp::lsp_types::Diagnostic;
 
 use crate::config::DiagnosticsConfig;
 use crate::project_config::ProjectConfig;
@@ -56,6 +54,9 @@ pub trait Db: salsa::Database {
 
     /// Record a freshly computed check so `close` can free it.
     fn note_check(&self, file: SourceFile, slot: &CheckSlot);
+
+    /// RSS limit (MiB) past which inference bails with partial results.
+    fn rss_limit_mb(&self) -> Option<f64>;
 }
 
 #[salsa::db]
@@ -65,6 +66,7 @@ pub struct TixDatabase {
     vfs: Arc<Vfs>,
     /// Slots handed out by `check_file`, for `close` and introspection.
     checks: Arc<Mutex<HashMap<SourceFile, WeakCheckSlot>>>,
+    rss_limit_mb: Option<f64>,
 }
 
 #[salsa::db]
@@ -88,6 +90,10 @@ impl Db for TixDatabase {
 
     fn note_check(&self, file: SourceFile, slot: &CheckSlot) {
         self.checks.lock().insert(file, slot.downgrade());
+    }
+
+    fn rss_limit_mb(&self) -> Option<f64> {
+        self.rss_limit_mb
     }
 }
 
@@ -121,6 +127,13 @@ impl TixDatabase {
         Self::with_storage(registry, salsa::Storage::new(None))
     }
 
+    /// Inference bails once process RSS exceeds `limit_mb`. Set before any
+    /// query runs: changing it later does not invalidate memos.
+    pub fn with_rss_limit(mut self, limit_mb: Option<f64>) -> Self {
+        self.rss_limit_mb = limit_mb;
+        self
+    }
+
     /// A database that records every query execution, for tests.
     #[cfg(test)]
     pub(crate) fn with_event_log(registry: TypeAliasRegistry) -> (Self, EventLog) {
@@ -139,6 +152,7 @@ impl TixDatabase {
             storage,
             vfs: Arc::default(),
             checks: Arc::default(),
+            rss_limit_mb: None,
         };
         let _config = Config::builder(
             Arc::new(registry),

@@ -5,8 +5,8 @@
 // Same-file variant of find-references, with Read/Write classification.
 // The definition site gets WRITE, reference sites get READ.
 
+use lsp_types::{DocumentHighlight, DocumentHighlightKind, Position};
 use rowan::ast::AstNode;
-use tower_lsp::lsp_types::{DocumentHighlight, DocumentHighlightKind, Position};
 
 use crate::state::FileSnapshot;
 

@@ -11,11 +11,11 @@
 
 use lang_ast::AstPtr;
 use lang_ty::{OutputTy, TyRef, TypeArena};
-use rowan::ast::AstNode;
-use tower_lsp::lsp_types::{
+use lsp_types::{
     Documentation, MarkupContent, MarkupKind, ParameterInformation, ParameterLabel, Position,
     SignatureHelp, SignatureInformation,
 };
+use rowan::ast::AstNode;
 
 use crate::state::FileSnapshot;
 

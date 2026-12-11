@@ -1,46 +1,54 @@
 // ==============================================================================
-// AnalysisState: open file tracking + type alias registry
+// FileSnapshot (handler view of a file) and import-navigation helpers
 // ==============================================================================
 //
-// Wraps the TypeAliasRegistry together with per-file cached analysis results.
-// The LSP server holds this behind a Mutex because rnix::Root is !Send + !Sync
-// and all analysis must run on a single thread (via spawn_blocking).
+// Also holds `AnalysisState`, the pre-salsa analysis pipeline. The server no
+// longer uses it; it is test-only scaffolding that unit tests of the feature
+// modules build their `FileSnapshot`s with.
+// TODO: port those tests to `TixDatabase` and delete `AnalysisState`.
 
 use rustc_hash::FxHashMap as HashMap;
+#[cfg(test)]
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
 use lang_ast::{
     Expr, ExprId, GroupedDefs, Literal, Module, ModuleIndices, ModuleScopes, ModuleSourceMap,
     NameId, NameResolution,
 };
+#[cfg(test)]
 use lang_check::aliases::TypeAliasRegistry;
+#[cfg(test)]
 use lang_check::coordinator::{InferenceCoordinator, SyntaxProvider, TypeofLookup};
 #[cfg(test)]
 use lang_check::diagnostic::{TixDiagnostic, TixDiagnosticKind};
+#[cfg(test)]
 use lang_check::imports::{import_errors_to_diagnostics, resolve_import_types};
+use lang_check::CheckResult;
 #[cfg(test)]
 use lang_check::InferenceResult;
-use lang_check::{CheckResult, SyntaxBundle};
+#[cfg(test)]
+use lang_check::SyntaxBundle;
 use lang_ty::OutputTy;
 use smol_str::SmolStr;
 
 use crate::convert::LineIndex;
+#[cfg(test)]
 use crate::project_config::ProjectConfig;
 
 // ==============================================================================
 // FileSnapshot: lock-free handler-accessible data
 // ==============================================================================
 //
-// Request handlers read from FileSnapshot via DashMap — never locking the
-// analysis mutex. The analysis loop is the sole writer: it publishes SyntaxData
-// immediately after the cheap syntax phases (parse, lower, nameres), then adds
-// InferenceData after type inference completes.
+// Request handlers read one file's analysis from a FileSnapshot. The server
+// builds them from database queries (`crate::snapshot`); unit tests build
+// them from `AnalysisState`.
 
-/// Syntax-level data. Always present once a file has been analyzed at least once.
-/// All fields come from the same analysis pass and are internally consistent.
+/// Syntax-level data. All fields come from the same text and are internally
+/// consistent.
 #[derive(Clone)]
 pub struct SyntaxData {
     pub parsed: rnix::Parse<rnix::Root>,
@@ -62,12 +70,12 @@ pub struct SyntaxData {
 /// Type inference results from a completed analysis pass.
 #[derive(Clone)]
 pub struct InferenceData {
-    pub check_result: CheckResult,
+    pub check_result: Arc<CheckResult>,
 }
 
-/// Complete snapshot for a file. Stored in DashMap for lock-free handler access.
+/// One file's analysis, as request handlers see it.
 pub struct FileSnapshot {
-    pub syntax: SyntaxData,
+    pub syntax: Arc<SyntaxData>,
     pub inference: Option<InferenceData>,
 }
 
@@ -84,6 +92,7 @@ impl FileSnapshot {
     }
 }
 
+#[cfg(test)]
 /// Intermediate data from Phase A (syntax) needed by Phase B (imports).
 /// All fields are owned values — safe to hold across mutex releases.
 pub struct SyntaxIntermediate {
@@ -103,6 +112,7 @@ pub struct SyntaxIntermediate {
     pub rss_limit_mb: Option<f64>,
 }
 
+#[cfg(test)]
 /// LSP-specific inference inputs. Wraps the shared `lang_check::InferenceInputs`
 /// plus the import targets the analysis loop records as dependency edges.
 /// (Snapshot data — parse tree, line index, source map — is published to the
@@ -112,6 +122,7 @@ pub struct LspInferenceInputs {
     pub import_targets: HashMap<ExprId, PathBuf>,
 }
 
+#[cfg(test)]
 /// Run type inference using precomputed syntax data. Does not need the
 /// analysis mutex. Returns the check result and timing.
 ///
@@ -131,6 +142,7 @@ pub fn run_inference(inputs: &LspInferenceInputs) -> (CheckResult, Duration) {
 // this provider reads the file from disk, runs the syntax pipeline, and returns
 // the syntax bundle needed by `InferenceCoordinator::demand_file()`.
 
+#[cfg(test)]
 /// Syntax provider for the LSP's demand-driven import resolution.
 /// Reads .nix files from disk and runs the syntax pipeline directly.
 ///
@@ -138,21 +150,17 @@ pub fn run_inference(inputs: &LspInferenceInputs) -> (CheckResult, Duration) {
 /// context_args resolved from tix.toml (e.g. `@callpackage` context for
 /// files matching `pkgs/**/*.nix`). Without this, function parameters in
 /// callPackage targets are unconstrained and return types resolve to `?`.
-///
-/// Config fields are behind a Mutex because the provider is created eagerly
-/// (before `initialize()` sets the project config). Call `update_config()`
-/// when the project config becomes available or changes.
 pub struct LspSyntaxProvider {
     /// Behind a Mutex so we can call `Arc::make_mut` for lazy context loading.
     registry: parking_lot::Mutex<Arc<TypeAliasRegistry>>,
-    /// Project config + config dir, updated via `update_config()` after
-    /// `initialize()` discovers tix.toml.
+    /// Project config + config dir. Always unset in the remaining (test) use.
     config: parking_lot::Mutex<(
         Option<crate::project_config::ProjectConfig>,
         Option<PathBuf>,
     )>,
 }
 
+#[cfg(test)]
 impl LspSyntaxProvider {
     pub fn new(registry: Arc<TypeAliasRegistry>) -> Self {
         Self {
@@ -160,17 +168,9 @@ impl LspSyntaxProvider {
             config: parking_lot::Mutex::new((None, None)),
         }
     }
-
-    /// Update the project config after `initialize()` discovers tix.toml.
-    pub fn update_config(
-        &self,
-        project_config: Option<crate::project_config::ProjectConfig>,
-        config_dir: Option<PathBuf>,
-    ) {
-        *self.config.lock() = (project_config, config_dir);
-    }
 }
 
+#[cfg(test)]
 impl SyntaxProvider for LspSyntaxProvider {
     fn syntax_for_file(&self, path: &Path) -> Option<SyntaxBundle> {
         let contents = std::fs::read_to_string(path).ok()?;
@@ -211,6 +211,7 @@ impl SyntaxProvider for LspSyntaxProvider {
 // resolve_imports_phase_b: demand-driven import resolution (free function)
 // ==============================================================================
 
+#[cfg(test)]
 /// Phase B import resolution with demand-driven inference for unopened files.
 ///
 /// Uses the coordinator cache first (fast path for already-analyzed files),
@@ -315,7 +316,7 @@ impl FileAnalysis {
     /// Convert a FileAnalysis into a FileSnapshot for test harnesses.
     pub fn to_snapshot(&self) -> FileSnapshot {
         FileSnapshot {
-            syntax: SyntaxData {
+            syntax: Arc::new(SyntaxData {
                 parsed: self.parsed.clone(),
                 line_index: self.line_index.clone(),
                 module: self.module.clone(),
@@ -327,9 +328,9 @@ impl FileAnalysis {
                 name_to_import: self.name_to_import.clone(),
                 context_arg_types: self.context_arg_types.clone(),
                 context_arg_arena: Arc::clone(&self.context_arg_arena),
-            },
+            }),
             inference: Some(InferenceData {
-                check_result: self.check_result.clone(),
+                check_result: Arc::new(self.check_result.clone()),
             }),
         }
     }
@@ -377,6 +378,7 @@ impl FileAnalysis {
     }
 }
 
+#[cfg(test)]
 /// Timing breakdown for a single `update_file` call.
 pub struct AnalysisTiming {
     pub parse: Duration,
@@ -387,6 +389,7 @@ pub struct AnalysisTiming {
     pub total: Duration,
 }
 
+#[cfg(test)]
 impl fmt::Display for AnalysisTiming {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -402,6 +405,7 @@ impl fmt::Display for AnalysisTiming {
     }
 }
 
+#[cfg(test)]
 /// All mutable state for the LSP's analysis pipeline.
 pub struct AnalysisState {
     pub registry: Arc<TypeAliasRegistry>,
@@ -428,6 +432,7 @@ pub struct AnalysisState {
     pub rss_limit_mb: Option<f64>,
 }
 
+#[cfg(test)]
 impl AnalysisState {
     #[cfg(test)]
     pub fn new(registry: TypeAliasRegistry) -> Self {
@@ -922,8 +927,8 @@ pub fn resolve_nix_path(base_dir: &Path, path_str: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use lang_check::aliases::TypeAliasRegistry;
+    use lsp_types::Url;
     use rowan::ast::AstNode;
-    use tower_lsp::lsp_types::Url;
 
     #[test]
     fn cached_parse_roundtrips_source_text() {
@@ -1010,7 +1015,7 @@ mod tests {
         );
         assert_eq!(
             import_diags[0].severity,
-            Some(tower_lsp::lsp_types::DiagnosticSeverity::WARNING),
+            Some(lsp_types::DiagnosticSeverity::WARNING),
             "import diagnostics should be warnings"
         );
     }

@@ -8,7 +8,7 @@
 
 use lang_ast::{AstPtr, Expr, Literal};
 use lang_check::aliases::TypeAliasRegistry;
-use tower_lsp::lsp_types::{Location, Position, Url};
+use lsp_types::{Location, Position, Url};
 
 use crate::state::FileSnapshot;
 use crate::ty_nav::extract_alias_name;
@@ -120,10 +120,7 @@ fn resolve_decl_locations(
             let start = line_index.position(loc.span.0 as u32);
             let end = line_index.position(span_end as u32);
             let uri = Url::from_file_path(&loc.file_path).ok()?;
-            Some(Location::new(
-                uri,
-                tower_lsp::lsp_types::Range::new(start, end),
-            ))
+            Some(Location::new(uri, lsp_types::Range::new(start, end)))
         })
         .collect()
 }

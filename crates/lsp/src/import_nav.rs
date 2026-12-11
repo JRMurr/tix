@@ -7,17 +7,34 @@
 
 use rustc_hash::FxHashSet as HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use lang_ast::nameres::ResolveResult;
 use lang_ast::{Expr, ExprId, Literal, Module, NameId};
 use lang_check::imports::resolve_import_types;
+use lsp_types::{Location, Position, Range, Url};
 use rowan::ast::AstNode;
-use tower_lsp::lsp_types::{Location, Position, Range, Url};
 
 use crate::state::SyntaxData;
 
 /// Maximum depth for transitive import resolution to prevent infinite loops.
 const MAX_DEPTH: usize = 8;
+
+/// Source text of files other than the one a request is about.
+pub trait SourceReader {
+    fn read(&self, path: &Path) -> Option<Arc<str>>;
+}
+
+/// Reads straight from disk (unit tests; the server reads through the db).
+#[cfg(test)]
+pub struct Disk;
+
+#[cfg(test)]
+impl SourceReader for Disk {
+    fn read(&self, path: &Path) -> Option<Arc<str>> {
+        std::fs::read_to_string(path).ok().map(Arc::from)
+    }
+}
 
 // ==============================================================================
 // Transitive field resolution (for goto-def)
@@ -31,7 +48,11 @@ const MAX_DEPTH: usize = 8;
 /// - The name is not an import (actual definition) → returns its Location
 /// - The target file has no matching name → returns Location at file start
 /// - Depth limit reached → returns Location of last found name
-pub fn resolve_field_transitively(target_path: &Path, field_name: &str) -> Option<Location> {
+pub fn resolve_field_transitively(
+    sources: &dyn SourceReader,
+    target_path: &Path,
+    field_name: &str,
+) -> Option<Location> {
     let mut current_path = if target_path.is_dir() {
         target_path.join("default.nix")
     } else {
@@ -43,7 +64,7 @@ pub fn resolve_field_transitively(target_path: &Path, field_name: &str) -> Optio
             "resolve_field_transitively: depth={depth}, path={}, field={field_name}",
             current_path.display()
         );
-        let target_contents = std::fs::read_to_string(&current_path).ok()?;
+        let target_contents = sources.read(&current_path)?;
         let r = lang_ast::run_syntax_pipeline_for_file(&current_path, &target_contents);
         let target_root = rnix::Root::parse(&target_contents).tree();
 
@@ -113,7 +134,7 @@ pub fn resolve_field_transitively(target_path: &Path, field_name: &str) -> Optio
         // Not an import — this is the actual definition. Return its location.
         let target_ptr = r.source_map.nodes_for_name(target_name_id).next()?;
         let target_node = target_ptr.to_node(target_root.syntax());
-        let target_line_index = crate::convert::LineIndex::new(target_contents.as_str());
+        let target_line_index = crate::convert::LineIndex::new(Arc::clone(&target_contents));
         let target_range = target_line_index.range(target_node.text_range());
         let target_uri = Url::from_file_path(&current_path).ok()?;
         return Some(Location::new(target_uri, target_range));
@@ -140,10 +161,9 @@ pub fn resolve_field_transitively(target_path: &Path, field_name: &str) -> Optio
 /// the result directly without accessing the field), recursively searches
 /// the barrel's own dependents.
 ///
-/// Only searches files with existing snapshots (open/analyzed files). Files
-/// that haven't been analyzed yet are skipped.
+/// Only searches files in `snapshots` (the open files).
+// TODO: use the project index's reverse imports instead of open files only.
 pub fn find_cross_file_field_references(
-    coordinator: &lang_check::coordinator::InferenceCoordinator,
     snapshots: &dashmap::DashMap<PathBuf, crate::state::FileSnapshot>,
     origin_path: &Path,
     field_name: &str,
@@ -151,7 +171,6 @@ pub fn find_cross_file_field_references(
     let mut locations = Vec::new();
     let mut visited = HashSet::default();
     find_cross_file_field_references_inner(
-        coordinator,
         snapshots,
         origin_path,
         field_name,
@@ -162,7 +181,6 @@ pub fn find_cross_file_field_references(
 }
 
 fn find_cross_file_field_references_inner(
-    coordinator: &lang_check::coordinator::InferenceCoordinator,
     snapshots: &dashmap::DashMap<PathBuf, crate::state::FileSnapshot>,
     origin_path: &Path,
     field_name: &str,
@@ -173,7 +191,7 @@ fn find_cross_file_field_references_inner(
         return;
     }
 
-    let dependents = coordinator.get_dependents(origin_path);
+    let dependents = importers_of(snapshots, origin_path);
 
     for importer_path in &dependents {
         if let Some(snap) = snapshots.get(importer_path) {
@@ -190,7 +208,6 @@ fn find_cross_file_field_references_inner(
                 // If so, files importing THIS file might access the field.
                 if is_passthrough_of(&snap.syntax, origin_path) {
                     find_cross_file_field_references_inner(
-                        coordinator,
                         snapshots,
                         importer_path,
                         field_name,
@@ -203,6 +220,27 @@ fn find_cross_file_field_references_inner(
             }
         }
     }
+}
+
+/// Files in `snapshots` that import `origin_path`.
+fn importers_of(
+    snapshots: &dashmap::DashMap<PathBuf, crate::state::FileSnapshot>,
+    origin_path: &Path,
+) -> Vec<PathBuf> {
+    let origin = origin_path
+        .canonicalize()
+        .unwrap_or_else(|_| origin_path.to_path_buf());
+    snapshots
+        .iter()
+        .filter(|entry| {
+            entry
+                .syntax
+                .import_targets
+                .values()
+                .any(|target| *target == origin)
+        })
+        .map(|entry| entry.key().clone())
+        .collect()
 }
 
 /// Check if a file is a pass-through barrel for the given origin path.

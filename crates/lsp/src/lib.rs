@@ -24,17 +24,16 @@ mod selection_range;
 mod semantic_tokens;
 pub mod server;
 mod signature_help;
+mod snapshot;
 mod state;
 pub mod store_stubs;
 #[cfg(any(test, feature = "test_support"))]
 pub mod test_util;
 mod ty_nav;
 mod type_def;
-mod warmup;
 mod workspace_symbols;
 
 use lang_check::aliases::TypeAliasRegistry;
-use tower_lsp::{LspService, Server};
 
 /// Version shown by `tix --version` and the LSP. Nix builds set
 /// `TIX_VERSION` to the crate version plus the git rev (e.g. `0.1.0+abc1234`).
@@ -76,9 +75,8 @@ pub fn load_stubs(
     Ok(())
 }
 
-/// Run the Tix LSP server. Builds a tokio runtime with large stack sizes
-/// (16 MB per worker) to handle deep import trees, initializes logging,
-/// and serves on stdin/stdout.
+/// Run the Tix LSP server on stdin/stdout. Initializes logging; requests run
+/// on worker threads with 16 MB stacks (see `server`).
 ///
 /// Stubs are loaded from `tix.toml` (discovered from the workspace root)
 /// and editor settings (`nix.serverSettings.stubs`). Built-in nixpkgs stubs
@@ -91,19 +89,6 @@ pub fn load_stubs(
 /// instead of the default "info". Common values: "debug", "trace", "warn".
 /// The RUST_LOG env var takes precedence if set.
 pub fn run_lsp(mem_limit_override: Option<u64>, log_level_override: Option<String>) {
-    // Build a custom tokio runtime with 16MB worker thread stacks. The default
-    // (~8MB on Linux) can overflow on deep import trees where file_root_type
-    // recurses through many transitive imports, each allocating Module,
-    // NameResolution, CheckCtx, etc. on the stack.
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_stack_size(lang_ty::stack::WORKER_STACK_SIZE)
-        .build()
-        .expect("failed to build tokio runtime");
-    rt.block_on(async_lsp_main(mem_limit_override, log_level_override));
-}
-
-async fn async_lsp_main(mem_limit_override: Option<u64>, log_level_override: Option<String>) {
     // Default to info-level for tix/lang crates, warn for everything else.
     // RUST_LOG env var overrides this if set. The --log-level CLI flag
     // changes the tix crate level (e.g. "debug" to see per-file analysis).
@@ -133,11 +118,11 @@ async fn async_lsp_main(mem_limit_override: Option<u64>, log_level_override: Opt
         registry.global_vals().len(),
     );
 
-    let stdin = tokio::io::stdin();
-    let stdout = tokio::io::stdout();
-
-    let (service, socket) =
-        LspService::new(|client| server::TixLanguageServer::new(client, registry, rss_limit_mb));
-
-    Server::new(stdin, stdout, socket).serve(service).await;
+    let (connection, io_threads) = lsp_server::Connection::stdio();
+    if let Err(e) = server::run(connection, registry, rss_limit_mb) {
+        log::error!("LSP protocol error: {e}");
+    }
+    if let Err(e) = io_threads.join() {
+        log::error!("LSP I/O error: {e}");
+    }
 }

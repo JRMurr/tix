@@ -14,7 +14,7 @@
 
 use hegel::generators;
 use hegel::TestCase;
-use tower_lsp::lsp_types::CompletionResponse;
+use lsp_types::CompletionResponse;
 
 use crate::completion::completion;
 use crate::goto_def::goto_definition;
@@ -589,7 +589,14 @@ fn pbt_stub_merge_crash_freedom(tc: TestCase) {
                     &snapshot.syntax.line_index,
                     None,
                 );
-                let _ = goto_definition(&t.state.registry, &snapshot, pos, &uri, &t.root);
+                let _ = goto_definition(
+                    &crate::import_nav::Disk,
+                    &t.state.registry,
+                    &snapshot,
+                    pos,
+                    &uri,
+                    &t.root,
+                );
             }
         }
         SetupMode::ContextSetup => {
@@ -599,7 +606,7 @@ fn pbt_stub_merge_crash_freedom(tc: TestCase) {
             let snapshot = ctx.snapshot();
             let docs = ctx.docs();
             let root = ctx.root();
-            let uri = tower_lsp::lsp_types::Url::from_file_path(&ctx.nix_path).unwrap();
+            let uri = lsp_types::Url::from_file_path(&ctx.nix_path).unwrap();
             let positions = interesting_positions(analysis, &root);
             for ip in &positions {
                 let pos = snapshot.syntax.line_index.position(ip.byte_offset());
@@ -612,7 +619,14 @@ fn pbt_stub_merge_crash_freedom(tc: TestCase) {
                     &snapshot.syntax.line_index,
                     None,
                 );
-                let _ = goto_definition(&ctx.state.registry, &snapshot, pos, &uri, &root);
+                let _ = goto_definition(
+                    &crate::import_nav::Disk,
+                    &ctx.state.registry,
+                    &snapshot,
+                    pos,
+                    &uri,
+                    &root,
+                );
             }
         }
     }

@@ -21,20 +21,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lang_check::aliases::TypeAliasRegistry;
+use lsp_types::*;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
-use tower_lsp::lsp_types::*;
 
 use tix_lsp::convert::LineIndex;
-use tix_lsp::server::TixLanguageServer;
 use tix_lsp::test_util::{parse_markers, TempProject};
 
-/// Default timeout for waiting on diagnostics. The server has a 200ms
-/// quiescence delay, so 5 seconds gives ample margin for CI.
+/// Default timeout for waiting on diagnostics: ample margin for CI.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `workspace/executeCommand` name for the server's cache introspection.
@@ -61,18 +59,43 @@ pub struct DebugStats {
 ///
 /// The only code that knows the server implementation and its runtime model.
 fn spawn_server(stream: StdUnixStream, registry: TypeAliasRegistry, rss_limit_mb: Option<f64>) {
-    use tower_lsp::{LspService, Server};
+    use lsp_server::{Connection, Message};
+    use std::io::BufReader as StdBufReader;
+    use std::net::Shutdown;
 
-    stream
-        .set_nonblocking(true)
-        .expect("server socket nonblocking");
-    let (read, write) = UnixStream::from_std(stream)
-        .expect("wrap server socket")
-        .into_split();
+    let (to_client, outgoing) = crossbeam_channel::unbounded::<Message>();
+    let (incoming, from_client) = crossbeam_channel::unbounded::<Message>();
 
-    let (service, socket) =
-        LspService::new(|client| TixLanguageServer::new(client, registry, rss_limit_mb));
-    tokio::spawn(Server::new(read, write, socket).serve(service));
+    let read = stream.try_clone().expect("clone server socket");
+    std::thread::spawn(move || {
+        let mut reader = StdBufReader::new(read);
+        while let Ok(Some(msg)) = Message::read(&mut reader) {
+            if incoming.send(msg).is_err() {
+                return;
+            }
+        }
+    });
+
+    let mut write = stream;
+    std::thread::spawn(move || {
+        for msg in outgoing {
+            if msg.write(&mut write).is_err() {
+                break;
+            }
+        }
+        // Server gone: close the socket so the harness sees EOF.
+        let _ = write.shutdown(Shutdown::Both);
+    });
+
+    let connection = Connection {
+        sender: to_client,
+        receiver: from_client,
+    };
+    std::thread::spawn(move || {
+        if let Err(e) = tix_lsp::server::run(connection, registry, rss_limit_mb) {
+            eprintln!("server error: {e}");
+        }
+    });
 }
 
 // ==============================================================================
@@ -356,16 +379,36 @@ impl LspTestHarness {
         self.send(message(None, method, params));
     }
 
-    /// Send a request and await its response. `Err` carries the JSON-RPC
-    /// error message.
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    /// Send a request without waiting. Returns its id and the receiver of the
+    /// raw response message.
+    pub fn start_request(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> (i64, oneshot::Receiver<Value>) {
         let id = self.next_id;
         self.next_id += 1;
 
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
         self.send(message(Some(id), method, params));
+        (id, rx)
+    }
 
+    /// Send `$/cancelRequest` for a request started with `start_request`.
+    pub fn cancel_request(&self, id: i64) {
+        self.notify("$/cancelRequest", json!({ "id": id }));
+    }
+
+    /// `TextDocumentPositionParams` JSON for a workspace file.
+    pub fn position(&self, name: &str, line: u32, character: u32) -> Value {
+        position_params(&self.uri(name), line, character)
+    }
+
+    /// Send a request and await its response. `Err` carries the JSON-RPC
+    /// error message.
+    pub async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let (_, rx) = self.start_request(method, params);
         let mut resp = rx
             .await
             .map_err(|_| format!("connection closed before {method} response"))?;

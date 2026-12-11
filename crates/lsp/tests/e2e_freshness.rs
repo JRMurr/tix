@@ -37,7 +37,7 @@ fn slow_fixture(depth: usize) -> String {
     src
 }
 
-fn mentions(diags: &[tower_lsp::lsp_types::Diagnostic], needle: &str) -> bool {
+fn mentions(diags: &[lsp_types::Diagnostic], needle: &str) -> bool {
     diags.iter().any(|d| d.message.contains(needle))
 }
 

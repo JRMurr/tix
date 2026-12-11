@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use lang_ast::{Expr, ExprId, Literal, NameId};
+use lsp_types::*;
 use rowan::ast::AstNode;
-use tower_lsp::lsp_types::*;
 
 use crate::state::FileSnapshot;
 

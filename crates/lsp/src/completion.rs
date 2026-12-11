@@ -30,12 +30,12 @@ use lang_ast::nameres::{self, ResolveResult};
 use lang_ast::{AstPtr, Expr, ExprId, NameKind};
 use lang_check::aliases::DocIndex;
 use lang_ty::{OutputTy, TyRef};
-use rowan::ast::AstNode;
-use smol_str::SmolStr;
-use tower_lsp::lsp_types::{
+use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionResponse, Documentation, MarkupContent,
     MarkupKind, Position,
 };
+use rowan::ast::AstNode;
+use smol_str::SmolStr;
 
 use crate::convert::LineIndex;
 use crate::state::FileSnapshot;

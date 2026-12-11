@@ -8,11 +8,11 @@ use lang_ast::{Module, ModuleSourceMap, NameId, NameKind};
 use lang_check::diagnostic::{TixDiagnostic, TixDiagnosticKind};
 use lang_check::CheckResult;
 use lang_ty::OutputTy;
-use rowan::ast::AstNode;
-use tower_lsp::lsp_types::{
+use lsp_types::{
     CodeDescription, Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, Location,
     NumberOrString, Range, Url,
 };
+use rowan::ast::AstNode;
 
 use crate::config::{DiagnosticLevel, DiagnosticsConfig};
 use crate::convert::LineIndex;

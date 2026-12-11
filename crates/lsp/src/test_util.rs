@@ -147,8 +147,8 @@ mod internal {
     use std::path::PathBuf;
 
     use lang_ast::Expr;
+    use lsp_types::Url;
     use rowan::ast::AstNode;
-    use tower_lsp::lsp_types::Url;
 
     use crate::project_config::{ContextConfig, ProjectConfig};
     use crate::state::{AnalysisState, FileAnalysis, FileSnapshot};

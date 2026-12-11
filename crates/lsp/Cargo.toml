@@ -9,8 +9,9 @@ lang_check = { path = "../lang_check" }
 lang_ty = { path = "../lang_ty" }
 comment_parser = { path = "../comment_parser" }
 
-tower-lsp = { workspace = true }
-tokio = { workspace = true }
+lsp-types = { workspace = true }
+lsp-server = { workspace = true }
+crossbeam-channel = { workspace = true }
 rnix = { workspace = true }
 rowan = { workspace = true }
 smol_str = { workspace = true }
@@ -22,7 +23,6 @@ serde_json = { workspace = true }
 dashmap = { workspace = true }
 rustc-hash = { workspace = true }
 parking_lot = { workspace = true }
-rayon = { workspace = true }
 env_logger = "0.11"
 libc = "0.2"
 toml = { workspace = true }
@@ -36,7 +36,7 @@ tix-lsp = { path = ".", features = ["test_support"] }
 indoc = { workspace = true }
 hegeltest = { workspace = true }
 tempfile = "3"
-# Harness transport: framed LSP over an in-memory socket pair.
+# Async test runtime and harness transport (framed LSP over a socket pair).
 tokio = { workspace = true, features = ["net", "io-util"] }
 
 [lib]

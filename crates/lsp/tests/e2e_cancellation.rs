@@ -1,0 +1,139 @@
+// ==============================================================================
+// Cancellation and panic isolation of request handlers
+// ==============================================================================
+//
+// Requests run against a database snapshot. An edit cancels the snapshot:
+// retriable requests (hover, ...) re-run on the new text, others answer
+// ContentModified. `$/cancelRequest` answers RequestCancelled. A panicking
+// handler answers InternalError and the server keeps going.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{LspTestHarness, TIMEOUT};
+use serde_json::{json, Value};
+
+/// Depth of the slow-inference fixture: ~16 s to infer in a debug build,
+/// well past `TIMEOUT` (same fixture as e2e_freshness).
+const SLOW_FIXTURE_DEPTH: usize = 16;
+
+/// Time for the server to get from `didOpen` into inference of the slow
+/// fixture.
+const INFERENCE_START_GRACE: Duration = Duration::from_millis(500);
+
+const CONTENT_MODIFIED: i64 = -32801;
+const REQUEST_CANCELLED: i64 = -32800;
+const INTERNAL_ERROR: i64 = -32603;
+
+const PANIC_COMMAND: &str = "tix.debug.panic";
+
+fn slow_fixture(depth: usize) -> String {
+    let mut src = String::from("let\n  f0 = x: { a = x; b = x; };\n");
+    for i in 1..depth {
+        let prev = i - 1;
+        src.push_str(&format!(
+            "  f{i} = x: let y = f{prev} x; in {{ a = y.a; b = y.b; c{i} = y; }} // y;\n"
+        ));
+    }
+    let last = depth - 1;
+    src.push_str(&format!("in f{last} 1\n"));
+    src
+}
+
+/// A harness with slow.nix open and its inference running.
+async fn inferring_slow_file() -> LspTestHarness {
+    let mut h = LspTestHarness::new(&[("slow.nix", &slow_fixture(SLOW_FIXTURE_DEPTH))]).await;
+    h.open("slow.nix").await;
+    tokio::time::sleep(INFERENCE_START_GRACE).await;
+    h
+}
+
+async fn response(rx: tokio::sync::oneshot::Receiver<Value>) -> Value {
+    tokio::time::timeout(TIMEOUT, rx)
+        .await
+        .expect("response within TIMEOUT")
+        .expect("connection open")
+}
+
+fn error_code(resp: &Value) -> Option<i64> {
+    resp["error"]["code"].as_i64()
+}
+
+/// A hover blocked on a slow inference is retried on the edited text
+/// instead of waiting for (or failing with) the stale inference.
+#[tokio::test]
+async fn edit_retries_cancelled_hover() {
+    let mut h = inferring_slow_file().await;
+
+    let params = h.position("slow.nix", 0, 0);
+    let (_, rx) = h.start_request("textDocument/hover", params);
+    h.edit("slow.nix", "let x = 1; in x").await;
+
+    let resp = response(rx).await;
+    assert_eq!(error_code(&resp), None, "{resp}");
+
+    h.shutdown().await;
+}
+
+/// A non-retriable request whose snapshot an edit cancels answers
+/// ContentModified.
+#[tokio::test]
+async fn edit_cancels_code_action_with_content_modified() {
+    let mut h = inferring_slow_file().await;
+
+    let uri = h.position("slow.nix", 0, 0)["textDocument"].clone();
+    let params = json!({
+        "textDocument": uri,
+        "range": {
+            "start": { "line": 0, "character": 0 },
+            "end": { "line": 0, "character": 0 }
+        },
+        "context": { "diagnostics": [] }
+    });
+    let (_, rx) = h.start_request("textDocument/codeAction", params);
+    // Let the code action block on the running inference before editing.
+    tokio::time::sleep(INFERENCE_START_GRACE).await;
+    h.edit("slow.nix", "let x = 1; in x").await;
+
+    let resp = response(rx).await;
+    assert_eq!(error_code(&resp), Some(CONTENT_MODIFIED), "{resp}");
+
+    h.shutdown().await;
+}
+
+/// `$/cancelRequest` answers RequestCancelled right away, even while the
+/// handler is still blocked.
+#[tokio::test]
+async fn cancel_request_answers_request_cancelled() {
+    let mut h = inferring_slow_file().await;
+
+    let params = h.position("slow.nix", 0, 0);
+    let (id, rx) = h.start_request("textDocument/hover", params);
+    h.cancel_request(id);
+
+    let resp = response(rx).await;
+    assert_eq!(error_code(&resp), Some(REQUEST_CANCELLED), "{resp}");
+
+    h.shutdown().await;
+}
+
+/// A panicking handler answers InternalError; later requests still work.
+#[tokio::test]
+async fn panicking_handler_does_not_kill_server() {
+    let mut h = LspTestHarness::new(&[("main.nix", "let x = 1; in x")]).await;
+    h.open_and_wait("main.nix").await;
+
+    let params = json!({ "command": PANIC_COMMAND, "arguments": [] });
+    let (_, rx) = h.start_request("workspace/executeCommand", params);
+    let resp = response(rx).await;
+    assert_eq!(error_code(&resp), Some(INTERNAL_ERROR), "{resp}");
+
+    let hover = h.hover("main.nix", 0, 4).await.expect("hover after panic");
+    let lsp_types::HoverContents::Markup(content) = hover.contents else {
+        panic!("expected markup hover, got {:?}", hover.contents);
+    };
+    assert!(content.value.contains("int"), "{}", content.value);
+
+    h.shutdown().await;
+}

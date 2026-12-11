@@ -93,7 +93,7 @@ async fn cross_file_references() {
         .expect("references should return results");
 
     // 1 declaration in lib.nix + 1 cross-file usage in a.nix = 2
-    let a_uri = tower_lsp::lsp_types::Url::from_file_path(h.workspace.path("a.nix")).unwrap();
+    let a_uri = lsp_types::Url::from_file_path(h.workspace.path("a.nix")).unwrap();
     let has_cross_file = refs.iter().any(|loc| loc.uri == a_uri);
     assert!(
         has_cross_file,
@@ -134,8 +134,8 @@ async fn cross_file_references_multiple_importers() {
         .await
         .expect("references should return results");
 
-    let a_uri = tower_lsp::lsp_types::Url::from_file_path(h.workspace.path("a.nix")).unwrap();
-    let b_uri = tower_lsp::lsp_types::Url::from_file_path(h.workspace.path("b.nix")).unwrap();
+    let a_uri = lsp_types::Url::from_file_path(h.workspace.path("a.nix")).unwrap();
+    let b_uri = lsp_types::Url::from_file_path(h.workspace.path("b.nix")).unwrap();
 
     let has_a = refs.iter().any(|loc| loc.uri == a_uri);
     let has_b = refs.iter().any(|loc| loc.uri == b_uri);
@@ -184,7 +184,7 @@ async fn references_from_select_field() {
         .expect("references should return results");
 
     // Should find at least: declaration in lib.nix + usage at cursor in a.nix
-    let lib_uri = tower_lsp::lsp_types::Url::from_file_path(h.workspace.path("lib.nix")).unwrap();
+    let lib_uri = lsp_types::Url::from_file_path(h.workspace.path("lib.nix")).unwrap();
     let has_lib = refs.iter().any(|loc| loc.uri == lib_uri);
     assert!(has_lib, "expected the definition in lib.nix, got: {refs:?}");
     assert!(
@@ -224,8 +224,7 @@ async fn cross_file_references_through_barrel() {
         .await
         .expect("references should return results");
 
-    let other_uri =
-        tower_lsp::lsp_types::Url::from_file_path(h.workspace.path("other.nix")).unwrap();
+    let other_uri = lsp_types::Url::from_file_path(h.workspace.path("other.nix")).unwrap();
     let has_other = refs.iter().any(|loc| loc.uri == other_uri);
     assert!(
         has_other,

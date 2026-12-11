@@ -11,7 +11,7 @@
 // matches. This provides a practical "fuzzy enough" experience without pulling
 // in a fuzzy-matching crate.
 
-use tower_lsp::lsp_types::{DocumentSymbol, Location, SymbolInformation, Url};
+use lsp_types::{DocumentSymbol, Location, SymbolInformation, Url};
 
 /// Maximum number of results to return. Prevents flooding the editor with
 /// thousands of symbols when the query is short or empty.
@@ -147,7 +147,7 @@ mod tests {
     use super::*;
     use crate::test_util::temp_path;
     use lang_check::aliases::TypeAliasRegistry;
-    use tower_lsp::lsp_types::SymbolKind;
+    use lsp_types::SymbolKind;
 
     /// Helper: create an AnalysisState with multiple files and query workspace symbols.
     fn query_workspace(files: &[(&str, &str)], query: &str) -> Vec<SymbolInformation> {

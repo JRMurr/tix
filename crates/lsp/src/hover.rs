@@ -11,8 +11,8 @@ use lang_ast::nameres::ResolveResult;
 use lang_ast::{AstPtr, Expr, NameKind};
 use lang_check::aliases::DocIndex;
 use lang_ty::{OutputTy, PrimitiveTy};
+use lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position, Range};
 use rowan::ast::AstNode;
-use tower_lsp::lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position, Range};
 
 use crate::state::FileSnapshot;
 

@@ -18,7 +18,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use indoc::indoc;
-use tower_lsp::lsp_types::*;
+use lsp_types::*;
 
 use common::LspTestHarness;
 

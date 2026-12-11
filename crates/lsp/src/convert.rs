@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use tower_lsp::lsp_types::{Position, Range};
+use lsp_types::{Position, Range};
 
 /// Pre-computed line start byte offsets for fast offset <-> position conversion.
 #[derive(Clone)]

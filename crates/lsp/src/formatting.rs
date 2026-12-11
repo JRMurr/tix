@@ -5,7 +5,7 @@
 // Shells out to `nixfmt` on stdin/stdout. If nixfmt is not installed or fails,
 // returns None gracefully — formatting is best-effort.
 
-use tower_lsp::lsp_types::{Position, Range, TextEdit};
+use lsp_types::{Position, Range, TextEdit};
 
 use crate::convert::LineIndex;
 

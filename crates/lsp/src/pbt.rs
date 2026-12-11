@@ -9,8 +9,8 @@
 
 use hegel::generators;
 use hegel::TestCase;
+use lsp_types::{Position, Range};
 use rowan::ast::AstNode;
-use tower_lsp::lsp_types::{Position, Range};
 
 use crate::code_actions::code_actions;
 use crate::completion::completion;
@@ -245,7 +245,14 @@ fn pbt_goto_definition_no_crash(tc: TestCase) {
     let positions = interesting_positions(analysis, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
-        let _ = goto_definition(&t.state.registry, &snapshot, pos, &uri, &t.root);
+        let _ = goto_definition(
+            &crate::import_nav::Disk,
+            &t.state.registry,
+            &snapshot,
+            pos,
+            &uri,
+            &t.root,
+        );
     }
 }
 
@@ -384,10 +391,10 @@ fn pbt_code_actions_no_crash(tc: TestCase) {
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
         let range = Range::new(pos, pos);
-        let params = tower_lsp::lsp_types::CodeActionParams {
-            text_document: tower_lsp::lsp_types::TextDocumentIdentifier { uri: t.uri() },
+        let params = lsp_types::CodeActionParams {
+            text_document: lsp_types::TextDocumentIdentifier { uri: t.uri() },
             range,
-            context: tower_lsp::lsp_types::CodeActionContext {
+            context: lsp_types::CodeActionContext {
                 diagnostics: vec![],
                 only: None,
                 trigger_kind: None,
