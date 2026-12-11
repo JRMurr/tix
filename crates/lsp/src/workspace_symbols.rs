@@ -13,9 +13,9 @@
 
 use lsp_types::{DocumentSymbol, Location, SymbolInformation, Url};
 
-/// Maximum number of results to return. Prevents flooding the editor with
-/// thousands of symbols when the query is short or empty.
-const MAX_RESULTS: usize = 200;
+use crate::db::{match_quality, MatchQuality};
+
+use crate::db::MAX_WORKSPACE_SYMBOLS as MAX_RESULTS;
 
 /// Collect workspace symbols matching `query` from all analyzed files.
 ///
@@ -61,37 +61,6 @@ pub fn workspace_symbols(
         .take(MAX_RESULTS)
         .map(|(sym, _)| sym)
         .collect()
-}
-
-/// How well a symbol name matches the query, used for sorting results.
-/// Lower values sort first (better match).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum MatchQuality {
-    /// Name equals the query exactly (case-insensitive).
-    Exact,
-    /// Name starts with the query (case-insensitive).
-    Prefix,
-    /// Name contains the query as a substring (case-insensitive).
-    Substring,
-}
-
-/// Determine how well `name_lower` matches `query_lower`.
-/// Returns `None` if the name doesn't match at all.
-fn match_quality(name_lower: &str, query_lower: &str) -> Option<MatchQuality> {
-    if query_lower.is_empty() {
-        // Empty query matches everything; treat as substring quality so
-        // sorting is stable (all symbols are "equally matched").
-        return Some(MatchQuality::Substring);
-    }
-    if name_lower == query_lower {
-        Some(MatchQuality::Exact)
-    } else if name_lower.starts_with(query_lower) {
-        Some(MatchQuality::Prefix)
-    } else if name_lower.contains(query_lower) {
-        Some(MatchQuality::Substring)
-    } else {
-        None
-    }
 }
 
 /// Recursively flatten `DocumentSymbol` children into `SymbolInformation`,

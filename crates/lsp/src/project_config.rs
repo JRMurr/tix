@@ -417,80 +417,169 @@ pub fn context_for_file<'a>(
 /// Returns deduplicated paths. Uses a recursive directory walk + globset
 /// matching (no extra `glob` crate dependency).
 pub fn resolve_include_globs(config: &ProjectConfig, config_dir: &Path) -> Vec<PathBuf> {
-    let section = match config.project {
-        Some(ref p) if !p.includes.is_empty() => p,
-        _ => return Vec::new(),
-    };
+    ProjectMatcher::new(config, config_dir)
+        .map(|m| m.walk())
+        .unwrap_or_default()
+}
 
-    // Build a combined GlobSet from all patterns.
-    let mut builder = globset::GlobSetBuilder::new();
-    for pattern in &section.includes {
-        match globset::GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .build()
-        {
-            Ok(glob) => {
-                builder.add(glob);
-            }
-            Err(e) => {
-                log::warn!("Invalid includes glob pattern '{pattern}': {e}");
-            }
-        }
-    }
-    let glob_set = match builder.build() {
-        Ok(gs) => gs,
-        Err(e) => {
-            log::warn!("Failed to build glob set: {e}");
-            return Vec::new();
-        }
-    };
+/// Compiled `[project]` includes/excludes, rooted at the tix.toml directory.
+#[derive(Debug)]
+pub struct ProjectMatcher {
+    root: PathBuf,
+    includes: globset::GlobSet,
+    excludes: Option<globset::GlobSet>,
+    /// Literal leading directories of each include pattern: the walk never
+    /// leaves them.
+    bases: Vec<(PathBuf, Reach)>,
+}
 
-    // Build an exclude GlobSet from `[project] exclude` patterns so that
-    // excluded files (e.g. `**/Cargo.nix`) are never returned even when
-    // matched by `analyze` globs.
-    let exclude_set = if !section.excludes.is_empty() {
-        let mut exc_builder = globset::GlobSetBuilder::new();
-        for pattern in &section.excludes {
-            if let Ok(glob) = globset::GlobBuilder::new(pattern)
+/// Which directories an include pattern can match files in, relative to its
+/// literal base directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Only the base itself (`lib/*.nix`).
+    Base,
+    /// The base and anything below it (`lib/**/*.nix`, `lib/*/x.nix`).
+    Below,
+}
+
+impl ProjectMatcher {
+    /// `None` when the config has no `[project] includes`.
+    pub fn new(config: &ProjectConfig, config_dir: &Path) -> Option<Self> {
+        let section = match config.project {
+            Some(ref p) if !p.includes.is_empty() => p,
+            _ => return None,
+        };
+
+        // Build a combined GlobSet from all patterns.
+        let mut builder = globset::GlobSetBuilder::new();
+        for pattern in &section.includes {
+            match globset::GlobBuilder::new(pattern)
                 .literal_separator(true)
                 .build()
             {
-                exc_builder.add(glob);
+                Ok(glob) => {
+                    builder.add(glob);
+                }
+                Err(e) => {
+                    log::warn!("Invalid includes glob pattern '{pattern}': {e}");
+                }
             }
         }
-        exc_builder.build().ok()
-    } else {
-        None
-    };
+        let includes = match builder.build() {
+            Ok(gs) => gs,
+            Err(e) => {
+                log::warn!("Failed to build glob set: {e}");
+                return None;
+            }
+        };
 
-    // Walk the config directory recursively, matching .nix files.
-    let mut paths = Vec::new();
-    let mut seen = std::collections::HashSet::default();
-    walk_dir_matching(
-        config_dir,
-        config_dir,
-        &glob_set,
-        &exclude_set,
-        &mut seen,
-        &mut paths,
-    );
-    paths
+        // Build an exclude GlobSet from `[project] exclude` patterns so that
+        // excluded files (e.g. `**/Cargo.nix`) are never returned even when
+        // matched by `analyze` globs.
+        let excludes = if !section.excludes.is_empty() {
+            let mut exc_builder = globset::GlobSetBuilder::new();
+            for pattern in &section.excludes {
+                if let Ok(glob) = globset::GlobBuilder::new(pattern)
+                    .literal_separator(true)
+                    .build()
+                {
+                    exc_builder.add(glob);
+                }
+            }
+            exc_builder.build().ok()
+        } else {
+            None
+        };
+
+        Some(Self {
+            root: config_dir.to_path_buf(),
+            includes,
+            excludes,
+            bases: section.includes.iter().map(|p| literal_base(p)).collect(),
+        })
+    }
+
+    /// Walk the config directory recursively, collecting matching .nix files
+    /// (canonicalized).
+    pub fn walk(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        let mut seen = std::collections::HashSet::default();
+        walk_dir_matching(self, &self.root, &mut seen, &mut paths);
+        paths
+    }
+
+    /// Whether some include pattern could match a file under the directory
+    /// `relative` (relative to the root).
+    pub fn may_contain(&self, relative: &Path) -> bool {
+        self.bases.iter().any(|(base, reach)| {
+            base.starts_with(relative) || (*reach == Reach::Below && relative.starts_with(base))
+        })
+    }
+
+    /// Whether the walk would yield `path` if it were a .nix file on disk:
+    /// included, and neither it nor a directory between it and the root is
+    /// excluded. Only the existence check is left to the caller.
+    pub fn matches(&self, path: &Path) -> bool {
+        if path.extension().is_none_or(|e| e != "nix") {
+            return false;
+        }
+        let root = self
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.root.clone());
+        let Some(relative) = path
+            .strip_prefix(&root)
+            .ok()
+            .or_else(|| path.strip_prefix(&self.root).ok())
+        else {
+            return false;
+        };
+
+        if let Some(ref excludes) = self.excludes {
+            let mut prefix = PathBuf::new();
+            for component in relative.components() {
+                prefix.push(component);
+                if excludes.is_match(&prefix) {
+                    return false;
+                }
+            }
+        }
+        self.includes.is_match(relative)
+    }
 }
 
-/// Recursively walk `dir`, matching files against `glob_set` using paths
-/// relative to `root`.
+/// Directory components of `pattern` before the first glob metacharacter,
+/// and whether matches can lie below them. The last component is a file
+/// pattern; with `literal_separator`, it never crosses a `/`.
+fn literal_base(pattern: &str) -> (PathBuf, Reach) {
+    const GLOB_META: &[char] = &['*', '?', '[', '{'];
+    let parts: Vec<&str> = pattern.split('/').collect();
+    let dirs = &parts[..parts.len().saturating_sub(1)];
+    let literal = dirs.iter().take_while(|c| !c.contains(GLOB_META)).count();
+    let reach = if literal == dirs.len() {
+        Reach::Base
+    } else {
+        Reach::Below
+    };
+    (dirs[..literal].iter().collect(), reach)
+}
+
+/// Recursively walk `dir`, matching files against the matcher's globs using
+/// paths relative to its root.
 /// Note: `walk_dir_matching` does not follow directory symlinks recursively
 /// (it uses `read_dir` which lists entries without following symlinks for
 /// directories). This is intentional to avoid potential infinite loops from
 /// circular symlinks.
 fn walk_dir_matching(
+    matcher: &ProjectMatcher,
     dir: &Path,
-    root: &Path,
-    glob_set: &globset::GlobSet,
-    exclude_set: &Option<globset::GlobSet>,
     seen: &mut std::collections::HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
 ) {
+    let root = &matcher.root;
+    let glob_set = &matcher.includes;
+    let exclude_set = &matcher.excludes;
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return,
@@ -506,7 +595,10 @@ fn walk_dir_matching(
                     continue;
                 }
             }
-            walk_dir_matching(&path, root, glob_set, exclude_set, seen, out);
+            if !matcher.may_contain(path.strip_prefix(root).unwrap_or(&path)) {
+                continue;
+            }
+            walk_dir_matching(matcher, &path, seen, out);
         } else if path.is_file() && path.extension().is_some_and(|e| e == "nix") {
             let relative = path.strip_prefix(root).unwrap_or(&path);
             // Skip excluded files.
@@ -542,6 +634,23 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn walk_skips_dirs_no_include_can_reach() {
+        let config = config_with_includes(vec!["lib/**/*.nix", "pkgs/top/*.nix", "x.nix"]);
+        let m = ProjectMatcher::new(&config, Path::new("/proj")).unwrap();
+
+        for reachable in ["lib", "lib/a/b", "pkgs", "pkgs/top"] {
+            assert!(m.may_contain(Path::new(reachable)), "{reachable}");
+        }
+        for pruned in ["nixos", "pkgs/other", "pkgs/top/deeper", "libx"] {
+            assert!(!m.may_contain(Path::new(pruned)), "{pruned}");
+        }
+
+        let anywhere = config_with_includes(vec!["**/*.nix"]);
+        let m = ProjectMatcher::new(&anywhere, Path::new("/proj")).unwrap();
+        assert!(m.may_contain(Path::new("deep/dir")));
     }
 
     #[test]

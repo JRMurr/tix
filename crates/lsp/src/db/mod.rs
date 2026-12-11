@@ -17,7 +17,11 @@
 mod diags;
 mod infer;
 mod inputs;
+mod project;
+#[cfg(test)]
+mod project_tests;
 mod source;
+mod symbols;
 #[cfg(test)]
 mod tests;
 
@@ -38,10 +42,18 @@ pub use diags::diagnostics;
 use infer::WeakCheckSlot;
 pub use infer::{check_file, file_signature, type_exports, CheckSlot, FileSig, TypeExports};
 pub use inputs::{normalize_path, Config, ProjectContexts, SourceFile, Vfs};
+use project::OpenState;
+pub use project::{
+    import_graph, importers, project_files, workspace_files, ImportGraph, Workspace,
+};
 pub use source::{
     context_args, file_exists, imports, line_index, module_data, parse, syntax, ContextArgs,
     FileImports, ModuleData, Parsed, Syntax,
 };
+pub use symbols::{
+    file_symbols, outline, workspace_symbols, FileSymbol, OutlineSource, MAX_WORKSPACE_SYMBOLS,
+};
+pub(crate) use symbols::{match_quality, MatchQuality};
 
 #[salsa::db]
 pub trait Db: salsa::Database {
@@ -163,6 +175,7 @@ impl TixDatabase {
         .contexts_durability(Durability::HIGH)
         .diagnostics_durability(Durability::HIGH)
         .new(&db);
+        project::new_workspace(&db);
         db
     }
 
@@ -183,6 +196,7 @@ impl TixDatabase {
         if !file.open(self) {
             file.set_open(self).to(true);
         }
+        self.track_open(file, OpenState::Open);
     }
 
     /// The editor changed the buffer of an open file.
@@ -197,6 +211,7 @@ impl TixDatabase {
             return;
         };
         file.set_open(self).to(false);
+        self.track_open(file, OpenState::Closed);
         // Always write: restores the disk durability (see `open`).
         let text = inputs::read_disk(file.path(self));
         file.set_text(self)
@@ -223,6 +238,7 @@ impl TixDatabase {
 
     /// Replace the registry and tix.toml config. Context stubs are loaded
     /// here, so context resolution inside queries never mutates the registry.
+    /// Also globs the `[project] includes` files.
     pub fn set_config(
         &mut self,
         mut registry: TypeAliasRegistry,
@@ -245,6 +261,7 @@ impl TixDatabase {
             .set_contexts(self)
             .with_durability(Durability::HIGH)
             .to(Arc::new(contexts));
+        self.set_project(project);
     }
 
     pub fn set_diagnostics_config(&mut self, dc: DiagnosticsConfig) {
