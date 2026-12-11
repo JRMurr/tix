@@ -191,6 +191,13 @@ Negation types are normalized during canonicalization using standard Boolean alg
 - **Union absorption**: `{...} | {x: int, ...}` simplifies to `{...}` — an open attrset with fewer required fields subsumes more specific open attrsets
 - **Intersection factoring**: `(A | C) & (B | C)` simplifies to `C | (A & B)` — shared members across all union terms are factored out using the distributive law
 
+### Type variable simplification
+
+Binding types are simplified before display (SimpleSub §4.2, `lang_ty/src/simplify.rs`):
+
+- **Polar variables**: a variable that occurs only in inputs or only in outputs is dropped.
+- **Co-occurring variables**: variables that always occur together in the same input intersections (or output unions) merge. `(a & b) -> { x: a, y: b }` displays as `a -> { x: a, y: a }`; the two types are equivalent.
+
 ## LSP architecture
 
 ### Salsa database and main loop

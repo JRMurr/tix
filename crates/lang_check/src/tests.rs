@@ -1011,6 +1011,25 @@ fn get_name_type(src: &str, name: &str) -> RootTy {
     get_name_type_with_aliases(src, name, &TypeAliasRegistry::default())
 }
 
+/// Each `//` wrapper copies the wrapped type's variables; they all stand
+/// for `x`, so the binding displays with one.
+#[test]
+fn wrapper_chain_shows_one_var() {
+    let file = indoc! { "
+        let
+          f0 = x: { a = x; b = x; };
+          f1 = x: let y = f0 x; in { a = y.a; b = y.b; c1 = y; } // y;
+          f2 = x: let y = f1 x; in { a = y.a; b = y.b; c2 = y; } // y;
+        in f2
+    " };
+
+    let f2 = get_name_type(file, "f2");
+    assert_eq!(
+        f2.arena.display(f2.ty).to_string(),
+        "a -> { a: a, b: a, c1: { a: a, b: a }, c2: { a: a, b: a, c1: { a: a, b: a } } }"
+    );
+}
+
 /// Early canonicalization captures the polymorphic type of `apply` before
 /// use-site extrusions add concrete bounds (`int`, `string`) from call sites
 /// like `apply add 2` or `apply (x: x + "hi") "foo"`.
