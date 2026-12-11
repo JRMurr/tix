@@ -19,7 +19,7 @@ Communicates over stdin/stdout. Stubs are loaded from `tix.toml` (auto-discovere
 | **Signature Help** | Parameter names and types when calling functions; highlights the active parameter for curried calls |
 | **Go to Definition** | Jump to let bindings, lambda params, imports, cross-file field definitions (including `callPackage`-style patterns and transitive barrel re-exports), any path literal (including directory→`default.nix` resolution), and NixOS/Home Manager config option definitions via `@source` annotations |
 | **Go to Type Definition** | Jump to the `.tix` stub file where a type alias is declared, or to the original source of a config field via `@source`. Works on any name or expression whose inferred type is a named alias (e.g. `Derivation`, `Lib`). Only available for stubs loaded from disk. |
-| **Find References** | All uses of a name in the file, plus cross-file usages (`x.name` in files that import this file) |
+| **Find References** | All uses of a name in the file, plus cross-file usages (`x.name` in open files that import this file) |
 | **Rename** | Refactor bindings and their references; cross-file rename updates `x.field` select expressions in open files that import the renamed file |
 | **Inlay Hints** | Inline type annotations after binding names |
 | **Document Symbols** | Outline of let bindings and lambda params |
@@ -47,6 +47,25 @@ Every diagnostic has a stable error code (e.g. `E001`) that links to documentati
 
 Import errors appear at the `import` expression so you can see which import failed and why. The CLI (`tix`) shows the same diagnostics with error codes in Rust-style format: `error[E001]: message`.
 
+### When diagnostics update
+
+Diagnostics are published for open files only, about 50 ms after the last edit, and only when they changed. Editing a file re-checks every open file that depends on it, directly or through files that aren't open. A newer edit cancels a check in progress, so a slow file never delays diagnostics for newer text.
+
+Files that aren't open are never fully checked: an import only needs its target's exported type, which is inferred on demand. `[project] includes` in `tix.toml` no longer makes the LSP analyze files in the background; it only selects files for `tix check`.
+
+### File watching
+
+If the editor supports it, the server asks to be told about changes to `**/*.nix`, `**/tix.toml` and `**/*.tix` on disk (e.g. after `git checkout`). A changed import re-checks the open files that use it; a changed `tix.toml` or stub file reloads the project configuration. Open files always use the editor's buffer, not the disk.
+
+## Debug commands
+
+Run via `workspace/executeCommand`:
+
+| Command | Returns |
+|---------|---------|
+| `tix.debug.stats` | `{ "checked_files": [...] }`: files whose full check result is in memory (should be the open files) |
+| `tix.debug.memory` | Text report: process RSS and per-query memo counts and sizes. Briefly pauses running requests while it collects |
+
 ## Code Actions
 
 Code actions (quick fixes / refactorings) are offered based on diagnostics and cursor position:
@@ -61,10 +80,10 @@ Code actions (quick fixes / refactorings) are offered based on diagnostics and c
 
 ### `--log-level`
 
-Controls the log level for tix crates (default: `info`). Useful for debugging background analysis, import resolution, or inference behavior. The `RUST_LOG` environment variable takes precedence if set.
+Controls the log level for tix crates (default: `info`). Useful for debugging import resolution or inference behavior. The `RUST_LOG` environment variable takes precedence if set.
 
 ```bash
-tix lsp --log-level debug    # see per-file background analysis, import details
+tix lsp --log-level debug    # see import details
 tix lsp --log-level warn     # quieter, only warnings and errors
 tix lsp --log-level trace    # maximum verbosity
 ```
@@ -81,7 +100,7 @@ tix lsp --mem-limit 0        # no limit
 TIX_MEM_LIMIT=8192 tix lsp   # 8 GiB (env var, lower priority than --mem-limit)
 ```
 
-The limit applies to every inference the server runs: open and edited files, imports inferred on demand, and background analysis of project files. When process RSS exceeds it, inference bails out with partial results and an [E008](diagnostics/e008.md) diagnostic instead of growing until the editor or OS kills the server. Background analysis also stops early when RSS is over the limit.
+The limit applies to every inference the server runs: open files and the signatures of the files they import. When process RSS exceeds it, inference bails out with partial results and an [E008](diagnostics/e008.md) diagnostic instead of growing until the editor or OS kills the server.
 
 The limit is process-wide, not per file. Inferences run concurrently, so a large inference in one file can push RSS over the limit and make an unrelated small file bail too. Editing the file re-runs inference.
 

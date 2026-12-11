@@ -193,15 +193,15 @@ Negation types are normalized during canonicalization using standard Boolean alg
 
 ## LSP architecture
 
-### Event coalescing
+### Salsa database and main loop
 
-Instead of per-file timer debouncing, the LSP uses an event-coalescing architecture inspired by rust-analyzer. `didChange` and `didOpen` notifications send events to a single analysis loop. The loop drains all pending events before starting analysis, naturally batching rapid edits without artificial delays. Diagnostic publication is deferred behind a 200ms quiescence timer to prevent flickering during rapid typing, but analysis results are available to interactive requests (hover, completion) immediately.
+All analysis lives in a [salsa](https://github.com/salsa-rs/salsa) database (`lsp/src/db/`): file texts and configuration are inputs; parsing, lowering, import resolution, file signatures (exported types, for importers), full checks (open files only) and diagnostics are memoized queries. An edit re-runs exactly the queries whose inputs changed, through any chain of imports, and stops where a result comes out equal (e.g. an edit that leaves a file's exported type unchanged).
 
-Completion works responsively during editing. When a completion request arrives before the latest analysis finishes, the server first tries full completion against the fresh parse tree. If that fails, it falls back to a syntax-only path that provides both dot completion (via name-text lookup against the stale analysis) and identifier completion (variable names from the scope chain).
+The server (`lsp/src/server/`) follows rust-analyzer and ty: an `lsp-server` connection and one main thread that owns the database. Notifications that change inputs (`didOpen`, `didChange`, `didClose`, watched files, configuration) are applied on the main thread. Requests run on a worker pool, each against a clone of the database; hover, completion, signature help and document highlight have their own worker so they never queue behind a slow check. Diagnostics for all open files are computed by one job 50 ms after the last input change and published when they changed.
 
 ### Cancellation
 
-When a new edit arrives for a file that's currently being analyzed, the in-flight analysis is cancelled via a cooperative cancellation flag. Inference takes a caller-supplied cancel hook (`CheckBuilder::cancel_check`), polled between SCC groups and bindings, every few thousand `constrain` calls, and during canonicalization, so cancellation typically takes effect within milliseconds. A cancelled run returns `InferOutcome::Cancelled` and its result is discarded.
+Writing an input cancels every query running on a database clone: salsa unwinds it with `salsa::Cancelled` and the write waits until the clones are dropped. Inference polls for this through its cancel hook (`CheckBuilder::cancel_check`), between SCC groups and bindings, every few thousand `constrain` calls, and during canonicalization, so cancellation takes effect within milliseconds. A cancelled request is retried on the new state if it is cheap to redo (hover, completion, semantic tokens, inlay hints, signature help, document highlight) and otherwise answered with `ContentModified`. A panicking handler is answered with `InternalError`; the server keeps running. `$/cancelRequest` is answered with `RequestCancelled`.
 
 ## Key source files
 
