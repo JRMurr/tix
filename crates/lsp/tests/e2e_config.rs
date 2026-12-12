@@ -371,3 +371,48 @@ async fn tix_toml_context_with_module_stub() {
 
     h.shutdown().await;
 }
+
+const UNKNOWN_TYPE_CODE: &str = "E014";
+
+/// Whether the pulled diagnostics of `name` include an unknown-type one.
+async fn reports_unknown_type(h: &mut LspTestHarness, name: &str) -> bool {
+    let report = h.pull_diagnostics(name, None).await.expect("report");
+    let DocumentDiagnosticReport::Full(full) = report else {
+        panic!("expected a full report, got {report:?}");
+    };
+    full.full_document_diagnostic_report
+        .items
+        .iter()
+        .any(|d| d.code == Some(NumberOrString::String(UNKNOWN_TYPE_CODE.into())))
+}
+
+/// Regression: tix.toml's `[diagnostics]` applied only at startup. A reload
+/// kept the old level, and editor settings replaced it.
+#[tokio::test]
+async fn tix_toml_diagnostics_reload() {
+    let mut h = LspTestHarness::with_diagnostics(
+        &[
+            ("tix.toml", ""),
+            ("main.nix", "let x = undefined_var; in x"),
+        ],
+        common::ClientDiagnostics::Pull,
+    )
+    .await;
+    h.open("main.nix").await;
+    assert!(reports_unknown_type(&mut h, "main.nix").await);
+
+    h.change_on_disk("tix.toml", "[diagnostics]\nunknown_type = \"off\"\n")
+        .await;
+    assert!(
+        !reports_unknown_type(&mut h, "main.nix").await,
+        "reload ignored [diagnostics]"
+    );
+
+    h.change_configuration(serde_json::json!({}));
+    assert!(
+        !reports_unknown_type(&mut h, "main.nix").await,
+        "editor settings dropped the project's [diagnostics]"
+    );
+
+    h.shutdown().await;
+}

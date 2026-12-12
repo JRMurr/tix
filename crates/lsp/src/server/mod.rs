@@ -155,7 +155,6 @@ struct Server {
     root: Option<PathBuf>,
     project: Option<Project>,
     generated: Option<GeneratedStubs>,
-    diagnostics_config: DiagnosticsConfig,
     /// The client supports dynamic `didChangeWatchedFiles` registration.
     watch_files: bool,
     /// `Some` when the client pulls diagnostics; `None` means push.
@@ -197,7 +196,6 @@ impl Server {
             root: None,
             project: None,
             generated: None,
-            diagnostics_config: DiagnosticsConfig::default(),
             watch_files: false,
             pull: None,
             open: HashMap::default(),
@@ -239,16 +237,9 @@ impl Server {
                 Err(e) => log::warn!("Failed to parse initializationOptions: {e}"),
             }
         }
-        self.diagnostics_config = self.editor.diagnostics.clone();
-
         self.root = params.root_uri.as_ref().and_then(uri_to_path);
         self.project = self.load_project();
         if let Some(project) = &self.project {
-            if let Some(diag) = &project.config.diagnostics {
-                if let Some(level) = diag.unknown_type {
-                    self.diagnostics_config.unknown_type = level;
-                }
-            }
             self.spawn_stub_generation(project);
         }
 
@@ -277,7 +268,7 @@ impl Server {
             "tix lsp ready — {} type aliases, {} global vals, diagnostics {}, inlay hints {}",
             registry.alias_count(),
             registry.global_vals().len(),
-            on_off(self.diagnostics_config.enable),
+            on_off(self.editor.diagnostics.enable),
             on_off(self.editor.inlay_hints.enable),
         );
         log::info!("{message}");
@@ -419,9 +410,23 @@ impl Server {
         let registry = self.build_registry();
         let project = self.project.as_ref().map(|p| (&p.config, p.dir.as_path()));
         self.db.set_config(registry, project);
-        self.db
-            .set_diagnostics_config(self.diagnostics_config.clone());
+        self.db.set_diagnostics_config(self.diagnostics_config());
         self.inputs_changed(Scope::Workspace);
+    }
+
+    /// The editor's diagnostics settings, overridden by tix.toml's
+    /// `[diagnostics]`.
+    fn diagnostics_config(&self) -> DiagnosticsConfig {
+        let mut config = self.editor.diagnostics.clone();
+        let project_level = self
+            .project
+            .as_ref()
+            .and_then(|p| p.config.diagnostics.as_ref())
+            .and_then(|d| d.unknown_type);
+        if let Some(level) = project_level {
+            config.unknown_type = level;
+        }
+        config
     }
 
     /// Ask the client to watch the files the server depends on.
@@ -543,15 +548,13 @@ impl Server {
         };
 
         let stubs_changed = config.stubs != self.editor.stubs;
-        self.diagnostics_config = config.diagnostics.clone();
         self.editor = config;
 
         if stubs_changed {
             self.apply_config();
             return;
         }
-        self.db
-            .set_diagnostics_config(self.diagnostics_config.clone());
+        self.db.set_diagnostics_config(self.diagnostics_config());
         self.inputs_changed(Scope::Workspace);
     }
 

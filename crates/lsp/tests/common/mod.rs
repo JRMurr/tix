@@ -750,6 +750,14 @@ impl LspTestHarness {
         );
     }
 
+    /// Send new editor settings (`workspace/didChangeConfiguration`).
+    pub fn change_configuration(&self, settings: Value) {
+        self.notify(
+            "workspace/didChangeConfiguration",
+            json!({ "settings": settings }),
+        );
+    }
+
     /// Create a file on disk and report it as created via
     /// `workspace/didChangeWatchedFiles`.
     pub async fn create_on_disk(&mut self, name: &str, text: &str) {
