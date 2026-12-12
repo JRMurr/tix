@@ -199,3 +199,29 @@ async fn panicking_handler_does_not_kill_server() {
 
     h.shutdown().await;
 }
+
+/// Bindings for a fixture whose inference outlasts `INFERENCE_START_GRACE`
+/// but finishes within `TIMEOUT` (~1.7 s optimized).
+const MEDIUM_FIXTURE_BINDINGS: usize = 40;
+
+const MEMORY_COMMAND: &str = "tix.debug.memory";
+
+/// Regression: `tix.debug.memory` cancels running queries like an edit,
+/// but nothing rescheduled the cancelled diagnostics job, so diagnostics
+/// stayed stale until the next edit.
+#[tokio::test]
+async fn memory_report_reschedules_diagnostics() {
+    let mut h = LspTestHarness::new(&[("slow.nix", &slow_fixture(MEDIUM_FIXTURE_BINDINGS))]).await;
+    h.open("slow.nix").await;
+    tokio::time::sleep(INFERENCE_START_GRACE).await;
+
+    let params = json!({ "command": MEMORY_COMMAND, "arguments": [] });
+    h.request("workspace/executeCommand", params)
+        .await
+        .expect("memory report");
+
+    let diags = h.wait_for_diagnostics("slow.nix", TIMEOUT).await;
+    assert!(diags.is_some(), "no diagnostics after the memory report");
+
+    h.shutdown().await;
+}

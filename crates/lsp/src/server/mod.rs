@@ -846,7 +846,8 @@ impl Server {
     }
 
     /// Human-readable memo statistics and RSS. Collecting the stats is a
-    /// write: it cancels running queries.
+    /// write: it cancels running queries, diagnostics included, so they are
+    /// rescheduled as after an edit.
     fn memory_report(&mut self) -> String {
         const BYTES_PER_KIB: usize = 1024;
 
@@ -867,6 +868,8 @@ impl Server {
                 q.size_of_metadata / BYTES_PER_KIB,
             ));
         }
+
+        self.inputs_changed(Scope::Workspace);
         report
     }
 
