@@ -4448,6 +4448,22 @@ fn null_default_with_required_field_inline() {
     assert_eq!(ty, expected_ty!({ "config": Null, "name": String }));
 }
 
+/// A default and a passed argument are never the same value, so the
+/// argument's `g` never receives the default's `p`. Reduced from
+/// nixpkgs `lib/types.nix` (`functor ? defaultFunctor name` in
+/// `mkOptionType`, used via `defaultTypeMerge`).
+#[test]
+#[ignore = "defaults are lower bounds of the param, mixed with the argument"]
+fn default_not_mixed_with_argument() {
+    let nix_src = indoc! {"
+        let
+          mk = { f ? { p = null; g = a: null; } }: f.g f.p;
+        in mk { f = { p = { x = 1; }; g = p: p.x; }; }
+    "};
+    let (_, inference) = check_str(nix_src);
+    assert!(inference.is_ok(), "{:?}", inference.err());
+}
+
 /// Required fields still error when missing.
 #[test]
 fn required_field_still_errors() {
