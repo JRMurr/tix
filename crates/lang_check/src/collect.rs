@@ -138,6 +138,8 @@ struct Canonicalizer<'a> {
     cancel: Option<CancelCheck>,
     /// Set when `cancel` fires. Implies `bailed_out`.
     cancelled: bool,
+    /// How string literal expressions display.
+    value_lits: ValueLits,
     /// Variables that appear at both positive and negative polarity in the
     /// type graph. These are preserved as TyVars alongside their bounds
     /// in the canonicalized output, maintaining polymorphism for cross-file
@@ -170,6 +172,7 @@ impl<'a> Canonicalizer<'a> {
             bailed_out: false,
             cancel: None,
             cancelled: false,
+            value_lits: ValueLits::Widened,
             cooccurring: FxHashSet::default(),
             var_polarities: FxHashMap::default(),
             equiv,
@@ -184,6 +187,11 @@ impl<'a> Canonicalizer<'a> {
 
     fn with_deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
+        self
+    }
+
+    fn with_value_lits(mut self, value_lits: ValueLits) -> Self {
+        self.value_lits = value_lits;
         self
     }
 
@@ -588,7 +596,9 @@ impl<'a> Canonicalizer<'a> {
         match ty {
             Ty::Primitive(p) => OutputTy::Primitive(*p),
             // A string literal expression's type is shown as `string`.
-            Ty::StrLit(_) if self.table.is_value_lit(ty_id) => {
+            Ty::StrLit(_)
+                if self.value_lits == ValueLits::Widened && self.table.is_value_lit(ty_id) =>
+            {
                 OutputTy::Primitive(PrimitiveTy::String)
             }
             Ty::StrLit(text) => OutputTy::StrLit(text.clone()),
@@ -797,6 +807,25 @@ pub fn canonicalize_standalone(
     canonicalize_standalone_with_deadline(table, ty_id, polarity, None, None)
 }
 
+/// How canonicalization shows the type of a string literal expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ValueLits {
+    /// As `string`, the default: the exact text is rarely what a type says.
+    Widened,
+    /// As written, for diagnostics where the expected type is made of literals.
+    Exact,
+}
+
+/// `canonicalize_standalone` with a choice of how value literals display.
+pub(crate) fn canonicalize_standalone_lits(
+    table: &TypeStorage,
+    ty_id: TyId,
+    polarity: Polarity,
+    value_lits: ValueLits,
+) -> (TypeArena, TyRef) {
+    canonicalize_two_pass(table, ty_id, polarity, None, None, value_lits)
+}
+
 pub fn canonicalize_standalone_with_deadline(
     table: &TypeStorage,
     ty_id: TyId,
@@ -804,13 +833,25 @@ pub fn canonicalize_standalone_with_deadline(
     deadline: Option<Instant>,
     cancel: Option<CancelCheck>,
 ) -> (TypeArena, TyRef) {
+    canonicalize_two_pass(table, ty_id, polarity, deadline, cancel, ValueLits::Widened)
+}
+
+fn canonicalize_two_pass(
+    table: &TypeStorage,
+    ty_id: TyId,
+    polarity: Polarity,
+    deadline: Option<Instant>,
+    cancel: Option<CancelCheck>,
+    value_lits: ValueLits,
+) -> (TypeArena, TyRef) {
     // Two-pass strategy for co-occurring variable detection:
     // Pass 1: canonicalize normally, tracking variable polarities.
     // Build the DSU once and move it between passes — `equiv_pairs` is
     // stable within this call and Pass 2 benefits from Pass 1's path
     // compression.
     let mut canon = Canonicalizer::new_with_equiv(table, EquivDsu::from_storage(table))
-        .with_cancel(cancel.clone());
+        .with_cancel(cancel.clone())
+        .with_value_lits(value_lits);
     if let Some(d) = deadline {
         canon = canon.with_deadline(d);
     }
@@ -823,7 +864,8 @@ pub fn canonicalize_standalone_with_deadline(
         // Pass 2: re-canonicalize preserving co-occurring variables.
         let mut canon2 = Canonicalizer::new_with_equiv(table, canon.equiv)
             .with_cooccurring(cooccurring)
-            .with_cancel(cancel);
+            .with_cancel(cancel)
+            .with_value_lits(value_lits);
         if let Some(d) = deadline {
             canon2 = canon2.with_deadline(d);
         }

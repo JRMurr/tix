@@ -29,7 +29,7 @@
 // directional constraints preserve the subtyping relationship and naturally
 // produce union/intersection types during canonicalization.
 
-use super::{CheckCtx, InferenceError, LocatedError, TyId};
+use super::{CheckCtx, InferenceError, LocatedError, Polarity, TyId};
 
 use crate::mapped::MapTy;
 use crate::storage::TypeEntry;
@@ -45,6 +45,21 @@ use smol_str::SmolStr;
 /// decomposition (separate Frozen wrappers for param/body). Below this
 /// threshold, full interning preserves TyVar sharing for polymorphic types.
 const FROZEN_LAMBDA_FIELD_THRESHOLD: usize = 64;
+
+/// What union routing counts as ruling a member out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Disjointness {
+    /// Any provable disjointness, including missing or extra record fields.
+    Full,
+    /// Only a shared record field with disjoint types (the union's tag) or
+    /// a required field the value lacks. Extra fields and other field
+    /// mismatches don't count, so the error is reported against the member
+    /// the value was meant for.
+    Intended,
+}
+
+/// How deep union-routing disjointness follows aliases, unions and bounds.
+const MAX_DISJOINT_DEPTH: u8 = 8;
 
 impl CheckCtx<'_> {
     /// Constrain sub <: sup, locating any error at the current expression.
@@ -625,21 +640,36 @@ impl CheckCtx<'_> {
             }
             // Both concrete: use disjointness analysis.
             (false, false) => {
+                let disjoint_a = self.is_disjoint_from_member(sub, a, Disjointness::Full, 0);
+                let disjoint_b = self.is_disjoint_from_member(sub, b, Disjointness::Full, 0);
+
                 // Borrow both entries just long enough to compute the
-                // routing predicates — no clones.
-                let (a_ty, b_ty) = (self.types.concrete_ref(a), self.types.concrete_ref(b));
-                let disjoint_a = are_types_disjoint(sub, a_ty);
-                let disjoint_b = are_types_disjoint(sub, b_ty);
+                // tiebreak predicates — no clones.
+                let (a_ty, b_ty) = (
+                    self.types.concrete_ref(self.unwrap_named(a)),
+                    self.types.concrete_ref(self.unwrap_named(b)),
+                );
                 let disc_a = discriminant_matches(sub, a_ty);
                 let disc_b = discriminant_matches(sub, b_ty);
 
                 match (disjoint_a, disjoint_b) {
                     (true, false) => self.constrain(sub_id, b),
                     (false, true) => self.constrain(sub_id, a),
-                    (true, true) => Err(InferenceError::TypeMismatch(Box::new((
-                        sub.clone(),
-                        Ty::Union(a, b),
-                    )))),
+                    (true, true) => {
+                        // Nothing fits. If one member is the intended one,
+                        // report against it (`unexpected field default`)
+                        // rather than against the whole union.
+                        let tag_a = self.is_disjoint_from_member(sub, a, Disjointness::Intended, 0);
+                        let tag_b = self.is_disjoint_from_member(sub, b, Disjointness::Intended, 0);
+                        match (tag_a, tag_b) {
+                            (false, true) => self.constrain(sub_id, a),
+                            (true, false) => self.constrain(sub_id, b),
+                            _ => Err(InferenceError::TypeMismatch(Box::new((
+                                sub.clone(),
+                                Ty::Union(a, b),
+                            )))),
+                        }
+                    }
                     (false, false) => {
                         // Tiebreaker: same-constructor match.
                         if disc_a && !disc_b {
@@ -662,6 +692,133 @@ impl CheckCtx<'_> {
                 self.constrain(sub_id, a)?;
                 self.constrain(sub_id, b)
             }
+        }
+    }
+
+    /// Follow `Named` wrappers to the aliased type.
+    fn unwrap_named(&self, mut ty: TyId) -> TyId {
+        while let TypeEntry::Concrete(Ty::Named(_, inner)) = self.types.storage.get(ty) {
+            ty = *inner;
+        }
+        ty
+    }
+
+    /// Whether concrete `sub` provably can't be a value of union member
+    /// `member`. Sees through aliases and nested unions, and treats records
+    /// as disjoint when a shared field's types are (`type: "bool"` vs
+    /// `type?: "string"`), so discriminated unions route by their tag.
+    fn is_disjoint_from_member(
+        &self,
+        sub: &Ty<TyId>,
+        member: TyId,
+        mode: Disjointness,
+        depth: u8,
+    ) -> bool {
+        if depth > MAX_DISJOINT_DEPTH {
+            return false;
+        }
+
+        let member = self.unwrap_named(member);
+        let TypeEntry::Concrete(member_ty) = self.types.storage.get(member) else {
+            return false;
+        };
+
+        match member_ty {
+            Ty::Union(x, y) => {
+                self.is_disjoint_from_member(sub, *x, mode, depth + 1)
+                    && self.is_disjoint_from_member(sub, *y, mode, depth + 1)
+            }
+            Ty::AttrSet(sup_attr) => {
+                if mode == Disjointness::Full && are_types_disjoint(sub, member_ty) {
+                    return true;
+                }
+
+                let Ty::AttrSet(sub_attr) = sub else {
+                    return false;
+                };
+
+                let lacks_required = !sub_attr.open
+                    && sub_attr.dyn_ty.is_none()
+                    && sup_attr.fields.keys().any(|key| {
+                        !sub_attr.fields.contains_key(key)
+                            && !sup_attr.optional_fields.contains(key)
+                    });
+                if lacks_required {
+                    return true;
+                }
+
+                sub_attr.fields.iter().any(|(key, &sub_field)| {
+                    let Some(&sup_field) = sup_attr.fields.get(key) else {
+                        return false;
+                    };
+
+                    let counts = mode == Disjointness::Full || self.is_tag(sup_field);
+                    counts && self.are_fields_disjoint(sub_field, sup_field)
+                })
+            }
+            _ => are_types_disjoint(sub, member_ty),
+        }
+    }
+
+    /// Whether a record field's type is a tag: literal strings only.
+    fn is_tag(&self, field: TyId) -> bool {
+        self.disjoint_atoms(field, Polarity::Negative, 0)
+            .is_some_and(|atoms| {
+                atoms
+                    .iter()
+                    .all(|&atom| matches!(self.types.concrete_ref(atom), Ty::StrLit(_)))
+            })
+    }
+
+    /// Whether every concrete type a sub field can hold is disjoint from
+    /// every member of the sup field's type. Unknown (unbounded) types are
+    /// never disjoint.
+    fn are_fields_disjoint(&self, sub_field: TyId, sup_field: TyId) -> bool {
+        let (Some(sub_atoms), Some(sup_atoms)) = (
+            self.disjoint_atoms(sub_field, Polarity::Positive, 0),
+            self.disjoint_atoms(sup_field, Polarity::Negative, 0),
+        ) else {
+            return false;
+        };
+
+        sub_atoms.iter().all(|&sub_atom| {
+            sup_atoms.iter().all(|&sup_atom| {
+                are_types_disjoint(
+                    self.types.concrete_ref(sub_atom),
+                    self.types.concrete_ref(sup_atom),
+                )
+            })
+        })
+    }
+
+    /// The concrete non-union types `ty` stands for: through aliases and
+    /// unions, and for a sub-side variable its concrete lower bounds. `None`
+    /// when unknown.
+    fn disjoint_atoms(&self, ty: TyId, polarity: Polarity, depth: u8) -> Option<Vec<TyId>> {
+        if depth > MAX_DISJOINT_DEPTH {
+            return None;
+        }
+
+        let ty = self.unwrap_named(ty);
+        match self.types.storage.get(ty) {
+            TypeEntry::Concrete(Ty::Union(x, y)) => {
+                let mut atoms = self.disjoint_atoms(*x, polarity, depth + 1)?;
+                atoms.extend(self.disjoint_atoms(*y, polarity, depth + 1)?);
+                Some(atoms)
+            }
+            TypeEntry::Concrete(_) => Some(vec![ty]),
+            TypeEntry::Variable(var) if polarity == Polarity::Positive => {
+                if var.lower_bounds.is_empty() {
+                    return None;
+                }
+
+                let mut atoms = Vec::new();
+                for &lower in &var.lower_bounds {
+                    atoms.extend(self.disjoint_atoms(lower, polarity, depth + 1)?);
+                }
+                Some(atoms)
+            }
+            TypeEntry::Variable(_) => None,
         }
     }
 

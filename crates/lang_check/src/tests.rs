@@ -11736,3 +11736,97 @@ fn lit_predicate_inferred() {
     let ty = get_inferred_root("v: v == \"a\"").normalize_vars();
     assert_eq!(ty.to_string(), "a -> a is \"a\"");
 }
+
+// ==============================================================================
+// Discriminated unions of records
+// ==============================================================================
+
+const FLAG_SPEC_STUB: &str = r#"
+type S = { type?: "string", default?: string };
+type B = { type: "bool" };
+type L = { type: "list", default?: [string] };
+val f :: (S | B | L) -> int;
+val g :: { _: S | B | L } -> int;
+"#;
+
+fn union_check(src: &str) -> Result<InferenceResult, Box<TixDiagnostic>> {
+    let registry = registry_from_tix(FLAG_SPEC_STUB);
+    check_str_with_aliases(src, &registry).1
+}
+
+#[test]
+fn union_routes_record_by_missing_required_field() {
+    union_check("f { }").expect("`{ }` fits S");
+    union_check(r#"f { default = "x"; }"#).expect("fits S");
+}
+
+#[test]
+fn union_routes_record_by_literal_discriminant() {
+    union_check(r#"f { type = "bool"; }"#).expect("fits B");
+    union_check(r#"f { type = "list"; default = [ "a" ]; }"#).expect("fits L");
+    union_check(r#"f { type = "string"; default = "x"; }"#).expect("fits S");
+}
+
+#[test]
+fn union_routes_dyn_field_values() {
+    union_check(r#"g { a = { }; b = { type = "bool"; }; c = { type = "list"; }; }"#)
+        .expect("each value fits one member");
+}
+
+#[test]
+fn union_rejects_field_not_in_selected_member() {
+    let err = union_check(r#"f { type = "bool"; default = "x"; }"#)
+        .expect_err("bool specs take no default")
+        .kind;
+    assert!(
+        matches!(err, TixDiagnosticKind::UnexpectedField { ref field, .. } if field == "default"),
+        "expected UnexpectedField `default`, got: {err:?}"
+    );
+}
+
+#[test]
+fn union_rejects_unknown_discriminant() {
+    union_check(r#"f { type = "boool"; }"#).expect_err("no member has type \"boool\"");
+}
+
+#[test]
+fn union_rejects_wrong_default_for_member() {
+    union_check(r#"f { type = "list"; default = "a"; }"#).expect_err("list default is [string]");
+}
+
+#[test]
+fn union_reports_typo_against_intended_member() {
+    let err = union_check(r#"f { defualt = "x"; }"#)
+        .expect_err("typo in a string spec")
+        .kind;
+    assert!(
+        matches!(
+            err,
+            TixDiagnosticKind::UnexpectedField { ref field, suggestion: Some(ref s), .. }
+                if field == "defualt" && s == "default"
+        ),
+        "expected UnexpectedField `defualt` suggesting `default`, got: {err:?}"
+    );
+}
+
+#[test]
+fn union_reports_field_type_against_intended_member() {
+    let err = union_check("f { default = 1; }")
+        .expect_err("string spec default must be a string")
+        .kind;
+    assert!(
+        matches!(err, TixDiagnosticKind::TypeMismatch { ref expected, .. } if format!("{expected:?}") == "DiagTy(string)"),
+        "expected mismatch against `string`, got: {err:?}"
+    );
+}
+
+// The value's literal matters when the expected type is made of literals,
+// even when it sits inside a record field.
+#[test]
+fn union_mismatch_shows_value_literal_in_field() {
+    let err = union_check(r#"f { type = "boool"; }"#)
+        .expect_err("no member has type \"boool\"")
+        .kind;
+    let msg = err.to_string();
+    assert!(msg.contains(r#""boool""#), "expected `\"boool\"` in: {msg}");
+}

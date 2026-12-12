@@ -15,7 +15,7 @@ use lang_ast::{AstPtr, Expr, ExprId, Module, OverloadBinOp};
 use lang_ty::{DisplayConfig, OutputTy, OwnedTy, TypeArena};
 use smol_str::SmolStr;
 
-use crate::collect::canonicalize_standalone;
+use crate::collect::{canonicalize_standalone_lits, ValueLits};
 use crate::storage::TypeStorage;
 use crate::{InferenceError, Located, LocatedError, LocatedWarning, Polarity, TyId, Warning};
 
@@ -478,7 +478,11 @@ fn canonicalize_ty_structural(
     // and return `TyRef` directly, remove the `arena.intern(...)` wrapper here.
     macro_rules! child {
         ($ty_id:expr, $pol:expr) => {{
-            let (src_arena, src_ty) = canonicalize_standalone(table, $ty_id, $pol);
+            let value_lits = match lit {
+                LitDisplay::Exact => ValueLits::Exact,
+                LitDisplay::Widened => ValueLits::Widened,
+            };
+            let (src_arena, src_ty) = canonicalize_standalone_lits(table, $ty_id, $pol, value_lits);
             let mut cache = rustc_hash::FxHashMap::default();
             lang_ty::arena::import_from_arena(arena, &src_arena, src_ty, &mut cache)
         }};
