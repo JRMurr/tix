@@ -27,7 +27,7 @@ use lang_check::imports::{
     import_errors_to_diagnostics, resolve_import_types_with, scan_type_import_anchors,
     scan_typeof_import_paths, ImportError, ImportErrorKind, ImportLookup, ImportResolution,
 };
-use lang_check::{CheckResult, InferenceInputs, InferenceMode};
+use lang_check::{CheckResult, InferOutcome, InferenceInputs, InferenceMode};
 use lang_ty::stack::with_stack;
 use lang_ty::Signature;
 use parking_lot::Mutex;
@@ -248,9 +248,19 @@ fn infer(db: &dyn Db, file: SourceFile, inputs: &InferenceInputs) -> CheckResult
     #[cfg(test)]
     inference_log::record(file.path(db), inputs.mode);
     #[cfg(not(test))]
-    let _ = (db, file);
+    let _ = file;
 
-    lang_check::run_inference(inputs)
+    let result = lang_check::run_inference(inputs);
+    rerun_if_bailed(db, result.outcome);
+    result
+}
+
+/// A bail-out depends on process memory, which salsa doesn't track: rerun
+/// the query in the next revision rather than keep the partial result.
+fn rerun_if_bailed(db: &dyn Db, outcome: InferOutcome) {
+    if outcome == InferOutcome::BailedOut {
+        db.report_untracked_read();
+    }
 }
 
 /// Inference runs on this thread, for tests.

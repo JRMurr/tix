@@ -363,6 +363,28 @@ fn missing_import_resolves_once_created() {
     );
 }
 
+/// Regression: a bailed-out signature stayed memoized, so the file showed ⊤
+/// after memory was freed until it was edited.
+#[test]
+fn bailed_signature_reruns() {
+    const BELOW_ANY_RSS_MB: f64 = 1.0;
+
+    let mut fx = Fixture::new(&[("lib.nix", "{ a = 1; }"), ("other.nix", "1")]);
+    fx.db.rss_limit_mb = Some(BELOW_ANY_RSS_MB);
+    let lib = fx.db.file(&fx.path("lib.nix"));
+    fx.db.file(&fx.path("other.nix"));
+    assert_eq!(file_signature(&fx.db, lib), &FileSig::Untyped);
+
+    // Memory freed; an unrelated edit starts a new revision.
+    fx.db.rss_limit_mb = None;
+    fx.write_disk("other.nix", "2");
+    assert!(
+        matches!(file_signature(&fx.db, lib), FileSig::Typed(_)),
+        "{:?}",
+        file_signature(&fx.db, lib)
+    );
+}
+
 const CYCLE_A: &str = "{ x = 1; y = (import ./b.nix).z; }";
 const CYCLE_B: &str = "{ z = \"s\"; w = (import ./a.nix).x; }";
 
