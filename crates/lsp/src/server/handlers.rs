@@ -405,11 +405,11 @@ pub fn debug_panic(
     panic!("tix.debug.panic");
 }
 
-/// `tix.debug.sleep [uri, millis]`: snapshots the file like a feature
-/// handler, then sleeps in phase 2, for tests that slow feature code
+/// `tix.debug.hold [uri]`: snapshots the file like a feature handler, then
+/// blocks phase 2 on the server's gate, for tests that slow feature code
 /// doesn't block edits.
 #[cfg(feature = "test_support")]
-pub fn debug_sleep(
+pub fn debug_hold(
     db: &TixDatabase,
     _: &Ctx,
     params: ExecuteCommandParams,
@@ -418,16 +418,14 @@ pub fn debug_sleep(
         .arguments
         .first()
         .and_then(|v| serde_json::from_value::<Url>(v.clone()).ok());
-    let millis = params
-        .arguments
-        .get(1)
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
     let snap = uri.and_then(|uri| snapshot(db, &uri, Need::Inference));
+    let gate = db.gate();
 
     Box::new(move || {
-        std::thread::sleep(std::time::Duration::from_millis(millis));
-        // Reading the snapshot after the sleep keeps it alive meanwhile,
+        if let Some(gate) = gate {
+            gate.hold(|| {});
+        }
+        // Reading the snapshot after the hold keeps it alive meanwhile,
         // like a slow feature.
         Some(serde_json::json!({ "snapshot": snap.is_some() }))
     })

@@ -10,47 +10,9 @@ mod common;
 
 use common::{LspTestHarness, TIMEOUT};
 use indoc::indoc;
-use std::time::Duration;
+use tix_lsp::gate::HOLD_MARKER;
 
-/// Bindings in the slow-inference fixture. Inference time is linear in it;
-/// 120 takes ~10s in a test build, well past `TIMEOUT`. A release build is
-/// faster and would pass vacuously.
-const SLOW_FIXTURE_BINDINGS: usize = 120;
-
-/// Fields of each binding's local polymorphic helper.
-const HELPER_FIELDS: usize = 60;
-
-/// Instantiations of each helper.
-const HELPER_CALLS: usize = 40;
-
-/// Time for the server to get from `didOpen` into inference of the slow
-/// fixture (parse + lower take milliseconds).
-const INFERENCE_START_GRACE: Duration = Duration::from_millis(500);
-
-/// A file whose inference is slow: each binding instantiates a large local
-/// polymorphic helper many times, so inference is heavy per line.
-fn slow_fixture(bindings: usize) -> String {
-    let fields: String = (0..HELPER_FIELDS)
-        .map(|j| format!(" v{j} = [ y ]; w{j} = z: z y;"))
-        .collect();
-    let calls = " (g x).a".repeat(HELPER_CALLS);
-
-    let mut src = String::from("let\n");
-    for i in 0..bindings {
-        src.push_str(&format!(
-            "  f{i} = x: let g = y: {{ a = y;{fields} }}; in [{calls} ];\n"
-        ));
-    }
-    let last = bindings - 1;
-    src.push_str(&format!("in f{last} 1\n"));
-    src
-}
-
-/// Upper bound on a completion answered from the last complete check. Far
-/// below the slow fixture's check time.
-const STALE_COMPLETION_BUDGET: Duration = Duration::from_secs(2);
-
-/// While the newest text's check is slow, completion answers from the last
+/// While the newest text's check is held, completion answers from the last
 /// complete check (mapped onto the newest tree) instead of waiting.
 #[tokio::test]
 async fn completion_uses_last_check_while_new_check_runs() {
@@ -58,31 +20,19 @@ async fn completion_uses_last_check_while_new_check_runs() {
     let mut h = LspTestHarness::new(&[("main.nix", fast)]).await;
     h.open_and_wait("main.nix").await;
 
-    // Same `foo`, plus the slow fixture's bindings; cursor after `foo.`.
-    let slow = slow_fixture(SLOW_FIXTURE_BINDINGS);
-    let slow_bindings: String = slow
-        .lines()
-        .filter(|l| l.starts_with("  f"))
-        .map(|l| format!("{l}\n"))
-        .collect();
-    let last = SLOW_FIXTURE_BINDINGS - 1;
-    let edited =
-        format!("let\n  foo = {{ bar = 1; }};\n{slow_bindings}  slow = f{last} 1;\nin foo.\n");
+    // Same `foo`, marked so its check is held; cursor after `foo.`.
+    let edited = format!("{HOLD_MARKER}\nlet\n  foo = {{ bar = 1; }};\nin foo.\n");
     let line = (edited.lines().count() - 1) as u32;
     h.edit("main.nix", &edited).await;
-    tokio::time::sleep(INFERENCE_START_GRACE).await;
+    h.wait_held(1).await;
 
-    let start = std::time::Instant::now();
-    let items = h
-        .complete("main.nix", line, "in foo.".len() as u32)
-        .await
-        .expect("completion response");
-    let elapsed = start.elapsed();
-
-    assert!(
-        elapsed < STALE_COMPLETION_BUDGET,
-        "completion waited {elapsed:?} for the new check"
-    );
+    let items = tokio::time::timeout(
+        TIMEOUT,
+        h.complete("main.nix", line, "in foo.".len() as u32),
+    )
+    .await
+    .expect("completion waited for the held check")
+    .expect("completion response");
     let labels: Vec<String> = match items {
         lsp_types::CompletionResponse::Array(items) => items,
         lsp_types::CompletionResponse::List(list) => list.items,
@@ -197,20 +147,19 @@ async fn watched_file_change_rechecks_importer() {
     h.shutdown().await;
 }
 
-/// An edit arriving during a slow inference must cancel it: diagnostics for
-/// the new text arrive promptly instead of after the stale run finishes.
+/// An edit arriving during a held inference must cancel it: diagnostics
+/// for the new text arrive instead of waiting on the stale run.
 #[tokio::test]
 async fn edit_cancels_slow_inference() {
-    let mut h = LspTestHarness::new(&[("slow.nix", &slow_fixture(SLOW_FIXTURE_BINDINGS))]).await;
+    let held = format!("{HOLD_MARKER}\nlet x = 1; in x\n");
+    let mut h = LspTestHarness::new(&[("held.nix", &held)]).await;
 
-    h.open("slow.nix").await;
-    // Let the server start inferring the slow text; an edit sent right away
-    // would be coalesced with the open and the slow text never analyzed.
-    tokio::time::sleep(INFERENCE_START_GRACE).await;
-    h.edit("slow.nix", "let x = y; in x").await;
+    h.open("held.nix").await;
+    h.wait_held(1).await;
+    h.edit("held.nix", "let x = y; in x").await;
 
     let diags = h
-        .wait_for_diagnostics("slow.nix", TIMEOUT)
+        .wait_for_diagnostics("held.nix", TIMEOUT)
         .await
         .expect("diagnostics for the edited text should not wait on the stale inference");
     assert!(

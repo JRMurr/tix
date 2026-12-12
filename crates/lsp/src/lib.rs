@@ -8,6 +8,8 @@ mod document_highlight;
 mod document_link;
 mod document_symbol;
 mod formatting;
+#[cfg(feature = "test_support")]
+pub mod gate;
 mod goto_def;
 mod hover;
 mod import_nav;

@@ -82,6 +82,10 @@ pub trait Db: salsa::Database {
 
     /// RSS limit (MiB) past which inference bails with partial results.
     fn rss_limit_mb(&self) -> Option<f64>;
+
+    /// Blocks inference of `file` while an installed gate holds it.
+    #[cfg(feature = "test_support")]
+    fn hold_if_gated(&self, file: SourceFile);
 }
 
 /// Open files whose last complete check is kept. Matches `check_file`'s
@@ -136,6 +140,8 @@ pub struct TixDatabase {
     /// partial entry. Dropped on close.
     complete_checks: Arc<Mutex<RecentChecks>>,
     rss_limit_mb: Option<f64>,
+    #[cfg(feature = "test_support")]
+    gate: Option<Arc<crate::gate::Gate>>,
 }
 
 #[salsa::db]
@@ -176,6 +182,19 @@ impl Db for TixDatabase {
     fn rss_limit_mb(&self) -> Option<f64> {
         self.rss_limit_mb
     }
+
+    #[cfg(feature = "test_support")]
+    fn hold_if_gated(&self, file: SourceFile) {
+        let Some(gate) = &self.gate else {
+            return;
+        };
+        let marked = file
+            .text(self)
+            .is_some_and(|text| text.contains(crate::gate::HOLD_MARKER));
+        if marked {
+            gate.hold(|| salsa::Database::unwind_if_revision_cancelled(self));
+        }
+    }
 }
 
 /// Queries executed so far (salsa `WillExecute` events).
@@ -215,6 +234,18 @@ impl TixDatabase {
         self
     }
 
+    /// Install a gate holding inference of marked files. Set before any
+    /// query runs.
+    #[cfg(feature = "test_support")]
+    pub fn set_gate(&mut self, gate: Arc<crate::gate::Gate>) {
+        self.gate = Some(gate);
+    }
+
+    #[cfg(feature = "test_support")]
+    pub(crate) fn gate(&self) -> Option<Arc<crate::gate::Gate>> {
+        self.gate.clone()
+    }
+
     /// A database that records every query execution, for tests.
     #[cfg(test)]
     pub(crate) fn with_event_log(registry: TypeAliasRegistry) -> (Self, EventLog) {
@@ -235,6 +266,8 @@ impl TixDatabase {
             checks: Arc::default(),
             complete_checks: Arc::default(),
             rss_limit_mb: None,
+            #[cfg(feature = "test_support")]
+            gate: None,
         };
         let _config = Config::builder(
             Arc::new(registry),

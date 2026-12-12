@@ -66,10 +66,10 @@ pub const DEBUG_MEMORY_COMMAND: &str = "tix.debug.memory";
 #[cfg(feature = "test_support")]
 pub const DEBUG_PANIC_COMMAND: &str = "tix.debug.panic";
 
-/// `workspace/executeCommand [uri, millis]`: a handler whose feature phase
-/// sleeps (test builds only).
+/// `workspace/executeCommand [uri]`: a handler whose feature phase blocks
+/// until the gate is released (test builds only).
 #[cfg(feature = "test_support")]
-pub const DEBUG_SLEEP_COMMAND: &str = "tix.debug.sleep";
+pub const DEBUG_HOLD_COMMAND: &str = "tix.debug.hold";
 
 /// Registration id of the file watchers.
 const WATCHERS_REGISTRATION_ID: &str = "tix-watched-files";
@@ -95,14 +95,33 @@ pub fn run(
     registry: TypeAliasRegistry,
     rss_limit_mb: Option<f64>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let server = Server::new(connection.sender.clone(), registry, rss_limit_mb);
+    serve(connection, server)
+}
+
+/// [`run`] with `gate` holding marked inference and `tix.debug.hold`.
+#[cfg(feature = "test_support")]
+pub fn run_gated(
+    connection: Connection,
+    registry: TypeAliasRegistry,
+    rss_limit_mb: Option<f64>,
+    gate: Arc<crate::gate::Gate>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut server = Server::new(connection.sender.clone(), registry, rss_limit_mb);
+    server.db.set_gate(gate);
+    serve(connection, server)
+}
+
+fn serve(
+    connection: Connection,
+    mut server: Server,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (init_id, init_params) = connection.initialize_start()?;
 
-    let pull = PullState::negotiate(&init_params["capabilities"]);
+    server.pull = PullState::negotiate(&init_params["capabilities"]);
     let params: InitializeParams = serde_json::from_value(init_params)
         .map_err(|e| format!("invalid initialize params: {e}"))?;
 
-    let mut server = Server::new(connection.sender.clone(), registry, rss_limit_mb);
-    server.pull = pull;
     let result = server.initialize(params);
     let result = serde_json::to_value(result).expect("InitializeResult serializes");
     connection.initialize_finish(init_id, result)?;
@@ -826,12 +845,12 @@ impl Server {
                 return;
             }
             #[cfg(feature = "test_support")]
-            DEBUG_SLEEP_COMMAND => {
+            DEBUG_HOLD_COMMAND => {
                 self.spawn::<req::ExecuteCommand>(
                     req,
                     Lane::Normal,
                     Retry::No,
-                    handlers::debug_sleep,
+                    handlers::debug_hold,
                 );
                 return;
             }
@@ -1035,7 +1054,7 @@ fn capabilities() -> ServerCapabilities {
     #[cfg(feature = "test_support")]
     commands.push(DEBUG_PANIC_COMMAND.into());
     #[cfg(feature = "test_support")]
-    commands.push(DEBUG_SLEEP_COMMAND.into());
+    commands.push(DEBUG_HOLD_COMMAND.into());
 
     ServerCapabilities {
         // Full document sync: the editor sends the entire file on each change.

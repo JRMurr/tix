@@ -250,6 +250,8 @@ fn infer(db: &dyn Db, file: SourceFile, inputs: &InferenceInputs) -> CheckResult
     inference_log::record(file.path(db), inputs.mode);
     #[cfg(not(test))]
     let _ = file;
+    #[cfg(feature = "test_support")]
+    db.hold_if_gated(file);
 
     let result = lang_check::run_inference(inputs);
     rerun_if_bailed(db, result.outcome);

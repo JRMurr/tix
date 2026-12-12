@@ -30,6 +30,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 
 use tix_lsp::convert::LineIndex;
+use tix_lsp::gate::Gate;
 use tix_lsp::test_util::{parse_markers, TempProject};
 
 /// Default timeout for waiting on diagnostics: ample margin for CI.
@@ -68,7 +69,12 @@ pub struct DebugStats {
 /// Start the server, speaking framed LSP over `stream`.
 ///
 /// The only code that knows the server implementation and its runtime model.
-fn spawn_server(stream: StdUnixStream, registry: TypeAliasRegistry, rss_limit_mb: Option<f64>) {
+fn spawn_server(
+    stream: StdUnixStream,
+    registry: TypeAliasRegistry,
+    rss_limit_mb: Option<f64>,
+    gate: Arc<Gate>,
+) {
     use lsp_server::{Connection, Message};
     use std::io::BufReader as StdBufReader;
     use std::net::Shutdown;
@@ -102,7 +108,7 @@ fn spawn_server(stream: StdUnixStream, registry: TypeAliasRegistry, rss_limit_mb
         receiver: from_client,
     };
     std::thread::spawn(move || {
-        if let Err(e) = tix_lsp::server::run(connection, registry, rss_limit_mb) {
+        if let Err(e) = tix_lsp::server::run_gated(connection, registry, rss_limit_mb, gate) {
             eprintln!("server error: {e}");
         }
     });
@@ -282,6 +288,8 @@ pub struct LspTestHarness {
     /// Last sent version per open document.
     versions: HashMap<Url, i32>,
     pub workspace: TempProject,
+    /// Holds inference of files containing `HOLD_MARKER`.
+    gate: Arc<Gate>,
 }
 
 #[allow(dead_code)]
@@ -366,7 +374,8 @@ impl LspTestHarness {
         diagnostics: ClientDiagnostics,
     ) -> Self {
         let (client_end, server_end) = StdUnixStream::pair().expect("socket pair");
-        spawn_server(server_end, registry, rss_limit_mb);
+        let gate = Arc::new(Gate::default());
+        spawn_server(server_end, registry, rss_limit_mb, Arc::clone(&gate));
 
         client_end
             .set_nonblocking(true)
@@ -397,6 +406,7 @@ impl LspTestHarness {
             next_id: 1,
             versions: HashMap::new(),
             workspace,
+            gate,
         };
 
         let root_uri = file_uri(&harness.workspace.root_dir());
@@ -481,6 +491,25 @@ impl LspTestHarness {
 
     fn uri(&self, name: &str) -> Url {
         file_uri(&self.workspace.path(name))
+    }
+
+    // ==========================================================================
+    // Gate
+    // ==========================================================================
+
+    /// Wait until `count` holds (inference of a `HOLD_MARKER` file, or
+    /// `tix.debug.hold`) have started in total. Panics after `TIMEOUT`.
+    pub async fn wait_held(&self, count: usize) {
+        let gate = Arc::clone(&self.gate);
+        let held = tokio::task::spawn_blocking(move || gate.wait_held(count, TIMEOUT))
+            .await
+            .expect("gate wait task");
+        assert!(held, "{count} holds not reached within {TIMEOUT:?}");
+    }
+
+    /// Let held work run to completion, now and from here on.
+    pub fn release(&self) {
+        self.gate.release();
     }
 
     // ==========================================================================
@@ -898,6 +927,7 @@ impl LspTestHarness {
     /// Send shutdown + exit and wait for the server to close the connection.
     /// Call this at the end of each test for clean teardown.
     pub async fn shutdown(&mut self) {
+        self.release();
         let _ = self.request("shutdown", Value::Null).await;
         self.notify("exit", Value::Null);
 
@@ -905,5 +935,12 @@ impl LspTestHarness {
             return;
         };
         let _ = tokio::time::timeout(TIMEOUT, closed).await;
+    }
+}
+
+impl Drop for LspTestHarness {
+    /// A failed test must not leave worker threads held.
+    fn drop(&mut self) {
+        self.release();
     }
 }
