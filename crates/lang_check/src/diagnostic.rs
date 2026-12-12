@@ -122,6 +122,12 @@ pub enum TixDiagnosticKind {
         /// Syntax span of the duplicate definition.
         second: AstPtr,
     },
+    /// The source failed to parse. Carries its own span: the error may not
+    /// belong to any expression.
+    SyntaxError {
+        message: String,
+        range: rnix::TextRange,
+    },
     /// An imported file could not be found on disk.
     ImportNotFound {
         path: String,
@@ -170,7 +176,7 @@ pub enum TixDiagnosticKind {
 // Diagnostic Error Codes
 // ==============================================================================
 //
-// Every diagnostic has a stable error code (E001–E017) that appears in CLI
+// Every diagnostic has a stable error code (E001–E018) that appears in CLI
 // output (`error[E001]: ...`) and as a clickable link in the LSP.  Once
 // assigned, a code never changes meaning — new diagnostics get new codes.
 
@@ -196,6 +202,7 @@ impl TixDiagnosticKind {
             TixDiagnosticKind::InvalidInterpolation { .. } => "E015",
             TixDiagnosticKind::CyclicTypeImport { .. } => "E016",
             TixDiagnosticKind::UnexpectedField { .. } => "E017",
+            TixDiagnosticKind::SyntaxError { .. } => "E018",
         }
     }
 
@@ -328,6 +335,9 @@ impl fmt::Display for TixDiagnosticKind {
             }
             TixDiagnosticKind::ImportNotFound { path } => {
                 write!(f, "import target not found: {path}")
+            }
+            TixDiagnosticKind::SyntaxError { message, .. } => {
+                write!(f, "syntax error: {message}")
             }
             TixDiagnosticKind::AngleBracketImport { path } => {
                 write!(
@@ -833,6 +843,7 @@ pub fn filter_ignored_diagnostics(
                     let node = second.to_node(syntax_root);
                     Some(usize::from(node.text_range().start()))
                 }
+                TixDiagnosticKind::SyntaxError { range, .. } => Some(usize::from(range.start())),
                 _ => source_map.node_for_expr(diag.at_expr).map(|ptr| {
                     let node = ptr.to_node(syntax_root);
                     usize::from(node.text_range().start())
@@ -856,7 +867,7 @@ pub fn filter_ignored_diagnostics(
 /// Lowering diagnostics carry their own `AstPtr` spans (they don't have an
 /// `ExprId` location). We use `fallback_expr` (typically `module.entry_expr`)
 /// for the `at_expr` field; the rendering code in CLI and LSP uses the
-/// embedded spans directly for `DuplicateKey`.
+/// embedded spans directly for `DuplicateKey` and `SyntaxError`.
 pub fn lower_diagnostics_to_tix(
     lower_diags: &[lang_ast::LowerDiagnostic],
     fallback_expr: ExprId,
@@ -870,6 +881,13 @@ pub fn lower_diagnostics_to_tix(
                     key: key.clone(),
                     first: *first,
                     second: *second,
+                },
+            },
+            lang_ast::LowerDiagnostic::SyntaxError { message, range } => TixDiagnostic {
+                at_expr: fallback_expr,
+                kind: TixDiagnosticKind::SyntaxError {
+                    message: message.clone(),
+                    range: *range,
                 },
             },
         })

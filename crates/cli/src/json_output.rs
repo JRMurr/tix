@@ -116,9 +116,12 @@ pub fn diagnostics_to_json(
             error_count += 1;
         }
 
-        // Resolve span: DuplicateKey has its own AstPtr spans, others use ExprId.
+        // Resolve span: DuplicateKey and SyntaxError carry their own spans,
+        // others use ExprId.
         let (start_offset, end_offset) =
-            if let TixDiagnosticKind::DuplicateKey { second, .. } = &diag.kind {
+            if let TixDiagnosticKind::SyntaxError { range, .. } = &diag.kind {
+                (u32::from(range.start()), u32::from(range.end()))
+            } else if let TixDiagnosticKind::DuplicateKey { second, .. } = &diag.kind {
                 // Point at the duplicate (second) definition.
                 let node = second.to_node(root.syntax());
                 let range = node.text_range();

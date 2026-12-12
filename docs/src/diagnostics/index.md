@@ -21,3 +21,4 @@ Every tix diagnostic has a stable error code. Codes never change meaning once as
 | [E015](./e015.md) | Error | Invalid string interpolation |
 | [E016](./e016.md) | Warning | Cyclic type import |
 | [E017](./e017.md) | Error | Unexpected field |
+| [E018](./e018.md) | Error | Syntax error |

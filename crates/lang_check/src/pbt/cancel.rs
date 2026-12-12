@@ -64,10 +64,10 @@ fn test_idle_cancel_is_noop(tc: TestCase) {
 #[hegel::test(test_cases = 256)]
 fn test_idle_cancel_syntax_noop(tc: TestCase) {
     let (_, src) = tc.draw(gen::nix_texts(DEPTH));
-    let root = || rnix::Root::parse(&src).tree();
+    let parse = rnix::Root::parse(&src);
 
-    let plain = lang_ast::run_syntax_pipeline_on(root());
-    let hooked = lang_ast::try_syntax_pipeline_on(root(), CancelCheck::new(|| false));
+    let plain = lang_ast::run_syntax_pipeline_on(&parse);
+    let hooked = lang_ast::try_syntax_pipeline_on(&parse, CancelCheck::new(|| false));
 
     assert_eq!(
         format!("{plain:?}"),

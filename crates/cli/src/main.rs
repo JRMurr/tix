@@ -1475,9 +1475,14 @@ fn render_diagnostics(
         }
         rendered += 1;
 
-        // DuplicateKey carries its own AstPtr spans; other diagnostics
-        // resolve ExprId → source span via the ModuleSourceMap.
-        let labels = if let TixDiagnosticKind::DuplicateKey { first, second, .. } = &diag.kind {
+        // DuplicateKey and SyntaxError carry their own spans; other
+        // diagnostics resolve ExprId → source span via the ModuleSourceMap.
+        let labels = if let TixDiagnosticKind::SyntaxError { range, .. } = &diag.kind {
+            vec![LabeledSpan::at(
+                range.start().into()..range.end().into(),
+                "here",
+            )]
+        } else if let TixDiagnosticKind::DuplicateKey { first, second, .. } = &diag.kind {
             let to_span = |ptr: &lang_ast::AstPtr| {
                 let node = ptr.to_node(root.syntax());
                 let range = node.text_range();

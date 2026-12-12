@@ -53,6 +53,17 @@ pub fn build_lsp_diagnostics(
     };
 
     let mut diags = to_lsp_diagnostics(&filtered, src.source_map, src.line_index, src.root, uri);
+
+    // Unknown types in a file that fails to parse are fallout of the parse
+    // error, not a missing annotation.
+    let unparsed = check_result
+        .diagnostics
+        .iter()
+        .any(|d| matches!(d.kind, TixDiagnosticKind::SyntaxError { .. }));
+    if unparsed {
+        return diags;
+    }
+
     diags.extend(unknown_type_diagnostics(
         check_result,
         src.module,
@@ -82,6 +93,8 @@ pub fn to_lsp_diagnostics(
             let (range, related_information) =
                 if matches!(diag.kind, TixDiagnosticKind::InferenceAborted { .. }) {
                     (Range::new(Default::default(), Default::default()), None)
+                } else if let TixDiagnosticKind::SyntaxError { range, .. } = &diag.kind {
+                    (line_index.range(*range), None)
                 } else if let TixDiagnosticKind::DuplicateKey { first, second, .. } = &diag.kind {
                     // DuplicateKey carries its own AstPtr spans; point the diagnostic
                     // at the duplicate (second) definition for maximum visibility.

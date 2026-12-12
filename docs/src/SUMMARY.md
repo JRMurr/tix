@@ -28,6 +28,7 @@
   - [E015: Invalid String Interpolation](./diagnostics/e015.md)
   - [E016: Cyclic Type Import](./diagnostics/e016.md)
   - [E017: Unexpected Field](./diagnostics/e017.md)
+  - [E018: Syntax Error](./diagnostics/e018.md)
 
 ---
 

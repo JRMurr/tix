@@ -31,18 +31,19 @@ Communicates over stdin/stdout. Stubs are loaded from `tix.toml` (auto-discovere
 | **Document Highlight** | Highlight all uses of the name under cursor |
 | **Code Actions** | Quick fixes: add missing field, add type annotation, remove unused binding |
 | **Formatting** | Runs `nixfmt` |
-| **Diagnostics** | Type errors, missing fields, import resolution errors — each with a stable [error code](./diagnostics/index.md) |
+| **Diagnostics** | Syntax errors, type errors, missing fields, import resolution errors — each with a stable [error code](./diagnostics/index.md) |
 
 ## Diagnostics
 
 When diagnostics are enabled (`"diagnostics": { "enable": true }`), tix reports:
 
+- **Syntax errors** (ERROR): source that doesn't parse ([E018](./diagnostics/e018.md))
 - **Type errors** (ERROR): type mismatches ([E001](./diagnostics/e001.md)), invalid operators ([E003](./diagnostics/e003.md)), invalid attrset merges ([E004](./diagnostics/e004.md))
 - **Missing fields** (ERROR): accessing a field that doesn't exist on a closed attrset ([E002](./diagnostics/e002.md))
 - **Unresolved names** (WARNING): references to names that can't be resolved ([E005](./diagnostics/e005.md))
 - **Import errors** (WARNING): `import ./missing.nix` where the target file doesn't exist ([E007](./diagnostics/e007.md)) or angle bracket imports like `<nixpkgs>` ([E012](./diagnostics/e012.md))
 - **Inference aborted** (WARNING): when type inference is aborted due to memory pressure ([E008](./diagnostics/e008.md))
-- **Unknown type** (configurable): bindings whose type is `?` ([E014](./diagnostics/e014.md)) — default severity: hint
+- **Unknown type** (configurable): bindings whose type is `?` ([E014](./diagnostics/e014.md)) — default severity: hint; skipped in files with a syntax error
 
 Every diagnostic has a stable error code (e.g. `E001`) that links to documentation. In VS Code, click the code in the Problems panel to open the docs page.
 
