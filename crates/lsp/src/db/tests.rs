@@ -576,7 +576,7 @@ const HELPER_CALLS: usize = 40;
 /// Fraction of the full check to wait before writing, so parsing is done.
 const INFERENCE_START_DIVISOR: u32 = 4;
 
-/// Same generator as `slow_fixture` in `tests/e2e_freshness.rs`.
+/// Heavy inference per line, linear in `bindings`.
 fn slow_fixture(bindings: usize) -> String {
     let fields: String = (0..HELPER_FIELDS)
         .map(|j| format!(" v{j} = [ y ]; w{j} = z: z y;"))

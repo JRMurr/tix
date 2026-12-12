@@ -159,9 +159,9 @@ async fn memory_report_reschedules_diagnostics() {
     let mut h = inferring_held_file().await;
 
     let params = json!({ "command": MEMORY_COMMAND, "arguments": [] });
-    h.request("workspace/executeCommand", params)
-        .await
-        .expect("memory report");
+    let (_, rx) = h.start_request("workspace/executeCommand", params);
+    let resp = response(rx).await;
+    assert_eq!(error_code(&resp), None, "{resp}");
     // The report cancelled the held run; only a rescheduled one publishes.
     h.release();
 

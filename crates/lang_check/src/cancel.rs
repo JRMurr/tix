@@ -61,7 +61,6 @@ mod tests {
 
     /// Each binding instantiates a large local polymorphic helper many times:
     /// heavy inference per line, linear in `bindings`.
-    /// Mirrors `slow_fixture` in `lsp/tests/e2e_freshness.rs`.
     fn slow_fixture(bindings: usize) -> String {
         let fields: String = (0..HELPER_FIELDS)
             .map(|j| format!(" v{j} = [ y ]; w{j} = z: z y;"))
