@@ -688,6 +688,15 @@ impl CheckCtx<'_> {
             pairs.push((sub_dyn, sup_dyn));
         }
 
+        // Sub fields the sup doesn't name fall under the sup's dyn_ty.
+        if let Some(sup_dyn) = sup_attr.dyn_ty {
+            for (key, &sub_field) in &sub_attr.fields {
+                if !sup_attr.fields.contains_key(key) {
+                    pairs.push((sub_field, sup_dyn));
+                }
+            }
+        }
+
         for (sub_field, sup_field) in pairs {
             self.constrain(sub_field, sup_field)?;
         }
@@ -942,7 +951,7 @@ fn are_types_disjoint(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
             a_keys = attr.fields.keys().cloned().collect();
             ConstructorShape::AttrSet {
                 field_keys: &a_keys,
-                open: attr.open,
+                open: attr.open || attr.dyn_ty.is_some(),
                 optional: &attr.optional_fields,
             }
         }
@@ -958,7 +967,7 @@ fn are_types_disjoint(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
             b_keys = attr.fields.keys().cloned().collect();
             ConstructorShape::AttrSet {
                 field_keys: &b_keys,
-                open: attr.open,
+                open: attr.open || attr.dyn_ty.is_some(),
                 optional: &attr.optional_fields,
             }
         }

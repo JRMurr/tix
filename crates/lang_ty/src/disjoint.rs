@@ -29,6 +29,7 @@ pub enum ConstructorShape<'a> {
     Primitive(PrimitiveTy),
     AttrSet {
         field_keys: &'a [SmolStr],
+        /// Admits keys beyond `field_keys`: `...` or a dyn field `{ _: t }`.
         open: bool,
         optional: &'a BTreeSet<SmolStr>,
     },

@@ -1760,11 +1760,8 @@ test_case!(
 fn dynamic_select_no_panic() {
     let ty = get_inferred_root("let s = { x = 1; }; k = \"x\"; in s.${k}");
     // Dynamic key can't resolve statically — the result comes from the
-    // attrset's dyn_ty, which is unconstrained (type variable).
-    assert!(
-        matches!(ty.output_ty(), OutputTy::TyVar(_)),
-        "dynamic select should produce type var, got: {ty}"
-    );
+    // attrset's dyn_ty, which every named field flows into.
+    assert_eq!(ty, expected_ty!(Int));
 }
 
 // Dynamic intermediate keys in nested attr paths should not panic.
@@ -1814,6 +1811,52 @@ fn dyn_ty_constrains_missing_named_field() {
     // After the fix, dyn_ty (int) should flow through to `name`, giving it
     // int type (instead of an unconstrained type variable).
     assert_eq!(ty, expected_ty!(Int));
+}
+
+// A closed attrset with a dyn field admits any key, so `α ∧ { _: int }`
+// is not disjoint from `{ a: β, ... }`.
+const TAG_DYN_STUB: &str =
+    "val tag :: { spec: f & { _: int } } -> ({ vals: f & { _: int } } -> r) -> r;";
+
+#[test]
+fn select_concrete_field_through_dyn_inter() {
+    let registry = registry_from_tix(TAG_DYN_STUB);
+    let src = "tag { spec = { a = 1; }; } ({ vals }: vals.a)";
+    let ty = get_inferred_root_with_aliases(src, &registry);
+    assert_eq!(ty, expected_ty!(Int));
+}
+
+// `f` is the closed `{ a: int }`, so the intersection has no `b`.
+#[test]
+fn select_dyn_only_field_through_dyn_inter() {
+    let registry = registry_from_tix(TAG_DYN_STUB);
+    let src = "tag { spec = { a = 1; }; } ({ vals }: vals.b)";
+    let (_module, result) = check_str_with_aliases(src, &registry);
+    assert!(result.is_err(), "closed `{{ a: int }}` has no `b`");
+}
+
+// Without the closed side, the dyn field supplies `b`.
+#[test]
+fn select_dyn_only_field_on_dyn_attrset() {
+    let registry = registry_from_tix("val dyn :: { _: int };");
+    let ty = get_inferred_root_with_aliases("dyn.b", &registry);
+    assert_eq!(ty, expected_ty!(Int));
+}
+
+// Fields the sup doesn't name must fit its dyn field.
+#[test]
+fn extra_field_checked_against_dyn_field() {
+    let registry = registry_from_tix("val g :: { _: int } -> int;");
+    let (_module, result) = check_str_with_aliases(r#"g { a = "x"; }"#, &registry);
+    assert!(result.is_err(), "`a: string` does not fit `_: int`");
+}
+
+#[test]
+fn select_conflicting_field_through_dyn_inter() {
+    let registry = registry_from_tix(TAG_DYN_STUB);
+    let src = r#"tag { spec = { a = "x"; }; } ({ vals }: vals.a)"#;
+    let (_module, result) = check_str_with_aliases(src, &registry);
+    assert!(result.is_err(), "`a: string` conflicts with `_: int`");
 }
 
 // ==============================================================================

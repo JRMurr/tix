@@ -1208,7 +1208,7 @@ fn are_output_types_disjoint(a: &OutputTy, b: &OutputTy) -> bool {
             a_keys = attr.fields.keys().cloned().collect();
             ConstructorShape::AttrSet {
                 field_keys: &a_keys,
-                open: attr.open,
+                open: attr.open || attr.dyn_ty.is_some(),
                 optional: &attr.optional_fields,
             }
         }
@@ -1223,7 +1223,7 @@ fn are_output_types_disjoint(a: &OutputTy, b: &OutputTy) -> bool {
             b_keys = attr.fields.keys().cloned().collect();
             ConstructorShape::AttrSet {
                 field_keys: &b_keys,
-                open: attr.open,
+                open: attr.open || attr.dyn_ty.is_some(),
                 optional: &attr.optional_fields,
             }
         }
