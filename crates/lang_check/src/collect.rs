@@ -537,21 +537,19 @@ impl<'a> Canonicalizer<'a> {
             // so genuinely generic params (like `x` in `x -> x`) still return TyVar
             // since both bounds are empty.
             //
-            // Exception: pattern-field params with `? default` defaults
-            // (marked by `mark_default_param` in infer_expr) — their lower
-            // bound is the default *value*, not a declared parameter *type*.
-            // Expanding it would collapse cross-file callers (e.g.
-            // `{ x ? null }: toString x` rejecting `bake { x = ["v"]; }`).
-            // Check both the original id and the DSU rep in case
-            // `constrain_equal` linked the slot to another (e.g. via a
-            // doc-comment annotation on the same param).
+            // Default values (`{ x ? d }`, `s.a or d`) are skipped: a
+            // fallback value is not a declared type. Expanding it would
+            // collapse cross-file callers (e.g. `{ x ? null }: toString x`
+            // rejecting `bake { x = ["v"]; }`).
             if let Some(v) = self.table.get_var(var_id) {
-                let rep = self.rep(var_id);
-                let is_default_marked = self.table.is_default_marked_param(var_id)
-                    || self.table.is_default_marked_param(rep);
-                if !is_default_marked && !v.lower_bounds.is_empty() {
-                    let lower = v.lower_bounds.clone();
-                    return self.expand_bounds(&lower, var_id, Positive);
+                let declared: Vec<TyId> = v
+                    .lower_bounds
+                    .iter()
+                    .copied()
+                    .filter(|&lb| !self.table.is_default_value(lb))
+                    .collect();
+                if !declared.is_empty() {
+                    return self.expand_bounds(&declared, var_id, Positive);
                 }
             }
             return OutputTy::TyVar(self.rep(var_id).0);

@@ -852,15 +852,6 @@ impl CheckCtx<'_> {
                     };
                     let fresh = self.new_var();
                     cache.insert(ty_id, fresh);
-                    // Propagate the default-param marker so canonicalization
-                    // continues to recognize the fresh extruded slot as a
-                    // `? default` param. Without this, importers see the
-                    // extruded slot's `null` lower bound (copied via
-                    // link_extruded_var) and the Negative empty-fallback
-                    // collapses the param type to `null`.
-                    if self.types.storage.is_default_marked_param(ty_id) {
-                        self.types.storage.mark_default_param(fresh);
-                    }
                     self.link_extruded_var(ty_id, fresh, polarity, bounds_to_copy, cache);
                     // Named lower bounds flow to the fresh var through
                     // link_extruded_var — no manual provenance propagation.
@@ -1061,6 +1052,11 @@ impl CheckCtx<'_> {
                             unreachable!("Frozen should be caught by variable_free fast path")
                         }
                     };
+
+                    // A copy of a default value is still a default value.
+                    if self.types.storage.is_default_value(ty_id) {
+                        self.types.storage.mark_default_value(result);
+                    }
 
                     // Cache changed concrete types so repeated visits to the
                     // same TyId (from structural sharing) don't re-traverse

@@ -90,6 +90,11 @@ pub(crate) struct TypeTable {
     /// Primitive type cache for deduplication.
     pub(crate) prim_cache: FxHashMap<PrimitiveTy, TyId>,
 
+    /// Nesting depth of default-value inference. While non-zero, primitives
+    /// bypass `prim_cache` so each gets its own TyId that can be marked as a
+    /// default value without marking every use of that primitive.
+    pub(crate) default_depth: u32,
+
     /// Cache for `inter_contains_var`: maps TyId → whether it contains a
     /// variable (directly or through nested Inter). Valid for the lifetime
     /// of the inference run since type entries are append-only.
@@ -115,6 +120,7 @@ impl TypeTable {
             constrain_cache: FxHashSet::default(),
             neg_cache: FxHashMap::default(),
             prim_cache: FxHashMap::default(),
+            default_depth: 0,
             inter_var_cache: FxHashMap::default(),
             union_member_cache: FxHashSet::default(),
             variable_free: FxHashSet::default(),
@@ -179,8 +185,12 @@ impl TypeTable {
         self.storage.new_concrete(ty)
     }
 
-    /// Allocate a primitive type, deduplicating via cache.
+    /// Allocate a primitive type, deduplicating via cache (except inside
+    /// defaults, see `default_depth`).
     pub fn alloc_prim(&mut self, prim: PrimitiveTy) -> TyId {
+        if self.default_depth > 0 {
+            return self.alloc_concrete(Ty::Primitive(prim));
+        }
         if let Some(&id) = self.prim_cache.get(&prim) {
             return id;
         }

@@ -206,14 +206,14 @@ impl CheckCtx<'_> {
                     let mut optional = BTreeSet::new();
 
                     for &(name, default_expr) in pat.fields.iter() {
-                        let default_ty = match default_expr.map(|e| self.infer_expr(e)).transpose()
-                        {
-                            Ok(ty) => ty,
-                            Err(err) => {
-                                lambda_error.get_or_insert(err);
-                                None
-                            }
-                        };
+                        let default_ty =
+                            match default_expr.map(|e| self.infer_default(e)).transpose() {
+                                Ok(ty) => ty,
+                                Err(err) => {
+                                    lambda_error.get_or_insert(err);
+                                    None
+                                }
+                            };
                         let Some(name) = name else { continue };
                         let name_ty = self.ty_for_name_direct(name);
                         // Lift pattern field names to current level for generalization.
@@ -221,16 +221,6 @@ impl CheckCtx<'_> {
                             .storage
                             .set_var_level(name_ty, self.types.storage.current_level);
                         if let Some(default_ty) = default_ty {
-                            // Mark this param slot so canonicalization's
-                            // Negative empty-fallback skips default-derived
-                            // lower bounds. Without this, a body like
-                            // `toString x` (which leaves no concrete upper
-                            // bound on `x`) would collapse the exported
-                            // param type to the default's type instead of
-                            // staying polymorphic. Mark before `constrain_at`
-                            // so deferred-error paths still preserve
-                            // polymorphism.
-                            self.types.storage.mark_default_param(name_ty);
                             if let Err(err) = self.constrain_at(default_ty, name_ty) {
                                 lambda_error.get_or_insert(err);
                             }
@@ -429,7 +419,7 @@ impl CheckCtx<'_> {
                 })?;
 
                 if let Some(default_expr) = default_expr {
-                    let default_ty = self.infer_expr(default_expr)?;
+                    let default_ty = self.infer_default(default_expr)?;
                     // The result is the union of the field type and the default type.
                     let union_var = self.new_var();
                     self.constrain_at(ret_ty, union_var)?;

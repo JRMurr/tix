@@ -10038,6 +10038,77 @@ fn null_default_with_interp_body_stays_polymorphic() {
     );
 }
 
+/// A pattern default reached through a `let` must not become the exported
+/// param type: the let-bound use links the param to an extruded var that
+/// carries the default as its only lower bound.
+#[test]
+fn record_default_through_let_stays_polymorphic() {
+    let formatted =
+        formatted_file_sig("{ settings ? { } }: let c = builtins.toJSON settings; in c");
+    assert!(
+        !formatted.contains("settings?: {  }"),
+        "param should stay polymorphic, got: {formatted}"
+    );
+}
+
+/// Parts of a function-typed default (its return `{ }`) must not leak into
+/// the param type either.
+#[test]
+fn function_default_return_stays_polymorphic() {
+    let formatted = formatted_file_sig(
+        "{ overrides ? (x: y: { }) }: let o = overrides 1 2; in builtins.toJSON o",
+    );
+    assert!(
+        !formatted.contains("{  }"),
+        "default's return type leaked into the param, got: {formatted}"
+    );
+}
+
+/// Defaults that only reference existing values (shared TyIds, cached
+/// primitives) must not leak either.
+#[test]
+fn referenced_default_stays_polymorphic() {
+    let formatted = formatted_file_sig(
+        "let empty = { }; n = null; in { s ? empty, t ? n }: builtins.toJSON [ s t ]",
+    );
+    assert!(
+        !formatted.contains("{  }") && !formatted.contains("null"),
+        "referenced default leaked into the param, got: {formatted}"
+    );
+}
+
+/// `args.meta or { }`: the `or` default is not the field's declared type.
+#[test]
+fn select_or_default_stays_polymorphic() {
+    let formatted = formatted_file_sig("args: let m = args.meta or { }; in builtins.toJSON m");
+    assert!(
+        !formatted.contains("meta?: {  }"),
+        "field should stay polymorphic, got: {formatted}"
+    );
+}
+
+/// Cross-file: callers may pass any value the body accepts, not only values
+/// shaped like the default.
+#[test]
+fn record_default_accepts_other_values_cross_file() {
+    let (ty, errors, diagnostics) = check_multifile_with_aliases(
+        &[
+            (
+                "/main.nix",
+                r#"let cfg = import /cfg.nix; in [ (cfg { settings = { a = "x"; }; }) (cfg { settings = [ "a" ]; }) ]"#,
+            ),
+            (
+                "/cfg.nix",
+                "{ settings ? { } }: let c = builtins.toJSON settings; in c",
+            ),
+        ],
+        &TypeAliasRegistry::default(),
+    );
+    assert!(errors.is_empty(), "import errors: {errors:?}");
+    assert!(diagnostics.is_empty(), "diagnostics: {diagnostics:?}");
+    assert_eq!(ty, expected_ty!([String]));
+}
+
 // ==============================================================================
 // Function annotations over records with deeply nested unions (nargs wrappers)
 // ==============================================================================

@@ -1188,6 +1188,69 @@ impl<'db> CheckCtx<'db> {
         self.types.alloc_prim(prim)
     }
 
+    /// Infer a default-value expression (`{ x ? d }`, `s.a or d`) and return
+    /// a var whose lower bounds are all marked as default values, so the
+    /// Negative empty-fallback in canonicalization does not mistake the
+    /// default for a declared parameter type.
+    ///
+    /// Types allocated while inferring `d` are marked directly. Types it
+    /// only references (`{ x ? empty }`, cached primitives) are shared with
+    /// other uses, so the returned var gets marked shallow copies instead.
+    fn infer_default(&mut self, e: ExprId) -> Result<TyId, LocatedError> {
+        let start = self.types.storage.len();
+
+        self.types.default_depth += 1;
+        let result = self.infer_expr(e);
+        self.types.default_depth -= 1;
+        let default_ty = result?;
+
+        let end = self.types.storage.len();
+        for raw in start..end {
+            let id = TyId(raw as u32);
+            if self.types.is_var(id) {
+                continue;
+            }
+            self.types.storage.mark_default_value(id);
+        }
+
+        let source = self.new_var();
+        for lower in self.concrete_lower_closure(default_ty) {
+            let marked = if self.types.storage.is_default_value(lower) {
+                lower
+            } else {
+                let copy = self.types.concrete_ref(lower).clone();
+                let copy = self.types.storage.new_concrete(copy);
+                self.types.storage.mark_default_value(copy);
+                copy
+            };
+            self.constrain_at(marked, source)?;
+        }
+
+        Ok(source)
+    }
+
+    /// Concrete types reachable from `ty` through variable lower bounds
+    /// (`ty` itself if concrete).
+    fn concrete_lower_closure(&self, ty: TyId) -> Vec<TyId> {
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![ty];
+        let mut concrete = Vec::new();
+
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+
+            let Some(var) = self.types.storage.get_var(id) else {
+                concrete.push(id);
+                continue;
+            };
+            stack.extend(var.lower_bounds.iter().copied());
+        }
+
+        concrete
+    }
+
     /// Count the number of visible nested lambda parameters in an expression.
     /// For `x: y: body`, this returns 2. For a non-lambda, returns 0.
     fn expr_lambda_arity(&self, expr: ExprId) -> usize {
