@@ -3161,6 +3161,44 @@ mod import_tests {
         );
     }
 
+    fn frozen_import_diagnostics(main_src: &str, lib_src: &str) -> Vec<crate::diagnostic::TixDiagnosticKind> {
+        let (_, errors, diagnostics) = check_multifile_with_aliases(
+            &[("/main.nix", main_src), ("/lib.nix", lib_src)],
+            &TypeAliasRegistry::default(),
+        );
+        assert!(errors.is_empty());
+        diagnostics.into_iter().map(|d| d.kind).collect()
+    }
+
+    // An imported record with a field a closed pattern doesn't declare.
+    #[test]
+    fn frozen_import_extra_field_error() {
+        let kinds = frozen_import_diagnostics(
+            "({ x }: x) (import /lib.nix)",
+            "{ x = 1; y = 2; }",
+        );
+        assert!(
+            kinds.iter().any(|k| matches!(
+                k,
+                crate::diagnostic::TixDiagnosticKind::UnexpectedField { field, .. } if field == "y"
+            )),
+            "should report unexpected field `y` on frozen attrset, got: {kinds:?}"
+        );
+    }
+
+    // An imported record's extra fields fall under the sup's dyn field.
+    #[test]
+    fn frozen_import_extra_field_checked_against_dyn() {
+        let kinds = frozen_import_diagnostics(
+            "let /** type: g :: { _: int } -> int */ g = s: 1; in g (import /lib.nix)",
+            r#"{ x = "s"; }"#,
+        );
+        assert!(
+            !kinds.is_empty(),
+            "`x: string` does not fit `_: int`, got no diagnostics"
+        );
+    }
+
     // Import a function returning a large attrset (>64 fields). The Frozen
     // lambda decomposition should lazily materialize param/body instead of
     // interning all fields eagerly. Verifies the result type is correct
@@ -4403,6 +4441,52 @@ fn required_field_still_errors() {
     assert!(
         matches!(err, TixDiagnosticKind::MissingField { ref field, .. } if field == "y"),
         "expected MissingField error for 'y', got: {err:?}"
+    );
+}
+
+fn assert_unexpected_field(err: TixDiagnosticKind, expected_field: &str) {
+    assert!(
+        matches!(err, TixDiagnosticKind::UnexpectedField { ref field, .. } if field == expected_field),
+        "expected UnexpectedField `{expected_field}`, got: {err:?}"
+    );
+}
+
+// Closed patterns reject extra arguments, as Nix does at runtime
+// ("called with unexpected argument").
+#[test]
+fn closed_pattern_rejects_extra_field() {
+    assert_unexpected_field(get_check_error("({ a }: a) { a = 1; b = 2; }"), "b");
+}
+
+#[test]
+fn closed_default_pattern_rejects_extra_field() {
+    assert_unexpected_field(get_check_error("({ a ? 1 }: a) { b = 2; }"), "b");
+}
+
+test_case!(
+    open_pattern_accepts_extra_field,
+    "({ a, ... }: a) { a = 1; b = 2; }",
+    Int
+);
+
+/// An argument whose fields aren't all known can't be rejected.
+#[test]
+fn closed_pattern_accepts_open_argument() {
+    get_inferred_root("x: ({ a }: a) (x // { a = 1; })");
+}
+
+#[test]
+fn closed_stub_record_rejects_extra_field_with_suggestion() {
+    let registry = registry_from_tix("val f :: { short?: string } -> int;");
+    let (_module, result) = check_str_with_aliases(r#"f { shrt = "e"; }"#, &registry);
+    let err = result.expect_err("`shrt` is not a field of the closed record").kind;
+    assert!(
+        matches!(
+            err,
+            TixDiagnosticKind::UnexpectedField { ref field, suggestion: Some(ref s), .. }
+                if field == "shrt" && s == "short"
+        ),
+        "expected UnexpectedField `shrt` suggesting `short`, got: {err:?}"
     );
 }
 

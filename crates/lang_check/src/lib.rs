@@ -505,6 +505,13 @@ pub enum InferenceError {
         available: Vec<smol_str::SmolStr>,
     },
 
+    /// A closed attrset type was given a field it doesn't declare.
+    #[error("Unexpected field: {field:?}")]
+    UnexpectedField {
+        field: smol_str::SmolStr,
+        expected: Vec<smol_str::SmolStr>,
+    },
+
     #[error("Can not do binary operation ({:?}) ({:?}) ({:?})", .0.0, .0.1, .0.2)]
     InvalidBinOp(Box<(OverloadBinOp, Ty<TyId>, Ty<TyId>)>),
 

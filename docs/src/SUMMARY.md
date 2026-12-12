@@ -27,6 +27,7 @@
   - [E014: Unknown Type](./diagnostics/e014.md)
   - [E015: Invalid String Interpolation](./diagnostics/e015.md)
   - [E016: Cyclic Type Import](./diagnostics/e016.md)
+  - [E017: Unexpected Field](./diagnostics/e017.md)
 
 ---
 

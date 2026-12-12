@@ -86,6 +86,11 @@ pub enum TixDiagnosticKind {
         available_fields: Vec<SmolStr>,
         suggestion: Option<SmolStr>,
     },
+    UnexpectedField {
+        field: SmolStr,
+        expected_fields: Vec<SmolStr>,
+        suggestion: Option<SmolStr>,
+    },
     InvalidBinOp {
         op: OverloadBinOp,
         lhs_ty: DiagTy,
@@ -165,7 +170,7 @@ pub enum TixDiagnosticKind {
 // Diagnostic Error Codes
 // ==============================================================================
 //
-// Every diagnostic has a stable error code (E001–E016) that appears in CLI
+// Every diagnostic has a stable error code (E001–E017) that appears in CLI
 // output (`error[E001]: ...`) and as a clickable link in the LSP.  Once
 // assigned, a code never changes meaning — new diagnostics get new codes.
 
@@ -190,6 +195,7 @@ impl TixDiagnosticKind {
             TixDiagnosticKind::ImportUnresolved { .. } => "E013",
             TixDiagnosticKind::InvalidInterpolation { .. } => "E015",
             TixDiagnosticKind::CyclicTypeImport { .. } => "E016",
+            TixDiagnosticKind::UnexpectedField { .. } => "E017",
         }
     }
 
@@ -249,6 +255,27 @@ impl fmt::Display for TixDiagnosticKind {
                 if !available_fields.is_empty() {
                     write!(f, " (available fields: ")?;
                     for (i, name) in available_fields.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "`{name}`")?;
+                    }
+                    write!(f, ")")?;
+                }
+                Ok(())
+            }
+            TixDiagnosticKind::UnexpectedField {
+                field,
+                expected_fields,
+                suggestion,
+            } => {
+                write!(f, "unexpected field `{field}`")?;
+                if let Some(suggestion) = suggestion {
+                    write!(f, ", did you mean `{suggestion}`?")?;
+                }
+                if !expected_fields.is_empty() {
+                    write!(f, " (expected fields: ")?;
+                    for (i, name) in expected_fields.iter().enumerate() {
                         if i > 0 {
                             write!(f, ", ")?;
                         }
@@ -630,6 +657,14 @@ fn error_to_diagnostic(
             TixDiagnosticKind::MissingField {
                 field: field.clone(),
                 available_fields: available.clone(),
+                suggestion,
+            }
+        }
+        InferenceError::UnexpectedField { field, expected } => {
+            let suggestion = suggest_similar(field, expected.iter());
+            TixDiagnosticKind::UnexpectedField {
+                field: field.clone(),
+                expected_fields: expected.clone(),
                 suggestion,
             }
         }

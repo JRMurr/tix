@@ -20,3 +20,4 @@ Every tix diagnostic has a stable error code. Codes never change meaning once as
 | [E014](./e014.md) | Configurable | Type could not be inferred |
 | [E015](./e015.md) | Error | Invalid string interpolation |
 | [E016](./e016.md) | Warning | Cyclic type import |
+| [E017](./e017.md) | Error | Unexpected field |

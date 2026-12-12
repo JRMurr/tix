@@ -690,6 +690,23 @@ impl CheckCtx<'_> {
             }
         }
 
+        // A closed sup without a dyn field accepts no other fields: Nix rejects
+        // `({ a }: a) { a = 1; b = 2; }` with "unexpected argument". Only the
+        // sub's named fields are known to exist, so its open rest and dyn
+        // fields can't be rejected.
+        if !sup_attr.open && sup_attr.dyn_ty.is_none() {
+            if let Some(extra) = sub_attr
+                .fields
+                .keys()
+                .find(|key| !sup_attr.fields.contains_key(*key))
+            {
+                return Err(InferenceError::UnexpectedField {
+                    field: extra.clone(),
+                    expected: sup_attr.fields.keys().cloned().collect(),
+                });
+            }
+        }
+
         // Propagate dyn_ty constraints: if both attrsets have a dynamic field
         // type, the sub's dyn_ty must be a subtype of the sup's dyn_ty.
         if let (Some(sub_dyn), Some(sup_dyn)) = (sub_attr.dyn_ty, sup_attr.dyn_ty) {
@@ -753,11 +770,39 @@ impl CheckCtx<'_> {
                     }
                 }
 
+                // Same rules as `constrain_attrsets`: a closed sup without a
+                // dyn field rejects fields it doesn't name.
+                if !sup_attr.open && sup_attr.dyn_ty.is_none() {
+                    if let Some(extra) = frozen_attr
+                        .fields
+                        .keys()
+                        .find(|key| !sup_attr.fields.contains_key(*key))
+                    {
+                        return Err(InferenceError::UnexpectedField {
+                            field: extra.clone(),
+                            expected: sup_attr.fields.keys().cloned().collect(),
+                        });
+                    }
+                }
+
                 // Propagate dyn_ty constraints.
                 if let (Some(frozen_dyn), Some(sup_dyn)) = (frozen_attr.dyn_ty, sup_attr.dyn_ty) {
                     let dyn_owned = OwnedTy::new(owned.arena.clone(), frozen_dyn);
                     let dyn_ty = self.intern_frozen_owned_ty(&dyn_owned);
                     self.constrain(dyn_ty, sup_dyn)?;
+                }
+
+                // Fields the sup doesn't name fall under the sup's dyn_ty.
+                if let Some(sup_dyn) = sup_attr.dyn_ty {
+                    for (key, &frozen_field_ref) in &frozen_attr.fields {
+                        if sup_attr.fields.contains_key(key) {
+                            continue;
+                        }
+
+                        let field_owned = OwnedTy::new(owned.arena.clone(), frozen_field_ref);
+                        let field_ty = self.intern_frozen_owned_ty(&field_owned);
+                        self.constrain(field_ty, sup_dyn)?;
+                    }
                 }
 
                 Ok(())

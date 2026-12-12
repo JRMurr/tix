@@ -1505,6 +1505,10 @@ fn render_diagnostics(
             TixDiagnosticKind::MissingField {
                 suggestion: Some(s),
                 ..
+            }
+            | TixDiagnosticKind::UnexpectedField {
+                suggestion: Some(s),
+                ..
             } => Some(format!("did you mean `{s}`?")),
             _ => None,
         };
