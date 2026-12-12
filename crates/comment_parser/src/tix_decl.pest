@@ -16,6 +16,6 @@ tix_file = { SOI ~ tix_declaration* ~ EOI }
 
 tix_declaration = _{ type_alias_decl | val_decl | module_decl }
 
-type_alias_decl = { doc_block? ~ source_annotation? ~ "type" ~ user_type ~ "=" ~ type_expr ~ ";" }
+type_alias_decl = { doc_block? ~ source_annotation? ~ "type" ~ user_type ~ type_params? ~ "=" ~ type_expr ~ ";" }
 val_decl        = { doc_block? ~ source_annotation? ~ "val" ~ identifier ~ "::" ~ type_expr ~ ";" }
 module_decl     = { doc_block? ~ source_annotation? ~ "module" ~ identifier ~ "{" ~ tix_declaration* ~ "}" }

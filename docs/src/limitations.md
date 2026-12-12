@@ -61,6 +61,8 @@ Narrowing works well for most common patterns (see [Type System](./type-system.m
 
 - Hovering over a value whose type is a partially unfolded recursive alias may show a bare type variable at the point where the alias recurs; the annotated binding itself displays the alias name.
 - An inline recursive alias (`# type Tree = ...` in a `.nix` file) is file-scoped. When such a type crosses an `import` into a file that does not know the alias, the recursion point becomes `any`. Put the alias in a `.tix` stub to keep it.
+- A parameterized alias can only recurse with its parameters unchanged. Deep mapped types like `type DeepPartial(r) = Map(r, k -> a -> DeepPartial(a))` are rejected: with no type-level conditional they could not stop at non-record leaves anyway, which is also why `lib.mapAttrsRecursive` keeps an untyped `{ ... }` result.
+- The LSP does not validate stubs: a malformed alias application in a `.tix` file (wrong argument count) silently becomes `any` there. `tix check`/`tix inspect` report it at load.
 
 ## Stubs
 

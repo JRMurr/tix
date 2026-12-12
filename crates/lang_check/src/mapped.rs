@@ -380,6 +380,8 @@ fn walk_parsed(
         ParsedTy::Union(members) | ParsedTy::Intersection(members) => {
             members.iter().for_each(|member| go(&member.0));
         }
+        ParsedTy::Abs { body, .. } => go(&body.0),
+        ParsedTy::App { args, .. } => args.iter().for_each(|arg| go(&arg.0)),
         ParsedTy::TyVar(TypeVarValue::Reference(_))
         | ParsedTy::Primitive(_)
         | ParsedTy::StrLit(_)

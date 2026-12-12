@@ -316,12 +316,18 @@ pub(crate) fn collect_union_all_fields(ty: &OwnedTy) -> BTreeMap<SmolStr, OwnedT
     }
 }
 
-/// The type's alias name, if it's a Named type.
+/// The type's alias name, if it's a Named type. An applied alias
+/// (`Overridable(int)`) gives the alias's own name (`Overridable`).
 pub(crate) fn extract_alias_name(ty: &OwnedTy) -> Option<SmolStr> {
     match ty.through_externs().get() {
-        OutputTy::Named(name, _) => Some(name.clone()),
+        OutputTy::Named(name, _) => Some(alias_base_name(name)),
         _ => None,
     }
+}
+
+/// `Overridable` for a `Named` shown as `Overridable(int)`.
+pub(crate) fn alias_base_name(name: &str) -> SmolStr {
+    SmolStr::from(name.split_once('(').map_or(name, |(base, _)| base))
 }
 
 // Re-export from lang_check::aliases for backward compatibility within the LSP crate.
@@ -448,6 +454,16 @@ mod tests {
         let fields = collect_attrset_fields(&ty);
         assert_eq!(fields.len(), 1);
         assert_eq!(prim(&fields["x"]), OutputTy::Primitive(PrimitiveTy::Int));
+    }
+
+    #[test]
+    fn applied_alias_name_is_the_alias() {
+        let mut arena = TypeArena::new();
+        let int = mk_int(&mut arena);
+        let ty_ref = arena.intern(OutputTy::Named(SmolStr::from("Overridable(int)"), int));
+        let node = arena[ty_ref].clone();
+        let ty = owned(arena, node);
+        assert_eq!(extract_alias_name(&ty).as_deref(), Some("Overridable"));
     }
 
     #[test]

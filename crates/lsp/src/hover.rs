@@ -358,7 +358,7 @@ fn try_select_field_doc(
                 let inference = analysis.inference_result()?;
                 if let Some(&ty_ref) = inference.expr_ty_map.get(current) {
                     if let OutputTy::Named(alias_name, _) = &inference.arena[ty_ref] {
-                        let alias_name = alias_name.clone();
+                        let alias_name = crate::ty_nav::alias_base_name(alias_name);
                         path.reverse();
                         return docs
                             .field_doc(alias_name.as_str(), &path)

@@ -28,6 +28,9 @@ mod pbt;
 #[cfg(test)]
 mod signature_tests;
 
+#[cfg(test)]
+mod alias_app_tests;
+
 use aliases::TypeAliasRegistry;
 use comment_parser::{ParsedTy, TypeVarValue};
 use derive_more::Debug;
@@ -106,6 +109,9 @@ fn collect_typeof_names(ty: &ParsedTy, out: &mut HashSet<smol_str::SmolStr>) {
             for m in members {
                 collect_typeof_names(&m.0, out);
             }
+        }
+        ParsedTy::Abs { .. } | ParsedTy::App { .. } => {
+            ty.for_each_child(&mut |child| collect_typeof_names(child, out));
         }
         // Leaf variants: Primitive, TyVar, Top, Bottom, ImportType, TypeOfImport
         _ => {}

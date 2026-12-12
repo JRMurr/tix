@@ -750,6 +750,9 @@ fn collect_paths(ty: &ParsedTy, visit: &mut impl FnMut(&ParsedTy)) {
                 collect_paths(&m.0, visit);
             }
         }
+        ParsedTy::Abs { .. } | ParsedTy::App { .. } => {
+            ty.for_each_child(&mut |child| collect_paths(child, visit));
+        }
         // Leaves (TypeOf(name) references a local binding, not a file path).
         _ => {}
     }

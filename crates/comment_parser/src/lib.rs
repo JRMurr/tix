@@ -1,9 +1,12 @@
+mod alias_app;
+pub use alias_app::{AppError, HeadLookup, MAPPER_ALIAS_PARAMS};
 mod collect;
 mod collect_shared;
 pub mod tix_collect;
 pub mod tix_parser;
 mod type_expr_collect;
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
@@ -359,6 +362,20 @@ pub enum ParsedTy {
         mapper: ParsedTyRef,
         mods: MapMods,
     },
+    /// Body of a parameterized alias `type Pair(a, b) = ...`. Only at the
+    /// top of an alias body; `params` are bound in `body`.
+    #[debug("Abs({params:?}, {body:?})")]
+    Abs {
+        params: Vec<SmolStr>,
+        body: ParsedTyRef,
+    },
+    /// `Pair(int, string)`: a parameterized alias applied to arguments.
+    /// `head` is a `Reference` or an `ImportType`.
+    #[debug("App({head:?}, {args:?})")]
+    App {
+        head: ParsedTyRef,
+        args: Vec<ParsedTyRef>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -421,6 +438,17 @@ impl ParsedTy {
             ParsedTy::Map { src, mapper, .. } => {
                 src.0.collect_free_vars(set);
                 mapper.0.collect_free_vars(set);
+            }
+            ParsedTy::Abs { params, body } => {
+                let mut body_vars = body.0.free_vars();
+                for param in params {
+                    body_vars.remove(&TypeVarValue::Generic(param.clone()));
+                }
+                set.extend(body_vars);
+            }
+            ParsedTy::App { head, args } => {
+                head.0.collect_free_vars(set);
+                args.iter().for_each(|arg| arg.0.collect_free_vars(set));
             }
         }
     }
@@ -502,6 +530,17 @@ impl ParsedTy {
                 mapper: ParsedTyRef::from(mapper.0.rename_generics(suffix)),
                 mods: *mods,
             },
+            // Renaming params with their occurrences keeps the binding.
+            ParsedTy::Abs { params, body } => ParsedTy::Abs {
+                params: params
+                    .iter()
+                    .map(|param| SmolStr::from(format!("{param}${suffix}")))
+                    .collect(),
+                body: ParsedTyRef::from(body.0.rename_generics(suffix)),
+            },
+            ParsedTy::App { .. } => {
+                self.map_children(&mut |child| child.0.rename_generics(suffix).into())
+            }
         }
     }
 
@@ -534,24 +573,31 @@ impl ParsedTy {
             ParsedTy::Map { src, mapper, .. } => {
                 src.0.contains_union() || mapper.0.contains_union()
             }
+            ParsedTy::Abs { body, .. } => body.0.contains_union(),
+            ParsedTy::App { args, .. } => args.iter().any(|arg| arg.0.contains_union()),
         }
     }
 
-    /// Follow alias references until a non-alias type (or an unknown alias).
-    /// Depth-guarded against cyclic aliases.
-    pub fn resolve_alias<'s, 'a: 's, F>(&'s self, lookup: &F) -> &'s ParsedTy
+    /// Follow alias references and applications until a non-alias type (or
+    /// an unknown alias). Depth-guarded against cyclic aliases.
+    pub fn resolve_alias<'s, 'a: 's, F>(&'s self, lookup: &F) -> Cow<'s, ParsedTy>
     where
         F: Fn(&str) -> Option<&'a ParsedTy>,
     {
-        let mut ty = self;
+        let mut ty = Cow::Borrowed(self);
         for _ in 0..ALIAS_DEPTH_LIMIT {
-            let ParsedTy::TyVar(TypeVarValue::Reference(name)) = ty else {
+            if let Some(expanded) = ty.expand_app(lookup) {
+                ty = Cow::Owned(expanded);
+                continue;
+            }
+            let ParsedTy::TyVar(TypeVarValue::Reference(name)) = &*ty else {
                 return ty;
             };
-            let Some(body) = lookup(name) else {
-                return ty;
-            };
-            ty = body;
+            match lookup(name) {
+                // A parameterized alias needs arguments.
+                Some(body) if body.alias_params().is_empty() => ty = Cow::Borrowed(body),
+                _ => return ty,
+            }
         }
         ty
     }
@@ -564,13 +610,13 @@ impl ParsedTy {
         F: Fn(&str) -> Option<&'a ParsedTy>,
     {
         let mut arity = 0;
-        let mut ty = self.resolve_alias(lookup);
+        let mut ty = self.resolve_alias(lookup).into_owned();
         while let ParsedTy::Lambda { body, .. } = ty {
             arity += 1;
             if arity == ALIAS_DEPTH_LIMIT {
                 break;
             }
-            ty = body.0.resolve_alias(lookup);
+            ty = body.0.resolve_alias(lookup).into_owned();
         }
         arity
     }
@@ -584,15 +630,15 @@ impl ParsedTy {
     where
         F: Fn(&str) -> Option<&'a ParsedTy>,
     {
-        let mut ty = self;
+        let mut ty = self.clone();
         for _ in 0..ALIAS_DEPTH_LIMIT {
-            let ParsedTy::Lambda { param, body } = ty.resolve_alias(lookup) else {
+            let ParsedTy::Lambda { param, body } = ty.resolve_alias(lookup).into_owned() else {
                 return ty.contains_union_resolving(lookup);
             };
             if param_has_union(&param.0, lookup) {
                 return true;
             }
-            ty = &body.0;
+            ty = (*body.0).clone();
         }
 
         // Recursive function alias (`Stream = int -> Stream`): no union found
@@ -636,6 +682,11 @@ impl ParsedTy {
             ParsedTy::TyVar(TypeVarValue::Reference(name)) => {
                 lookup(name).is_some_and(|body| body.contains_resolving(lookup, target, depth + 1))
             }
+            ParsedTy::App { args, .. } => match self.expand_app(lookup) {
+                Some(expanded) => expanded.contains_resolving(lookup, target, depth + 1),
+                None => args.iter().any(search),
+            },
+            ParsedTy::Abs { body, .. } => search(body),
             ParsedTy::TyVar(TypeVarValue::Generic(_))
             | ParsedTy::Primitive(_)
             | ParsedTy::StrLit(_)
@@ -683,14 +734,14 @@ fn param_has_union<'a, F>(param: &ParsedTy, lookup: &F) -> bool
 where
     F: Fn(&str) -> Option<&'a ParsedTy>,
 {
-    let ParsedTy::AttrSet(attr) = param.resolve_alias(lookup) else {
+    let ParsedTy::AttrSet(attr) = &*param.resolve_alias(lookup) else {
         return param.contains_union_resolving(lookup);
     };
 
     attr.fields
         .values()
         .chain(attr.dyn_ty.as_ref())
-        .any(|field| match field.0.resolve_alias(lookup) {
+        .any(|field| match &*field.0.resolve_alias(lookup) {
             ParsedTy::AttrSet(_) => false,
             _ => field.0.contains_union_resolving(lookup),
         })
@@ -1175,6 +1226,78 @@ mod conformance_tests {
                 parse_tix_file(&format!("val x :: {expr};")).is_err(),
                 "tix accepted {expr}"
             );
+        }
+    }
+
+    // ---- Parameterized aliases ----
+
+    fn reference(name: &str) -> ParsedTyRef {
+        ParsedTy::TyVar(TypeVarValue::Reference(name.into())).into()
+    }
+
+    #[test]
+    fn alias_application() {
+        for expr in [
+            "Overridable(int)",
+            "Pair(int, [a])",
+            "Overridable(a -> b) -> Pair(Foo, { x: int })",
+            "Map(f, Wrap)",
+            "[Overridable(Overridable(int))]",
+            "import(\"./a.nix\").Endo(int)",
+        ] {
+            assert_conformance(expr);
+        }
+    }
+
+    #[test]
+    fn alias_application_structure() {
+        assert_eq!(
+            parse_via_tix("Pair(int, [a])"),
+            ParsedTy::App {
+                head: reference("Pair"),
+                args: vec![known_ty!(int).into(), known_ty!([(# "a")]).into()],
+            },
+        );
+        assert_eq!(
+            parse_via_tix("import(\"./a.nix\").Endo(int)"),
+            ParsedTy::App {
+                head: ParsedTy::ImportType("./a.nix".into(), "Endo".into()).into(),
+                args: vec![known_ty!(int).into()],
+            },
+        );
+    }
+
+    #[test]
+    fn parameterized_alias_declaration() {
+        let file = parse_tix_file("type Overridable(t) = t | (t -> t);").expect("parse");
+        let TixDeclaration::TypeAlias { name, body, .. } = &file.declarations[0] else {
+            panic!("not an alias: {:?}", file.declarations[0]);
+        };
+        assert_eq!(name, "Overridable");
+        assert_eq!(
+            *body,
+            ParsedTy::Abs {
+                params: vec!["t".into()],
+                body: known_ty!(union!((# "t"), ((# "t") -> (# "t")))).into(),
+            },
+        );
+    }
+
+    #[test]
+    fn inline_parameterized_alias() {
+        let (name, body) = parse_inline_type_alias("type Endo(t) = t -> t;").expect("alias");
+        assert_eq!(name, "Endo");
+        assert!(matches!(body, ParsedTy::Abs { .. }), "{body:?}");
+    }
+
+    #[test]
+    fn parameterized_alias_rejects_bad_params() {
+        for decl in [
+            "type Pair(a, a) = [a];",
+            "type Empty() = int;",
+            "type Upper(T) = T;",
+        ] {
+            assert!(parse_tix_file(decl).is_err(), "accepted {decl}");
         }
     }
 

@@ -31,6 +31,29 @@ pub fn collect_tix_file(pairs: Pairs<Rule>) -> Result<TixDeclFile, CollectError>
     })
 }
 
+/// Consume the `(a, b)` params of a parameterized alias, if present.
+fn take_type_params(
+    inner: &mut Pairs<Rule>,
+    alias: &SmolStr,
+) -> Result<Option<Vec<SmolStr>>, CollectError> {
+    if inner.peek().map(|p| p.as_rule()) != Some(Rule::type_params) {
+        return Ok(None);
+    }
+
+    let mut params: Vec<SmolStr> = Vec::new();
+    for param in inner.next().expect("peeked").into_inner() {
+        let name = SmolStr::from(param.as_str());
+        if params.contains(&name) {
+            return Err(err_at_pair(
+                format!("type alias '{alias}' repeats param `{name}`"),
+                &param,
+            ));
+        }
+        params.push(name);
+    }
+    Ok(Some(params))
+}
+
 fn collect_tix_file_inner(
     pairs: Pairs<Rule>,
     declarations: &mut Vec<TixDeclaration>,
@@ -54,6 +77,8 @@ fn collect_tix_file_inner(
                     .as_str()
                     .into();
 
+                let params = take_type_params(&mut inner, &name)?;
+
                 // Set path context so field-level doc comments in the body
                 // get the correct prefix (e.g. ["Config", "services", "enable"]).
                 ctx.set_path(vec![name.clone()]);
@@ -61,6 +86,14 @@ fn collect_tix_file_inner(
                     CollectError::new(format!("type alias '{name}' has empty body"))
                 })?;
                 ctx.set_path(Vec::new());
+
+                let body = match params {
+                    Some(params) => crate::ParsedTy::Abs {
+                        params,
+                        body: body.into(),
+                    },
+                    None => body,
+                };
 
                 declarations.push(TixDeclaration::TypeAlias {
                     name,

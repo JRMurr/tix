@@ -435,7 +435,30 @@ impl TypeAliasRegistry {
                     // like `val python3Packages :: Python313Packages;` inside
                     // `module pkgs { ... }`).
                     self.register_nested_module_aliases(declarations);
+                    self.register_module_type_aliases(declarations);
                 }
+            }
+        }
+    }
+
+    /// Register `type` declarations inside a module (at any depth) as
+    /// top-level aliases: module vals refer to them by bare name.
+    fn register_module_type_aliases(&mut self, declarations: &[TixDeclaration]) {
+        for decl in declarations {
+            match decl {
+                TixDeclaration::TypeAlias {
+                    name, body, doc, ..
+                } => {
+                    self.aliases.insert(name.clone(), body.clone());
+                    if let Some(doc) = doc {
+                        Arc::make_mut(&mut self.docs).insert_decl_doc(name.clone(), doc.clone());
+                    }
+                }
+                TixDeclaration::Module {
+                    declarations: nested,
+                    ..
+                } => self.register_module_type_aliases(nested),
+                TixDeclaration::ValDecl { .. } => {}
             }
         }
     }
@@ -787,27 +810,61 @@ impl TypeAliasRegistry {
         }
     }
 
-    /// Validate the registry for unguarded cycles in alias references.
+    /// Validate the registry's aliases and vals.
     ///
     /// Recursion beneath a list, lambda, or attrset constructor is a valid
     /// recursive type (`type Node = { next: Node | null }`). A cycle with no
     /// constructor on it (`type A = A`, `type A = A | int`, `type A = B; type
-    /// B = A`) has no finite meaning and is rejected. Returns `Err` with the
-    /// names involved in such cycles.
-    pub fn validate(&self) -> Result<(), Vec<SmolStr>> {
-        let mut cycles = Vec::new();
+    /// B = A`) has no finite meaning and is rejected, as are malformed alias
+    /// applications and recursion that changes a parameterized alias's
+    /// arguments.
+    pub fn validate(&self) -> Result<(), Vec<AliasError>> {
+        let mut errors = Vec::new();
         let mut visited = HashMap::<SmolStr, VisitState>::default();
 
         for name in self.aliases.keys() {
             if self.has_unguarded_cycle(name, 0, &mut visited) {
-                cycles.push(name.clone());
+                errors.push(AliasError::Cycle(name.clone()));
             }
         }
 
-        if cycles.is_empty() {
+        let lookup = |head: &ParsedTy| self.lookup_head(head);
+        let decls = self.aliases.iter().chain(&self.global_vals);
+        for (decl, ty) in decls {
+            for error in ty.app_errors(&lookup) {
+                errors.push(AliasError::App {
+                    decl: decl.clone(),
+                    error,
+                });
+            }
+        }
+
+        for (alias, body) in &self.aliases {
+            if let Some(usage) = non_regular_use(alias, body) {
+                errors.push(AliasError::NonRegular {
+                    alias: alias.clone(),
+                    usage,
+                });
+            }
+        }
+
+        if errors.is_empty() {
             Ok(())
         } else {
-            Err(cycles)
+            Err(errors)
+        }
+    }
+
+    /// How an application head resolves against this registry. Imports are
+    /// resolved per file, so they are unchecked here.
+    pub fn lookup_head(&self, head: &ParsedTy) -> comment_parser::HeadLookup<'_> {
+        use comment_parser::{HeadLookup, TypeVarValue};
+        match head {
+            ParsedTy::TyVar(TypeVarValue::Reference(name)) => match self.aliases.get(name) {
+                Some(body) => HeadLookup::Alias(body),
+                None => HeadLookup::Unknown,
+            },
+            _ => HeadLookup::Unchecked,
         }
     }
 
@@ -850,6 +907,94 @@ impl TypeAliasRegistry {
         visited.insert(name.clone(), VisitState::Done);
         false
     }
+}
+
+/// An invalid alias declaration or use, from [`TypeAliasRegistry::validate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AliasError {
+    /// `type A = A | int`: no constructor between the alias and itself.
+    Cycle(SmolStr),
+    /// A malformed application in the alias or val `decl`.
+    App {
+        decl: SmolStr,
+        error: comment_parser::AppError,
+    },
+    /// `type Nest(a) = { next: Nest([a]) }`: each unfolding has new
+    /// arguments, so there is no finite type.
+    NonRegular { alias: SmolStr, usage: String },
+}
+
+impl std::fmt::Display for AliasError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AliasError::Cycle(alias) => write!(f, "`{alias}`: unguarded cyclic type alias"),
+            AliasError::App { decl, error } => write!(f, "`{decl}`: {error}"),
+            AliasError::NonRegular { alias, usage } => write!(
+                f,
+                "`{alias}`: recursive use `{usage}` must pass the params unchanged"
+            ),
+        }
+    }
+}
+
+/// A use of parameterized alias `alias` in its own `body` whose arguments
+/// are not its params in order, rendered as written.
+fn non_regular_use(alias: &SmolStr, body: &ParsedTy) -> Option<String> {
+    use comment_parser::TypeVarValue;
+
+    let params = body.alias_params();
+    if params.is_empty() {
+        return None;
+    }
+
+    let is_param = |arg: &ParsedTyRef, param: &SmolStr| matches!(&*arg.0, ParsedTy::TyVar(TypeVarValue::Generic(name)) if name == param);
+    let mut found = None;
+    let mut visit = |ty: &ParsedTy| {
+        let ParsedTy::App { head, args } = ty else {
+            return;
+        };
+        let is_self = matches!(&*head.0, ParsedTy::TyVar(TypeVarValue::Reference(n)) if n == alias);
+        let regular =
+            args.len() == params.len() && args.iter().zip(params).all(|(a, p)| is_param(a, p));
+        if is_self && !regular && found.is_none() {
+            found = Some(render_app(alias, args, &TypeAliasRegistry::default()));
+        }
+    };
+    walk_parsed(body, &mut visit);
+    found
+}
+
+/// Visit every node of `ty`.
+fn walk_parsed(ty: &ParsedTy, visit: &mut impl FnMut(&ParsedTy)) {
+    visit(ty);
+    ty.for_each_child(&mut |child| walk_parsed(child, visit));
+}
+
+/// The display name of alias `name` applied to `args`: `Name(arg, ...)`.
+/// `None` unless every argument is ground: an output type renames
+/// variables, so a name spelling one would lie.
+pub fn applied_alias_name(
+    name: &str,
+    args: &[ParsedTyRef],
+    registry: &TypeAliasRegistry,
+) -> Option<SmolStr> {
+    args.iter()
+        .all(|arg| arg.0.is_ground())
+        .then(|| render_app(name, args, registry).into())
+}
+
+/// `Name(arg, ...)` with each argument shown as an output type.
+fn render_app(name: &str, args: &[ParsedTyRef], registry: &TypeAliasRegistry) -> String {
+    let mut arena = TypeArena::default();
+    let args: Vec<String> = args
+        .iter()
+        .map(|arg| {
+            let ty = parsed_ty_to_output_ty(&arg.0, registry, &mut arena, 0);
+            let ty = arena.intern(ty);
+            arena.display(ty).to_string()
+        })
+        .collect();
+    format!("{name}({})", args.join(", "))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1016,6 +1161,13 @@ fn collect_references_inner(ty: &ParsedTy, depth: usize, refs: &mut Vec<(SmolStr
             collect_references_inner(&src.0, depth, refs);
             collect_references_inner(&mapper.0, depth, refs);
         }
+        ParsedTy::Abs { body, .. } => collect_references_inner(&body.0, depth, refs),
+        ParsedTy::App { head, args } => {
+            collect_references_inner(&head.0, depth, refs);
+            for arg in args {
+                collect_references_inner(&arg.0, depth, refs);
+            }
+        }
     }
 }
 
@@ -1075,6 +1227,10 @@ fn parsed_ty_to_output_ty_inner(
             let Some(alias_body) = registry.get(name) else {
                 return OutputTy::TyVar(0);
             };
+            // A parameterized alias needs arguments.
+            if !alias_body.alias_params().is_empty() {
+                return OutputTy::TyVar(0);
+            }
 
             in_progress.push(name.clone());
             let inner = recurse!(alias_body);
@@ -1151,6 +1307,35 @@ fn parsed_ty_to_output_ty_inner(
                 mods: *mods,
             }
         }
+        ParsedTy::App { head, args } => {
+            let ParsedTy::TyVar(TypeVarValue::Reference(name)) = &*head.0 else {
+                return OutputTy::TyVar(0);
+            };
+            let Some(expanded) = ty.expand_app(&|name| registry.get(name)) else {
+                return OutputTy::TyVar(0);
+            };
+            let display = applied_alias_name(name, args, registry);
+
+            // Re-entering the alias: regular recursion shows its name, and
+            // non-regular recursion (no finite unfolding) stops.
+            if in_progress.contains(name) {
+                return match display {
+                    Some(display) => OutputTy::Named(display, arena.intern(OutputTy::TyVar(0))),
+                    None => OutputTy::TyVar(0),
+                };
+            }
+
+            in_progress.push(name.clone());
+            let inner = recurse!(&expanded);
+            in_progress.pop();
+
+            match display {
+                Some(display) => OutputTy::Named(display, arena.intern(inner)),
+                None => inner,
+            }
+        }
+        // A parameterized alias's body, its params unknown.
+        ParsedTy::Abs { body, .. } => recurse!(&body.0),
         ParsedTy::Top => OutputTy::Top,
         ParsedTy::Bottom => OutputTy::Bottom,
         // Type-level operators are not resolvable at the ParsedTy→OutputTy level
@@ -2389,6 +2574,36 @@ mod hegel_tests {
         let as_bool = outcome("val p :: a -> bool;", nix);
 
         assert_eq!(as_pred, as_bool, "asserted: {asserted}, nix: {nix}");
+    }
+
+    /// Applications of `f :: T -> T` to assorted values.
+    const ENDO_USES: &[&str] = &[
+        "f 1",
+        "f null",
+        "f \"s\"",
+        "f [ 1 ]",
+        "f { a = 1; }",
+        "f (x: x)",
+    ];
+
+    /// A parameterized alias checks like its expansion.
+    #[hegel::test]
+    fn alias_application_checks_like_expansion(tc: hegel::TestCase) {
+        let arg = tc.draw(raw_tys(DEPTH));
+        tc.assume(printable(&arg));
+        let nix = tc.draw(hegel::generators::sampled_from(ENDO_USES.to_vec()));
+
+        let mut arena = TypeArena::new();
+        let arg = intern_raw(&mut arena, &arg);
+        let arg = arena.display(arg).to_string();
+
+        let applied = outcome(
+            &format!("type Endo(t) = t -> t; val f :: Endo({arg});"),
+            nix,
+        );
+        let expanded = outcome(&format!("val f :: ({arg}) -> ({arg});"), nix);
+
+        assert_eq!(applied, expanded, "arg: {arg}, nix: {nix}");
     }
 
     #[hegel::test]

@@ -150,7 +150,8 @@ fn is_negatable(ty: &ParsedTy) -> bool {
         | ParsedTy::Lambda { .. }
         | ParsedTy::AttrSet(_)
         | ParsedTy::Pred(_)
-        | ParsedTy::Map { .. } => false,
+        | ParsedTy::Map { .. }
+        | ParsedTy::Abs { .. } => false,
         ParsedTy::Union(members) | ParsedTy::Intersection(members) => {
             members.iter().all(|m| is_negatable(&m.0))
         }
@@ -165,7 +166,8 @@ fn is_negatable(ty: &ParsedTy) -> bool {
         | ParsedTy::ImportType(..)
         | ParsedTy::Param(_)
         | ParsedTy::Return(_)
-        | ParsedTy::FieldAccess(..) => true,
+        | ParsedTy::FieldAccess(..)
+        | ParsedTy::App { .. } => true,
     }
 }
 
@@ -225,7 +227,8 @@ fn is_mapper(ty: &ParsedTy, arity: usize) -> bool {
         | ParsedTy::ImportType(..)
         | ParsedTy::Param(_)
         | ParsedTy::Return(_)
-        | ParsedTy::FieldAccess(..) => true,
+        | ParsedTy::FieldAccess(..)
+        | ParsedTy::App { .. } => true,
         _ => false,
     }
 }

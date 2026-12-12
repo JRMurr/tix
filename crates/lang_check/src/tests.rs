@@ -409,7 +409,7 @@ macro_rules! test_case {
     };
 }
 
-fn registry_from_tix(tix_src: &str) -> TypeAliasRegistry {
+pub(crate) fn registry_from_tix(tix_src: &str) -> TypeAliasRegistry {
     let file = comment_parser::parse_tix_file(tix_src).expect("parse tix");
     let mut registry = TypeAliasRegistry::new();
     registry.load_tix_file(&file);

@@ -89,6 +89,13 @@ command { flags = { env = { }; dry-run = { }; }; }
                                     # flags.dryrun → missing field, did you mean `dry-run`?
 ```
 
+The mapper may also be a two-parameter [alias](./annotations.md#parameterized-aliases), which gets the key and the field type:
+
+```tix
+type Wrap(k, a) = [a];
+val wrap :: f -> Map(f, Wrap);   # wrap { x = 1; } → { x: [int] }
+```
+
 Type variables used only in the mapper (`a` above) are fresh for each field, so `Map(f, k -> a -> [a])` keeps each field's own type. Variables shared with the rest of the signature are not: in `(a -> b) -> f -> Map(f, k -> x -> b)` every field is the function's `b`.
 
 ### `Partial(R)` and `Required(R)`
@@ -126,6 +133,8 @@ Import a type declaration from another file's doc comments:
 /** type: args :: import("./lib.nix").Input */
 args: args.name
 ```
+
+A [parameterized](./annotations.md#parameterized-aliases) declaration takes its arguments after the name: `import("./lib.nix").Box(int)`. Unlike a local application it displays expanded.
 
 If the type declaration is a simple type (e.g. `{ name: string }`), this only reads the target file's doc comments — no inference required.
 

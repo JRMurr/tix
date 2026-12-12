@@ -96,6 +96,7 @@ macro_rules! impl_type_expr_collection {
                 Rule::typeof_expr => collect_typeof(curr.into_inner())?,
                 Rule::import_type => collect_import_type(curr.into_inner())?,
                 Rule::applied_type => collect_applied_type(curr.into_inner(), ctx)?,
+                Rule::alias_app | Rule::import_app => collect_alias_app(curr, ctx)?,
 
                 Rule::attrset_type => collect_attrset(curr.into_inner(), ctx)?,
                 Rule::list_type => {
@@ -206,6 +207,7 @@ macro_rules! impl_type_expr_collection {
                 Rule::typeof_expr => collect_typeof(pair.into_inner()),
                 Rule::import_type => collect_import_type(pair.into_inner()),
                 Rule::applied_type => collect_applied_type(pair.into_inner(), ctx),
+                Rule::alias_app | Rule::import_app => collect_alias_app(pair, ctx),
                 Rule::atom_type
                 | Rule::paren_type
                 | Rule::type_ref
@@ -364,6 +366,42 @@ macro_rules! impl_type_expr_collection {
                     "unknown type function: {func_name}"
                 ))),
             }
+        }
+
+        /// Collect `Foo(args)` or `import("./a.nix").Foo(args)`.
+        fn collect_alias_app(
+            pair: pest::iterators::Pair<Rule>,
+            ctx: &mut $crate::collect_shared::CollectCtx,
+        ) -> Result<ParsedTy, CollectError> {
+            let rule = pair.as_rule();
+            let mut inner: Vec<_> = pair.into_inner().collect();
+            let type_args = inner
+                .pop()
+                .ok_or_else(|| CollectError::new("alias application missing arguments"))?;
+            // `inner` is `[user_type]`, or `[import_kw, string_literal, user_type]`.
+            let name = inner
+                .pop()
+                .ok_or_else(|| CollectError::new("alias application missing name"))?;
+            let name = SmolStr::from(name.as_str());
+            let head = match (rule, inner.last()) {
+                (Rule::import_app, Some(path)) => ParsedTy::ImportType(
+                    $crate::collect_shared::unquote_string_literal(path.as_str()),
+                    name,
+                ),
+                _ => ParsedTy::TyVar(TypeVarValue::Reference(name)),
+            };
+            let args = type_args
+                .into_inner()
+                .map(|arg| {
+                    collect_type_expr(arg.into_inner(), ctx)?
+                        .map(ParsedTyRef::from)
+                        .ok_or_else(|| CollectError::new("empty type argument"))
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(ParsedTy::App {
+                head: head.into(),
+                args,
+            })
         }
 
         /// Collect the arguments of `Map(R, k -> a -> T)`.

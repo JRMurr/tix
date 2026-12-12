@@ -46,8 +46,9 @@ postfix_type = { atom_type ~ ("." ~ field_access_key)* }
 field_access_key = @{ ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_" | "-")* }
 
 // Order matters: import_type/typeof_expr/applied_type must precede type_ref
-// since their keywords would otherwise match generic_ident or user_type.
-atom_type = { paren_type | list_type | attrset_type | str_lit_type | import_type | typeof_expr | applied_type | type_ref }
+// since their keywords would otherwise match generic_ident or user_type, and
+// import_app/alias_app must precede import_type/type_ref, their prefixes.
+atom_type = { paren_type | list_type | attrset_type | str_lit_type | import_app | import_type | typeof_expr | applied_type | alias_app | type_ref }
 
 // Literal string type: `"bool"`. `\"` and `\\` escape a quote and a backslash.
 str_lit_type = @{ "\"" ~ ("\\" ~ ("\"" | "\\") | !("\"" | "\\") ~ ANY)* ~ "\"" }
@@ -77,6 +78,16 @@ applied_type = {
 }
 type_func    = @{ ("Param" | "Return" | "Partial" | "Required") ~ !(ASCII_ALPHANUMERIC | "_") }
 map_kw       = @{ "Map" ~ !(ASCII_ALPHANUMERIC | "_") }
+
+// Parameterized alias applications: `Overridable(int)`, `Pair(a, [b])`,
+// `import("./a.nix").Endo(int)`.
+// Type operator names are not aliases: `Partial(f, g)` is an error.
+alias_app  = { !(type_func | map_kw) ~ user_type ~ type_args }
+import_app = { import_kw ~ "(" ~ string_literal ~ ")" ~ "." ~ user_type ~ type_args }
+type_args  = { "(" ~ type_expr ~ ("," ~ type_expr)* ~ ")" }
+
+// Params of a parameterized alias declaration: `type Pair(a, b) = ...`.
+type_params = { "(" ~ generic_ident ~ ("," ~ generic_ident)* ~ ")" }
 
 paren_type = { "(" ~ type_expr ~ ")" }
 list_type  = { "[" ~ type_expr ~ "]" }
