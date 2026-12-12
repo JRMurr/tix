@@ -89,7 +89,7 @@ Reference the inferred root type of another file:
 data: data.x + 1
 ```
 
-This **does** require inference of the target file. The same cycle detection as regular `import` applies — if A typeof-imports B and B imports A, the cycle is detected and the back-edge gets `⊤`. The file whose type import started the cycle gets an [E016](./diagnostics/e016.md) warning pointing at the annotation. In batch mode (`tix check`), fixpoint iteration resolves many such cycles by re-inferring until types stabilize.
+This **does** require inference of the target file. The same cycle handling as regular `import` applies — if A typeof-imports B and B imports A, the back-edge starts as `⊤` and both files are re-inferred until their types stabilize. A type import whose target's inference leads back to the annotated file gets an [E016](./diagnostics/e016.md) warning pointing at the annotation.
 
 ## Composition
 

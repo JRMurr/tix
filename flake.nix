@@ -73,6 +73,8 @@
             name = "tix-code-release";
           };
 
+          tix-bombadil = import ./nix/bombadil.nix { inherit pkgs; };
+
           tix-stubs = import ./nix/stubs.nix {
             inherit pkgs;
             home-manager = home-manager;
@@ -138,7 +140,12 @@
             rust-bin = rustAttrs.binary;
             stubs = tix-stubs;
             with-stubs = tix-with-stubs;
-            inherit tix-code tix-code-dev tix-code-release;
+            inherit
+              tix-code
+              tix-code-dev
+              tix-code-release
+              tix-bombadil
+              ;
             inherit (scripts) tixc nixpkgs-test;
             docs = pkgs.stdenv.mkDerivation {
               name = "tix-docs";

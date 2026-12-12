@@ -2,7 +2,7 @@ mod common;
 
 use common::LspTestHarness;
 use indoc::indoc;
-use tower_lsp::lsp_types::*;
+use lsp_types::*;
 
 /// Go-to-type-definition on a name with a Named alias type should jump to the
 /// `.tix` file where the alias is declared.
@@ -169,6 +169,56 @@ async fn goto_type_def_plain_type_returns_null() {
         result.is_none(),
         "plain int should not have a type definition"
     );
+
+    h.shutdown().await;
+}
+
+/// Regression: context stubs recorded no declaration locations, so a
+/// module's `config` had no type definition.
+#[tokio::test]
+async fn goto_type_def_context_arg() {
+    let mut h = LspTestHarness::new(&[
+        (
+            "tix.toml",
+            indoc! {r#"
+                [context.nixos]
+                includes = ["module.nix"]
+                stubs = ["nixos.tix"]
+            "#},
+        ),
+        (
+            "nixos.tix",
+            indoc! {"
+                type NixosConfig = { networking: { hostName: string } };
+                val config :: NixosConfig;
+            "},
+        ),
+        (
+            "module.nix",
+            indoc! {"
+                { config, ... }:
+                # ^1
+                { networking.hostName = \"box\"; }
+            "},
+        ),
+    ])
+    .await;
+
+    h.open_and_wait("module.nix").await;
+
+    let m = h.markers("module.nix");
+    let result = h
+        .goto_type_def("module.nix", m[&1].line, m[&1].character)
+        .await
+        .expect("type def of config");
+
+    let GotoDefinitionResponse::Array(locs) = result else {
+        panic!("expected an array, got {result:?}");
+    };
+    let stub_uri = Url::from_file_path(h.workspace.path("nixos.tix")).unwrap();
+    assert_eq!(locs.len(), 1, "{locs:?}");
+    assert_eq!(locs[0].uri, stub_uri);
+    assert_eq!(locs[0].range.start.line, 0);
 
     h.shutdown().await;
 }

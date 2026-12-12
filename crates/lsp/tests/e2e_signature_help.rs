@@ -70,3 +70,33 @@ async fn signature_help_curried() {
 
     h.shutdown().await;
 }
+
+/// An imported function's type lives in the import's arena (`Extern`).
+#[tokio::test]
+async fn signature_help_imported_function() {
+    let mut h = LspTestHarness::new(&[
+        ("lib.nix", "{ add = x: y: x + y + 1; }"),
+        (
+            "test.nix",
+            indoc! {"
+                let lib = import ./lib.nix; in lib.add 1 2
+                #                                        ^1
+            "},
+        ),
+    ])
+    .await;
+
+    h.open_and_wait("test.nix").await;
+    let m = h.markers("test.nix");
+    let sig = h
+        .signature_help("test.nix", m[&1].line, m[&1].character)
+        .await
+        .expect("signature_help should return a result");
+
+    let signature = &sig.signatures[0];
+    let params = signature.parameters.as_ref().map_or(0, Vec::len);
+    assert_eq!(params, 2, "{}", signature.label);
+    assert_eq!(sig.active_parameter, Some(1), "{}", signature.label);
+
+    h.shutdown().await;
+}

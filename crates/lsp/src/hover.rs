@@ -11,8 +11,8 @@ use lang_ast::nameres::ResolveResult;
 use lang_ast::{AstPtr, Expr, NameKind};
 use lang_check::aliases::DocIndex;
 use lang_ty::{OutputTy, PrimitiveTy};
+use lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position, Range};
 use rowan::ast::AstNode;
-use tower_lsp::lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position, Range};
 
 use crate::state::FileSnapshot;
 
@@ -207,14 +207,7 @@ pub fn hover(
 pub(crate) struct AttrpathKeyResolution {
     pub(crate) full_path: Vec<smol_str::SmolStr>,
     pub(crate) alias_name: Option<smol_str::SmolStr>,
-    #[allow(dead_code)]
-    pub(crate) config_ty: OutputTy,
-    /// The arena that owns TyRef indices inside `config_ty`. This is either
-    /// `inference.arena` (for pattern-field types) or `context_arg_arena`
-    /// (for context-arg fallback types). All navigation of `config_ty` must
-    /// use this arena — do NOT substitute `inference.arena` here.
-    #[allow(dead_code)]
-    pub(crate) config_arena: std::sync::Arc<lang_ty::TypeArena>,
+    pub(crate) config_ty: lang_ty::OwnedTy,
 }
 
 /// Resolve an attrpath key token to its config type, full path, and alias name.
@@ -253,28 +246,18 @@ pub(crate) fn resolve_attrpath_key(
     }
 
     let first_segment = full_path.first()?;
-    // get_module_config_type returns (config_ty, is_from_context):
-    // when is_from_context=true, TyRef children belong to context_arg_arena;
-    // when false, they belong to inference.arena.
-    let (config_ty, is_from_context) = get_module_config_type(
+    let config_ty = get_module_config_type(
         analysis,
         inference,
         first_segment,
         &analysis.syntax.context_arg_types,
-        &analysis.syntax.context_arg_arena,
     )?;
-    let config_arena = if is_from_context {
-        std::sync::Arc::clone(&analysis.syntax.context_arg_arena)
-    } else {
-        std::sync::Arc::clone(&inference.arena)
-    };
-    let alias_name = extract_alias_name(&config_ty).cloned();
+    let alias_name = extract_alias_name(&config_ty);
 
     Some(AttrpathKeyResolution {
         full_path,
         alias_name,
         config_ty,
-        config_arena,
     })
 }
 
@@ -291,10 +274,7 @@ fn try_attrpath_key_hover(
     use crate::ty_nav::resolve_through_segments;
 
     let res = resolve_attrpath_key(analysis, token)?;
-    // Use config_arena — it matches whichever arena owns the TyRef indices
-    // inside config_ty (either inference.arena or context_arg_arena).
-    let arena = &*res.config_arena;
-    let resolved_ty = resolve_through_segments(arena, &res.config_ty, &res.full_path)?;
+    let resolved_ty = resolve_through_segments(&res.config_ty, &res.full_path)?;
 
     let doc = res.alias_name.as_ref().and_then(|a| {
         docs.field_doc(a.as_str(), &res.full_path)
@@ -304,15 +284,7 @@ fn try_attrpath_key_hover(
     let last_segment = res.full_path.last()?;
     let range = analysis.syntax.line_index.range(token.text_range());
     let dc = lang_ty::DisplayConfig::hover();
-    // Import the resolved node's subtree into a small scratch arena for
-    // intern+display — no full config_arena clone.
-    let mut tmp = lang_ty::TypeArena::new();
-    let mut cache = rustc_hash::FxHashMap::default();
-    let resolved_ref = lang_ty::import_node_from_arena(&mut tmp, arena, resolved_ty, &mut cache);
-    let type_display = format!(
-        "{last_segment} :: {}",
-        tmp.display_truncated(resolved_ref, &dc)
-    );
+    let type_display = format!("{last_segment} :: {}", resolved_ty.display_truncated(&dc));
 
     Some(make_hover(type_display, doc.as_deref(), range))
 }

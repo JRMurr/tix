@@ -1,6 +1,11 @@
 # Dev commands, run with `dev <command> [args]` (see github.com/JRMurr/nargs).
 # Toolchain commands (cargo, nix) come from the dev shell's PATH.
-{ inputs, pkgs, command, ... }:
+{
+  inputs,
+  pkgs,
+  command,
+  ...
+}:
 let
   stubsDir = "stubs/generated";
   nixpkgsSrc = "nixpkgs=${inputs.nixpkgs}";
@@ -42,23 +47,54 @@ in
   fmt = command "fmt" { } ''cargo fmt "$@"'';
   clippy = command "clippy" { } ''cargo clippy "$@"'';
 
-  gen-stubs = command "gen-stubs" { } ''
-    ${genStubs "nixos"}
-    ${genStubs "home-manager"}
-    ${genStubs "pkgs"}
-  '' // {
-    nixos = command "gen-stubs-nixos" { } (genStubs "nixos") // {
-      flake = command "gen-stubs-nixos-flake" { } (genStubsFlake "nixos" "--hostname");
+  gen-stubs =
+    command "gen-stubs" { } ''
+      ${genStubs "nixos"}
+      ${genStubs "home-manager"}
+      ${genStubs "pkgs"}
+    ''
+    // {
+      nixos = command "gen-stubs-nixos" { } (genStubs "nixos") // {
+        flake = command "gen-stubs-nixos-flake" { } (genStubsFlake "nixos" "--hostname");
+      };
+      home-manager = command "gen-stubs-home-manager" { } (genStubs "home-manager") // {
+        flake = command "gen-stubs-hm-flake" { } (genStubsFlake "home-manager" "--username");
+      };
+      pkgs = command "gen-stubs-pkgs" { } (genStubs "pkgs");
     };
-    home-manager = command "gen-stubs-home-manager" { } (genStubs "home-manager") // {
-      flake = command "gen-stubs-hm-flake" { } (genStubsFlake "home-manager" "--username");
-    };
-    pkgs = command "gen-stubs-pkgs" { } (genStubs "pkgs");
-  };
 
   code = command "code" { } (code "dev" "") // {
     release = command "code-release" { } (code "release" "--release");
   };
+
+  # Bombadil drives Helix + `tix lsp` with random edits; see tools/bombadil.
+  # usage: dev bombadil [fixture-dir] [bombadil args...]
+  bombadil = command "bombadil" { } ''
+    cargo build
+    mkdir -p target/bombadil
+    TIX_BOMBADIL_TRACE="''${TIX_BOMBADIL_TRACE:-target/bombadil/trace.json}" \
+      ${import ./nix/bombadil.nix { inherit pkgs; }}/bin/tix-bombadil target/debug/tix "$@"
+  '';
+
+  # Generated stubs at ./.stubs, used by the LSP e2e test on real stubs.
+  stubs = command "stubs" { } ''nix build .#stubs -o .stubs "$@"'';
+
+  # Diff the LSP golden responses of the working tree against a revision's
+  # (default HEAD). The revision's come from `checks.golden`, which cachix has
+  # for anything CI built.
+  # usage: dev golden-diff [rev]
+  golden-diff = command "golden-diff" { } ''
+    rev=$(git rev-parse "''${1:-HEAD}")
+    system=$(nix eval --raw --impure --expr builtins.currentSystem)
+    old=$(nix build --no-link --print-out-paths "git+file://$PWD?rev=$rev#checks.$system.golden")
+
+    new=$PWD/target/golden-new
+    GOLDEN_OUT="$new" cargo nextest run -p tix-lsp --test e2e_golden -E 'test(golden_fixtures)' \
+      --success-output never --failure-output never >/dev/null 2>&1 || true
+
+    git diff --no-index --stat "$old/fixtures" "$new/fixtures" || true
+    git diff --no-index "$old/fixtures" "$new/fixtures" || true
+  '';
 
   docs = command "docs" { } ''
     cd docs

@@ -1,0 +1,7 @@
+{
+  "lib.nix": ["{ x = 1; }", "{ y = 1; }"],
+  "main.nix": [
+    "let lib = import ./lib.nix; in lib.x",
+    "let lib = import ./lib.nix; in lib.x + 1"
+  ]
+}

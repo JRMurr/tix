@@ -43,6 +43,10 @@ use rowan::ast::AstNode;
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
+#[cfg(all(not(feature = "dhat-heap"), not(target_env = "msvc")))]
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 // =============================================================================
 // CLI Argument Parsing
 // =============================================================================
@@ -143,7 +147,7 @@ enum Command {
 
     /// Start the Language Server (LSP) on stdin/stdout
     Lsp {
-        /// RSS memory limit in MiB (default: 80% of system RAM).
+        /// Inference RSS limit in MiB (default: min(2 GiB, 25% of RAM)).
         /// Set to 0 to disable. Overrides TIX_MEM_LIMIT env var.
         #[arg(long, value_name = "MIB")]
         mem_limit: Option<u64>,
@@ -1248,7 +1252,7 @@ fn run_check(
 
     // If inference timed out, identify which bindings are incomplete
     // and include them in the diagnostic for actionable feedback.
-    if result.bailed_out {
+    if result.outcome == lang_check::InferOutcome::BailedOut {
         let missing_bindings: Vec<smol_str::SmolStr> = module
             .names()
             .filter(|(_, name)| {

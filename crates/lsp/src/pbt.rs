@@ -9,8 +9,8 @@
 
 use hegel::generators;
 use hegel::TestCase;
+use lsp_types::{Position, Range};
 use rowan::ast::AstNode;
-use tower_lsp::lsp_types::{Position, Range};
 
 use crate::code_actions::code_actions;
 use crate::completion::completion;
@@ -202,7 +202,7 @@ fn leaf(tc: &TestCase) -> String {
 
 /// All leaf forms, with ~30% wrapped in a let-binding for one level of nesting.
 #[hegel::composite]
-fn nix_source(tc: &TestCase) -> String {
+pub(crate) fn nix_source(tc: &TestCase) -> String {
     let inner = leaf(tc);
     if tc.draw(generators::weighted_booleans(0.3)) {
         let id = ident(tc);
@@ -225,9 +225,8 @@ fn nix_source(tc: &TestCase) -> String {
 fn pbt_hover_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     let docs = DocIndex::default();
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
@@ -239,13 +238,19 @@ fn pbt_hover_no_crash(tc: TestCase) {
 fn pbt_goto_definition_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
     let uri = t.uri();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
-        let _ = goto_definition(&t.state.registry, &snapshot, pos, &uri, &t.root);
+        let _ = goto_definition(
+            &crate::import_nav::Disk,
+            &t.state.registry,
+            &snapshot,
+            pos,
+            &uri,
+            &t.root,
+        );
     }
 }
 
@@ -253,10 +258,9 @@ fn pbt_goto_definition_no_crash(tc: TestCase) {
 fn pbt_completion_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
     let docs = DocIndex::default();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
         let _ = completion(
@@ -274,10 +278,9 @@ fn pbt_completion_no_crash(tc: TestCase) {
 fn pbt_references_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
     let uri = t.uri();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
         let _ = find_references(&snapshot, pos, &uri, &t.root, true);
@@ -288,9 +291,8 @@ fn pbt_references_no_crash(tc: TestCase) {
 fn pbt_document_highlight_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
         let _ = document_highlight(&snapshot, pos, &t.root);
@@ -301,9 +303,8 @@ fn pbt_document_highlight_no_crash(tc: TestCase) {
 fn pbt_prepare_rename_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
         let _ = prepare_rename(&snapshot, pos, &t.root);
@@ -314,9 +315,8 @@ fn pbt_prepare_rename_no_crash(tc: TestCase) {
 fn pbt_signature_help_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
         let _ = signature_help(&snapshot, pos, &t.root);
@@ -327,9 +327,8 @@ fn pbt_signature_help_no_crash(tc: TestCase) {
 fn pbt_selection_range_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
         let _ = selection_ranges(&snapshot, vec![pos], &t.root);
@@ -378,16 +377,15 @@ fn pbt_document_links_no_crash(tc: TestCase) {
 fn pbt_code_actions_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
-    let analysis = t.analysis();
     let snapshot = t.snapshot();
-    let positions = interesting_positions(analysis, &t.root);
+    let positions = interesting_positions(&snapshot, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
         let range = Range::new(pos, pos);
-        let params = tower_lsp::lsp_types::CodeActionParams {
-            text_document: tower_lsp::lsp_types::TextDocumentIdentifier { uri: t.uri() },
+        let params = lsp_types::CodeActionParams {
+            text_document: lsp_types::TextDocumentIdentifier { uri: t.uri() },
             range,
-            context: tower_lsp::lsp_types::CodeActionContext {
+            context: lsp_types::CodeActionContext {
                 diagnostics: vec![],
                 only: None,
                 trigger_kind: None,

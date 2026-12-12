@@ -19,11 +19,11 @@ Communicates over stdin/stdout. Stubs are loaded from `tix.toml` (auto-discovere
 | **Signature Help** | Parameter names and types when calling functions; highlights the active parameter for curried calls |
 | **Go to Definition** | Jump to let bindings, lambda params, imports, cross-file field definitions (including `callPackage`-style patterns and transitive barrel re-exports), any path literal (including directory→`default.nix` resolution), and NixOS/Home Manager config option definitions via `@source` annotations |
 | **Go to Type Definition** | Jump to the `.tix` stub file where a type alias is declared, or to the original source of a config field via `@source`. Works on any name or expression whose inferred type is a named alias (e.g. `Derivation`, `Lib`). Only available for stubs loaded from disk. |
-| **Find References** | All uses of a name in the file, plus cross-file usages (`x.name` in files that import this file) |
-| **Rename** | Refactor bindings and their references; cross-file rename updates `x.field` select expressions in open files that import the renamed file |
+| **Find References** | All uses of a name in the file, plus cross-file usages (`x.name` in files that import this file, following pass-through barrels; see [Project files](#project-files)) |
+| **Rename** | Refactor bindings and their references; cross-file rename updates `x.field` / `x ? field` in files that import the renamed file, open or not |
 | **Inlay Hints** | Inline type annotations after binding names |
 | **Document Symbols** | Outline of let bindings and lambda params |
-| **Workspace Symbols** | Search for symbols across all open files |
+| **Workspace Symbols** | Search for symbols across project files and open files |
 | **Document Links** | Clickable `import` and `callPackage` paths |
 | **Semantic Tokens** | Syntax highlighting based on name kind |
 | **Selection Range** | Smart expand/shrink selection |
@@ -39,13 +39,50 @@ When diagnostics are enabled (`"diagnostics": { "enable": true }`), tix reports:
 - **Type errors** (ERROR): type mismatches ([E001](./diagnostics/e001.md)), invalid operators ([E003](./diagnostics/e003.md)), invalid attrset merges ([E004](./diagnostics/e004.md))
 - **Missing fields** (ERROR): accessing a field that doesn't exist on a closed attrset ([E002](./diagnostics/e002.md))
 - **Unresolved names** (WARNING): references to names that can't be resolved ([E005](./diagnostics/e005.md))
-- **Import errors** (WARNING): `import ./missing.nix` where the target file doesn't exist ([E007](./diagnostics/e007.md)), angle bracket imports like `<nixpkgs>` ([E012](./diagnostics/e012.md)), or files that haven't been analyzed ([E013](./diagnostics/e013.md))
+- **Import errors** (WARNING): `import ./missing.nix` where the target file doesn't exist ([E007](./diagnostics/e007.md)) or angle bracket imports like `<nixpkgs>` ([E012](./diagnostics/e012.md))
 - **Inference aborted** (WARNING): when type inference is aborted due to memory pressure ([E008](./diagnostics/e008.md))
 - **Unknown type** (configurable): bindings whose type is `?` ([E014](./diagnostics/e014.md)) — default severity: hint
 
 Every diagnostic has a stable error code (e.g. `E001`) that links to documentation. In VS Code, click the code in the Problems panel to open the docs page.
 
 Import errors appear at the `import` expression so you can see which import failed and why. The CLI (`tix`) shows the same diagnostics with error codes in Rust-style format: `error[E001]: message`.
+
+### When diagnostics update
+
+Diagnostics are published for open files only, about 50 ms after the last edit, and only when they changed. Editing a file re-checks every open file that depends on it, directly or through files that aren't open. A newer edit cancels a check in progress, so a slow file never delays diagnostics for newer text.
+
+Files that aren't open are never fully checked: an import only needs its target's exported type, which is inferred on demand. `[project] includes` in `tix.toml` doesn't make the LSP type-check files in the background (see [Project files](#project-files)).
+
+Opening a file whose imports reach a large tree pays for every file in it once. For example, a file importing nixpkgs' root (`import ../.. { }`) reaches about 16,000 files and takes about 20 seconds before its first diagnostics; files opened later reuse those exported types.
+
+### Pull diagnostics
+
+Clients that declare `textDocument.diagnostic` (LSP 3.17, e.g. VS Code) pull diagnostics instead: the server advertises `diagnosticProvider` (identifier `tix`, inter-file dependencies, no workspace diagnostics) and stops publishing. Clients without it (e.g. Helix 25.07) keep getting pushed diagnostics.
+
+- Each `textDocument/diagnostic` response carries a `resultId` hashed from the diagnostics; a request whose `previousResultId` still matches gets `unchanged`.
+- A request interrupted by an edit is re-run on the new text, not answered with an error.
+- The client re-pulls the document it edits. When a change may affect other open files (an edit while another file is open, a closed file, a watched-file change, a config or stub reload), the server sends `workspace/diagnostic/refresh`, debounced like the push path, if the client declares `workspace.diagnostics.refreshSupport`. Without refresh support, other files update on their next pull.
+
+### Project files
+
+The files matched by `[project] includes` in `tix.toml`, plus the open files, are the workspace for cross-file features: find references, rename and workspace symbols reach them whether they are open or not. Indexing them only parses them; it never type-checks them.
+
+### Completion while a check runs
+
+Completion waits briefly for the check of the newest text. If that check is slow, it answers from the file's last finished check instead, matched to the newest text by name, so typing in a slow file still gets completions.
+
+### File watching
+
+If the editor supports it, the server asks to be told about changes to `**/*.nix`, `**/tix.toml` and `**/*.tix` on disk (e.g. after `git checkout`). A changed import re-checks the open files that use it; a created or deleted file joins or leaves the project files; a changed `tix.toml` or stub file reloads the project configuration. Open files always use the editor's buffer, not the disk.
+
+## Debug commands
+
+Run via `workspace/executeCommand`:
+
+| Command | Returns |
+|---------|---------|
+| `tix.debug.stats` | `{ "checked_files": [...] }`: files whose full check result is in memory (should be the open files) |
+| `tix.debug.memory` | Text report: process RSS and per-query memo counts and sizes. Briefly pauses running requests while it collects |
 
 ## Code Actions
 
@@ -61,19 +98,19 @@ Code actions (quick fixes / refactorings) are offered based on diagnostics and c
 
 ### `--log-level`
 
-Controls the log level for tix crates (default: `info`). Useful for debugging background analysis, import resolution, or inference behavior. The `RUST_LOG` environment variable takes precedence if set.
+Controls the log level for tix crates (default: `info`). Useful for debugging import resolution or inference behavior. The `RUST_LOG` environment variable takes precedence if set.
 
 ```bash
-tix lsp --log-level debug    # see per-file background analysis, import details
+tix lsp --log-level debug    # see import details
 tix lsp --log-level warn     # quieter, only warnings and errors
 tix lsp --log-level trace    # maximum verbosity
 ```
 
 ### `--mem-limit`
 
-The LSP sets an RSS (resident memory) limit at startup to prevent runaway inference from consuming all system memory. The default is **80% of system RAM** (detected via `sysconf`; falls back to 3200 MiB if detection fails). A hard `RLIMIT_AS` backstop is set to 2.5× the RSS limit to accommodate virtual address space overhead.
+The LSP caps the process RSS (resident memory) that type inference may use. The default is **min(2 GiB, 25% of system RAM)** (RAM detected via `sysconf`; 2 GiB if detection fails).
 
-Override with the `--mem-limit` flag (value in MiB, sets the RSS limit directly) or the `TIX_MEM_LIMIT` environment variable:
+Override with the `--mem-limit` flag or the `TIX_MEM_LIMIT` environment variable (both in MiB; the flag wins). `0` disables the limit. An invalid `TIX_MEM_LIMIT` value is ignored with a warning.
 
 ```bash
 tix lsp --mem-limit 8192     # 8 GiB RSS limit
@@ -81,7 +118,9 @@ tix lsp --mem-limit 0        # no limit
 TIX_MEM_LIMIT=8192 tix lsp   # 8 GiB (env var, lower priority than --mem-limit)
 ```
 
-When process RSS exceeds the limit, inference bails out early — returning partial results instead of crashing. Background analysis of project files is also paused when RSS is high.
+The limit applies to every inference the server runs: open files and the signatures of the files they import. When process RSS exceeds it, inference bails out with partial results and an [E008](diagnostics/e008.md) diagnostic instead of growing until the editor or OS kills the server.
+
+The limit is process-wide, not per file. Inferences run concurrently, so a large inference in one file can push RSS over the limit and make an unrelated small file bail too. Editing the file re-runs inference.
 
 ## Editor setup
 

@@ -2,6 +2,7 @@
 // https://github.com/oxalica/nil/tree/main/crates/ide/src/def
 
 mod ast_utils;
+mod cancel;
 pub mod classify;
 mod comment;
 mod lower;
@@ -16,6 +17,8 @@ use std::{fmt, ops, path::Path, sync::LazyLock};
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+use cancel::Poller;
+pub use cancel::{CancelCheck, Cancelled};
 pub use comment::line_of_offset;
 use comment::{gather_doc_comments, gather_ignore_lines, has_nocheck_directive};
 use derive_more::From;
@@ -51,16 +54,24 @@ pub fn display_path(p: &Path) -> String {
 /// Parse Nix source and lower to the Tix AST with source maps.
 #[instrument(level = "info", skip_all, name = "parse+lower")]
 pub fn parse_and_lower(contents: &str) -> (Module, ModuleSourceMap) {
-    let parsed = rnix::Root::parse(contents);
-    let root = parsed.tree();
+    lower_root(rnix::Root::parse(contents).tree())
+}
 
-    let nocheck = has_nocheck_directive(&root);
+/// Lower an already-parsed tree to the Tix AST with source maps.
+pub fn lower_root(root: rnix::Root) -> (Module, ModuleSourceMap) {
+    lower_polled(root, &mut Poller::default())
+}
+
+/// Lowering that ticks `poller`. Once it fired, the walks stop early and
+/// the result is partial: callers check the poller.
+fn lower_polled(root: rnix::Root, poller: &mut Poller) -> (Module, ModuleSourceMap) {
+    let nocheck = has_nocheck_directive(&root, poller);
     let source_text = root.syntax().text().to_string();
-    let ignore_lines = gather_ignore_lines(&root, &source_text);
+    let ignore_lines = gather_ignore_lines(&root, &source_text, poller);
 
-    let docs = gather_doc_comments(&root);
+    let docs = gather_doc_comments(&root, poller);
 
-    let (mut module, source_map) = lower(root, docs);
+    let (mut module, source_map) = lower(root, docs, poller);
     module.nocheck = nocheck;
     module.ignore_lines = ignore_lines;
 
@@ -136,19 +147,55 @@ pub struct SyntaxResult {
 /// Run the full syntax pipeline: parse → lower → module indices → scopes →
 /// name resolution → SCC grouping.
 pub fn run_syntax_pipeline(contents: &str) -> SyntaxResult {
-    let (module, source_map) = parse_and_lower(contents);
+    let lowered = parse_and_lower(contents);
+    syntax_pipeline_from_lowered(lowered, &mut Poller::default()).expect(NO_HOOK)
+}
+
+/// Like [`run_syntax_pipeline`], for an already-parsed tree.
+pub fn run_syntax_pipeline_on(root: rnix::Root) -> SyntaxResult {
+    try_pipeline(root, Poller::default()).expect(NO_HOOK)
+}
+
+/// Like [`run_syntax_pipeline_on`], stopping once `cancel` fires.
+pub fn try_syntax_pipeline_on(
+    root: rnix::Root,
+    cancel: CancelCheck,
+) -> Result<SyntaxResult, Cancelled> {
+    try_pipeline(root, Poller::new(cancel))
+}
+
+const NO_HOOK: &str = "only a cancel hook cancels";
+
+fn try_pipeline(root: rnix::Root, mut poller: Poller) -> Result<SyntaxResult, Cancelled> {
+    let lowered = lower_polled(root, &mut poller);
+    poller.check()?;
+    syntax_pipeline_from_lowered(lowered, &mut poller)
+}
+
+fn syntax_pipeline_from_lowered(
+    (module, source_map): (Module, ModuleSourceMap),
+    poller: &mut Poller,
+) -> Result<SyntaxResult, Cancelled> {
     let module_indices = compute_module_indices(&module);
+    poller.check()?;
+
     let scopes = compute_scopes(&module);
+    poller.check()?;
+
     let name_res = compute_name_resolution(&module, &scopes);
+    poller.check()?;
+
     let grouped_defs = compute_group_def(&module, &name_res, &module_indices);
-    SyntaxResult {
+    poller.check()?;
+
+    Ok(SyntaxResult {
         module,
         source_map,
         module_indices,
         scopes,
         name_res,
         grouped_defs,
-    }
+    })
 }
 
 /// Like [`run_syntax_pipeline`], but wraps all work in a tracing span tagged

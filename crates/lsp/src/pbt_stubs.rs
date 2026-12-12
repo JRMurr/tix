@@ -14,7 +14,7 @@
 
 use hegel::generators;
 use hegel::TestCase;
-use tower_lsp::lsp_types::CompletionResponse;
+use lsp_types::CompletionResponse;
 
 use crate::completion::completion;
 use crate::goto_def::goto_definition;
@@ -573,11 +573,10 @@ fn pbt_stub_merge_crash_freedom(tc: TestCase) {
     match test_case.setup_mode {
         SetupMode::WithRegistry => {
             let t = TestAnalysis::with_registry(&test_case.source, stubs.registry.clone());
-            let analysis = t.analysis();
             let snapshot = t.snapshot();
             let docs = &t.state.registry.docs;
             let uri = t.uri();
-            let positions = interesting_positions(analysis, &t.root);
+            let positions = interesting_positions(&snapshot, &t.root);
             for ip in &positions {
                 let pos = snapshot.syntax.line_index.position(ip.byte_offset());
                 let _ = hover(&snapshot, pos, &t.root, docs);
@@ -589,18 +588,24 @@ fn pbt_stub_merge_crash_freedom(tc: TestCase) {
                     &snapshot.syntax.line_index,
                     None,
                 );
-                let _ = goto_definition(&t.state.registry, &snapshot, pos, &uri, &t.root);
+                let _ = goto_definition(
+                    &crate::import_nav::Disk,
+                    &t.state.registry,
+                    &snapshot,
+                    pos,
+                    &uri,
+                    &t.root,
+                );
             }
         }
         SetupMode::ContextSetup => {
             let ctx_stubs = test_case.context_stubs.as_deref().unwrap();
             let ctx = ContextTestSetup::new(&test_case.source, ctx_stubs);
-            let analysis = ctx.analysis();
             let snapshot = ctx.snapshot();
             let docs = ctx.docs();
             let root = ctx.root();
-            let uri = tower_lsp::lsp_types::Url::from_file_path(&ctx.nix_path).unwrap();
-            let positions = interesting_positions(analysis, &root);
+            let uri = lsp_types::Url::from_file_path(&ctx.nix_path).unwrap();
+            let positions = interesting_positions(&snapshot, &root);
             for ip in &positions {
                 let pos = snapshot.syntax.line_index.position(ip.byte_offset());
                 let _ = hover(&snapshot, pos, &root, docs);
@@ -612,7 +617,14 @@ fn pbt_stub_merge_crash_freedom(tc: TestCase) {
                     &snapshot.syntax.line_index,
                     None,
                 );
-                let _ = goto_definition(&ctx.state.registry, &snapshot, pos, &uri, &root);
+                let _ = goto_definition(
+                    &crate::import_nav::Disk,
+                    &ctx.state.registry,
+                    &snapshot,
+                    pos,
+                    &uri,
+                    &root,
+                );
             }
         }
     }

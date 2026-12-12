@@ -1,6 +1,8 @@
 pub mod aliases;
 mod annotations;
 mod builtins;
+mod cancel;
+pub use cancel::{CancelCheck, InferOutcome};
 pub(crate) mod collect;
 mod constrain;
 pub mod coordinator;
@@ -21,6 +23,9 @@ mod tests;
 
 #[cfg(test)]
 mod pbt;
+
+#[cfg(test)]
+mod signature_tests;
 
 use aliases::TypeAliasRegistry;
 use comment_parser::{ParsedTy, TypeVarValue};
@@ -283,6 +288,12 @@ fn resolve_typeof_in_parsed_ty(
     }
 }
 
+/// Types of `typeof` targets from partial inference, and how it ended.
+pub struct PartialInference {
+    pub binding_types: HashMap<smol_str::SmolStr, OwnedTy>,
+    pub outcome: InferOutcome,
+}
+
 /// Run partial inference on SCC groups 0..=`stop_after_group` and return the
 /// inferred types for `target_names` as portable `OwnedTy` values.
 ///
@@ -292,10 +303,10 @@ pub fn run_partial_inference(
     inputs: &InferenceInputs,
     stop_after_group: usize,
     target_names: &HashSet<smol_str::SmolStr>,
-) -> HashMap<smol_str::SmolStr, OwnedTy> {
+) -> PartialInference {
     let aliases = load_inline_aliases(Arc::clone(&inputs.registry), &inputs.module);
 
-    let check = CheckCtx::new(
+    let mut check = CheckCtx::new(
         &inputs.module,
         &inputs.name_res,
         &inputs.module_indices.binding_expr,
@@ -303,9 +314,15 @@ pub fn run_partial_inference(
         inputs.import_types.clone(),
         Arc::clone(&inputs.context_args),
     );
+    if let Some(limit) = inputs.rss_limit_mb {
+        check = check.with_rss_limit(limit);
+    }
+    if let Some(cancel) = inputs.cancel_check.clone() {
+        check = check.with_cancel_check(cancel);
+    }
 
-    let (result, _diagnostics) =
-        check.infer_prog_up_to_group(inputs.grouped_defs.clone(), stop_after_group);
+    let (result, _diagnostics, outcome) =
+        check.infer_prog_up_to_group((*inputs.grouped_defs).clone(), stop_after_group);
 
     let mut binding_types = HashMap::default();
     for (name_id, &ty_ref) in result.name_ty_map.iter() {
@@ -317,7 +334,10 @@ pub fn run_partial_inference(
             );
         }
     }
-    binding_types
+    PartialInference {
+        binding_types,
+        outcome,
+    }
 }
 
 /// Load inline type aliases from doc comments, applying CoW on the registry.
@@ -549,9 +569,8 @@ pub struct CheckResult {
     /// Display-ready diagnostics (errors + warnings) with human-readable type
     /// names via OutputTy.
     pub diagnostics: Vec<TixDiagnostic>,
-    /// Whether inference was aborted due to memory pressure (RSS limit).
-    /// Consumers can use this to emit a user-visible diagnostic.
-    pub bailed_out: bool,
+    /// How inference ended: complete, bailed out (RSS limit), or cancelled.
+    pub outcome: InferOutcome,
 }
 
 // ==============================================================================
@@ -580,6 +599,18 @@ pub struct SyntaxBundle {
     pub context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
 }
 
+/// How much of the inferred type graph to canonicalize into `OutputTy`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InferenceMode {
+    /// Canonicalize every name and expression (hover, inlay hints, inspect).
+    #[default]
+    Full,
+    /// Canonicalize only the file signature (`file_sig_ty`). `name_ty_map`
+    /// and `expr_ty_map` stay empty. For importers and batch checking, which
+    /// need only the exported type and diagnostics.
+    SignatureOnly,
+}
+
 // ==============================================================================
 // InferenceInputs: precomputed data for running inference
 // ==============================================================================
@@ -588,21 +619,25 @@ pub struct SyntaxBundle {
 /// nameres, SCC grouping). This bundle is `Send + Sync` so inference can run on
 /// a thread pool.
 ///
-/// Shared between the CLI (parallel multi-file check) and the LSP (which wraps
-/// this in `LspInferenceInputs` with additional presentation fields).
+/// Used by the CLI's parallel multi-file check.
 pub struct InferenceInputs {
-    pub module: Module,
-    pub module_indices: lang_ast::ModuleIndices,
-    pub name_res: NameResolution,
-    pub grouped_defs: lang_ast::GroupedDefs,
+    // Shared, not owned: a large file's lowered module is ~100 MB, and
+    // callers (the LSP) keep their own.
+    pub module: Arc<Module>,
+    pub module_indices: Arc<lang_ast::ModuleIndices>,
+    pub name_res: Arc<NameResolution>,
+    pub grouped_defs: Arc<lang_ast::GroupedDefs>,
     pub registry: Arc<TypeAliasRegistry>,
     pub import_types: HashMap<ExprId, OwnedTy>,
     pub import_diagnostics: Vec<TixDiagnostic>,
     pub context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
     /// RSS limit in MB. When process RSS exceeds this, inference bails out
-    /// with partial results to avoid OOM from RLIMIT_AS. `None` means no
-    /// RSS-based limit (CLI default).
+    /// with partial results instead of running unbounded. `None` means no
+    /// RSS-based limit (CLI default). RSS is process-wide, so concurrent
+    /// inferences count against the same limit.
     pub rss_limit_mb: Option<f64>,
+    /// Polled during inference; when it fires the result is `Cancelled`.
+    pub cancel_check: Option<CancelCheck>,
     /// File path for tracing span context. `None` is fine — the span field
     /// will just be omitted.
     pub file_path: Option<std::path::PathBuf>,
@@ -613,6 +648,7 @@ pub struct InferenceInputs {
     pub typeof_import_types: HashMap<std::path::PathBuf, OwnedTy>,
     /// Base directory for resolving relative paths in type annotations.
     pub file_base_dir: Option<std::path::PathBuf>,
+    pub mode: InferenceMode,
 }
 
 /// Run type inference using precomputed syntax data. Does not need the
@@ -626,8 +662,9 @@ pub fn run_inference(inputs: &InferenceInputs) -> CheckResult {
         .diagnostics
         .extend(inputs.import_diagnostics.clone());
 
-    // If inference bailed out (RSS limit), add diagnostic.
-    if check_result.bailed_out {
+    // If inference bailed out (RSS limit), add diagnostic. Cancelled results
+    // are discarded by callers, so they get none.
+    if check_result.outcome == InferOutcome::BailedOut {
         let missing_bindings: Vec<smol_str::SmolStr> = inputs
             .module
             .names()
@@ -659,8 +696,7 @@ pub fn run_inference(inputs: &InferenceInputs) -> CheckResult {
 /// Extract a compacted `FileSignature` from a `CheckResult`. Returns `None`
 /// if inference failed or the root expression has no type.
 ///
-/// This is the shared logic used by both `tix check` (CLI) and the LSP batch
-/// warmup to build the `OwnedTy` that gets cached in `InferenceCoordinator`.
+/// `tix check` uses it to build the `OwnedTy` cached in `InferenceCoordinator`.
 pub fn extract_file_signature(
     check_result: &CheckResult,
     entry_expr: lang_ast::ExprId,
@@ -690,17 +726,19 @@ pub fn extract_file_signature(
 /// — even when errors occur, bindings inferred before the error have types
 /// available (e.g. for LSP hover).
 pub struct CheckBuilder {
-    module: Module,
-    name_res: NameResolution,
-    indices: lang_ast::ModuleIndices,
-    grouped_defs: lang_ast::GroupedDefs,
+    module: Arc<Module>,
+    name_res: Arc<NameResolution>,
+    indices: Arc<lang_ast::ModuleIndices>,
+    grouped_defs: Arc<lang_ast::GroupedDefs>,
     aliases: Arc<TypeAliasRegistry>,
     import_types: HashMap<ExprId, OwnedTy>,
     context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
     rss_limit_mb: Option<f64>,
+    cancel_check: Option<CancelCheck>,
     imported_type_exports: HashMap<PathBuf, HashMap<smol_str::SmolStr, ParsedTy>>,
     typeof_import_types: HashMap<PathBuf, OwnedTy>,
     file_base_dir: Option<PathBuf>,
+    mode: InferenceMode,
 }
 
 impl CheckBuilder {
@@ -714,17 +752,19 @@ impl CheckBuilder {
     ) -> Self {
         let r = lang_ast::run_syntax_pipeline(src);
         Self {
-            module: r.module,
-            name_res: r.name_res,
-            indices: r.module_indices,
-            grouped_defs: r.grouped_defs,
+            module: Arc::new(r.module),
+            name_res: Arc::new(r.name_res),
+            indices: Arc::new(r.module_indices),
+            grouped_defs: Arc::new(r.grouped_defs),
             aliases,
             import_types,
             context_args,
             rss_limit_mb: None,
+            cancel_check: None,
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
             file_base_dir: None,
+            mode: InferenceMode::Full,
         }
     }
 
@@ -739,17 +779,19 @@ impl CheckBuilder {
         context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
     ) -> Self {
         Self {
-            module,
-            name_res,
-            indices,
-            grouped_defs,
+            module: Arc::new(module),
+            name_res: Arc::new(name_res),
+            indices: Arc::new(indices),
+            grouped_defs: Arc::new(grouped_defs),
             aliases,
             import_types,
             context_args,
             rss_limit_mb: None,
+            cancel_check: None,
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
             file_base_dir: None,
+            mode: InferenceMode::Full,
         }
     }
 
@@ -757,23 +799,38 @@ impl CheckBuilder {
     /// `run_inference`).
     pub fn from_inputs(inputs: &InferenceInputs) -> Self {
         Self {
-            module: inputs.module.clone(),
-            name_res: inputs.name_res.clone(),
-            indices: inputs.module_indices.clone(),
-            grouped_defs: inputs.grouped_defs.clone(),
+            module: Arc::clone(&inputs.module),
+            name_res: Arc::clone(&inputs.name_res),
+            indices: Arc::clone(&inputs.module_indices),
+            grouped_defs: Arc::clone(&inputs.grouped_defs),
             aliases: Arc::clone(&inputs.registry),
             import_types: inputs.import_types.clone(),
             context_args: Arc::clone(&inputs.context_args),
             rss_limit_mb: inputs.rss_limit_mb,
+            cancel_check: inputs.cancel_check.clone(),
             imported_type_exports: inputs.imported_type_exports.clone(),
             typeof_import_types: inputs.typeof_import_types.clone(),
             file_base_dir: inputs.file_base_dir.clone(),
+            mode: inputs.mode,
         }
     }
 
     /// Set an RSS limit in MB for memory-pressure early exit.
     pub fn rss_limit(mut self, limit_mb: Option<f64>) -> Self {
         self.rss_limit_mb = limit_mb;
+        self
+    }
+
+    /// Choose how much of the result to canonicalize.
+    pub fn mode(mut self, mode: InferenceMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Set a hook polled during inference; when it fires, inference stops
+    /// with `InferOutcome::Cancelled`.
+    pub fn cancel_check(mut self, check: Option<CancelCheck>) -> Self {
+        self.cancel_check = check;
         self
     }
 
@@ -792,6 +849,9 @@ impl CheckBuilder {
         if let Some(limit) = self.rss_limit_mb {
             check = check.with_rss_limit(limit);
         }
+        if let Some(cancel) = self.cancel_check {
+            check = check.with_cancel_check(cancel);
+        }
         if !self.imported_type_exports.is_empty() {
             check = check.with_imported_type_exports(self.imported_type_exports);
         }
@@ -801,7 +861,8 @@ impl CheckBuilder {
         if !self.typeof_import_types.is_empty() {
             check = check.with_typeof_import_types(self.typeof_import_types);
         }
-        let (inference, mut diagnostics, bailed_out) = check.infer_prog_partial(self.grouped_defs);
+        let (inference, mut diagnostics, outcome) =
+            check.infer_prog_with_mode(Arc::unwrap_or_clone(self.grouped_defs), self.mode);
 
         let lower_diags = diagnostic::lower_diagnostics_to_tix(
             &self.module.lower_diagnostics,
@@ -812,7 +873,7 @@ impl CheckBuilder {
         CheckResult {
             inference: Some(inference),
             diagnostics,
-            bailed_out,
+            outcome,
         }
     }
 }
@@ -931,9 +992,16 @@ pub struct CheckCtx<'db> {
 
     /// Optional RSS limit in MB. When set, `should_bail()` periodically
     /// checks the process RSS and triggers early exit if it exceeds this
-    /// threshold. This prevents OOM crashes from RLIMIT_AS by bailing out
-    /// before virtual address space is exhausted (virtual >> RSS).
+    /// threshold, so the process degrades gracefully instead of being
+    /// OOM-killed.
     rss_limit_mb: Option<f64>,
+
+    /// Caller-supplied cancellation hook, polled alongside the RSS check.
+    cancel_check: Option<CancelCheck>,
+
+    /// Set when `cancel_check` fires. Implies `bailed_out`, so every
+    /// short-circuit path also applies to cancellation.
+    cancelled: bool,
 
     /// Tracks which expressions have already been inferred. Prevents O(N²)
     /// re-evaluation of shared sub-expressions — e.g. `inherit (from) f1..fN`
@@ -1001,6 +1069,8 @@ impl<'db> CheckCtx<'db> {
             op_counter: 0,
             bailed_out: false,
             rss_limit_mb: None,
+            cancel_check: None,
+            cancelled: false,
             inferred_exprs: FxHashSet::default(),
             imported_type_exports: HashMap::default(),
             file_base_dir: None,
@@ -1030,10 +1100,15 @@ impl<'db> CheckCtx<'db> {
     }
 
     /// Set an RSS limit in MB. When RSS exceeds this threshold, inference
-    /// bails out with partial results. Used by the LSP to prevent OOM
-    /// crashes from RLIMIT_AS.
+    /// bails out with partial results. Used by the LSP to bound memory.
     pub fn with_rss_limit(mut self, limit_mb: f64) -> Self {
         self.rss_limit_mb = Some(limit_mb);
+        self
+    }
+
+    /// Set a cancellation hook, polled wherever the RSS limit is checked.
+    pub fn with_cancel_check(mut self, check: CancelCheck) -> Self {
+        self.cancel_check = Some(check);
         self
     }
 
@@ -1041,10 +1116,21 @@ impl<'db> CheckCtx<'db> {
     /// procfs read so we don't want to do it on every constrain call.
     const RSS_CHECK_INTERVAL: u32 = 4096;
 
-    /// Check whether inference should bail out due to memory pressure.
-    /// Caches a positive result in `bailed_out` so subsequent checks are O(1).
+    /// Check whether inference should bail out due to memory pressure or
+    /// cancellation. Caches a positive result in `bailed_out` so subsequent
+    /// checks are O(1).
     fn should_bail(&mut self) -> bool {
         if self.bailed_out {
+            return true;
+        }
+        if self
+            .cancel_check
+            .as_ref()
+            .is_some_and(CancelCheck::is_cancelled)
+        {
+            log::info!("inference cancelled");
+            self.cancelled = true;
+            self.bailed_out = true;
             return true;
         }
         if let Some(limit) = self.rss_limit_mb {

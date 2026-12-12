@@ -16,6 +16,7 @@ cargo nextest run                    # Run all unit tests
 cargo nextest run -p lang_check      # Test a specific crate
 cargo nextest run -E 'test(test_name)'  # Run a single test by name
 cargo nextest run -p cli --run-ignored only -E 'test(nixpkgs_lib)'  # Run ignored integration test
+dev stubs                            # Build generated stubs to ./.stubs; the LSP e2e test on real NixOS stubs runs only when they exist (or TIX_BUILTIN_STUBS is set)
 cargo run --bin tix -- inspect test/basic.nix  # Type-check a Nix file
 cargo run --bin tix -- inspect test/basic.nix --format json  # JSON output for CI/tools
 cargo fmt                            # Format (uses .rustfmt.toml)
@@ -26,6 +27,8 @@ HEGEL_TEST_CASES=1000 cargo nextest run -E 'test(hegel_tests)'  # hegel tests on
 ./scripts/cov.sh                     # Coverage report (cargo-tarpaulin)
 cargo bench -p lang_check            # divan benches: annotations + pipeline stages/inference micro-cases
 cargo build --features dhat-heap      # Build with heap profiler
+dev bombadil                         # Bombadil drives Helix + tix lsp with random edits (tools/bombadil)
+dev bombadil tools/bombadil/fixtures/chain --time-limit 10m --exit-on-violation
 nix build .#                         # Build with nix
 tixc test/basic.nix             # Type-check a local .nix file
 tixc nixpkgs:lib/strings.nix    # Type-check a nixpkgs file (requires nix)
@@ -121,6 +124,13 @@ Nix source → [lang_ast::lower] Parse with rnix → Tix AST
 - **Polarity-aware canonicalization**: positive positions expand to union of lower bounds; negative positions expand to intersection of upper bounds.
 - **Overload resolution is deferred**: operators like `+` and `*` are resolved after the SCC group is fully inferred.
 - **Recursive aliases tie the knot with a placeholder var**: `intern_alias_ref` hands back-references a fresh var and pins it to the finished `Named` (only when a List/Lambda/AttrSet guards the cycle; unguarded cycles degrade to `any`). Compaction can pin that var into a var-free cycle, so extrude has a placeholder for `Named` just like Lambda/AttrSet.
+
+### LSP architecture
+
+- `lsp/src/db/` — salsa database. Inputs: file text, config. Queries: `parse`, `syntax`, `imports`, `file_signature` (SignatureOnly inference, structural `Signature` Eq for early cutoff), `check_file` (Full inference, open files only), `diagnostics`. Import cycles fall back to ⊤.
+- `lsp/src/server/` — `lsp-server` main loop (rust-analyzer/ty style): notifications set inputs on the main thread; requests run on workers against database clones; writes cancel them via `salsa::Cancelled`, which inference polls through `CheckBuilder::cancel_check`.
+- Closed import targets are lowered without memoizing (`lower_untracked`): salsa's LRU only evicts at the next revision, so memoized syntax for a big import closure (nixpkgs: ~16k files) stays resident.
+- `tix check` doesn't use salsa: it runs `lang_check::coordinator::InferenceCoordinator`.
 
 ### Key files for type inference
 
@@ -247,6 +257,7 @@ mkDerivation { name = "my-package"; src = ./.; }
 - **Property-based tests**: use [hegel](https://github.com/hegeltest) (`#[hegel::test]`, package `hegeltest`, crate name `hegel`). Put them in a `hegel_tests` module next to the code under test. Shared generators: `lang_ty/src/hegel_gen.rs` (`raw_tys`, `prims`, `idents`, `shuffle`) and `lang_check/src/pbt/gen.rs` (Nix source text paired with its expected `RawTy`). Inference-level suites live in `lang_check/src/pbt/`, LSP crash-freedom suites in `lsp/src/pbt*.rs`. `HEGEL_TEST_CASES=N` overrides every test's case count; `./scripts/pbt.sh N` runs all of them at N cases.
 - **LSP e2e tests**: `lsp/tests/e2e_*.rs` — protocol-level tests using in-process duplex transport via `LspTestHarness` (in `lsp/tests/common/mod.rs`). Tests cover diagnostics, hover, completion, config reload, multi-file, and lifecycle.
 - **Test fixtures**: Nix files in `test/` directory (e.g., `test/basic.nix`)
+- **LSP golden tests**: `lsp/tests/e2e_golden.rs` records every request's response over the small `test/` fixtures and compares per-fixture hashes with `lsp/tests/golden/fixtures.hashes`; full responses go to `target/tmp/golden/`. On a failure, `dev golden-diff [rev]` (default HEAD) diffs the responses against that revision's (fetched from cachix via `checks.golden`, or built); accept with `UPDATE_GOLDEN=1 cargo nextest run -p tix-lsp -E 'test(golden)'`. The ignored `golden_nixpkgs_lib` variant uses a gitignored `golden/nixpkgs-lib.hashes`: record a baseline with `UPDATE_GOLDEN=1 ... --run-ignored only` before a change, then run without it.
 
 ### LSP test conventions
 

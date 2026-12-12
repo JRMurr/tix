@@ -18,14 +18,16 @@ use std::path::PathBuf;
 use lang_ast::nameres::ResolveResult;
 use lang_ast::{AstPtr, Expr, ExprId, Literal};
 use lang_check::aliases::DeclLocation;
+use lsp_types::{Location, Position, Range, Url};
 use rowan::ast::AstNode;
 use smol_str::SmolStr;
-use tower_lsp::lsp_types::{Location, Position, Range, Url};
 
+use crate::import_nav::SyntaxSource;
 use crate::state::FileSnapshot;
 
 /// Try to find the definition location for the symbol at the given cursor position.
 pub fn goto_definition(
+    sources: &dyn SyntaxSource,
     registry: &lang_check::aliases::TypeAliasRegistry,
     analysis: &FileSnapshot,
     pos: Position,
@@ -60,7 +62,7 @@ pub fn goto_definition(
         if let Some(expr_id) = analysis.syntax.source_map.expr_for_node(ptr) {
             log::debug!(
                 "goto_definition: matched expr_id={expr_id:?}, expr={:?}",
-                &analysis.syntax.module[expr_id]
+                analysis.syntax.module[expr_id]
             );
 
             // Cross-file: if this expression is part of `import <path>`, jump to the file.
@@ -77,7 +79,9 @@ pub fn goto_definition(
             // definition in the target file. Falls back to stub val declarations
             // for fields like `lib.someFunction` where `lib` comes from a stub module.
             if let Expr::Literal(Literal::String(field_name)) = &analysis.syntax.module[expr_id] {
-                if let Some(location) = try_resolve_select_field(analysis, &node, field_name) {
+                if let Some(location) =
+                    try_resolve_select_field(sources, analysis, &node, field_name)
+                {
                     return Some(location);
                 }
                 if let Some(location) = decl_location_to_lsp(
@@ -177,10 +181,7 @@ pub(crate) fn decl_location_to_lsp(
     let start = line_index.position(loc.span.0 as u32);
     let end = line_index.position(loc.span.1 as u32);
     let uri = Url::from_file_path(&loc.file_path).ok()?;
-    Some(Location::new(
-        uri,
-        tower_lsp::lsp_types::Range::new(start, end),
-    ))
+    Some(Location::new(uri, lsp_types::Range::new(start, end)))
 }
 
 /// Resolve a `SourceLocation` (from `@source` annotation) to an LSP `Location`
@@ -222,6 +223,7 @@ pub(crate) fn resolve_source_location(
 ///   module's top-level names. Nested scopes with the same name may cause
 ///   incorrect jumps.
 fn try_resolve_select_field(
+    sources: &dyn SyntaxSource,
     analysis: &FileSnapshot,
     field_node: &rowan::SyntaxNode<rnix::NixLanguage>,
     field_name: &str,
@@ -238,7 +240,7 @@ fn try_resolve_select_field(
 
     log::debug!(
         "try_resolve_select_field: base_expr={:?}",
-        &analysis.syntax.module[base_expr_id]
+        analysis.syntax.module[base_expr_id]
     );
 
     // Resolve the base to an import target path. Two cases:
@@ -272,7 +274,7 @@ fn try_resolve_select_field(
     };
 
     // Resolve the field transitively through barrel re-exports.
-    crate::import_nav::resolve_field_transitively(target_path, field_name)
+    crate::import_nav::resolve_field_transitively(sources, target_path, field_name)
 }
 
 // ==============================================================================
@@ -373,15 +375,14 @@ fn find_field_in_bindings(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::AnalysisState;
-    use crate::test_util::{find_offset, parse_markers, TempProject, TestAnalysis};
+    use crate::test_util::{find_offset, parse_markers, TempProject, TestAnalysis, TestDb};
     use indoc::indoc;
     use lang_check::aliases::TypeAliasRegistry;
     use std::path::PathBuf;
 
-    /// Build an AnalysisState and analyze a file, returning everything needed
+    /// Open a file in a TestDb, returning everything needed
     /// to call goto_definition.
-    fn analyze(state: &mut AnalysisState, path: &PathBuf) -> (Url, String) {
+    fn analyze(state: &mut TestDb, path: &PathBuf) -> (Url, String) {
         let contents = std::fs::read_to_string(path).expect("read file");
         state.update_file(path.clone(), contents.clone());
         let uri = Url::from_file_path(path).expect("path to uri");
@@ -402,14 +403,21 @@ mod tests {
         let project = TempProject::new(&[("ref.nix", src)]);
         let path = project.path("ref.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &path);
-        let analysis = state.get_file(&path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on the trailing `x` (the reference).
         let pos = analysis.syntax.line_index.position(markers[&2]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         let loc = loc.expect("should resolve same-file reference");
 
         // Should jump to the definition `x` in `let x = 1`.
@@ -427,14 +435,21 @@ mod tests {
         let main_path = project.path("main.nix");
         let lib_path = project.path("lib.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on `import` keyword.
         let pos = Position::new(0, 0);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         let loc = loc.expect("should resolve import to target file");
 
         let lib_uri = Url::from_file_path(&lib_path).unwrap();
@@ -454,14 +469,21 @@ mod tests {
         let main_path = project.path("main.nix");
         let lib_path = project.path("lib.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on the path literal `./lib.nix`.
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         let loc = loc.expect("should resolve path literal to target file");
 
         let lib_uri = Url::from_file_path(&lib_path).unwrap();
@@ -483,14 +505,21 @@ mod tests {
         let main_path = project.path("main.nix");
         let lib_path = project.path("lib.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on `x` in `lib.x` (the field name after the dot).
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         let loc = loc.expect("should resolve select field to target file");
 
         let lib_uri = Url::from_file_path(&lib_path).unwrap();
@@ -523,14 +552,21 @@ mod tests {
         let main_path = project.path("main.nix");
         let lib_path = project.path("lib.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on `name` in `attrs.name`.
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         let loc = loc.expect("should resolve select field through applied import");
 
         let lib_uri = Url::from_file_path(&lib_path).unwrap();
@@ -563,14 +599,21 @@ mod tests {
         let main_path = project.path("main.nix");
         let pkg_path = project.path("pkg.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on `name` in `x.name`.
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         let loc = loc.expect("should resolve select field via path literal heuristic");
 
         let pkg_uri = Url::from_file_path(&pkg_path).unwrap();
@@ -601,14 +644,21 @@ mod tests {
         let main_path = project.path("main.nix");
         let pkg_path = project.path("pkg/default.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on `name` in `x.name`.
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         let loc = loc.expect("should resolve select field via directory path literal");
 
         let pkg_uri = Url::from_file_path(&pkg_path).unwrap();
@@ -640,13 +690,20 @@ mod tests {
         let main_path = project.path("main.nix");
         let real_path = project.path("real.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         let loc = loc.expect("should resolve through barrel reexport");
 
         let real_uri = Url::from_file_path(&real_path).unwrap();
@@ -677,13 +734,20 @@ mod tests {
         let main_path = project.path("main.nix");
         let real_path = project.path("real.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         let loc = loc.expect("should resolve through passthrough barrel");
 
         let real_uri = Url::from_file_path(&real_path).unwrap();
@@ -701,13 +765,20 @@ mod tests {
         let project = TempProject::new(&[("lit.nix", "42")]);
         let path = project.path("lit.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &path);
-        let analysis = state.get_file(&path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = Position::new(0, 0);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         assert!(loc.is_none(), "literal should not resolve to a definition");
     }
 
@@ -726,14 +797,21 @@ mod tests {
         let main_path = project.path("main.nix");
         let lib_path = project.path("lib.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on the path literal `./lib.nix`.
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         let loc = loc.expect("bare path literal should resolve to target file");
 
         let lib_uri = Url::from_file_path(&lib_path).unwrap();
@@ -756,14 +834,21 @@ mod tests {
         let main_path = project.path("main.nix");
         let pkg_default = project.path("pkg/default.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on the path literal `./pkg`.
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         let loc = loc.expect("directory path literal should resolve to default.nix");
 
         let pkg_uri = Url::from_file_path(&pkg_default).unwrap();
@@ -800,14 +885,21 @@ mod tests {
         let project = TempProject::new(&[("main.nix", src)]);
         let main_path = project.path("main.nix");
 
-        let mut state = AnalysisState::new(registry);
+        let mut state = TestDb::new(registry);
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on `mkDerivation` — an unresolved name backed by a stub val.
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         let loc = loc.expect("should resolve unresolved ref to stub val");
 
         let stub_uri = Url::from_file_path(&stub_path).unwrap();
@@ -840,14 +932,21 @@ mod tests {
         let project = TempProject::new(&[("main.nix", src)]);
         let main_path = project.path("main.nix");
 
-        let mut state = AnalysisState::new(registry);
+        let mut state = TestDb::new(registry);
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         // Cursor on `id` in `lib.id`.
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         let loc = loc.expect("should resolve select field to stub val");
 
         let stub_uri = Url::from_file_path(&stub_path).unwrap();
@@ -882,13 +981,20 @@ mod tests {
         let project = TempProject::new(&[("main.nix", src)]);
         let main_path = project.path("main.nix");
 
-        let mut state = AnalysisState::new(registry);
+        let mut state = TestDb::new(registry);
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         let loc = loc.expect("should resolve nested select field to stub val");
 
         let stub_uri = Url::from_file_path(&stub_path).unwrap();
@@ -923,13 +1029,20 @@ mod tests {
         let project = TempProject::new(&[("main.nix", src)]);
         let main_path = project.path("main.nix");
 
-        let mut state = AnalysisState::new(registry);
+        let mut state = TestDb::new(registry);
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         let loc = loc.expect("should resolve module name to stub module");
 
         let stub_uri = Url::from_file_path(&stub_path).unwrap();
@@ -964,13 +1077,20 @@ mod tests {
         let project = TempProject::new(&[("main.nix", src)]);
         let main_path = project.path("main.nix");
 
-        let mut state = AnalysisState::new(registry);
+        let mut state = TestDb::new(registry);
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         let loc = loc.expect("should resolve select field with lambda annotation");
 
         let stub_uri = Url::from_file_path(&stub_path).unwrap();
@@ -993,13 +1113,20 @@ mod tests {
         let project = TempProject::new(&[("main.nix", src)]);
         let main_path = project.path("main.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
         assert!(
             loc.is_none(),
             "unresolved ref with no stub should return None"
@@ -1035,14 +1162,21 @@ mod tests {
         let project = TempProject::new(&[("main.nix", src)]);
         let main_path = project.path("main.nix");
 
-        let mut state = AnalysisState::new(registry);
+        let mut state = TestDb::new(registry);
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root)
-            .expect("should resolve to nixpkgs source");
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        )
+        .expect("should resolve to nixpkgs source");
 
         // Should jump to the nixpkgs file, not the stub file.
         let expected_path = lib_dir.join("trivial.nix");
@@ -1072,14 +1206,21 @@ mod tests {
         let project = TempProject::new(&[("main.nix", src)]);
         let main_path = project.path("main.nix");
 
-        let mut state = AnalysisState::new(registry);
+        let mut state = TestDb::new(registry);
         let (uri, contents) = analyze(&mut state, &main_path);
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&state.registry, &analysis, pos, &uri, &root)
-            .expect("should fall back to stub location");
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        )
+        .expect("should fall back to stub location");
 
         // Should fall back to the stub file.
         let stub_uri = Url::from_file_path(&stub_path).unwrap();
@@ -1139,7 +1280,14 @@ mod tests {
         let uri = Url::from_file_path(&ctx.nix_path).unwrap();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let result = goto_definition(&ctx.state.registry, &analysis, pos, &uri, &root);
+        let result = goto_definition(
+            &crate::import_nav::Disk,
+            &ctx.state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
 
         let loc = result.expect("should resolve attrpath key to source");
         let expected_uri = Url::from_file_path(&source_file).unwrap();
@@ -1195,7 +1343,14 @@ mod tests {
         let uri = Url::from_file_path(&ctx.nix_path).unwrap();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let result = goto_definition(&ctx.state.registry, &analysis, pos, &uri, &root);
+        let result = goto_definition(
+            &crate::import_nav::Disk,
+            &ctx.state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &root,
+        );
 
         let loc = result.expect("should resolve attrpath key inside mkIf body to source");
         let expected_uri = Url::from_file_path(&source_file).unwrap();
@@ -1221,7 +1376,14 @@ mod tests {
         let uri = t.uri();
 
         let pos = analysis.syntax.line_index.position(markers[&2]);
-        let loc = goto_definition(&t.state.registry, &analysis, pos, &uri, &t.root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &t.state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &t.root,
+        );
         let loc = loc.expect("should resolve with-field to attrset key");
 
         assert_eq!(loc.uri, uri);
@@ -1244,7 +1406,14 @@ mod tests {
         let uri = t.uri();
 
         let pos = analysis.syntax.line_index.position(markers[&2]);
-        let loc = goto_definition(&t.state.registry, &analysis, pos, &uri, &t.root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &t.state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &t.root,
+        );
         let loc = loc.expect("should follow let binding to attrset field");
 
         assert_eq!(loc.uri, uri);
@@ -1268,7 +1437,14 @@ mod tests {
         let uri = t.uri();
 
         let pos = analysis.syntax.line_index.position(markers[&2]);
-        let loc = goto_definition(&t.state.registry, &analysis, pos, &uri, &t.root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &t.state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &t.root,
+        );
         let loc = loc.expect("should resolve to inner with's field");
 
         assert_eq!(loc.uri, uri);
@@ -1292,7 +1468,14 @@ mod tests {
         let uri = t.uri();
 
         let pos = analysis.syntax.line_index.position(markers[&2]);
-        let loc = goto_definition(&t.state.registry, &analysis, pos, &uri, &t.root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &t.state.registry,
+            &analysis,
+            pos,
+            &uri,
+            &t.root,
+        );
         let loc = loc.expect("should fall through inner and resolve from outer with");
 
         assert_eq!(loc.uri, uri);
@@ -1312,7 +1495,14 @@ mod tests {
         let analysis = t.snapshot();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&t.state.registry, &analysis, pos, &t.uri(), &t.root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &t.state.registry,
+            &analysis,
+            pos,
+            &t.uri(),
+            &t.root,
+        );
         assert!(loc.is_none(), "unresolvable with env should return None");
     }
 
@@ -1333,7 +1523,14 @@ mod tests {
         let analysis = t.snapshot();
 
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let loc = goto_definition(&t.state.registry, &analysis, pos, &t.uri(), &t.root);
+        let loc = goto_definition(
+            &crate::import_nav::Disk,
+            &t.state.registry,
+            &analysis,
+            pos,
+            &t.uri(),
+            &t.root,
+        );
         let loc = loc.expect("with-resolved name should fall back to stub val");
 
         let stub_uri = Url::from_file_path(&stub_path).unwrap();

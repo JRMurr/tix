@@ -6,8 +6,8 @@
 // `import ./path.nix` expressions.
 
 use lang_ast::Expr;
+use lsp_types::{DocumentLink, Url};
 use rowan::ast::AstNode;
-use tower_lsp::lsp_types::{DocumentLink, Url};
 
 use crate::state::FileSnapshot;
 
@@ -60,8 +60,7 @@ pub fn document_links(analysis: &FileSnapshot, root: &rnix::Root) -> Vec<Documen
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::AnalysisState;
-    use crate::test_util::{temp_path, TempProject};
+    use crate::test_util::{temp_path, TempProject, TestDb};
     use lang_check::aliases::TypeAliasRegistry;
 
     #[test]
@@ -70,10 +69,10 @@ mod tests {
         let main_path = project.path("main.nix");
         let lib_path = project.path("lib.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let contents = std::fs::read_to_string(&main_path).unwrap();
         state.update_file(main_path.clone(), contents.clone());
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let links = document_links(&analysis, &root);
@@ -93,10 +92,10 @@ mod tests {
         let main_path = project.path("main.nix");
         let lib_path = project.path("lib.nix");
 
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         let contents = std::fs::read_to_string(&main_path).unwrap();
         state.update_file(main_path.clone(), contents.clone());
-        let analysis = state.get_file(&main_path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&main_path);
         let root = rnix::Root::parse(&contents).tree();
 
         let links = document_links(&analysis, &root);
@@ -108,9 +107,9 @@ mod tests {
     #[test]
     fn no_links_for_plain_expression() {
         let path = temp_path("test.nix");
-        let mut state = AnalysisState::new(TypeAliasRegistry::default());
+        let mut state = TestDb::new(TypeAliasRegistry::default());
         state.update_file(path.clone(), "42".to_string());
-        let analysis = state.get_file(&path).unwrap().to_snapshot();
+        let analysis = state.snapshot(&path);
         let root = rnix::Root::parse("42").tree();
 
         let links = document_links(&analysis, &root);

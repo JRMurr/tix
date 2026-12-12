@@ -1,0 +1,29 @@
+# Helix config for Bombadil runs. The spec reads the screen, so this layout
+# is part of the contract with `spec.ts`:
+# - no gutters and no inline diagnostics, so each view's rows are exactly the
+#   buffer text;
+# - no auto-pairs, completion or popups, so typed text lands verbatim and
+#   nothing overlays it;
+# - the statusline shows the file name, `[+]` while the buffer differs from
+#   disk, and `●` + count per severity, colored by the pinned theme.
+theme = "bombadil"
+
+[editor]
+gutters = []
+auto-pairs = false
+auto-completion = false
+auto-info = false
+end-of-line-diagnostics = "disable"
+
+[editor.inline-diagnostics]
+cursor-line = "disable"
+other-lines = "disable"
+
+[editor.lsp]
+auto-signature-help = false
+display-messages = false
+
+[editor.statusline]
+left = ["mode", "file-name", "file-modification-indicator"]
+right = ["diagnostics", "position"]
+diagnostics = ["warning", "error"]

@@ -55,7 +55,9 @@ impl CheckCtx<'_> {
     /// wraps it in `Ty::Frozen(OwnedTy)` — one allocation. Fields are
     /// materialized on demand when `constrain` encounters the Frozen type.
     pub(crate) fn intern_frozen_owned_ty(&mut self, owned: &OwnedTy) -> TyId {
-        self.alloc_concrete(Ty::Frozen(owned.clone()))
+        // Signatures keep re-exported imports as `Extern`s; lazy
+        // materialization needs the node they stand for.
+        self.alloc_concrete(Ty::Frozen(owned.through_externs()))
     }
 
     /// Intern an OwnedTy into this file's TypeStorage, creating fresh TyIds.

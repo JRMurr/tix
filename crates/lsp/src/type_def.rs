@@ -8,10 +8,10 @@
 
 use lang_ast::{AstPtr, Expr, Literal};
 use lang_check::aliases::TypeAliasRegistry;
-use tower_lsp::lsp_types::{Location, Position, Url};
+use lsp_types::{Location, Position, Url};
 
 use crate::state::FileSnapshot;
-use crate::ty_nav::extract_alias_name;
+use crate::ty_nav::{extract_alias_name, ty_at};
 
 /// Try to find the type definition locations for the symbol at the given cursor position.
 ///
@@ -48,18 +48,23 @@ pub fn goto_type_definition(
         // Check for a name binding first.
         if let Some(name_id) = analysis.syntax.source_map.name_for_node(ptr) {
             if let Some(&ty_ref) = inference.name_ty_map.get(name_id) {
-                return resolve_decl_locations(
-                    extract_alias_name(&inference.arena[ty_ref]),
-                    registry,
-                );
+                let alias = extract_alias_name(&ty_at(&inference.arena, ty_ref));
+                let locs = resolve_decl_locations(alias.as_ref(), registry);
+                if !locs.is_empty() {
+                    return locs;
+                }
+                // Config option keys are bindings: resolve via field @source.
+                return try_resolve_attrpath_field_source(analysis, &token, registry)
+                    .into_iter()
+                    .collect();
             }
         }
 
         // Then check for an expression.
         if let Some(expr_id) = analysis.syntax.source_map.expr_for_node(ptr) {
             if let Some(&ty_ref) = inference.expr_ty_map.get(expr_id) {
-                let locs =
-                    resolve_decl_locations(extract_alias_name(&inference.arena[ty_ref]), registry);
+                let alias = extract_alias_name(&ty_at(&inference.arena, ty_ref));
+                let locs = resolve_decl_locations(alias.as_ref(), registry);
                 if !locs.is_empty() {
                     return locs;
                 }
@@ -120,10 +125,7 @@ fn resolve_decl_locations(
             let start = line_index.position(loc.span.0 as u32);
             let end = line_index.position(span_end as u32);
             let uri = Url::from_file_path(&loc.file_path).ok()?;
-            Some(Location::new(
-                uri,
-                tower_lsp::lsp_types::Range::new(start, end),
-            ))
+            Some(Location::new(uri, lsp_types::Range::new(start, end)))
         })
         .collect()
 }

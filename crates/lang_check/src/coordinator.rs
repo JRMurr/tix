@@ -29,7 +29,9 @@ use rayon::prelude::*;
 use crate::imports::{
     import_errors_to_diagnostics, resolve_import_types, ImportError, ImportErrorKind,
 };
-use crate::{run_inference, CheckResult, FileSignature, InferenceInputs, SyntaxBundle};
+use crate::{
+    run_inference, CheckResult, FileSignature, InferOutcome, InferenceInputs, SyntaxBundle,
+};
 use lang_ty::OwnedTy;
 
 // ==============================================================================
@@ -96,6 +98,9 @@ pub struct InferenceCoordinator {
     /// Forward dependency index: importer → list of imported files.
     /// Used for O(old_import_count) cleanup when deps change.
     forward_deps: Mutex<HashMap<PathBuf, Vec<PathBuf>>>,
+
+    /// RSS limit (MB) for demand-driven inference. `None` disables it.
+    rss_limit_mb: Option<f64>,
 }
 
 /// State of a file's type exports in the coordinator cache.
@@ -128,15 +133,6 @@ fn take_cycle_hit(path: &Path) -> bool {
     CYCLE_HITS.with(|s| s.borrow_mut().remove(path))
 }
 
-/// How `resolve_type_imports` obtains the root type for `typeof import(...)`.
-#[derive(Clone, Copy, Debug)]
-pub enum TypeofLookup {
-    /// Infer the file on demand if it is not cached.
-    Demand,
-    /// Use the coordinator cache only.
-    CacheOnly,
-}
-
 /// Resolved cross-file type references for one file.
 #[derive(Default)]
 pub struct TypeImportResolution {
@@ -149,11 +145,18 @@ pub struct TypeImportResolution {
 
 impl InferenceCoordinator {
     pub fn new() -> Self {
+        Self::with_rss_limit(None)
+    }
+
+    /// Coordinator whose demand-driven inferences bail out once process RSS
+    /// exceeds `rss_limit_mb`.
+    pub fn with_rss_limit(rss_limit_mb: Option<f64>) -> Self {
         Self {
             cache: DashMap::new(),
             type_export_cache: DashMap::new(),
             reverse_deps: Mutex::new(HashMap::default()),
             forward_deps: Mutex::new(HashMap::default()),
+            rss_limit_mb,
         }
     }
 
@@ -164,7 +167,7 @@ impl InferenceCoordinator {
             check_result: CheckResult {
                 inference: None,
                 diagnostics: vec![],
-                bailed_out: false,
+                outcome: InferOutcome::Complete,
             },
             signature: sig.clone(),
             import_paths: vec![],
@@ -402,22 +405,25 @@ impl InferenceCoordinator {
         );
 
         let inputs = InferenceInputs {
-            module: bundle.module,
-            module_indices: bundle.module_indices,
-            name_res: bundle.name_res,
-            grouped_defs: bundle.grouped_defs,
+            module: Arc::new(bundle.module),
+            module_indices: Arc::new(bundle.module_indices),
+            name_res: Arc::new(bundle.name_res),
+            grouped_defs: Arc::new(bundle.grouped_defs),
             registry: bundle.registry,
             import_types: import_resolution.types,
             import_diagnostics: vec![],
             context_args: bundle.context_args,
-            rss_limit_mb: None,
+            rss_limit_mb: self.rss_limit_mb,
+            cancel_check: None,
             file_path: Some(path.to_path_buf()),
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
             file_base_dir: None,
+            mode: crate::InferenceMode::Full,
         };
 
-        let binding_types = crate::run_partial_inference(&inputs, max_group, &typeof_targets);
+        let binding_types =
+            crate::run_partial_inference(&inputs, max_group, &typeof_targets).binding_types;
         TYPE_EXPORTS_IN_PROGRESS.with(|s| s.borrow_mut().remove(path));
 
         // 5. Resolve typeof references in exports
@@ -448,7 +454,6 @@ impl InferenceCoordinator {
         module: &lang_ast::Module,
         binding_exprs: &HashMap<lang_ast::NameId, lang_ast::ExprId>,
         syntax_provider: Option<&dyn SyntaxProvider>,
-        typeof_lookup: TypeofLookup,
     ) -> TypeImportResolution {
         let base_dir = path.parent().unwrap_or(Path::new("/"));
         let anchors = crate::imports::scan_type_import_anchors(module, binding_exprs);
@@ -473,8 +478,7 @@ impl InferenceCoordinator {
 
             if let Some(sig) = self.get_signature(&canonical) {
                 res.typeof_import_types.insert(canonical.clone(), sig);
-            } else if let (TypeofLookup::Demand, Some(provider)) = (typeof_lookup, syntax_provider)
-            {
+            } else if let Some(provider) = syntax_provider {
                 if let Some(dep) = self.demand_file(&canonical, provider) {
                     if let Some(sig) = dep.signature {
                         res.typeof_import_types
@@ -545,7 +549,6 @@ impl InferenceCoordinator {
             &bundle.module,
             &bundle.module_indices.binding_expr,
             Some(syntax_provider),
-            TypeofLookup::Demand,
         );
         import_diagnostics.extend(import_errors_to_diagnostics(&type_imports.errors));
         let imported_type_exports = type_imports.imported_type_exports;
@@ -553,19 +556,21 @@ impl InferenceCoordinator {
 
         // Build InferenceInputs and run inference.
         let inputs = InferenceInputs {
-            module: bundle.module,
-            module_indices: bundle.module_indices,
-            name_res: bundle.name_res,
-            grouped_defs: bundle.grouped_defs,
+            module: Arc::new(bundle.module),
+            module_indices: Arc::new(bundle.module_indices),
+            name_res: Arc::new(bundle.name_res),
+            grouped_defs: Arc::new(bundle.grouped_defs),
             registry: bundle.registry,
             import_types: import_resolution.types,
             import_diagnostics,
             context_args: bundle.context_args,
-            rss_limit_mb: None,
+            rss_limit_mb: self.rss_limit_mb,
+            cancel_check: None,
             file_path: Some(path.to_path_buf()),
             imported_type_exports,
             typeof_import_types,
             file_base_dir: Some(base_dir.to_path_buf()),
+            mode: crate::InferenceMode::SignatureOnly,
         };
 
         let check_result = run_inference(&inputs);
@@ -710,12 +715,6 @@ impl InferenceCoordinator {
         for path in paths {
             self.cache.remove(path.as_path());
         }
-    }
-
-    /// Remove a file's signature and return its dependents (for didClose).
-    pub fn remove_signature(&self, path: &Path) -> Vec<PathBuf> {
-        self.cache.remove(path);
-        self.get_dependents(path)
     }
 
     /// Clear all cached state (used on registry reload).
@@ -866,6 +865,21 @@ mod tests {
         assert!(coord.get_signature(&b_path).is_some());
     }
 
+    /// Demand inference only needs the signature, so it skips per-expr types.
+    #[test]
+    fn demand_file_is_signature_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_nix(dir.path(), "a.nix", "let f = x: x; in f 1");
+
+        let provider = TestSyntaxProvider::new();
+        let coord = InferenceCoordinator::new();
+
+        let result = coord.demand_file(&path, &provider).unwrap();
+        let inference = result.check_result.inference.unwrap();
+        assert!(inference.expr_ty_map.iter().next().is_none());
+        assert_eq!(result.signature.unwrap().root_ty.to_string(), "int");
+    }
+
     #[test]
     fn demand_file_cycle_detection() {
         let dir = tempfile::tempdir().unwrap();
@@ -1007,6 +1021,24 @@ mod tests {
         let result2 = coord.demand_file(&a_path, &provider);
         assert!(result2.is_some());
         assert!(coord.get_signature(&b_path).is_some());
+    }
+
+    /// Demand-inferred imports honour the coordinator's RSS limit.
+    #[test]
+    fn demand_respects_rss_limit() {
+        // Any running process exceeds 1 MB RSS, so inference must bail.
+        const TINY_LIMIT_MB: f64 = 1.0;
+
+        let dir = tempfile::tempdir().unwrap();
+        let b_path = write_nix(dir.path(), "b.nix", "{ x = 1; y = x: x; }");
+        let a_contents = format!("import {}", b_path.display());
+        let a_path = write_nix(dir.path(), "a.nix", &a_contents);
+
+        let provider = TestSyntaxProvider::new();
+        let coord = InferenceCoordinator::with_rss_limit(Some(TINY_LIMIT_MB));
+
+        let a = coord.demand_file(&a_path, &provider).unwrap();
+        assert_eq!(a.check_result.outcome, InferOutcome::BailedOut);
     }
 
     /// Two threads demanding the same file concurrently: exactly one computes,

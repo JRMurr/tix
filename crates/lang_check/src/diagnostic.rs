@@ -140,8 +140,9 @@ pub enum TixDiagnosticKind {
     AngleBracketImport {
         path: String,
     },
-    /// An imported file exists but has no ephemeral stub (hasn't been
-    /// analyzed). The resulting type is unconstrained (`?`).
+    /// An imported file exists but is outside the files `tix check` checks.
+    /// The resulting type is unconstrained (`?`). The LSP never emits this:
+    /// it infers import targets on demand.
     ImportUnresolved {
         path: String,
     },
@@ -310,7 +311,7 @@ impl fmt::Display for TixDiagnosticKind {
             TixDiagnosticKind::ImportUnresolved { path } => {
                 write!(
                     f,
-                    "imported file `{path}` has not been analyzed — add it to [project] includes in tix.toml or open it in the editor"
+                    "imported file `{path}` is not among the checked files, so its type is unknown — add it to [project] includes in tix.toml"
                 )
             }
             TixDiagnosticKind::CyclicTypeImport { path } => {
@@ -1066,7 +1067,9 @@ mod tests {
             path: "/tmp/lib.nix".to_string(),
         };
         let msg = kind.to_string();
-        assert!(msg.contains("/tmp/lib.nix"));
-        assert!(msg.contains("not been analyzed"));
+        assert_eq!(
+            msg,
+            "imported file `/tmp/lib.nix` is not among the checked files, so its type is unknown — add it to [project] includes in tix.toml"
+        );
     }
 }

@@ -2,8 +2,8 @@ mod common;
 
 use common::{LspTestHarness, TIMEOUT};
 use indoc::indoc;
+use lsp_types::*;
 use std::time::Duration;
-use tower_lsp::lsp_types::*;
 
 /// Cross-file hover: A.nix defines a value, B.nix imports it, hover shows the type.
 #[tokio::test]
@@ -393,6 +393,92 @@ async fn import_reanalysis_survives_rapid_edits() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+
+    h.shutdown().await;
+}
+
+/// Opening an imported file must export the same signature that demand
+/// inference produced for it. Otherwise the importer is re-analyzed and
+/// sees a less polymorphic type.
+#[tokio::test]
+async fn opening_import_keeps_polymorphic_signature() {
+    /// How long to watch for a spurious re-analysis of a.nix.
+    const REANALYSIS_WINDOW: Duration = Duration::from_secs(2);
+    const POLY_SIG: &str = "{ param?: a } -> a | null";
+
+    let mut h = LspTestHarness::new(&[
+        ("b.nix", "{ param ? null }: param"),
+        (
+            "a.nix",
+            indoc! {"
+                let f = import ./b.nix;
+                #   ^1
+                in f { param = 1; }
+            "},
+        ),
+    ])
+    .await;
+
+    let m = h.markers("a.nix");
+    let markup = |hover: Option<Hover>| match hover.expect("hover on f").contents {
+        HoverContents::Markup(c) => c.value,
+        other => panic!("expected MarkupContent, got {other:?}"),
+    };
+
+    // a.nix demand-infers b.nix.
+    h.open_and_wait("a.nix").await;
+    let before = markup(h.hover("a.nix", m[&1].line, m[&1].character).await);
+    assert!(before.contains(POLY_SIG), "before: {before}");
+
+    // Don't wait on b.nix: that would swallow a.nix diagnostics published
+    // in the same quiescence flush.
+    h.open("b.nix").await;
+    let reanalyzed = h.wait_for_diagnostics("a.nix", REANALYSIS_WINDOW).await;
+    assert!(
+        reanalyzed.is_none(),
+        "opening b.nix re-analyzed a.nix: {reanalyzed:?}"
+    );
+
+    let after = markup(h.hover("a.nix", m[&1].line, m[&1].character).await);
+    assert!(after.contains(POLY_SIG), "after: {after}");
+
+    h.shutdown().await;
+}
+
+/// A file re-exporting an import as a field: its signature refers to the
+/// import's instead of copying it. Inference must see through that.
+#[tokio::test]
+async fn reexported_import_field() {
+    let mut h = LspTestHarness::new(&[
+        ("a.nix", "{ val = 42; }"),
+        ("b.nix", "{ a = import ./a.nix; }"),
+        (
+            "c.nix",
+            indoc! {"
+                let b = import ./b.nix;
+                in b.a.val + 1
+                #      ^1
+            "},
+        ),
+    ])
+    .await;
+
+    let published = h.open_and_wait("c.nix").await.expect("diagnostics");
+    assert!(
+        published.diagnostics.is_empty(),
+        "{:?}",
+        published.diagnostics
+    );
+
+    let m = h.markers("c.nix");
+    let hover = h
+        .hover("c.nix", m[&1].line, m[&1].character)
+        .await
+        .expect("hover on re-exported field");
+    let HoverContents::Markup(content) = &hover.contents else {
+        panic!("expected MarkupContent, got {:?}", hover.contents);
+    };
+    assert!(content.value.contains("int"), "got: {}", content.value);
 
     h.shutdown().await;
 }

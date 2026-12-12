@@ -2,7 +2,7 @@ mod common;
 
 use common::LspTestHarness;
 use indoc::indoc;
-use tower_lsp::lsp_types::*;
+use lsp_types::*;
 
 /// Go-to-definition on a let-binding reference resolves to the definition site.
 #[tokio::test]
@@ -229,6 +229,69 @@ async fn goto_def_barrel_non_import_stops() {
         target_pos, m_barrel[&1],
         "goto_def should point to val definition in barrel.nix"
     );
+
+    h.shutdown().await;
+}
+
+/// Regression: go-to-definition on a config option key ran without
+/// inference, so the option's `@source` was never reached.
+#[tokio::test]
+async fn goto_def_config_option_source() {
+    const NIXOS_STUB: &str = indoc! {"
+        type NixosConfig = {
+          programs: {
+            steam: {
+              ## Whether to enable steam.
+              @source nixpkgs:steam.nix:2:3
+              enable: bool,
+            },
+          },
+        };
+        val config :: NixosConfig;
+    "};
+
+    let mut h = LspTestHarness::with_registry(
+        &[
+            (
+                "tix.toml",
+                "[context.nixos]\nincludes = [\"gaming.nix\"]\nstubs = [\"nixos.tix\"]\n",
+            ),
+            ("nixos.tix", NIXOS_STUB),
+            ("steam.nix", "{\n  options.programs.steam.enable = 1;\n}\n"),
+            (
+                "gaming.nix",
+                indoc! {"
+                    { pkgs, ... }:
+                    {
+                      programs.steam.enable = true;
+                    #                ^1
+                    }
+                "},
+            ),
+        ],
+        |root| {
+            let mut registry = lang_check::aliases::TypeAliasRegistry::new();
+            registry.set_source_root("nixpkgs", root.to_path_buf());
+            registry
+        },
+    )
+    .await;
+    h.open_and_wait("gaming.nix").await;
+
+    let m = h.markers("gaming.nix");
+    let result = h
+        .goto_def("gaming.nix", m[&1].line, m[&1].character)
+        .await
+        .expect("goto_def on an option with @source");
+
+    let GotoDefinitionResponse::Scalar(loc) = result else {
+        panic!("expected one location, got {result:?}");
+    };
+    assert_eq!(
+        loc.uri.to_file_path().ok(),
+        Some(h.workspace.path("steam.nix"))
+    );
+    assert_eq!(loc.range.start, Position::new(1, 2));
 
     h.shutdown().await;
 }

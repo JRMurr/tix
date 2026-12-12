@@ -3,6 +3,43 @@ mod common;
 use common::LspTestHarness;
 use indoc::indoc;
 
+/// tix.toml including every .nix file, so never-opened files are indexed.
+const PROJECT_TOML: &str = "[project]\nincludes = [\"**/*.nix\"]\n";
+
+/// Importers come from the project index: a never-opened project file's
+/// use of an export is found.
+#[tokio::test]
+async fn cross_file_references_in_closed_project_file() {
+    let mut h = LspTestHarness::new(&[
+        ("tix.toml", PROJECT_TOML),
+        (
+            "lib.nix",
+            indoc! {"
+                { helper = x: x + 1; }
+                # ^1
+            "},
+        ),
+        ("user.nix", "let lib = import ./lib.nix; in lib.helper 42"),
+    ])
+    .await;
+
+    h.open_and_wait("lib.nix").await;
+
+    let m = h.markers("lib.nix");
+    let refs = h
+        .references("lib.nix", m[&1].line, m[&1].character, false)
+        .await
+        .expect("references should return results");
+
+    let user_uri = lsp_types::Url::from_file_path(h.workspace.path("user.nix")).unwrap();
+    assert!(
+        refs.iter().any(|loc| loc.uri == user_uri),
+        "expected a reference in never-opened user.nix, got: {refs:?}"
+    );
+
+    h.shutdown().await;
+}
+
 /// Find references with includeDeclaration returns definition + all uses.
 #[tokio::test]
 async fn references_include_declaration() {
@@ -93,7 +130,7 @@ async fn cross_file_references() {
         .expect("references should return results");
 
     // 1 declaration in lib.nix + 1 cross-file usage in a.nix = 2
-    let a_uri = tower_lsp::lsp_types::Url::from_file_path(h.workspace.path("a.nix")).unwrap();
+    let a_uri = lsp_types::Url::from_file_path(h.workspace.path("a.nix")).unwrap();
     let has_cross_file = refs.iter().any(|loc| loc.uri == a_uri);
     assert!(
         has_cross_file,
@@ -134,8 +171,8 @@ async fn cross_file_references_multiple_importers() {
         .await
         .expect("references should return results");
 
-    let a_uri = tower_lsp::lsp_types::Url::from_file_path(h.workspace.path("a.nix")).unwrap();
-    let b_uri = tower_lsp::lsp_types::Url::from_file_path(h.workspace.path("b.nix")).unwrap();
+    let a_uri = lsp_types::Url::from_file_path(h.workspace.path("a.nix")).unwrap();
+    let b_uri = lsp_types::Url::from_file_path(h.workspace.path("b.nix")).unwrap();
 
     let has_a = refs.iter().any(|loc| loc.uri == a_uri);
     let has_b = refs.iter().any(|loc| loc.uri == b_uri);
@@ -184,7 +221,7 @@ async fn references_from_select_field() {
         .expect("references should return results");
 
     // Should find at least: declaration in lib.nix + usage at cursor in a.nix
-    let lib_uri = tower_lsp::lsp_types::Url::from_file_path(h.workspace.path("lib.nix")).unwrap();
+    let lib_uri = lsp_types::Url::from_file_path(h.workspace.path("lib.nix")).unwrap();
     let has_lib = refs.iter().any(|loc| loc.uri == lib_uri);
     assert!(has_lib, "expected the definition in lib.nix, got: {refs:?}");
     assert!(
@@ -224,8 +261,7 @@ async fn cross_file_references_through_barrel() {
         .await
         .expect("references should return results");
 
-    let other_uri =
-        tower_lsp::lsp_types::Url::from_file_path(h.workspace.path("other.nix")).unwrap();
+    let other_uri = lsp_types::Url::from_file_path(h.workspace.path("other.nix")).unwrap();
     let has_other = refs.iter().any(|loc| loc.uri == other_uri);
     assert!(
         has_other,

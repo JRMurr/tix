@@ -67,23 +67,21 @@ impl CheckCtx<'_> {
 
     /// Record that `sub <: sup` — `sub` is a subtype of `sup`.
     pub fn constrain(&mut self, sub: TyId, sup: TyId) -> Result<(), InferenceError> {
-        // Periodic RSS check inside the constraint propagation hotpath.
-        // This catches cases where a single infer_expr call triggers a huge
-        // constrain() cascade (e.g. structural subtyping on large attrsets).
-        // `should_bail()` caches a positive result in `bailed_out`, so
-        // the first check is O(1) for subsequent calls.
-        if self.rss_limit_mb.is_some() {
-            self.op_counter = self.op_counter.wrapping_add(1);
-            if self.op_counter.is_multiple_of(Self::RSS_CHECK_INTERVAL) && self.should_bail() {
-                log::warn!(
-                    "inference aborted during constrain (after {} operations, {} cache entries, {} type slots)",
-                    self.op_counter,
-                    self.types.constrain_cache.len(),
-                    self.types.storage.len(),
-                );
-                return Ok(());
-            }
-        } else if self.bailed_out {
+        // Periodic RSS / cancellation check inside the constraint propagation
+        // hotpath. This catches cases where a single infer_expr call triggers
+        // a huge constrain() cascade (e.g. structural subtyping on large
+        // attrsets). `should_bail()` caches a positive result in `bailed_out`.
+        if self.bailed_out {
+            return Ok(());
+        }
+        self.op_counter = self.op_counter.wrapping_add(1);
+        if self.op_counter.is_multiple_of(Self::RSS_CHECK_INTERVAL) && self.should_bail() {
+            log::warn!(
+                "inference aborted during constrain (after {} operations, {} cache entries, {} type slots)",
+                self.op_counter,
+                self.types.constrain_cache.len(),
+                self.types.storage.len(),
+            );
             return Ok(());
         }
 

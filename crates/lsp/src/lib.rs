@@ -2,15 +2,19 @@ mod code_actions;
 mod completion;
 mod config;
 pub mod convert;
+pub mod db;
 mod diagnostics;
 mod document_highlight;
 mod document_link;
 mod document_symbol;
 mod formatting;
+#[cfg(feature = "test_support")]
+pub mod gate;
 mod goto_def;
 mod hover;
 mod import_nav;
 mod inlay_hint;
+mod mem_limit;
 #[cfg(test)]
 mod pbt;
 #[cfg(test)]
@@ -22,19 +26,17 @@ mod selection_range;
 mod semantic_tokens;
 pub mod server;
 mod signature_help;
+mod snapshot;
 mod state;
 pub mod store_stubs;
 #[cfg(any(test, feature = "test_support"))]
 pub mod test_util;
 mod ty_nav;
 mod type_def;
-mod warmup;
+#[cfg(test)]
 mod workspace_symbols;
 
 use lang_check::aliases::TypeAliasRegistry;
-#[cfg(unix)]
-use rlimit::Resource;
-use tower_lsp::{LspService, Server};
 
 /// Version shown by `tix --version` and the LSP. Nix builds set
 /// `TIX_VERSION` to the crate version plus the git rev (e.g. `0.1.0+abc1234`).
@@ -76,9 +78,8 @@ pub fn load_stubs(
     Ok(())
 }
 
-/// Run the Tix LSP server. Builds a tokio runtime with large stack sizes
-/// (16 MB per worker) to handle deep import trees, initializes logging,
-/// and serves on stdin/stdout.
+/// Run the Tix LSP server on stdin/stdout. Initializes logging; requests run
+/// on worker threads with 16 MB stacks (see `server`).
 ///
 /// Stubs are loaded from `tix.toml` (discovered from the workspace root)
 /// and editor settings (`nix.serverSettings.stubs`). Built-in nixpkgs stubs
@@ -91,19 +92,6 @@ pub fn load_stubs(
 /// instead of the default "info". Common values: "debug", "trace", "warn".
 /// The RUST_LOG env var takes precedence if set.
 pub fn run_lsp(mem_limit_override: Option<u64>, log_level_override: Option<String>) {
-    // Build a custom tokio runtime with 16MB worker thread stacks. The default
-    // (~8MB on Linux) can overflow on deep import trees where file_root_type
-    // recurses through many transitive imports, each allocating Module,
-    // NameResolution, CheckCtx, etc. on the stack.
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_stack_size(lang_ty::stack::WORKER_STACK_SIZE)
-        .build()
-        .expect("failed to build tokio runtime");
-    rt.block_on(async_lsp_main(mem_limit_override, log_level_override));
-}
-
-async fn async_lsp_main(mem_limit_override: Option<u64>, log_level_override: Option<String>) {
     // Default to info-level for tix/lang crates, warn for everything else.
     // RUST_LOG env var overrides this if set. The --log-level CLI flag
     // changes the tix crate level (e.g. "debug" to see per-file analysis).
@@ -115,13 +103,7 @@ async fn async_lsp_main(mem_limit_override: Option<u64>, log_level_override: Opt
 
     log::info!("tix lsp {} starting (pid {})", VERSION, std::process::id(),);
 
-    #[cfg(unix)]
-    let rss_limit_mb = apply_limits(mem_limit_override);
-    #[cfg(not(unix))]
-    let rss_limit_mb: Option<f64> = {
-        let _ = mem_limit_override;
-        None
-    };
+    let rss_limit_mb = mem_limit::rss_limit_mb(mem_limit_override);
 
     let mut registry = TypeAliasRegistry::with_builtins();
 
@@ -139,107 +121,11 @@ async fn async_lsp_main(mem_limit_override: Option<u64>, log_level_override: Opt
         registry.global_vals().len(),
     );
 
-    let stdin = tokio::io::stdin();
-    let stdout = tokio::io::stdout();
-
-    let (service, socket) =
-        LspService::new(|client| server::TixLanguageServer::new(client, registry, rss_limit_mb));
-
-    Server::new(stdin, stdout, socket).serve(service).await;
-}
-
-/// Detect total physical memory via sysconf. Returns MiB, or 0 on failure.
-#[cfg(unix)]
-fn total_memory_mib() -> u64 {
-    // SAFETY: sysconf is a standard POSIX function with no unsafe preconditions.
-    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if pages <= 0 || page_size <= 0 {
-        return 0;
+    let (connection, io_threads) = lsp_server::Connection::stdio();
+    if let Err(e) = server::run(connection, registry, rss_limit_mb) {
+        log::error!("LSP protocol error: {e}");
     }
-    (pages as u64 * page_size as u64) / (1024 * 1024)
-}
-
-/// Set RSS and RLIMIT_AS limits to prevent runaway memory usage.
-///
-/// The RSS limit is what actually gates inference — when process RSS exceeds
-/// this, inference bails out with partial results. RLIMIT_AS is set to 2.5x
-/// the RSS limit as a hard backstop for virtual address space.
-///
-/// Default RSS limit: 80% of system RAM (fallback: 3200 MiB if detection
-/// fails). CLI `--mem-limit` / `TIX_MEM_LIMIT` override the RSS limit
-/// directly (in MiB). Set to 0 to disable both limits.
-///
-/// Returns the effective RSS limit in MB (as f64), or `None` if disabled.
-#[cfg(unix)]
-fn apply_limits(cli_override: Option<u64>) -> Option<f64> {
-    let total_mib = total_memory_mib();
-    if total_mib > 0 {
-        log::info!("Detected system memory: {} MiB", total_mib);
+    if let Err(e) = io_threads.join() {
+        log::error!("LSP I/O error: {e}");
     }
-
-    // 80% of system RAM, or 3200 MiB (80% of 4 GiB) if detection failed.
-    let default_rss_mib: u64 = if total_mib > 0 {
-        (total_mib as f64 * 0.8) as u64
-    } else {
-        3200
-    };
-
-    // CLI flag takes priority over env var.
-    let rss_mib = if let Some(mib) = cli_override {
-        if mib == 0 {
-            log::info!("--mem-limit 0: memory limit disabled");
-            return None;
-        }
-        mib
-    } else {
-        match std::env::var("TIX_MEM_LIMIT") {
-            Ok(val) => match val.parse::<u64>() {
-                Ok(0) => {
-                    log::info!("TIX_MEM_LIMIT=0: memory limit disabled");
-                    return None;
-                }
-                Ok(mib) => mib,
-                Err(_) => {
-                    log::warn!(
-                        "Invalid TIX_MEM_LIMIT value '{val}', using default {default_rss_mib} MiB"
-                    );
-                    default_rss_mib
-                }
-            },
-            Err(_) => default_rss_mib,
-        }
-    };
-
-    log::info!("RSS limit for inference: {} MiB", rss_mib);
-
-    // Set RLIMIT_AS to 2.5x the RSS limit as a hard backstop. Virtual address
-    // space is typically 2-3x RSS due to allocator reservations, mmap regions,
-    // shared libraries, etc.
-    let rlimit_as_bytes = rss_mib as u128 * 1024 * 1024 * 5 / 2;
-    // Cap at u64::MAX to avoid overflow in the rlimit API.
-    let rlimit_as_bytes = rlimit_as_bytes.min(u64::MAX as u128) as u64;
-
-    match Resource::AS.get() {
-        Ok((_, hard)) => {
-            let effective = if hard == rlimit::INFINITY {
-                rlimit_as_bytes
-            } else {
-                rlimit_as_bytes.min(hard)
-            };
-            match Resource::AS.set(effective, hard) {
-                Ok(()) => {
-                    log::info!("RLIMIT_AS set to {} MiB", effective / (1024 * 1024));
-                }
-                Err(e) => {
-                    log::warn!("Failed to set RLIMIT_AS: {e}");
-                }
-            }
-        }
-        Err(e) => {
-            log::warn!("Failed to query RLIMIT_AS: {e}");
-        }
-    }
-
-    Some(rss_mib as f64)
 }

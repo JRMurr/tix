@@ -9,6 +9,7 @@ smol_str = { workspace = true }
 rustc-hash = { workspace = true }
 la-arena = { workspace = true }
 stacker = { workspace = true }
+hashbrown = "0.17"
 
 hegeltest = { workspace = true, optional = true }
 

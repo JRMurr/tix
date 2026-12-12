@@ -112,19 +112,21 @@ fn infer_bundle(
         lang_check::imports::import_errors_to_diagnostics(&import_resolution.errors);
 
     let inputs = lang_check::InferenceInputs {
-        module: bundle.module,
-        module_indices: bundle.module_indices,
-        name_res: bundle.name_res,
-        grouped_defs: bundle.grouped_defs,
+        module: Arc::new(bundle.module),
+        module_indices: Arc::new(bundle.module_indices),
+        name_res: Arc::new(bundle.name_res),
+        grouped_defs: Arc::new(bundle.grouped_defs),
         registry: bundle.registry,
         import_types: import_resolution.types,
         import_diagnostics,
         context_args: bundle.context_args,
         rss_limit_mb: None,
+        cancel_check: None,
         file_path: Some(file_path.to_path_buf()),
         imported_type_exports: rustc_hash::FxHashMap::default(),
         typeof_import_types: rustc_hash::FxHashMap::default(),
         file_base_dir: None,
+        mode: lang_check::InferenceMode::SignatureOnly,
     };
 
     let check_result = lang_check::run_inference(&inputs);
@@ -137,7 +139,7 @@ fn infer_bundle(
         diagnostics: check_result.diagnostics,
         nocheck: inputs.module.nocheck,
         ignore_lines: inputs.module.ignore_lines.clone(),
-        bailed_out: check_result.bailed_out,
+        bailed_out: check_result.outcome == lang_check::InferOutcome::BailedOut,
     }
 }
 

@@ -2,7 +2,7 @@ mod common;
 
 use common::LspTestHarness;
 use indoc::indoc;
-use tower_lsp::lsp_types::*;
+use lsp_types::*;
 
 /// Semantic tokens returns non-empty delta-encoded data for a basic file.
 #[tokio::test]

@@ -6,6 +6,12 @@
 // 1. Polarity analysis — track which polarities each variable appears in
 // 2. Co-occurrence grouping — merge variables that always appear together
 // 3. Apply and collapse — substitute merged vars, remove polar-only vars
+//
+// Polar co-occurrence (step 2): if every negative occurrence of `a` and `b`
+// is in the same intersections (`a & b & ..`), they merge; likewise for
+// positive occurrences in unions. Sound: `(a & b) -> { x: a, y: b }` is an
+// instance of `c -> { x: c, y: c }` (c := a & b) and vice versa (a, b := c).
+// Intersections in positive position (unions in negative) don't qualify.
 
 use std::collections::BTreeSet;
 
@@ -49,20 +55,49 @@ enum PathSegment {
     IntersectionMember(usize),
 }
 
-#[derive(Debug)]
+/// Where a variable occurs, for polar co-occurrence.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Site {
+    /// A direct member of the union (positive) or intersection (negative)
+    /// at this path, shared with its other members.
+    Shared(TypePath),
+    /// Anywhere else: this var's own occurrence path.
+    Alone(TypePath),
+}
+
+/// Whether a node is a direct member of a union in positive position or an
+/// intersection in negative position.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parent {
+    PolarSetOp,
+    Other,
+}
+
+#[derive(Debug, Default)]
 struct VarInfo {
-    polarity: Polarity,
+    polarity: Option<Polarity>,
     occurrences: BTreeSet<TypePath>,
+    positive_sites: BTreeSet<Site>,
+    negative_sites: BTreeSet<Site>,
 }
 
 impl VarInfo {
-    fn new(polarity: Polarity, path: TypePath) -> Self {
-        let mut occurrences = BTreeSet::new();
-        occurrences.insert(path);
-        Self {
-            polarity,
-            occurrences,
-        }
+    fn record(&mut self, pol: Polarity, path: &[PathSegment], parent: Parent) {
+        self.polarity = Some(self.polarity.map_or(pol, |p| p.merge(pol)));
+        self.occurrences.insert(TypePath(path.to_vec()));
+
+        let site = match parent {
+            Parent::PolarSetOp => Site::Shared(TypePath(path[..path.len() - 1].to_vec())),
+            Parent::Other => Site::Alone(TypePath(path.to_vec())),
+        };
+        match pol {
+            Polarity::Positive => self.positive_sites.insert(site),
+            _ => self.negative_sites.insert(site),
+        };
+    }
+
+    fn is_both(&self) -> bool {
+        self.polarity == Some(Polarity::Both)
     }
 }
 
@@ -77,6 +112,17 @@ fn analyze(
     path: &mut Vec<PathSegment>,
     vars: &mut FxHashMap<u32, VarInfo>,
 ) {
+    analyze_in(arena, ty, positive, Parent::Other, path, vars);
+}
+
+fn analyze_in(
+    arena: &TypeArena,
+    ty: TyRef,
+    positive: bool,
+    parent: Parent,
+    path: &mut Vec<PathSegment>,
+    vars: &mut FxHashMap<u32, VarInfo>,
+) {
     crate::stack::with_stack(|| {
         let pol = if positive {
             Polarity::Positive
@@ -86,14 +132,7 @@ fn analyze(
 
         match &arena[ty] {
             OutputTy::TyVar(v) => {
-                let v = *v;
-                let type_path = TypePath(path.clone());
-                vars.entry(v)
-                    .and_modify(|info| {
-                        info.polarity = info.polarity.merge(pol);
-                        info.occurrences.insert(type_path.clone());
-                    })
-                    .or_insert_with(|| VarInfo::new(pol, type_path));
+                vars.entry(*v).or_default().record(pol, path, parent);
             }
             OutputTy::Primitive(_) | OutputTy::Bottom | OutputTy::Top | OutputTy::Extern(_) => {}
             OutputTy::List(inner) => {
@@ -128,17 +167,25 @@ fn analyze(
             }
             OutputTy::Union(members) => {
                 let members: Vec<_> = members.clone();
+                let parent = match positive {
+                    true => Parent::PolarSetOp,
+                    false => Parent::Other,
+                };
                 for (i, m) in members.iter().enumerate() {
                     path.push(PathSegment::UnionMember(i));
-                    analyze(arena, *m, positive, path, vars);
+                    analyze_in(arena, *m, positive, parent, path, vars);
                     path.pop();
                 }
             }
             OutputTy::Intersection(members) => {
                 let members: Vec<_> = members.clone();
+                let parent = match positive {
+                    true => Parent::Other,
+                    false => Parent::PolarSetOp,
+                };
                 for (i, m) in members.iter().enumerate() {
                     path.push(PathSegment::IntersectionMember(i));
-                    analyze(arena, *m, positive, path, vars);
+                    analyze_in(arena, *m, positive, parent, path, vars);
                     path.pop();
                 }
             }
@@ -159,25 +206,50 @@ fn analyze(
 // ==============================================================================
 
 fn build_cooccurrence_substitution(vars: &FxHashMap<u32, VarInfo>) -> FxHashMap<u32, u32> {
-    let mut groups: FxHashMap<&BTreeSet<TypePath>, Vec<u32>> = FxHashMap::default();
-    for (&var, info) in vars {
-        if info.polarity == Polarity::Both {
-            groups.entry(&info.occurrences).or_default().push(var);
-        }
-    }
+    let both = || vars.iter().filter(|(_, info)| info.is_both());
 
+    let mut groups = Vec::new();
+    groups.extend(group_by(both().map(|(&v, info)| (v, &info.occurrences))));
+    groups.extend(group_by(both().map(|(&v, info)| (v, &info.negative_sites))));
+    groups.extend(group_by(both().map(|(&v, info)| (v, &info.positive_sites))));
+    groups.sort();
+
+    // A var merges in at most one group per round: merges of overlapping
+    // groups are each sound but not together. `simplify` iterates.
+    let mut merged = FxHashSet::default();
     let mut substitution = FxHashMap::default();
-    for (_occ, mut group) in groups {
+    for group in groups {
+        let group: Vec<u32> = group.into_iter().filter(|v| !merged.contains(v)).collect();
         if group.len() <= 1 {
             continue;
         }
-        group.sort();
+
         let representative = group[0];
         for &var in &group[1..] {
             substitution.insert(var, representative);
         }
+        merged.extend(group);
     }
     substitution
+}
+
+/// Vars with equal keys, as sorted groups of two or more.
+fn group_by<'a, K: Eq + std::hash::Hash + 'a>(
+    vars: impl Iterator<Item = (u32, &'a K)>,
+) -> Vec<Vec<u32>> {
+    let mut groups: FxHashMap<&K, Vec<u32>> = FxHashMap::default();
+    for (var, key) in vars {
+        groups.entry(key).or_default().push(var);
+    }
+
+    groups
+        .into_values()
+        .filter(|group| group.len() > 1)
+        .map(|mut group| {
+            group.sort();
+            group
+        })
+        .collect()
 }
 
 // ==============================================================================
@@ -186,7 +258,7 @@ fn build_cooccurrence_substitution(vars: &FxHashMap<u32, VarInfo>) -> FxHashMap<
 
 fn polar_only_vars(vars: &FxHashMap<u32, VarInfo>) -> FxHashSet<u32> {
     vars.iter()
-        .filter(|(_, info)| info.polarity != Polarity::Both)
+        .filter(|(_, info)| !info.is_both())
         .map(|(&var, _)| var)
         .collect()
 }
@@ -570,7 +642,91 @@ mod tests {
         assert_eq!(result, top_ref);
     }
 
-    // TODO: PBT for simplify idempotency needs arena-aware Arbitrary impl
+    fn var(arena: &mut TypeArena, v: u32) -> TyRef {
+        arena.intern(OutputTy::TyVar(v))
+    }
+
+    fn record(arena: &mut TypeArena, fields: &[(&str, TyRef)]) -> TyRef {
+        arena.intern(OutputTy::AttrSet(crate::AttrSetTy {
+            fields: fields.iter().map(|&(k, v)| (k.into(), v)).collect(),
+            dyn_ty: None,
+            open: false,
+            optional_fields: Default::default(),
+        }))
+    }
+
+    fn lambda(arena: &mut TypeArena, param: TyRef, body: TyRef) -> TyRef {
+        arena.intern(OutputTy::Lambda { param, body })
+    }
+
+    fn show(arena: &mut TypeArena, ty: TyRef) -> String {
+        let result = simplify(arena, ty);
+        arena.display(result).to_string()
+    }
+
+    /// `(a & b) -> { x: a, y: b }` is `a -> { x: a, y: a }`: every negative
+    /// occurrence of `a` is next to `b` in an intersection and vice versa.
+    #[test]
+    fn merges_vars_always_intersected() {
+        let mut arena = TypeArena::new();
+        let (a, b) = (var(&mut arena, 0), var(&mut arena, 1));
+        let param = arena.intern(OutputTy::Intersection(vec![a, b]));
+        let body = record(&mut arena, &[("x", a), ("y", b)]);
+        let ty = lambda(&mut arena, param, body);
+
+        let mut expected_arena = TypeArena::new();
+        let a = var(&mut expected_arena, 0);
+        let body = record(&mut expected_arena, &[("x", a), ("y", a)]);
+        let expected = lambda(&mut expected_arena, a, body);
+
+        assert_eq!(show(&mut arena, ty), show(&mut expected_arena, expected));
+    }
+
+    /// `{ x: a, y: b } -> (a | b)` is `{ x: a, y: a } -> a`.
+    #[test]
+    fn merges_vars_always_united() {
+        let mut arena = TypeArena::new();
+        let (a, b) = (var(&mut arena, 0), var(&mut arena, 1));
+        let param = record(&mut arena, &[("x", a), ("y", b)]);
+        let body = arena.intern(OutputTy::Union(vec![a, b]));
+        let ty = lambda(&mut arena, param, body);
+
+        let mut expected_arena = TypeArena::new();
+        let a = var(&mut expected_arena, 0);
+        let param = record(&mut expected_arena, &[("x", a), ("y", a)]);
+        let expected = lambda(&mut expected_arena, param, a);
+
+        assert_eq!(show(&mut arena, ty), show(&mut expected_arena, expected));
+    }
+
+    /// `(a & b) -> a -> { x: a, y: b }`: `a` also occurs negatively without
+    /// `b`, so the two stay apart.
+    #[test]
+    fn keeps_vars_apart_elsewhere() {
+        let mut arena = TypeArena::new();
+        let (a, b) = (var(&mut arena, 0), var(&mut arena, 1));
+        let param = arena.intern(OutputTy::Intersection(vec![a, b]));
+        let fields = record(&mut arena, &[("x", a), ("y", b)]);
+        let inner = lambda(&mut arena, a, fields);
+        let ty = lambda(&mut arena, param, inner);
+
+        let before = arena.display(ty).to_string();
+        assert_eq!(show(&mut arena, ty), before);
+    }
+
+    /// `{ x: a, y: b } -> (a & b)`: an intersection in positive position
+    /// doesn't license a merge (`a & b` is not `a`).
+    #[test]
+    fn keeps_positive_intersection() {
+        let mut arena = TypeArena::new();
+        let (a, b) = (var(&mut arena, 0), var(&mut arena, 1));
+        let param = record(&mut arena, &[("x", a), ("y", b)]);
+        let body = arena.intern(OutputTy::Intersection(vec![a, b]));
+        let ty = lambda(&mut arena, param, body);
+
+        let before = arena.display(ty).to_string();
+        assert_eq!(show(&mut arena, ty), before);
+    }
 }
 
 #[cfg(test)]

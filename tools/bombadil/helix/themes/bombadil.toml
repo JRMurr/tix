@@ -1,0 +1,4 @@
+# Pins the statusline diagnostic colors `spec.ts` uses to tell severities apart.
+inherits = "default"
+"warning" = "#ffff00"
+"error" = "#ff0000"

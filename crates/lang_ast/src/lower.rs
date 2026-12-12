@@ -10,9 +10,10 @@ use super::{
     AstPtr, Attrpath, BindingValue, Bindings, Expr, ExprId, InterpolPart, Literal, LowerDiagnostic,
     Module, ModuleSourceMap, Name, NameId, NameKind,
 };
-use crate::{comment::DocCommentCtx, DocComments, ModuleTypeDecMap, Pat};
+use crate::{cancel::Poller, comment::DocCommentCtx, DocComments, ModuleTypeDecMap, Pat};
 
-struct LowerCtx {
+struct LowerCtx<'p> {
+    poller: &'p mut Poller,
     exprs: Arena<Expr>,
     names: Arena<Name>,
     source_map: ModuleSourceMap,
@@ -21,8 +22,15 @@ struct LowerCtx {
     diagnostics: Vec<LowerDiagnostic>,
 }
 
-pub fn lower(root: rnix::Root, doc_comments: DocCommentCtx) -> (Module, ModuleSourceMap) {
+/// Ticks `poller` per expression; once it fired, the rest lowers to
+/// `Missing`.
+pub fn lower(
+    root: rnix::Root,
+    doc_comments: DocCommentCtx,
+    poller: &mut Poller,
+) -> (Module, ModuleSourceMap) {
     let mut ctx = LowerCtx {
+        poller,
         exprs: Arena::new(),
         names: Arena::new(),
         source_map: ModuleSourceMap::default(),
@@ -75,7 +83,7 @@ pub fn lower(root: rnix::Root, doc_comments: DocCommentCtx) -> (Module, ModuleSo
     (module, ctx.source_map)
 }
 
-impl LowerCtx {
+impl LowerCtx<'_> {
     fn alloc_expr(&mut self, expr: Expr, ptr: AstPtr) -> ExprId {
         let id = self.exprs.alloc(expr);
         self.source_map.insert_expr(id, ptr);
@@ -109,6 +117,9 @@ impl LowerCtx {
     }
 
     fn lower_expr(&mut self, rnix_expr: ast::Expr) -> ExprId {
+        if self.poller.tick() {
+            return self.exprs.alloc(Expr::Missing);
+        }
         crate::stack::with_stack(|| self.lower_expr_inner(rnix_expr))
     }
 
@@ -689,8 +700,9 @@ mod tests {
     fn lower_src(src: &str) -> Module {
         let parse = rnix::Root::parse(src);
         let root = parse.tree();
-        let doc_comments = crate::comment::gather_doc_comments(&root);
-        let (module, _source_map) = lower(root, doc_comments);
+        let mut poller = Poller::default();
+        let doc_comments = crate::comment::gather_doc_comments(&root, &mut poller);
+        let (module, _source_map) = lower(root, doc_comments, &mut poller);
         module
     }
 

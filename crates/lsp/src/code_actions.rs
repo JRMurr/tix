@@ -17,8 +17,8 @@
 use lang_ast::{Expr, NameKind};
 use lang_check::diagnostic::TixDiagnosticKind;
 use lang_ty::OutputTy;
+use lsp_types::*;
 use rowan::ast::AstNode;
-use tower_lsp::lsp_types::*;
 
 use crate::state::FileSnapshot;
 

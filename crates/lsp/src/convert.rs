@@ -12,13 +12,13 @@
 
 use std::sync::Arc;
 
-use tower_lsp::lsp_types::{Position, Range};
+use lsp_types::{Position, Range};
 
 /// Pre-computed line start byte offsets for fast offset <-> position conversion.
 #[derive(Clone)]
 pub struct LineIndex {
     /// Source text, retained for UTF-16 column conversion. Arc so clones of
-    /// the index (SyntaxData, FileAnalysis, snapshots, …) share one buffer.
+    /// the index (SyntaxData, snapshots, …) share one buffer.
     text: Arc<str>,
     /// Byte offset of the start of each line (line 0 starts at offset 0).
     line_starts: Vec<u32>,

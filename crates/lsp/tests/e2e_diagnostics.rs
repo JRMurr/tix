@@ -168,3 +168,30 @@ async fn duplicate_key_diagnostic() {
 
     h.shutdown().await;
 }
+
+/// An edited file whose inference exceeds the RSS limit bails out with an
+/// `InferenceAborted` diagnostic instead of running unbounded.
+#[tokio::test]
+async fn edited_file_respects_rss_limit() {
+    // Any running process exceeds 1 MB RSS, so inference must bail.
+    const TINY_LIMIT_MB: f64 = 1.0;
+    const INFERENCE_ABORTED: &str = "E008";
+
+    let mut h = LspTestHarness::with_rss_limit(&[("test.nix", "1")], TINY_LIMIT_MB).await;
+    h.open_and_wait("test.nix").await;
+
+    h.edit("test.nix", "let x = 1; f = y: y; in f x").await;
+    let diags = h.wait_for_diagnostics("test.nix", TIMEOUT).await.unwrap();
+
+    let aborted = diags
+        .diagnostics
+        .iter()
+        .any(|d| d.code == Some(lsp_types::NumberOrString::String(INFERENCE_ABORTED.into())));
+    assert!(
+        aborted,
+        "expected InferenceAborted, got: {:?}",
+        diags.diagnostics
+    );
+
+    h.shutdown().await;
+}

@@ -2,7 +2,43 @@ mod common;
 
 use common::LspTestHarness;
 use indoc::indoc;
-use tower_lsp::lsp_types::*;
+use lsp_types::*;
+
+/// Cross-file rename edits importers that aren't open, found through the
+/// project index.
+#[tokio::test]
+async fn rename_edits_closed_importer() {
+    let mut h = LspTestHarness::new(&[
+        ("tix.toml", "[project]\nincludes = [\"**/*.nix\"]\n"),
+        (
+            "lib.nix",
+            indoc! {"
+                { helper = 1; }
+                # ^1
+            "},
+        ),
+        ("user.nix", "let lib = import ./lib.nix; in lib.helper + 1"),
+    ])
+    .await;
+
+    h.open_and_wait("lib.nix").await;
+
+    let m = h.markers("lib.nix");
+    let edit = h
+        .rename("lib.nix", m[&1].line, m[&1].character, "assist")
+        .await
+        .expect("rename should produce an edit");
+
+    let changes = edit.changes.expect("edit has changes");
+    let user_uri = Url::from_file_path(h.workspace.path("user.nix")).unwrap();
+    let user_edits = changes
+        .get(&user_uri)
+        .unwrap_or_else(|| panic!("expected edits in closed user.nix, got: {changes:?}"));
+    assert_eq!(user_edits.len(), 1, "{user_edits:?}");
+    assert_eq!(user_edits[0].new_text, "assist");
+
+    h.shutdown().await;
+}
 
 /// prepareRename returns a range and placeholder text.
 #[tokio::test]

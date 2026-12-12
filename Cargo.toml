@@ -40,10 +40,14 @@ globset = "0.4"
 ignore = "0.4"
 dashmap = "6"
 parking_lot = "0.12"
-tower-lsp = "0.20"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-std"] }
+# Pinned to the version tower-lsp re-exported; 0.97 has breaking changes.
+lsp-types = "=0.94.1"
+lsp-server = "0.10"
+crossbeam-channel = "0.5"
 dirs = "6"
 indoc = "2.0.5"
+salsa = "0.28"
 
 # Release profile: optimize for speed. LTO across crates enables cross-crate
 # inlining (critical for constrain/extrude hot loops). Single codegen unit
@@ -61,3 +65,7 @@ strip = true
 opt-level = 1
 
 
+
+# Nix's fortify hardening breaks jemalloc's configure checks at -O0.
+[profile.dev.package.tikv-jemalloc-sys]
+opt-level = 1

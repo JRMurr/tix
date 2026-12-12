@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
+use lsp_types::DiagnosticSeverity;
 use serde::Deserialize;
-use tower_lsp::lsp_types::DiagnosticSeverity;
 
 /// Runtime configuration for the Tix LSP, populated from `initializationOptions`
 /// and `workspace/didChangeConfiguration`.

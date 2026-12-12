@@ -1011,6 +1011,25 @@ fn get_name_type(src: &str, name: &str) -> RootTy {
     get_name_type_with_aliases(src, name, &TypeAliasRegistry::default())
 }
 
+/// Each `//` wrapper copies the wrapped type's variables; they all stand
+/// for `x`, so the binding displays with one.
+#[test]
+fn wrapper_chain_shows_one_var() {
+    let file = indoc! { "
+        let
+          f0 = x: { a = x; b = x; };
+          f1 = x: let y = f0 x; in { a = y.a; b = y.b; c1 = y; } // y;
+          f2 = x: let y = f1 x; in { a = y.a; b = y.b; c2 = y; } // y;
+        in f2
+    " };
+
+    let f2 = get_name_type(file, "f2");
+    assert_eq!(
+        f2.arena.display(f2.ty).to_string(),
+        "a -> { a: a, b: a, c1: { a: a, b: a }, c2: { a: a, b: a, c1: { a: a, b: a } } }"
+    );
+}
+
 /// Early canonicalization captures the polymorphic type of `apply` before
 /// use-site extrusions add concrete bounds (`int`, `string`) from call sites
 /// like `apply add 2` or `apply (x: x + "hi") "foo"`.
@@ -1586,6 +1605,19 @@ fn heterogeneous_list() {
         },
         _ => panic!("expected list type, got: {ty}"),
     }
+}
+
+/// Identical element types collapse to one union member regardless of list
+/// length. Long lists used to keep every duplicate.
+#[test]
+fn long_list_dedups_identical_elements() {
+    const ELEMS: usize = 100;
+
+    let elems: String = (0..ELEMS)
+        .map(|i| format!("{{ a = {i}; b = \"s\"; }} "))
+        .collect();
+    let src = format!("[ {elems}]");
+    expect_ty_inference(&src, expected_ty!([{ "a": Int, "b": String }]));
 }
 
 // List of functions — all elements are lambdas with `+ int_literal`. The `+`
@@ -9573,7 +9605,7 @@ fn get_name_type_up_to_group(src: &str, name: &str, stop_after_group: usize) -> 
         HashMap::default(),
         Arc::default(),
     );
-    let (result, _diags) = check.infer_prog_up_to_group(r.grouped_defs, stop_after_group);
+    let (result, _diags, _outcome) = check.infer_prog_up_to_group(r.grouped_defs, stop_after_group);
 
     for (name_id, name_data) in r.module.names() {
         if name_data.text == name {
@@ -9615,34 +9647,38 @@ fn infer_prog_up_to_group_matches_full() {
     assert_eq!(format!("{full_a}"), format!("{partial_a}"));
 }
 
-#[test]
-fn run_partial_inference_basic() {
-    use rustc_hash::FxHashSet as HashSet;
-    use smol_str::SmolStr;
-
-    let nix = "let scope = { mkDeriv = x: x; }; in scope";
+/// Inference inputs for `nix`, without imports or hooks.
+fn partial_inputs(nix: &str) -> crate::InferenceInputs {
     let r = lang_ast::run_syntax_pipeline(nix);
-
-    let inputs = crate::InferenceInputs {
-        module: r.module,
-        module_indices: r.module_indices,
-        name_res: r.name_res,
-        grouped_defs: r.grouped_defs,
+    crate::InferenceInputs {
+        module: Arc::new(r.module),
+        module_indices: Arc::new(r.module_indices),
+        name_res: Arc::new(r.name_res),
+        grouped_defs: Arc::new(r.grouped_defs),
         registry: Arc::new(TypeAliasRegistry::default()),
         import_types: HashMap::default(),
         import_diagnostics: vec![],
         context_args: Arc::default(),
         rss_limit_mb: None,
+        cancel_check: None,
         file_path: None,
         imported_type_exports: HashMap::default(),
         typeof_import_types: HashMap::default(),
         file_base_dir: None,
-    };
+        mode: crate::InferenceMode::Full,
+    }
+}
 
+#[test]
+fn run_partial_inference_basic() {
+    use rustc_hash::FxHashSet as HashSet;
+    use smol_str::SmolStr;
+
+    let inputs = partial_inputs("let scope = { mkDeriv = x: x; }; in scope");
     let mut target_names = HashSet::default();
     target_names.insert(SmolStr::from("scope"));
 
-    let binding_types = crate::run_partial_inference(&inputs, 0, &target_names);
+    let binding_types = crate::run_partial_inference(&inputs, 0, &target_names).binding_types;
     assert!(
         binding_types.contains_key("scope"),
         "should have scope type"
@@ -9653,6 +9689,28 @@ fn run_partial_inference_basic() {
         display.contains("mkDeriv"),
         "scope type should contain mkDeriv field: {display}"
     );
+}
+
+/// Regression: partial inference (`typeof` exports) ignored the cancel
+/// hook, so the LSP couldn't interrupt it.
+#[test]
+fn run_partial_inference_polls_cancel() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rustc_hash::FxHashSet as HashSet;
+    use smol_str::SmolStr;
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&polls);
+    let mut inputs = partial_inputs("let scope = { mkDeriv = x: x; }; in scope");
+    inputs.cancel_check = Some(crate::CancelCheck::new(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+        false
+    }));
+    let target_names: HashSet<SmolStr> = [SmolStr::from("scope")].into_iter().collect();
+
+    crate::run_partial_inference(&inputs, 0, &target_names);
+    assert!(polls.load(Ordering::Relaxed) > 0);
 }
 
 #[test]

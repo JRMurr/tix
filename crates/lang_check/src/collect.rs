@@ -16,7 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{CheckCtx, InferenceResult, Polarity, TyId};
+use super::{CancelCheck, CheckCtx, InferenceMode, InferenceResult, Polarity, TyId};
 use crate::storage::{TypeEntry, TypeStorage};
 use lang_ty::{
     arena::import_from_arena,
@@ -134,6 +134,10 @@ struct Canonicalizer<'a> {
     /// Set when a deadline check fires. Once set, canonicalize() returns
     /// TyVar immediately for all subsequent calls.
     bailed_out: bool,
+    /// Caller-supplied cancellation hook, polled with the deadline.
+    cancel: Option<CancelCheck>,
+    /// Set when `cancel` fires. Implies `bailed_out`.
+    cancelled: bool,
     /// Variables that appear at both positive and negative polarity in the
     /// type graph. These are preserved as TyVars alongside their bounds
     /// in the canonicalized output, maintaining polymorphism for cross-file
@@ -164,6 +168,8 @@ impl<'a> Canonicalizer<'a> {
             deadline: None,
             op_counter: 0,
             bailed_out: false,
+            cancel: None,
+            cancelled: false,
             cooccurring: FxHashSet::default(),
             var_polarities: FxHashMap::default(),
             equiv,
@@ -179,6 +185,40 @@ impl<'a> Canonicalizer<'a> {
     fn with_deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
         self
+    }
+
+    fn with_cancel(mut self, cancel: Option<CancelCheck>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Periodic deadline / cancellation check. Sets `bailed_out` when either
+    /// fires.
+    fn check_limits(&mut self) -> bool {
+        if self.deadline.is_none() && self.cancel.is_none() {
+            return false;
+        }
+        self.op_counter += 1;
+        if !self
+            .op_counter
+            .is_multiple_of(CANON_DEADLINE_CHECK_INTERVAL)
+        {
+            return false;
+        }
+
+        if self.cancel.as_ref().is_some_and(CancelCheck::is_cancelled) {
+            log::info!("canonicalization cancelled");
+            self.cancelled = true;
+            self.bailed_out = true;
+            return true;
+        }
+
+        if self.deadline.is_some_and(|d| Instant::now() > d) {
+            log::warn!("canonicalization deadline exceeded, degrading remaining types");
+            self.bailed_out = true;
+            return true;
+        }
+        false
     }
 
     fn with_cooccurring(mut self, cooccurring: FxHashSet<TyId>) -> Self {
@@ -210,19 +250,10 @@ impl<'a> Canonicalizer<'a> {
             return self.arena.intern(OutputTy::TyVar(rep.0));
         }
 
-        // Periodic deadline check.
-        if self.deadline.is_some() {
-            self.op_counter += 1;
-            if self
-                .op_counter
-                .is_multiple_of(CANON_DEADLINE_CHECK_INTERVAL)
-                && self.deadline.is_some_and(|d| Instant::now() > d)
-            {
-                log::warn!("canonicalization deadline exceeded, degrading remaining types");
-                self.bailed_out = true;
-                let rep = self.rep(ty_id);
-                return self.arena.intern(OutputTy::TyVar(rep.0));
-            }
+        // Periodic deadline / cancellation check.
+        if self.check_limits() {
+            let rep = self.rep(ty_id);
+            return self.arena.intern(OutputTy::TyVar(rep.0));
         }
 
         let key = (ty_id, polarity);
@@ -737,7 +768,7 @@ pub fn canonicalize_standalone(
     ty_id: TyId,
     polarity: Polarity,
 ) -> (TypeArena, TyRef) {
-    canonicalize_standalone_with_deadline(table, ty_id, polarity, None)
+    canonicalize_standalone_with_deadline(table, ty_id, polarity, None, None)
 }
 
 pub fn canonicalize_standalone_with_deadline(
@@ -745,13 +776,15 @@ pub fn canonicalize_standalone_with_deadline(
     ty_id: TyId,
     polarity: Polarity,
     deadline: Option<Instant>,
+    cancel: Option<CancelCheck>,
 ) -> (TypeArena, TyRef) {
     // Two-pass strategy for co-occurring variable detection:
     // Pass 1: canonicalize normally, tracking variable polarities.
     // Build the DSU once and move it between passes — `equiv_pairs` is
     // stable within this call and Pass 2 benefits from Pass 1's path
     // compression.
-    let mut canon = Canonicalizer::new_with_equiv(table, EquivDsu::from_storage(table));
+    let mut canon = Canonicalizer::new_with_equiv(table, EquivDsu::from_storage(table))
+        .with_cancel(cancel.clone());
     if let Some(d) = deadline {
         canon = canon.with_deadline(d);
     }
@@ -762,8 +795,9 @@ pub fn canonicalize_standalone_with_deadline(
         (canon.arena, ty)
     } else {
         // Pass 2: re-canonicalize preserving co-occurring variables.
-        let mut canon2 =
-            Canonicalizer::new_with_equiv(table, canon.equiv).with_cooccurring(cooccurring);
+        let mut canon2 = Canonicalizer::new_with_equiv(table, canon.equiv)
+            .with_cooccurring(cooccurring)
+            .with_cancel(cancel);
         if let Some(d) = deadline {
             canon2 = canon2.with_deadline(d);
         }
@@ -906,63 +940,55 @@ fn remove_tautological_pairs(arena: &TypeArena, members: Vec<OutputTy>) -> Vec<O
 /// `{ ... }` (open, no fields) absorbing any open attrset. Closed attrsets
 /// are never absorbed because they assert "exactly these fields".
 fn absorb_subsumed_union_members(members: Vec<OutputTy>) -> Vec<OutputTy> {
-    // Collect indices of attrset members for pairwise comparison.
-    let attrset_indices: SmallVec<[usize; 8]> = members
-        .iter()
-        .enumerate()
-        .filter_map(|(i, m)| matches!(m, OutputTy::AttrSet(_)).then_some(i))
-        .collect();
-
-    if attrset_indices.len() < 2 {
-        return members;
-    }
-
-    // Mark indices that are subsumed by another attrset in the union.
-    // SmallVec for small N (typically 2-4 attrsets in a union).
-    let mut subsumed: SmallVec<[usize; 8]> = SmallVec::new();
-    for &i in &attrset_indices {
-        if subsumed.contains(&i) {
-            continue;
-        }
-        for &j in &attrset_indices {
-            if i == j || subsumed.contains(&j) {
-                continue;
-            }
-            let a = match &members[i] {
-                OutputTy::AttrSet(a) => a,
-                _ => unreachable!(),
-            };
-            let b = match &members[j] {
-                OutputTy::AttrSet(b) => b,
-                _ => unreachable!(),
-            };
-            // A subsumes B when B <: A:
-            // - Both open (closed attrsets assert exact fields)
-            // - A has no dyn_ty or same dyn_ty as B
-            // - Every required field of A appears in B
-            if a.open
-                && b.open
-                && (a.dyn_ty.is_none() || a.dyn_ty == b.dyn_ty)
-                && a.fields
-                    .keys()
-                    .all(|k| a.optional_fields.contains(k) || b.fields.contains_key(k))
-            {
-                // B is more specific than A, so A absorbs B.
-                subsumed.push(j);
-            }
-        }
-    }
-
-    if subsumed.is_empty() {
+    let subsumed = mark_subsumed(&members);
+    if !subsumed.contains(&true) {
         return members;
     }
 
     members
         .into_iter()
-        .enumerate()
-        .filter(|(i, _)| !subsumed.contains(i))
-        .map(|(_, m)| m)
+        .zip(subsumed)
+        .filter_map(|(m, s)| (!s).then_some(m))
         .collect()
+}
+
+/// Flags members subsumed by another open attrset in the union.
+fn mark_subsumed(members: &[OutputTy]) -> Vec<bool> {
+    let mut subsumed = vec![false; members.len()];
+
+    // Only open attrsets take part (closed ones assert exact fields), so a
+    // union of many closed records skips the pairwise scan.
+    let open: SmallVec<[(usize, &AttrSetTy<TyRef>); 8]> = members
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| match m {
+            OutputTy::AttrSet(attr) if attr.open => Some((i, attr)),
+            _ => None,
+        })
+        .collect();
+
+    for &(i, a) in &open {
+        if subsumed[i] {
+            continue;
+        }
+        for &(j, b) in &open {
+            if i == j || subsumed[j] {
+                continue;
+            }
+            // A subsumes B when B <: A:
+            // - A has no dyn_ty or same dyn_ty as B
+            // - Every required field of A appears in B
+            if (a.dyn_ty.is_none() || a.dyn_ty == b.dyn_ty)
+                && a.fields
+                    .keys()
+                    .all(|k| a.optional_fields.contains(k) || b.fields.contains_key(k))
+            {
+                // B is more specific than A, so A absorbs B.
+                subsumed[j] = true;
+            }
+        }
+    }
+    subsumed
 }
 
 /// Factor shared members from an intersection of unions using the distributive law:
@@ -1363,7 +1389,8 @@ fn simplify_union_neg_intersection(arena: &mut TypeArena, members: Vec<OutputTy>
     }
 }
 
-/// Flatten a nested composite type (union or intersection) and deduplicate members.
+/// Flatten a nested composite type (union or intersection) and deduplicate
+/// members, keeping first occurrences in order.
 /// `extract_nested` returns the inner members if the OutputTy is the matching
 /// composite variant (Union or Intersection), or None for other variants.
 /// Uses structural equality (not normalize_vars) so that distinct type variables
@@ -1373,34 +1400,39 @@ fn flatten_composite(
     members: Vec<OutputTy>,
     extract_nested: fn(&OutputTy) -> Option<&Vec<TyRef>>,
 ) -> Vec<OutputTy> {
-    // Fast path: when no member is a nested composite, flattening is a no-op.
-    // With large member counts (e.g. hackage-packages.nix: 19K+ intersection
-    // members from callPackage), the linear contains() dedup becomes O(n²)
-    // and dominates inference time. Since expand_bounds already TyId-dedups
-    // its bounds, duplicates in the non-flattened case are rare (only when
-    // different TyIds canonicalize to structurally equal OutputTy), so we
-    // can safely skip the expensive OutputTy-level dedup for large N.
-    let needs_flatten = members.iter().any(|m| extract_nested(m).is_some());
-    if !needs_flatten && members.len() > 64 {
-        return members;
+    /// Where a kept member comes from.
+    enum Pick {
+        Member(usize),
+        Child(TyRef),
     }
 
-    let mut result: SmallVec<[OutputTy; 8]> = SmallVec::new();
-    for m in members {
-        if let Some(inner) = extract_nested(&m) {
-            for &sub in inner {
-                // Look up the child OutputTy from the arena.
-                let child = &arena[sub];
-                // Linear contains() is faster than HashSet for N typically 2-8.
-                if !result.contains(child) {
-                    result.push(child.clone());
-                }
+    // Hash dedup keeps this linear: a long list of records reaches here with
+    // one (often identical) member per element.
+    let mut seen: FxHashSet<&OutputTy> = FxHashSet::default();
+    let mut picks: Vec<Pick> = Vec::with_capacity(members.len());
+    for (i, m) in members.iter().enumerate() {
+        let Some(inner) = extract_nested(m) else {
+            if seen.insert(m) {
+                picks.push(Pick::Member(i));
             }
-        } else if !result.contains(&m) {
-            result.push(m);
+            continue;
+        };
+
+        for &sub in inner {
+            if seen.insert(&arena[sub]) {
+                picks.push(Pick::Child(sub));
+            }
         }
     }
-    result.into_vec()
+
+    let mut members: Vec<Option<OutputTy>> = members.into_iter().map(Some).collect();
+    picks
+        .into_iter()
+        .map(|pick| match pick {
+            Pick::Member(i) => members[i].take().expect("each member picked once"),
+            Pick::Child(sub) => arena[sub].clone(),
+        })
+        .collect()
 }
 
 /// Drop predicate for bare `TyVar` / `Bottom` / `Top` inside flattened
@@ -1529,16 +1561,30 @@ fn merge_attrset_intersection(arena: &mut TypeArena, members: Vec<OutputTy>) -> 
 
 pub(crate) struct Collector<'db> {
     ctx: CheckCtx<'db>,
+    /// Set when the cancel hook fired during canonicalization.
+    cancelled: bool,
 }
 
 impl<'db> Collector<'db> {
     pub fn new(ctx: CheckCtx<'db>) -> Self {
-        Self { ctx }
+        Self {
+            ctx,
+            cancelled: false,
+        }
+    }
+
+    /// Whether the cancel hook fired during `finalize_inference`.
+    pub fn cancelled(&self) -> bool {
+        self.cancelled
     }
 
     #[tracing::instrument(level = "info", skip_all, name = "canonicalize")]
-    pub fn finalize_inference(&mut self) -> InferenceResult {
+    pub fn finalize_inference(&mut self, mode: InferenceMode) -> InferenceResult {
         let bailed_out = self.ctx.bailed_out;
+
+        if mode == InferenceMode::SignatureOnly {
+            return self.finalize_signature_only();
+        }
 
         let name_tys: Vec<_> = self
             .ctx
@@ -1569,7 +1615,8 @@ impl<'db> Collector<'db> {
         // vars are detected per-standalone call; the shared canonicalizer here
         // uses normal expansion (names prefer early canonical, and expressions
         // are call-site results that don't need co-occurring preservation).
-        let mut canon = Canonicalizer::new(&self.ctx.types.storage);
+        let mut canon =
+            Canonicalizer::new(&self.ctx.types.storage).with_cancel(self.ctx.cancel_check.clone());
         if let Some(d) = canon_deadline {
             canon = canon.with_deadline(d);
         }
@@ -1655,6 +1702,12 @@ impl<'db> Collector<'db> {
             }
         }
 
+        // Cancelled results are discarded; skip the remaining work.
+        if canon.cancelled {
+            self.cancelled = true;
+            return InferenceResult::empty();
+        }
+
         // Extract the arena from the canonicalizer and normalize vars.
         let mut arena = canon.arena;
 
@@ -1674,20 +1727,18 @@ impl<'db> Collector<'db> {
         // standalone two-pass canonicalization which detects co-occurring
         // variables within this specific type graph.
         let file_sig_ty = if !bailed_out {
-            let entry_ty = self.ctx.ty_for_expr(self.ctx.module.entry_expr);
-            let (sig_arena, sig_ref) = canonicalize_standalone_with_deadline(
-                &self.ctx.types.storage,
-                entry_ty,
-                Positive,
-                canon_deadline,
-            );
-            let mut import_cache = FxHashMap::default();
-            let imported = import_from_arena(&mut arena, &sig_arena, sig_ref, &mut import_cache);
-            let normalized = arena.normalize_vars(imported);
-            Some(normalized)
+            Some(self.file_sig_ty(&mut arena, canon_deadline))
         } else {
             None
         };
+
+        // The signature pass degrades silently when cancelled; re-poll so a
+        // degraded signature is never returned as complete.
+        let cancel = self.ctx.cancel_check.as_ref();
+        if cancel.is_some_and(CancelCheck::is_cancelled) {
+            self.cancelled = true;
+            return InferenceResult::empty();
+        }
 
         InferenceResult {
             arena: std::sync::Arc::new(arena),
@@ -1695,6 +1746,49 @@ impl<'db> Collector<'db> {
             expr_ty_map,
             file_sig_ty,
         }
+    }
+
+    /// Canonicalize only the file signature; name/expr maps stay empty.
+    /// When bailed out there is no signature, matching `Full`.
+    fn finalize_signature_only(&mut self) -> InferenceResult {
+        let mut arena = TypeArena::new();
+        let file_sig_ty = if self.ctx.bailed_out {
+            None
+        } else {
+            Some(self.file_sig_ty(&mut arena, None))
+        };
+
+        // Same re-poll as `finalize_inference`: never return a signature
+        // degraded by cancellation.
+        let cancel = self.ctx.cancel_check.as_ref();
+        if cancel.is_some_and(CancelCheck::is_cancelled) {
+            self.cancelled = true;
+            return InferenceResult::empty();
+        }
+
+        InferenceResult {
+            arena: std::sync::Arc::new(arena),
+            name_ty_map: ArenaMap::new(),
+            expr_ty_map: ArenaMap::new(),
+            file_sig_ty,
+        }
+    }
+
+    /// Co-occurring-aware canonicalization of the entry expression, imported
+    /// into `arena`. Uses the standalone two-pass canonicalization which
+    /// detects co-occurring variables within this specific type graph.
+    fn file_sig_ty(&self, arena: &mut TypeArena, deadline: Option<Instant>) -> TyRef {
+        let entry_ty = self.ctx.ty_for_expr(self.ctx.module.entry_expr);
+        let (sig_arena, sig_ref) = canonicalize_standalone_with_deadline(
+            &self.ctx.types.storage,
+            entry_ty,
+            Positive,
+            deadline,
+            self.ctx.cancel_check.clone(),
+        );
+        let mut import_cache = FxHashMap::default();
+        let imported = import_from_arena(arena, &sig_arena, sig_ref, &mut import_cache);
+        arena.normalize_vars(imported)
     }
 }
 
@@ -2447,6 +2541,45 @@ mod tests {
         assert_eq!(result, vec![string(), bare_open]);
     }
 
+    /// Closed attrsets never absorb nor get absorbed, so a union of many
+    /// distinct ones must not be compared pairwise.
+    #[test]
+    fn absorb_many_closed_not_quadratic() {
+        const MEMBERS: usize = 20_000;
+        const BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let mut a = TypeArena::new();
+        let int_ref = a.intern(int());
+        let members: Vec<OutputTy> = (0..MEMBERS)
+            .map(|i| {
+                OutputTy::AttrSet(AttrSetTy {
+                    fields: BTreeMap::from([(SmolStr::from(format!("f{i}")), int_ref)]),
+                    dyn_ty: None,
+                    open: false,
+                    optional_fields: Default::default(),
+                })
+            })
+            .collect();
+
+        let start = Instant::now();
+        let result = absorb_subsumed_union_members(members.clone());
+        let elapsed = start.elapsed();
+
+        assert_eq!(result, members);
+        assert!(elapsed < BUDGET, "took {elapsed:?}");
+    }
+
+    // -- flatten_composite tests ----------------------------------------------
+
+    #[test]
+    fn flatten_dedups_long_member_list() {
+        const MEMBERS: usize = 100;
+
+        let a = TypeArena::new();
+        let members = vec![int(); MEMBERS];
+        assert_eq!(flatten_union(&a, members), vec![int()]);
+    }
+
     // -- factor_shared_from_intersection tests --------------------------------
 
     #[test]
@@ -2711,13 +2844,29 @@ mod tests {
     }
 
     #[test]
-    fn flatten_large_n_no_nesting_skips_dedup() {
-        // >64 members, no nesting → returns input unchanged (fast path).
+    fn flatten_large_n_dedups() {
         let a = TypeArena::new();
-        let members: Vec<OutputTy> = (0..70).map(OutputTy::TyVar).collect();
-        let result = flatten_union(&a, members.clone());
-        assert_eq!(result.len(), 70, "fast path should return all members");
-        assert_eq!(result, members);
+        let distinct: Vec<OutputTy> = (0..70).map(OutputTy::TyVar).collect();
+        let doubled = [distinct.clone(), distinct.clone()].concat();
+        assert_eq!(flatten_union(&a, doubled), distinct);
+    }
+
+    /// Nested `//` wrappers give a lambda param an intersection with 2^depth
+    /// members; a quadratic dedup made that 4^depth.
+    #[test]
+    fn flatten_wide_nested_is_linear() {
+        const MEMBERS: u32 = 1 << 16;
+        const BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let mut a = TypeArena::new();
+        let nested = isect(&mut a, (0..MEMBERS).map(OutputTy::TyVar).collect());
+
+        let t0 = Instant::now();
+        let result = flatten_intersection(&a, vec![nested, OutputTy::TyVar(0)]);
+        let elapsed = t0.elapsed();
+
+        assert_eq!(result.len(), MEMBERS as usize);
+        assert!(elapsed < BUDGET, "flattening took {elapsed:?}");
     }
 
     // -- factor_shared_from_intersection additional tests ---------------------
@@ -2781,5 +2930,140 @@ mod tests {
             }
             other => panic!("expected Union, got: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod hegel_tests {
+    use super::*;
+    use hegel::generators;
+    use hegel::TestCase;
+    use lang_ty::hegel_gen::raw_tys;
+    use lang_ty::raw_ty::intern_raw;
+    use lang_ty::PrimitiveTy;
+
+    /// Above the member count where `flatten_composite` used to skip dedup.
+    const MAX_MEMBERS: usize = 100;
+    /// Distinct candidates per test case; small so members repeat.
+    const POOL_SIZE: usize = 6;
+    const DEPTH: u32 = 2;
+    const FIELD_NAMES: [&str; 3] = ["a", "b", "c"];
+    const FIELD_PRIMS: [PrimitiveTy; 2] = [PrimitiveTy::Int, PrimitiveTy::String];
+
+    fn draw_prim(tc: &TestCase, arena: &mut TypeArena) -> TyRef {
+        let prim = tc.draw(generators::sampled_from(FIELD_PRIMS.to_vec()));
+        arena.intern(OutputTy::Primitive(prim))
+    }
+
+    fn draw_attrset(tc: &TestCase, arena: &mut TypeArena) -> OutputTy {
+        let mut fields = BTreeMap::new();
+        let mut optional_fields = std::collections::BTreeSet::new();
+        for name in FIELD_NAMES {
+            if !tc.draw(generators::booleans()) {
+                continue;
+            }
+
+            fields.insert(SmolStr::from(name), draw_prim(tc, arena));
+            if tc.draw(generators::booleans()) {
+                optional_fields.insert(SmolStr::from(name));
+            }
+        }
+
+        let dyn_ty = tc
+            .draw(generators::booleans())
+            .then(|| draw_prim(tc, arena));
+        OutputTy::AttrSet(AttrSetTy {
+            fields,
+            dyn_ty,
+            open: tc.draw(generators::booleans()),
+            optional_fields,
+        })
+    }
+
+    /// Draws up to `MAX_MEMBERS` picks from a small pool so members repeat.
+    fn draw_members(tc: &TestCase, pool: &[OutputTy]) -> Vec<OutputTy> {
+        let len = tc.draw(generators::integers::<usize>().max_value(MAX_MEMBERS));
+        let picks = generators::integers::<usize>().max_value(pool.len() - 1);
+        (0..len).map(|_| pool[tc.draw(&picks)].clone()).collect()
+    }
+
+    /// Pairwise reference for `absorb_subsumed_union_members`.
+    fn absorb_oracle(members: Vec<OutputTy>) -> Vec<OutputTy> {
+        let mut subsumed = vec![false; members.len()];
+        for i in 0..members.len() {
+            let OutputTy::AttrSet(a) = &members[i] else {
+                continue;
+            };
+            if subsumed[i] {
+                continue;
+            }
+
+            for j in 0..members.len() {
+                let OutputTy::AttrSet(b) = &members[j] else {
+                    continue;
+                };
+                if i == j || subsumed[j] {
+                    continue;
+                }
+
+                subsumed[j] = a.open
+                    && b.open
+                    && (a.dyn_ty.is_none() || a.dyn_ty == b.dyn_ty)
+                    && a.fields
+                        .keys()
+                        .all(|k| a.optional_fields.contains(k) || b.fields.contains_key(k));
+            }
+        }
+
+        members
+            .into_iter()
+            .zip(subsumed)
+            .filter_map(|(m, s)| (!s).then_some(m))
+            .collect()
+    }
+
+    /// Order-preserving dedup of the flattened members.
+    fn flatten_oracle(arena: &TypeArena, members: Vec<OutputTy>) -> Vec<OutputTy> {
+        let mut result = Vec::new();
+        for m in members {
+            let parts = match &m {
+                OutputTy::Union(inner) => inner.iter().map(|&r| arena[r].clone()).collect(),
+                _ => vec![m],
+            };
+            for p in parts {
+                if !result.contains(&p) {
+                    result.push(p);
+                }
+            }
+        }
+        result
+    }
+
+    #[hegel::test]
+    fn absorb_matches_pairwise_oracle(tc: TestCase) {
+        let mut arena = TypeArena::new();
+        let mut pool: Vec<OutputTy> = (0..POOL_SIZE)
+            .map(|_| draw_attrset(&tc, &mut arena))
+            .collect();
+        pool.push(OutputTy::Primitive(PrimitiveTy::Null));
+
+        let members = draw_members(&tc, &pool);
+        let expected = absorb_oracle(members.clone());
+        assert_eq!(absorb_subsumed_union_members(members), expected);
+    }
+
+    #[hegel::test]
+    fn flatten_union_matches_oracle(tc: TestCase) {
+        let mut arena = TypeArena::new();
+        let pool: Vec<OutputTy> = (0..POOL_SIZE)
+            .map(|_| {
+                let r = intern_raw(&mut arena, &tc.draw(raw_tys(DEPTH)));
+                arena[r].clone()
+            })
+            .collect();
+
+        let members = draw_members(&tc, &pool);
+        let expected = flatten_oracle(&arena, members.clone());
+        assert_eq!(flatten_union(&arena, members), expected);
     }
 }

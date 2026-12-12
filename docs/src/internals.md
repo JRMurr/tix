@@ -105,10 +105,10 @@ The CLI prints binding types and the root expression type. The LSP serves the `I
 When a file contains `import ./other.nix`, tix resolves it demand-driven:
 
 1. **Import scanning** — `scan_literal_imports()` finds literal `import <path>` patterns. Dynamic imports (where the path is computed) remain unconstrained.
-2. **Demand-driven analysis** — an `InferenceCoordinator` manages concurrent file inference. When file A imports file B, B is inferred first (with cycle detection). The coordinator handles parallelism via rayon for batch project checking (`tix check`).
+2. **Demand-driven analysis** — when file A imports file B, B is inferred first (with cycle detection). In `tix check`, an `InferenceCoordinator` manages this and runs files in parallel via rayon; the LSP uses the salsa `file_signature` query instead (see [LSP architecture](#lsp-architecture)).
 3. **Type integration** — the imported file's root `OutputTy` is wrapped in a `Ty::Frozen(Arc<OutputTy>)` — a single TyId that lazily materializes fields on demand. When the importer accesses `lib.strings`, only that field's type is interned; the other 493 fields remain frozen. This prevents O(N) TyId allocations for large imports. For `callPackage ./file.nix {}` patterns, tix recognizes the convention and peels the outer lambda layer.
 
-Files outside the project scope (e.g. transitive nixpkgs imports) get `⊤` — inference stays local to the project boundary.
+In `tix check`, files outside the checked set (e.g. transitive nixpkgs imports) get `⊤` ([E013](./diagnostics/e013.md)) — inference stays local to the project boundary. The LSP infers any import target on disk.
 
 ### Layered inference in `tix check`
 
@@ -191,17 +191,38 @@ Negation types are normalized during canonicalization using standard Boolean alg
 - **Union absorption**: `{...} | {x: int, ...}` simplifies to `{...}` — an open attrset with fewer required fields subsumes more specific open attrsets
 - **Intersection factoring**: `(A | C) & (B | C)` simplifies to `C | (A & B)` — shared members across all union terms are factored out using the distributive law
 
+### Type variable simplification
+
+Binding types are simplified before display (SimpleSub §4.2, `lang_ty/src/simplify.rs`):
+
+- **Polar variables**: a variable that occurs only in inputs or only in outputs is dropped.
+- **Co-occurring variables**: variables that always occur together in the same input intersections (or output unions) merge. `(a & b) -> { x: a, y: b }` displays as `a -> { x: a, y: a }`; the two types are equivalent.
+
 ## LSP architecture
 
-### Event coalescing
+### Salsa database and main loop
 
-Instead of per-file timer debouncing, the LSP uses an event-coalescing architecture inspired by rust-analyzer. `didChange` and `didOpen` notifications send events to a single analysis loop. The loop drains all pending events before starting analysis, naturally batching rapid edits without artificial delays. Diagnostic publication is deferred behind a 200ms quiescence timer to prevent flickering during rapid typing, but analysis results are available to interactive requests (hover, completion) immediately.
+All analysis lives in a [salsa](https://github.com/salsa-rs/salsa) database (`lsp/src/db/`): file texts and configuration are inputs; parsing, lowering, import resolution, file signatures (exported types, for importers), full checks (open files only) and diagnostics are memoized queries. An edit re-runs exactly the queries whose inputs changed, through any chain of imports, and stops where a result comes out equal (e.g. an edit that leaves a file's exported type unchanged).
 
-Completion works responsively during editing. When a completion request arrives before the latest analysis finishes, the server first tries full completion against the fresh parse tree. If that fails, it falls back to a syntax-only path that provides both dot completion (via name-text lookup against the stale analysis) and identifier completion (variable names from the scope chain).
+Import cycles use salsa's fixpoint iteration, like the coordinator's cyclic SCCs: the first round sees the back edge as `⊤`, later rounds the previous round's signatures, until they stop changing (up to 4 rounds, then `⊤`). A file importing itself sees itself as `⊤` without iterating: its type would grow every round.
+
+The server (`lsp/src/server/`) follows rust-analyzer and ty: an `lsp-server` connection and one main thread that owns the database. Notifications that change inputs (`didOpen`, `didChange`, `didClose`, watched files, configuration) are applied on the main thread. Requests run on a worker pool, each against a clone of the database; hover, completion, signature help and document highlight have their own worker so they never queue behind a slow check. Completion queues the check of the newest text on the pool and waits for it at most 150 ms, then answers from the file's last complete check. Diagnostics for all open files are computed by one job 50 ms after the last input change and published when they changed.
 
 ### Cancellation
 
-When a new edit arrives for a file that's currently being analyzed, the in-flight analysis is cancelled via a cooperative cancellation flag. The inference engine checks this flag between SCC groups and periodically during constraint propagation, so cancellation typically takes effect within milliseconds.
+Writing an input cancels every query running on a database clone: salsa unwinds it with `salsa::Cancelled` and the write waits until the clones are dropped. Inference polls for this through its cancel hook (`CheckBuilder::cancel_check`), between SCC groups and bindings, every few thousand `constrain` calls, and during canonicalization, so cancellation takes effect within milliseconds. Lowering polls the same hook in its comment walks, per expression, and between phases; only rnix's parse can't be interrupted (0.5 s in a release build for nixpkgs' 16 MB `hackage-packages.nix`). A cancelled request is retried on the new state if it is cheap to redo (hover, completion, semantic tokens, inlay hints, signature help, document highlight) and otherwise answered with `ContentModified`. A panicking handler is answered with `InternalError`; the server keeps running. `$/cancelRequest` is answered with `RequestCancelled`.
+
+Only query reads notice a pending write, so a request handler runs in two phases: it reads what it needs from queries (the outputs are `Arc`s, so nothing big is copied), then the scheduler drops its database clone and runs the feature code on that data. Slow feature code never delays an edit. Cross-file handlers (go to definition, references, rename, workspace symbols) read other files only through queries, so a write cancels them between files.
+
+### Memory
+
+What stays in memory, from largest to smallest:
+
+- **Open files**: parse tree, lowered module and source map, and the full check result. Closing a file frees its check result right away; at most 16 check results stay memoized, and completion keeps the last complete check of at most 16 files. An open file's exported type comes from its full check, so an open file imported by another open file is inferred once.
+- **Import closure**: one exported type (`Signature`) per file reached through imports. Signatures are compacted and drop their hash-consing index; a re-exported import stays a reference (`Extern`) to the import's signature, not a copy. A closed file's syntax is lowered without memoizing (`with_module`), so it is freed once its signature exists; salsa's LRU only evicts at the next revision, too late to bound the peak of a first open.
+- **Workspace index**: per `[project] includes` file, only its import paths and symbol list (for references, rename and workspace symbols). Like import targets, closed files are lowered without memoizing: indexing nixpkgs' 41k `pkgs/` files holds about 250 MB.
+
+`--mem-limit` bounds RSS during inference (E008 when exceeded). The binary uses jemalloc, which returns freed memory to the OS more readily than glibc malloc. `tix.debug.memory` reports memo counts per query.
 
 ## Key source files
 
@@ -222,7 +243,9 @@ When a new edit arrives for a file that's currently being analyzed, the in-fligh
 | `lang_check/src/builtins.rs` | Nix builtin type synthesis |
 | `lang_check/src/aliases.rs` | TypeAliasRegistry (loads stubs, resolves aliases) |
 | `lang_check/src/imports.rs` | Import scanning, demand-driven cross-file resolution |
-| `lang_check/src/coordinator.rs` | Concurrent multi-file inference coordinator |
+| `lang_check/src/coordinator.rs` | Concurrent multi-file inference coordinator (`tix check`) |
+| `lsp/src/db/` | Salsa database: inputs, syntax, signature, check and diagnostics queries |
+| `lsp/src/server/` | Main loop, worker scheduler, request handlers |
 
 ## References
 

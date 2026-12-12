@@ -595,6 +595,23 @@ impl TypeAliasRegistry {
         source: &str,
     ) -> Result<HashMap<SmolStr, ParsedTy>, Box<dyn std::error::Error>> {
         let file = comment_parser::parse_tix_file(source)?;
+        Ok(self.load_context_decls(&file))
+    }
+
+    /// `load_context_stubs` for a stub read from `path`, also recording
+    /// declaration locations for `textDocument/typeDefinition`.
+    pub fn load_context_stubs_with_path(
+        &mut self,
+        source: &str,
+        path: &Path,
+    ) -> Result<HashMap<SmolStr, ParsedTy>, Box<dyn std::error::Error>> {
+        let file = comment_parser::parse_tix_file(source)?;
+        let args = self.load_context_decls(&file);
+        self.record_decl_locations(&file.declarations, path);
+        Ok(args)
+    }
+
+    fn load_context_decls(&mut self, file: &TixDeclFile) -> HashMap<SmolStr, ParsedTy> {
         let mut context_args = HashMap::default();
 
         // Pre-populate from top-level modules: each `module foo { val x :: ...; }`
@@ -615,7 +632,7 @@ impl TypeAliasRegistry {
         self.load_declarations(&file.declarations, &mut target);
         self.load_field_docs(&file.field_docs);
         self.load_field_sources(&file.field_sources);
-        Ok(context_args)
+        context_args
     }
 
     /// Load context stubs for a named built-in context (e.g. "nixos").
@@ -644,7 +661,7 @@ impl TypeAliasRegistry {
                 log::debug!("Loading context stubs for @{name} from {}", path.display());
                 return Some(match std::fs::read_to_string(&path) {
                     Ok(source) => {
-                        let result = self.load_context_stubs(&source);
+                        let result = self.load_context_stubs_with_path(&source, &path);
                         match result {
                             Ok(args) => {
                                 // Context files like nixos.tix declare `val pkgs :: Pkgs;`
@@ -2049,6 +2066,31 @@ mod tests {
         assert_eq!(locs.len(), 1, "module alias should have one location");
         assert_eq!(locs[0].file_path, path);
         assert_eq!(locs[0].span, (0, stub.len()));
+    }
+
+    /// Regression: context stubs from the override dir recorded no
+    /// locations, so go-to-type-definition on `config` found nothing.
+    #[test]
+    fn context_stub_location_tracked() {
+        let tmp = std::env::temp_dir().join("tix_test_context_stub_location");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("nixos.tix");
+        std::fs::write(
+            &path,
+            "type NixosConfig = { ... };\nval config :: NixosConfig;\n",
+        )
+        .unwrap();
+
+        let mut registry = TypeAliasRegistry::new();
+        registry.set_builtin_stubs_dir(tmp.clone());
+        registry.load_context_by_name("nixos").unwrap().unwrap();
+
+        let locs = registry.decl_locations("NixosConfig");
+        assert_eq!(locs.len(), 1, "NixosConfig should have one location");
+        assert_eq!(locs[0].file_path, path);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -1,164 +1,24 @@
 // ==============================================================================
-// workspace/symbol — search for symbols across all analyzed files
+// workspace/symbol tests
 // ==============================================================================
 //
-// Aggregates document symbols from every open/analyzed file and returns those
-// whose names match the query string. The LSP spec says `workspace/symbol`
-// returns flat `SymbolInformation` items (not nested `DocumentSymbol`), so we
-// flatten the per-file hierarchical symbols and attach file URIs.
-//
-// Matching uses case-insensitive substring by default, with a bonus for prefix
-// matches. This provides a practical "fuzzy enough" experience without pulling
-// in a fuzzy-matching crate.
-
-use tower_lsp::lsp_types::{DocumentSymbol, Location, SymbolInformation, Url};
-
-/// Maximum number of results to return. Prevents flooding the editor with
-/// thousands of symbols when the query is short or empty.
-const MAX_RESULTS: usize = 200;
-
-/// Collect workspace symbols matching `query` from all analyzed files.
-///
-/// An empty query returns all symbols (up to `MAX_RESULTS`). Non-empty queries
-/// filter by case-insensitive substring match, with results sorted so that
-/// prefix matches come first.
-#[allow(deprecated)] // SymbolInformation.deprecated field is deprecated but required
-pub fn workspace_symbols(
-    snapshots: &dashmap::DashMap<std::path::PathBuf, crate::state::FileSnapshot>,
-    query: &str,
-) -> Vec<SymbolInformation> {
-    let query_lower = query.to_lowercase();
-
-    let mut results: Vec<(SymbolInformation, MatchQuality)> = Vec::new();
-
-    for entry in snapshots.iter() {
-        let uri = match Url::from_file_path(entry.key()) {
-            Ok(u) => u,
-            Err(()) => continue,
-        };
-
-        let snapshot = entry.value();
-        let root = snapshot.syntax.parsed.tree();
-        let doc_symbols = crate::document_symbol::document_symbols(snapshot, &root);
-
-        // Flatten the hierarchical DocumentSymbol tree into workspace-level
-        // SymbolInformation entries, filtering by name as we go.
-        flatten_and_filter(
-            &doc_symbols,
-            &uri,
-            &query_lower,
-            None, // no container for top-level symbols
-            &mut results,
-        );
-    }
-
-    // Sort: exact matches first, then prefix matches, then substring matches.
-    // Within each quality tier, sort alphabetically by name for stability.
-    results.sort_by(|(a, qa), (b, qb)| qa.cmp(qb).then_with(|| a.name.cmp(&b.name)));
-
-    results
-        .into_iter()
-        .take(MAX_RESULTS)
-        .map(|(sym, _)| sym)
-        .collect()
-}
-
-/// How well a symbol name matches the query, used for sorting results.
-/// Lower values sort first (better match).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum MatchQuality {
-    /// Name equals the query exactly (case-insensitive).
-    Exact,
-    /// Name starts with the query (case-insensitive).
-    Prefix,
-    /// Name contains the query as a substring (case-insensitive).
-    Substring,
-}
-
-/// Determine how well `name_lower` matches `query_lower`.
-/// Returns `None` if the name doesn't match at all.
-fn match_quality(name_lower: &str, query_lower: &str) -> Option<MatchQuality> {
-    if query_lower.is_empty() {
-        // Empty query matches everything; treat as substring quality so
-        // sorting is stable (all symbols are "equally matched").
-        return Some(MatchQuality::Substring);
-    }
-    if name_lower == query_lower {
-        Some(MatchQuality::Exact)
-    } else if name_lower.starts_with(query_lower) {
-        Some(MatchQuality::Prefix)
-    } else if name_lower.contains(query_lower) {
-        Some(MatchQuality::Substring)
-    } else {
-        None
-    }
-}
-
-/// Recursively flatten `DocumentSymbol` children into `SymbolInformation`,
-/// filtering by name match against `query_lower`.
-#[allow(deprecated)] // SymbolInformation.deprecated field
-fn flatten_and_filter(
-    symbols: &[DocumentSymbol],
-    uri: &Url,
-    query_lower: &str,
-    container_name: Option<&str>,
-    out: &mut Vec<(SymbolInformation, MatchQuality)>,
-) {
-    for sym in symbols {
-        let name_lower = sym.name.to_lowercase();
-
-        if let Some(quality) = match_quality(&name_lower, query_lower) {
-            out.push((
-                SymbolInformation {
-                    name: sym.name.clone(),
-                    kind: sym.kind,
-                    tags: sym.tags.clone(),
-                    deprecated: None,
-                    location: Location {
-                        uri: uri.clone(),
-                        range: sym.selection_range,
-                    },
-                    container_name: container_name.map(String::from),
-                },
-                quality,
-            ));
-        }
-
-        // Recurse into children regardless of whether the parent matched,
-        // because a child name might match even if the parent doesn't.
-        if let Some(ref children) = sym.children {
-            flatten_and_filter(children, uri, query_lower, Some(&sym.name), out);
-        }
-    }
-}
-
-/// Convenience wrapper for use from `server.rs` — calls `workspace_symbols`
-/// with the locked state. Separated so the handler can remain thin.
-pub fn handle_workspace_symbols(
-    snapshots: &dashmap::DashMap<std::path::PathBuf, crate::state::FileSnapshot>,
-    query: &str,
-) -> Option<Vec<SymbolInformation>> {
-    let results = workspace_symbols(snapshots, query);
-    Some(results)
-}
+// The search itself lives in `db::symbols` (`workspace_symbols`): it runs
+// over the project index, so never-opened project files are searched too.
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::db::{match_quality, workspace_symbols, MatchQuality, TixDatabase};
     use crate::test_util::temp_path;
     use lang_check::aliases::TypeAliasRegistry;
-    use tower_lsp::lsp_types::SymbolKind;
+    use lsp_types::{SymbolInformation, SymbolKind};
 
-    /// Helper: create an AnalysisState with multiple files and query workspace symbols.
+    /// Open `files` in a fresh database and query workspace symbols.
     fn query_workspace(files: &[(&str, &str)], query: &str) -> Vec<SymbolInformation> {
-        let mut state = crate::state::AnalysisState::new(TypeAliasRegistry::default());
-        let snapshots = dashmap::DashMap::new();
+        let mut db = TixDatabase::new(TypeAliasRegistry::default());
         for (name, src) in files {
-            let path = temp_path(name);
-            state.update_file(path.clone(), src.to_string());
-            snapshots.insert(path.clone(), state.get_file(&path).unwrap().to_snapshot());
+            db.open(&temp_path(name), (*src).into());
         }
-        workspace_symbols(&snapshots, query)
+        workspace_symbols(&db, query)
     }
 
     #[test]
