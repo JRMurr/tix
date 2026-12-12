@@ -1375,6 +1375,27 @@ diagnostic_msg!(
     not contains "${...}"
 );
 
+// Nix never coerces an int implicitly (`"${1}"` fails), so the hint must not
+// claim it does.
+diagnostic_msg!(
+    string_coercion_hint_int_not_implicit,
+    r#"let
+      /** type: f :: string -> int */
+      f = x: 42;
+    in f 123"#,
+    not contains "implicitly"
+);
+
+// `toString` fails on functions, so no conversion hint.
+diagnostic_msg!(
+    string_coercion_no_hint_lambda,
+    r#"let
+      /** type: f :: string -> int */
+      f = x: 42;
+    in f (y: y)"#,
+    not contains "toString"
+);
+
 // Path passed as string: hint should suggest both toString and interpolation.
 diagnostic_msg!(
     string_coercion_hint_path,

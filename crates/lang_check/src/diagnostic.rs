@@ -589,23 +589,35 @@ fn type_mismatch_hint(
         arena.get(expected),
         OutputTy::Primitive(PrimitiveTy::String)
     );
-    if is_expected_string && !is_actual_string {
-        if supports_string_interpolation(arena, actual) {
-            return Some(
-                "Nix coerces this type to `string` implicitly; \
-                 use `toString expr` or `\"${...}\"` to make the conversion explicit"
-                    .to_string(),
-            );
-        } else {
-            return Some(
-                "Nix coerces this type to `string` implicitly; \
-                 use `toString expr` to make the conversion explicit"
-                    .to_string(),
-            );
-        }
+    if !is_expected_string || is_actual_string {
+        return None;
+    }
+
+    if supports_string_interpolation(arena, actual) {
+        return Some(
+            "Nix coerces this type to `string` implicitly; \
+             use `toString expr` or `\"${...}\"` to make the conversion explicit"
+                .to_string(),
+        );
+    }
+
+    if supports_to_string(arena, actual) {
+        return Some("use `toString expr` to convert it to `string`".to_string());
     }
 
     None
+}
+
+/// Whether `builtins.toString` accepts a type: everything interpolation
+/// accepts, plus int, float, bool, null and lists of those. Functions fail.
+fn supports_to_string(arena: &TypeArena, ty: lang_ty::TyRef) -> bool {
+    match arena.get(ty) {
+        OutputTy::Primitive(_) => true,
+        OutputTy::List(elem) => supports_to_string(arena, *elem),
+        OutputTy::Named(_, inner) => supports_to_string(arena, *inner),
+        OutputTy::Union(members) => members.iter().all(|m| supports_to_string(arena, *m)),
+        _ => supports_string_interpolation(arena, ty),
+    }
 }
 
 /// Whether a type supports Nix's `"${expr}"` string interpolation.
