@@ -5078,6 +5078,42 @@ fn narrow_compare_no_int_leak_into_result() {
     assert!(result.is_ok(), "unexpected error: {:?}", result.err());
 }
 
+/// Arithmetic and other operators on a narrowed param don't write the
+/// narrowed type into it either (only ordering comparisons ever did).
+#[test]
+fn narrow_operators_no_leak_into_result() {
+    let uses = [
+        ("isInt", "v + 1"),
+        ("isInt", "1 + v"),
+        ("isInt", "v - 1"),
+        ("isInt", "v * 2"),
+        ("isInt", "v / 2"),
+        ("isInt", "-v"),
+        ("isInt", "v == 1"),
+        ("isInt", "v + w"),
+        ("isInt", "v < w"),
+        ("isFloat", "v * 2"),
+        ("isString", r#"v + "x""#),
+        ("isString", r#""${v}""#),
+        ("isPath", r#"v + "/x""#),
+        ("isInt", "builtins.add v 1"),
+    ];
+    for (guard, use_) in uses {
+        let nix = format!(
+            r#"
+            let
+              isG = v: v._type or "" == "g";
+              f = w: v: if isG v then v
+                else if builtins.{guard} v then builtins.seq ({use_}) (throw "x")
+                else throw "y";
+            in (f 1 {{ _type = "g"; type = "b"; }}).type
+            "#
+        );
+        let (_module, result) = check_str(&nix);
+        assert!(result.is_ok(), "{guard} / {use_}: {:?}", result.err());
+    }
+}
+
 /// Regression: `if true then 1 else "hi"` should still produce a union
 /// (narrowing shouldn't interfere when condition isn't a type guard).
 #[test]
