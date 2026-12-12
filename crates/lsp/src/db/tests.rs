@@ -385,6 +385,33 @@ fn bailed_signature_reruns() {
     );
 }
 
+/// Regression: a deleted file reached through a symlinked directory (macOS
+/// `/var` → `/private/var`) kept its old text: the watcher's path no longer
+/// canonicalized to the input's key.
+#[test]
+fn deletion_through_symlink_is_seen() {
+    let mut fx = Fixture::new(&[
+        ("real/lib.nix", "{ a = 1; }"),
+        ("main.nix", "(import ./link/lib.nix).a + 1"),
+    ]);
+    std::os::unix::fs::symlink(fx.path("real"), fx.path("link")).unwrap();
+    let main = fx.open("main.nix");
+    fx.db.check(&main).expect("main is open");
+
+    std::fs::remove_file(fx.path("real/lib.nix")).unwrap();
+    fx.db.file_changed_on_disk(&fx.path("link/lib.nix"));
+
+    let result = fx.db.check(&main).expect("main is open");
+    assert!(
+        has_kind(&result, |k| matches!(
+            k,
+            TixDiagnosticKind::ImportNotFound { .. }
+        )),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
 const CYCLE_A: &str = "{ x = 1; y = (import ./b.nix).z; }";
 const CYCLE_B: &str = "{ z = \"s\"; w = (import ./a.nix).x; }";
 

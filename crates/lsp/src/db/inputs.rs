@@ -83,12 +83,7 @@ impl Vfs {
 
     /// The input for `path`, if any query or edit created one.
     pub fn get(&self, path: &Path) -> Option<SourceFile> {
-        let lexical = lexical_normalize(path);
-        let canonical = path.canonicalize().ok();
-        [canonical, Some(lexical)]
-            .into_iter()
-            .flatten()
-            .find_map(|key| self.files.get(&key).map(|f| *f))
+        self.files.get(&normalize_path(path)).map(|f| *f)
     }
 
     pub fn file_count(&self) -> usize {
@@ -100,11 +95,27 @@ pub(crate) fn read_disk(path: &Path) -> Option<Arc<str>> {
     std::fs::read_to_string(path).ok().map(Arc::from)
 }
 
-/// Canonical path if it exists, otherwise a lexically normalized one (so a
-/// missing import target and the file later created there share a key).
+/// Canonical path if it exists. Otherwise the nearest existing ancestor,
+/// canonicalized, joined with the rest: a file keeps its key after deletion
+/// even through a symlinked directory, and a missing import target shares
+/// one with the file later created there.
 pub fn normalize_path(path: &Path) -> PathBuf {
-    path.canonicalize()
-        .unwrap_or_else(|_| lexical_normalize(path))
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+
+    let lexical = lexical_normalize(path);
+    let existing = lexical.ancestors().skip(1).find_map(|a| {
+        let canonical = a.canonicalize().ok()?;
+        Some((a, canonical))
+    });
+    let Some((ancestor, canonical)) = existing else {
+        return lexical;
+    };
+    let rest = lexical
+        .strip_prefix(ancestor)
+        .expect("an ancestor prefixes the path");
+    canonical.join(rest)
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
