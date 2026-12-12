@@ -490,6 +490,18 @@ impl From<TyId> for usize {
     }
 }
 
+/// A generalized name's type: variables at or above `level` (the level its
+/// SCC group was inferred at) are quantified; lower ones belong to enclosing
+/// scopes still being inferred and are shared by every instance.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PolyTy {
+    pub ty: TyId,
+    pub level: u32,
+    /// Storage length when the group finished: later slots are not part of
+    /// the scheme.
+    pub end: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct InferenceResult {
     pub arena: Arc<TypeArena>,
@@ -988,15 +1000,21 @@ pub struct CheckCtx<'db> {
 
     types: TypeTable,
 
-    /// Maps generalized names to their polymorphic TyId.
-    /// The TyId + variable levels encode the polymorphic scheme.
-    poly_type_env: ArenaMap<NameId, TyId>,
+    /// Maps generalized names to their polymorphic schemes.
+    poly_type_env: ArenaMap<NameId, PolyTy>,
 
     /// Constraints whose resolution is deferred until operand types are known.
     deferred: DeferredConstraints,
 
     /// Reusable scratch map for `extrude` — cleared per call, kept allocated.
     extrude_scratch: FxHashMap<TyId, TyId>,
+
+    /// Variables at or above this level are copied by the running `extrude`.
+    extrude_floor: u32,
+
+    /// Upper bounds allocated at or after this slot are not copied by the
+    /// running `extrude` (see `freshen_var`).
+    extrude_end: usize,
 
     /// Early-canonicalized types for names, captured at generalization time
     /// before use-site extrusions contaminate polymorphic variables with
@@ -1116,6 +1134,8 @@ impl<'db> CheckCtx<'db> {
             poly_type_env: ArenaMap::new(),
             deferred: DeferredConstraints::default(),
             extrude_scratch: FxHashMap::default(),
+            extrude_floor: 0,
+            extrude_end: usize::MAX,
             early_canonical: ArenaMap::new(),
             type_aliases,
             import_types,
@@ -1318,6 +1338,12 @@ impl<'db> CheckCtx<'db> {
             self.types.storage.len()
         );
         id
+    }
+
+    /// True iff `ty` is a name or expression slot of this module.
+    fn is_module_slot(&self, ty: TyId) -> bool {
+        let slots = self.module.names().len() + self.module.exprs().len();
+        usize::from(ty) < slots
     }
 
     /// Reverse of `ty_for_expr`: given a TyId, return the ExprId it was

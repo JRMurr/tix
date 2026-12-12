@@ -78,10 +78,10 @@ This is where SimpleSub runs. The main orchestrator (`CheckCtx::infer_prog_parti
 
 **Per-SCC iteration.** For each group:
 
-1. **Enter a new binding level** for let-polymorphism.
+1. **Enter a new binding level** for let-polymorphism. Groups run before the bindings that enclose them, so a group nested in another binding's value gets a deeper level (one per enclosing binding): the enclosing function's params stay below it and are shared, not quantified.
 2. **Infer each definition** via `infer_expr` — a single-pass walk over the AST that allocates type variables and calls `constrain(sub, sup)` inline as it discovers subtyping relationships.
 3. **Resolve deferred constraints** — overloaded operators (`+`, `*`, etc.), `with`-environment lookups, and attrset merges are resolved once enough type information has accumulated.
-4. **Extrude and generalize** — variables created at this level are copied to fresh variables at the parent level with bounds linked via constraints. This is SimpleSub's replacement for the traditional HM generalize/instantiate pair.
+4. **Generalize** — the name's type is recorded with its group's level. Each reference copies the variables at or above that level, with both bound sets (SimpleSub's `freshenAbove`), and links the original to the copy so types that reach the original later through a shared variable reach every copy.
 
 **Root inference.** The module's entry expression is inferred and any remaining pending constraints are resolved.
 
@@ -154,7 +154,7 @@ For the full theory, see Parreaux's [The Simple Essence of Algebraic Subtyping](
 ### Key design decisions
 
 - **Bounds-based variables, not union-find**: type variables store upper/lower bounds; `constrain(sub, sup)` propagates bounds inline (no separate solve phase).
-- **Extrude replaces instantiate/generalize**: deep-level variables are copied to fresh variables at the current level with bounds linked via subtyping constraints. This is SimpleSub's key insight — it replaces the traditional Hindley-Milner generalize/instantiate pair with a single operation.
+- **Extrude replaces instantiate/generalize**: a reference copies the variables at or above the scheme's level to fresh variables at the current level, with both bound sets; the original is linked to each copy. Copies skip those links, so use sites don't feed each other.
 - **Two type representations**: `Ty<R, VarType>` during inference (includes `Neg`, `Inter`, `Union` for narrowing); `OutputTy` after canonicalization (has Union/Intersection/Neg).
 - **Polarity-aware canonicalization**: positive positions expand to union of lower bounds; negative positions expand to intersection of upper bounds.
 - **SCC grouping**: mutually recursive bindings are grouped into strongly connected components and inferred together. Each SCC is fully inferred before moving to the next.

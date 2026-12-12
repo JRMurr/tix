@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::{CheckCtx, LocatedError, Polarity, TyId};
+use super::{CheckCtx, LocatedError, TyId};
 use crate::storage::TypeEntry;
 use lang_ast::{
     nameres::ResolveResult, BinOP, BindingValue, Bindings, BoolBinOp, Expr, ExprBinOp, ExprId,
@@ -569,8 +569,7 @@ impl CheckCtx<'_> {
                     }
 
                     // If the name is in poly_type_env, instantiate via extrude.
-                    if let Some(&poly_ty) = self.poly_type_env.get(name) {
-                        let result = self.extrude(poly_ty, Polarity::Positive, Some(name));
+                    if let Some(result) = self.instantiate_name(name) {
                         Ok(result)
                     } else {
                         // Not yet generalized — return the pre-allocated TyId directly.
@@ -1131,13 +1130,13 @@ impl CheckCtx<'_> {
         for &(name, value) in bindings.statics.iter() {
             let name_text = self.module[name].text.clone();
 
-            if let Some(&poly_ty) = self.poly_type_env.get(name) {
+            if self.poly_type_env.contains_idx(name) {
                 // Attribute any constraint propagation errors to this binding's value.
                 let (BindingValue::Inherit(e)
                 | BindingValue::Expr(e)
                 | BindingValue::InheritFrom(e)) = value;
                 self.current_expr = e;
-                let instantiated = self.extrude(poly_ty, Polarity::Positive, Some(name));
+                let instantiated = self.instantiate_name(name).expect("checked generalized");
                 fields.insert(name_text, instantiated);
                 continue;
             }

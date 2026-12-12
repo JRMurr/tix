@@ -4379,9 +4379,8 @@ fn null_default_field_provided_attrset_inline() {
     assert_eq!(ty, expected);
 }
 
-/// Let-bound function with null-default field, called with an attrset.
-/// After generalization the call site instantiates the polymorphic type,
-/// so the result reflects the provided value without the null union.
+/// Let-bound function with null-default field, called with an attrset:
+/// the same type as the inline call, default included.
 #[test]
 fn null_default_field_provided_attrset_let_bound() {
     let nix_src = indoc! {"
@@ -4390,13 +4389,11 @@ fn null_default_field_provided_attrset_let_bound() {
         in f { config = { foo = 1; }; }
     "};
     let ty = get_inferred_root(nix_src);
-    assert_eq!(ty, expected_ty!({ "foo": Int }));
+    assert_eq!(ty.to_string(), "null | { foo: int }");
 }
 
-/// Let-bound function with null-default field, called without the field.
-/// After polymorphic generalization, the call instantiates a fresh type
-/// variable — the null default is baked into the function's bounds but
-/// doesn't surface at this call site.
+/// Let-bound function with null-default field, called without the field:
+/// the default is the result.
 #[test]
 fn null_default_field_omitted_let_bound() {
     let nix_src = indoc! {"
@@ -4405,10 +4402,7 @@ fn null_default_field_omitted_let_bound() {
         in f {}
     "};
     let ty = get_inferred_root(nix_src);
-    assert!(
-        matches!(ty.output_ty(), OutputTy::TyVar(_)),
-        "expected a free type variable, got: {ty:?}"
-    );
+    assert_eq!(ty, expected_ty!(Null));
 }
 
 /// Multiple call sites: one provides an attrset, the other omits the field.
@@ -4423,13 +4417,8 @@ fn null_default_field_multiple_call_sites() {
         in { inherit a b; }
     "};
     let ty = get_inferred_root(nix_src);
-    let display = format!("{ty}");
-    // `a` gets the provided attrset type, `b` gets a fresh type variable
-    // (the polymorphic instantiation doesn't constrain it beyond the default).
-    assert!(
-        display.contains("a: { foo: int }"),
-        "expected 'a: {{ foo: int }}' in display, got: {display}"
-    );
+    // Each call site gets its own copy: `b` does not see `a`'s attrset.
+    assert_eq!(format!("{ty}"), "{ a: null | { foo: int }, b: null }");
 }
 
 /// Field access on a null-default parameter is a type error because
@@ -4841,12 +4830,13 @@ fn select_or_default_param_accepts_non_attrset() {
     assert_eq!(get_inferred_root(nix_src).to_string(), "null | int");
 }
 
-/// `or` keeps the field type when the set is known to be an attrset.
+/// `or` keeps the field type through a let-bound function, default
+/// included, as for the inline call.
 #[test]
 fn select_or_default_param_keeps_field_type() {
     let nix_src = r#"let f = v: v.type or null; in f { type = 1; }"#;
     let ty = get_inferred_root(nix_src);
-    assert_eq!(ty.to_string(), "int");
+    assert_eq!(ty.to_string(), "null | int");
 }
 
 /// A param also used as an attrset shows as one record; `null` is folded
@@ -6575,13 +6565,10 @@ fn narrow_optional_attrs_null_guard() {
         in x: lib.optionalAttrs (x != null) { y = x.name; }
     "#};
     // Should not error — x.name in the body is under null-guard narrowing.
-    // optionalAttrs returns {} or {y = ...}, so result is an attrset.
+    // optionalAttrs returns {} or {y = ...}.
     let ty = get_inferred_root(nix);
     let (_param, body) = unwrap_lambda(&ty);
-    assert!(
-        matches!(body.output_ty(), OutputTy::AttrSet(_)),
-        "optionalAttrs should return attrset, got: {body}"
-    );
+    assert_eq!(body.to_string(), "{  } | { y: a }");
 }
 
 /// `lib.optional (x != null) x.field` — body is narrowed, returns a list.
@@ -11959,6 +11946,78 @@ fn lib_filter_attrs_makes_fields_optional() {
 #[test]
 fn lib_map_attrs_rejects_unknown_field() {
     lib_check("(lib.mapAttrs (n: v: v) { a = 1; }).b").expect_err("no field b");
+}
+
+// ==============================================================================
+// Instantiating a let-bound function keeps its result's concrete lower bounds
+// ==============================================================================
+
+/// `f 1` through `let` must keep the `bool` that `f`'s body adds to the
+/// element type; it used to give `[int]`.
+#[test]
+fn let_instantiation_keeps_result_lower_bounds() {
+    let ty = get_inferred_root("let f = v: [v true]; g = f 1; in g");
+    let formatted = ty.to_string();
+    assert!(
+        formatted.contains("bool") && formatted.contains("int"),
+        "expected [int | bool], got: {formatted}"
+    );
+}
+
+/// Using the lost `bool` as an int must be an error.
+#[test]
+fn let_instantiation_lost_bound_is_unsound() {
+    let (_, inference) = check_str("let f = v: [v true]; in builtins.head (f 1) - 1");
+    assert!(inference.is_err(), "bool - int must not type-check");
+}
+
+#[test]
+fn let_instantiation_keeps_select_default() {
+    let ty = get_inferred_root("let f = v: v.type or 3; in f \"s\"");
+    let formatted = ty.to_string();
+    assert!(
+        formatted.contains("int"),
+        "expected int in result, got: {formatted}"
+    );
+}
+
+#[test]
+fn let_instantiation_keeps_if_branch() {
+    let ty = get_inferred_root("let f = v: if v.c then v.a else true; in f { c = false; a = 1; }");
+    let formatted = ty.to_string();
+    assert!(
+        formatted.contains("bool") && formatted.contains("int"),
+        "expected int | bool, got: {formatted}"
+    );
+}
+
+/// Each use of a let-bound function gets its own copy: `f "s"` must not
+/// see `f 1`'s `int`.
+#[test]
+fn let_instantiation_use_sites_independent() {
+    let ty = get_inferred_root(r#"let f = v: [v true]; in [(f 1) (f "s")]"#);
+    assert_eq!(ty.to_string(), "[[bool | int] | [bool | string]]");
+}
+
+/// A `let` nested in a function does not quantify the function's param:
+/// `r`'s uses constrain `x` itself.
+#[test]
+fn nested_let_keeps_enclosing_param_shared() {
+    let nix_src = "let f = x: let r = x; in builtins.stringLength r; in f 1";
+    let (_, inference) = check_str(nix_src);
+    assert!(inference.is_err(), "f 1 must fail: x is a string");
+}
+
+/// Types reaching a nested binding through the enclosing param after it
+/// was instantiated still reach its copies.
+#[test]
+fn nested_let_instance_sees_later_param_types() {
+    let nix_src = "let f0 = x: { a = x; }; f1 = x: let y = f0 x; in y.a; in f1 1";
+    assert_eq!(get_inferred_root(nix_src), expected_ty!(Int));
+
+    let nix_src = "let f0 = x: { a = x; }; f1 = x: let y = f0 x; in y.a; in (f1 true) + 1";
+    let (_, inference) = check_str(nix_src);
+    assert!(inference.is_err(), "bool + int must not type-check");
 }
 
 // ==============================================================================

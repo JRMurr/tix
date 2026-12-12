@@ -20,7 +20,7 @@ use rustc_hash::FxHashMap as HashMap;
 use smol_str::SmolStr;
 
 use crate::type_table::LitOrigin;
-use crate::{uppercase_primitive_alias, CheckCtx, LocatedError, Polarity, Ty, TyId, Warning};
+use crate::{uppercase_primitive_alias, CheckCtx, LocatedError, Ty, TyId, Warning};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum AliasKey {
@@ -918,9 +918,9 @@ impl CheckCtx<'_> {
                     .map(|(id, _)| id);
                 match name_id {
                     Some(name_id) => {
-                        if let Some(&poly_ty) = self.poly_type_env.get(name_id) {
-                            // Extrude a fresh instance, same as a normal reference.
-                            self.extrude(poly_ty, Polarity::Positive, Some(name_id))
+                        if let Some(instance) = self.instantiate_name(name_id) {
+                            // A fresh instance, same as a normal reference.
+                            instance
                         } else {
                             // Not yet generalized (same or later SCC). Degrade to
                             // fresh var — the annotation will have no constraining

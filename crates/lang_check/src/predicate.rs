@@ -280,7 +280,7 @@ impl CheckCtx<'_> {
     fn peek_callee_ty(&mut self, fun: ExprId) -> Option<TyId> {
         match self.module[fun].clone() {
             Expr::Reference(name) => match self.name_res.get(fun) {
-                Some(&ResolveResult::Definition(def)) => self.poly_type_env.get(def).copied(),
+                Some(&ResolveResult::Definition(def)) => self.poly_type_env.get(def).map(|p| p.ty),
                 Some(_) => None,
                 None => {
                     let declared = self.type_aliases.global_vals().get(&name).cloned()?;

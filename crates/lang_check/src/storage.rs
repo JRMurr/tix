@@ -202,13 +202,9 @@ impl TypeStorage {
         }
     }
 
-    pub fn enter_level(&mut self) {
-        self.current_level += 1;
-    }
-
-    pub fn exit_level(&mut self) {
-        assert!(self.current_level > 0, "exit_level called at level 0");
-        self.current_level -= 1;
+    /// Set the level new variables are created at; returns the previous one.
+    pub fn set_level(&mut self, level: u32) -> u32 {
+        std::mem::replace(&mut self.current_level, level)
     }
 
     /// Replace a Variable entry with a Concrete entry in-place.
