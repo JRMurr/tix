@@ -32,6 +32,12 @@ mod signature_tests;
 #[cfg(test)]
 mod alias_app_tests;
 
+#[cfg(test)]
+mod stress_programs;
+
+#[cfg(test)]
+mod scaling_tests;
+
 use aliases::TypeAliasRegistry;
 use comment_parser::{ParsedTy, TypeVarValue};
 use derive_more::Debug;

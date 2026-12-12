@@ -8,6 +8,7 @@
 // - Negative position (input): variable → intersection of upper bounds
 // Lambda params flip polarity.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -894,12 +895,29 @@ fn canonicalize_two_pass(
     cancel: Option<CancelCheck>,
     value_lits: ValueLits,
 ) -> (TypeArena, TyRef) {
+    let equiv = EquivDsu::from_storage(table);
+    let (arena, ty, _) =
+        canonicalize_two_pass_with(table, ty_id, polarity, deadline, cancel, value_lits, equiv);
+    (arena, ty)
+}
+
+/// `canonicalize_two_pass` with a caller-owned DSU, handed back for reuse.
+/// Building one is O(storage), so callers canonicalizing many types from
+/// the same storage must share it or the total goes quadratic.
+fn canonicalize_two_pass_with(
+    table: &TypeStorage,
+    ty_id: TyId,
+    polarity: Polarity,
+    deadline: Option<Instant>,
+    cancel: Option<CancelCheck>,
+    value_lits: ValueLits,
+    equiv: EquivDsu,
+) -> (TypeArena, TyRef, EquivDsu) {
     // Two-pass strategy for co-occurring variable detection:
     // Pass 1: canonicalize normally, tracking variable polarities.
-    // Build the DSU once and move it between passes — `equiv_pairs` is
-    // stable within this call and Pass 2 benefits from Pass 1's path
-    // compression.
-    let mut canon = Canonicalizer::new_with_equiv(table, EquivDsu::from_storage(table))
+    // The DSU moves between passes — `equiv_pairs` is stable within this
+    // call and Pass 2 benefits from Pass 1's path compression.
+    let mut canon = Canonicalizer::new_with_equiv(table, equiv)
         .with_cancel(cancel.clone())
         .with_value_lits(value_lits);
     if let Some(d) = deadline {
@@ -909,19 +927,19 @@ fn canonicalize_two_pass(
     let cooccurring = canon.detected_cooccurring();
 
     if cooccurring.is_empty() {
-        (canon.arena, ty)
-    } else {
-        // Pass 2: re-canonicalize preserving co-occurring variables.
-        let mut canon2 = Canonicalizer::new_with_equiv(table, canon.equiv)
-            .with_cooccurring(cooccurring)
-            .with_cancel(cancel)
-            .with_value_lits(value_lits);
-        if let Some(d) = deadline {
-            canon2 = canon2.with_deadline(d);
-        }
-        let ty2 = canon2.canonicalize_child(ty_id, polarity);
-        (canon2.arena, ty2)
+        return (canon.arena, ty, canon.equiv);
     }
+
+    // Pass 2: re-canonicalize preserving co-occurring variables.
+    let mut canon2 = Canonicalizer::new_with_equiv(table, canon.equiv)
+        .with_cooccurring(cooccurring)
+        .with_cancel(cancel)
+        .with_value_lits(value_lits);
+    if let Some(d) = deadline {
+        canon2 = canon2.with_deadline(d);
+    }
+    let ty2 = canon2.canonicalize_child(ty_id, polarity);
+    (canon2.arena, ty2, canon2.equiv)
 }
 
 // ==============================================================================
@@ -1804,6 +1822,9 @@ pub(crate) struct Collector<'db> {
     ctx: CheckCtx<'db>,
     /// Set when the cancel hook fired during canonicalization.
     cancelled: bool,
+    /// DSU shared by every `canonicalize_linked` call: storage is fixed once
+    /// inference ends, and building one per call is O(storage).
+    linked_equiv: RefCell<Option<EquivDsu>>,
 }
 
 impl<'db> Collector<'db> {
@@ -1811,6 +1832,7 @@ impl<'db> Collector<'db> {
         Self {
             ctx,
             cancelled: false,
+            linked_equiv: RefCell::new(None),
         }
     }
 
@@ -2045,13 +2067,21 @@ impl<'db> Collector<'db> {
         deadline: Option<Instant>,
         linked: Linked,
     ) -> TyRef {
-        let (mut src_arena, mut src_ref) = canonicalize_standalone_with_deadline(
-            &self.ctx.types.storage,
+        let storage = &self.ctx.types.storage;
+        let equiv = self
+            .linked_equiv
+            .take()
+            .unwrap_or_else(|| EquivDsu::from_storage(storage));
+        let (mut src_arena, mut src_ref, equiv) = canonicalize_two_pass_with(
+            storage,
             ty,
             Positive,
             deadline,
             self.ctx.cancel_check.clone(),
+            ValueLits::Widened,
+            equiv,
         );
+        self.linked_equiv.replace(Some(equiv));
         if linked == Linked::Simplified {
             src_ref = simplify(&mut src_arena, src_ref);
         }
