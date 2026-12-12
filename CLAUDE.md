@@ -87,6 +87,7 @@ TIX_BUILTIN_STUBS="$(readlink result)" target/debug/tix inspect test/basic.nix
 - Whenever you fix a bug add a regression test for it
 - When changing user-facing behavior (new features, changed semantics, new CLI flags, new LSP capabilities, etc.), update the relevant pages in `docs/src/`. The mdbook is the primary user-facing documentation. Check `docs/src/SUMMARY.md` for the page list.
 - If you update `stubs/lib.tix` make sure its through updating `scripts/gen_lib_stubs.py` so if re-run the fix always is applied
+- After big changes (inference, constrain, extrude, canonicalization, type representation), check memory and perf against the pre-change revision: `dev lsp-mem --base <rev>` (peak RSS on all-packages.nix varies ~5% between runs; repeat before trusting a delta), `dev lsp-stress` on both binaries, and the scaling guard test. Report the numbers
 
 ## Workspace Crates
 
