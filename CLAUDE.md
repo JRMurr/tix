@@ -25,10 +25,11 @@ cargo clippy                         # Lint
 ./scripts/pbt.sh 100000              # PBT with custom case count
 HEGEL_TEST_CASES=1000 cargo nextest run -E 'test(hegel_tests)'  # hegel tests only, custom case count
 ./scripts/cov.sh                     # Coverage report (cargo-tarpaulin)
-cargo bench -p lang_check            # divan benches: annotations + pipeline stages/inference micro-cases
+cargo bench -p lang_check            # divan benches: annotations + pipeline stages/inference micro-cases + mapped-type programs (src/stress_programs.rs, also the scaling guard test)
 cargo build --features dhat-heap      # Build with heap profiler
 dev lsp-mem                          # tix lsp RSS opening nixpkgs files (scripts/lsp-mem.py)
 dev lsp-mem --base main              # same, plus main built in a worktree, for comparison
+dev lsp-stress                       # tix lsp latency/RSS: generated project using mapped-type helpers vs plain (scripts/lsp-stress.py)
 dev bombadil                         # Bombadil drives Helix + tix lsp with random edits (tools/bombadil)
 dev bombadil tools/bombadil/fixtures/chain --time-limit 10m --exit-on-violation
 nix build .#                         # Build with nix

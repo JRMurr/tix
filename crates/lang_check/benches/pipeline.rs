@@ -11,6 +11,9 @@ use lang_check::{check_source_with_aliases, CheckBuilder, InferenceMode};
 use lang_ty::simplify::simplify;
 use lang_ty::{AttrSetTy, OutputTy, PrimitiveTy, TyRef, TypeArena};
 
+#[path = "../src/stress_programs.rs"]
+mod stress_programs;
+
 const LIB_TIX: &str = include_str!("../../../stubs/lib.tix");
 const STRINGS_NIX: &str = include_str!("../../../test/strings.nix");
 
@@ -278,6 +281,31 @@ fn wide_lambda_union(arena: &mut TypeArena) -> TyRef {
         .collect();
 
     arena.intern(OutputTy::Union(arms))
+}
+
+// ------------------------------------------------------------------------------
+// Mapped types and parameterized aliases (shared with the scaling guard test)
+// ------------------------------------------------------------------------------
+
+/// Multiple of each scenario's base size to bench at.
+const MAPPED_SCALE: usize = 4;
+
+/// Every `stress_programs` scenario by name: wide records through `Map`,
+/// `Partial`, `Keys`, `Omit`; many call sites of generic mapped helpers;
+/// nested `Map`s on a param; polymorphic wrappers around them.
+#[divan::bench(args = stress_programs::SCENARIOS.iter().map(|s| s.name))]
+fn mapped_types(bencher: divan::Bencher, name: &str) {
+    let scenario = stress_programs::SCENARIOS
+        .iter()
+        .find(|s| s.name == name)
+        .expect("scenario listed in SCENARIOS");
+    let src = (scenario.build)(scenario.base * MAPPED_SCALE);
+
+    let file = comment_parser::parse_tix_file(stress_programs::STUB).expect("parse stub");
+    let mut registry = TypeAliasRegistry::new();
+    registry.load_tix_file(&file);
+
+    bencher.bench_local(|| check(&src, &registry));
 }
 
 fn main() {

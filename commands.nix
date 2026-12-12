@@ -129,6 +129,16 @@ in
         ''
       );
 
+  # Diagnostics/inlay latency and RSS of `tix lsp` on a generated project
+  # calling generic mapped-type helpers, against the same with plain ones.
+  # usage: dev lsp-stress [--files N] [--calls M]
+  lsp-stress =
+    command "lsp-stress" { description = "Compare tix lsp cost of mapped vs plain helpers"; }
+      ''
+        cargo build --release --bin tix
+        ${pkgs.python3}/bin/python3 -I scripts/lsp-stress.py target/release/tix "$@"
+      '';
+
   docs = command "docs" { } ''
     cd docs
     ${pkgs.mdbook-mermaid}/bin/mdbook-mermaid install .

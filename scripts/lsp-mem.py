@@ -1,7 +1,8 @@
 """Measure `tix lsp` memory on real nixpkgs files.
 
-Opens each file in turn, waits for its diagnostics, and prints the server's
-current and peak RSS. Run through `dev lsp-mem`.
+Opens each file in turn, waits for its diagnostics, times an inlay-hint
+request over the whole file, and prints the server's current and peak RSS.
+Run through `dev lsp-mem`. `scripts/lsp-stress.py` reuses `Server`.
 
 usage: lsp-mem.py TIX NIXPKGS [FILE...]
 """
@@ -25,6 +26,8 @@ DEFAULT_FILES = [
 ]
 
 DIAGNOSTICS_TIMEOUT_SECS = 240
+# Below this, request ids are free for the handshake.
+FIRST_REQUEST_ID = 100
 SETTLE_SECS = 3
 KIB_PER_MIB = 1024
 
@@ -42,6 +45,8 @@ class Server:
             cwd=root,
         )
         self.published: set[str] = set()
+        self.responses: dict[int, dict] = {}
+        self.next_id = FIRST_REQUEST_ID
         self.cond = threading.Condition()
         threading.Thread(target=self._read, daemon=True).start()
 
@@ -63,6 +68,13 @@ class Server:
                 return
 
             msg = json.loads(self.proc.stdout.read(length))
+
+            # Responses to our requests.
+            if "id" in msg and "method" not in msg:
+                with self.cond:
+                    self.responses[msg["id"]] = msg
+                    self.cond.notify_all()
+                continue
 
             # Server-to-client requests (configuration, registrations).
             if "method" in msg and "id" in msg:
@@ -92,6 +104,28 @@ class Server:
                 lambda: self.uri(path) in self.published, timeout=DIAGNOSTICS_TIMEOUT_SECS
             )
 
+    def request(self, method: str, params: dict) -> dict | None:
+        """Send a request and wait for its response. None on timeout."""
+        self.next_id += 1
+        request_id = self.next_id
+        self.send({"id": request_id, "method": method, "params": params})
+        with self.cond:
+            self.cond.wait_for(
+                lambda: request_id in self.responses, timeout=DIAGNOSTICS_TIMEOUT_SECS
+            )
+            return self.responses.pop(request_id, None)
+
+    def inlay_hints(self, path: str) -> tuple[float, int]:
+        """Seconds for inlay hints over the whole file, and the hint count."""
+        with open(os.path.join(self.root, path)) as f:
+            line_count = f.read().count("\n") + 1
+        whole_file = {"start": {"line": 0, "character": 0}, "end": {"line": line_count, "character": 0}}
+        params = {"textDocument": {"uri": self.uri(path)}, "range": whole_file}
+
+        start = time.time()
+        response = self.request("textDocument/inlayHint", params) or {}
+        return time.time() - start, len(response.get("result") or [])
+
     def rss(self) -> tuple[int, int]:
         """Current and peak RSS in MiB."""
         with open(f"/proc/{self.proc.pid}/status") as f:
@@ -117,9 +151,14 @@ def main() -> None:
     for path in args.files:
         opened = time.time()
         ok = server.open(path)
+        diagnostics = time.time() - opened
+        inlay, _ = server.inlay_hints(path)
         rss, peak = server.rss()
         status = "ok" if ok else "TIMEOUT"
-        print(f"  {path:55} {status:7} {time.time() - opened:6.1f}s rss={rss}MB peak={peak}MB", flush=True)
+        print(
+            f"  {path:55} {status:7} diag={diagnostics:5.2f}s inlay={inlay:5.2f}s rss={rss}MB peak={peak}MB",
+            flush=True,
+        )
 
     time.sleep(SETTLE_SECS)
     rss, peak = server.rss()
