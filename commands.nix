@@ -96,6 +96,39 @@ in
     git diff --no-index "$old/fixtures" "$new/fixtures" || true
   '';
 
+  # `tix lsp` memory on nixpkgs files (default: a fixed set ending in
+  # all-packages.nix), optionally against a base revision built in a worktree.
+  # usage: dev lsp-mem [--base REV] [file...]
+  lsp-mem =
+    command "lsp-mem"
+      {
+        description = "Measure tix lsp memory on nixpkgs files";
+        flags.base.description = "also measure this revision, built in a worktree";
+      }
+      (
+        { flags, ... }:
+        ''
+          measure() {
+            echo "== $1"
+            ${pkgs.python3}/bin/python3 -I scripts/lsp-mem.py "$2" ${inputs.nixpkgs} "''${@:3}"
+          }
+
+          base=${flags.base}
+          if [ -n "$base" ]; then
+            rev=$(git rev-parse "$base")
+            tree=$PWD/target/lsp-mem/tree
+            target=$PWD/target/lsp-mem/target
+            git worktree add --detach "$tree" "$rev" >/dev/null
+            trap 'git worktree remove --force "$tree"' EXIT
+            (cd "$tree" && CARGO_TARGET_DIR=$target cargo build --release --bin tix)
+            measure "base $base" "$target/release/tix" "$@"
+          fi
+
+          cargo build --release --bin tix
+          measure "working tree" target/release/tix "$@"
+        ''
+      );
+
   docs = command "docs" { } ''
     cd docs
     ${pkgs.mdbook-mermaid}/bin/mdbook-mermaid install .
