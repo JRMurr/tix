@@ -182,6 +182,23 @@ async fn hover_option_key_shows_doc() {
     h.shutdown().await;
 }
 
+/// Go-to-type-definition on an option key jumps to its `@source`.
+#[tokio::test]
+async fn goto_type_def_option_source() {
+    let mut h = harness(GAMING_NIX).await;
+    h.open_and_wait("gaming.nix").await;
+
+    let m = h.markers("gaming.nix");
+    let result = h
+        .goto_type_def("gaming.nix", m[&1].line, m[&1].character)
+        .await
+        .expect("goto_type_def on an option with @source");
+
+    assert_steam_option_decl(&h, &first_location(result));
+
+    h.shutdown().await;
+}
+
 /// `@nixos` loaded from a stubs dir resolves `@source` through the dir's
 /// `source-roots.txt`.
 #[tokio::test]

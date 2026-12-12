@@ -49,7 +49,14 @@ pub fn goto_type_definition(
         if let Some(name_id) = analysis.syntax.source_map.name_for_node(ptr) {
             if let Some(&ty_ref) = inference.name_ty_map.get(name_id) {
                 let alias = extract_alias_name(&ty_at(&inference.arena, ty_ref));
-                return resolve_decl_locations(alias.as_ref(), registry);
+                let locs = resolve_decl_locations(alias.as_ref(), registry);
+                if !locs.is_empty() {
+                    return locs;
+                }
+                // Config option keys are bindings: resolve via field @source.
+                return try_resolve_attrpath_field_source(analysis, &token, registry)
+                    .into_iter()
+                    .collect();
             }
         }
 
