@@ -150,6 +150,9 @@ fn build_signature_help(
     num_params: usize,
     active_param: u32,
 ) -> Option<SignatureHelp> {
+    // Normalized once, so every part names the same var alike.
+    let fun_ty = &fun_ty.normalized();
+
     // Collect the parameter types from the function type by peeling off
     // Lambda layers.
     let param_types = collect_param_types(fun_ty, num_params);
@@ -375,6 +378,27 @@ mod tests {
         assert_eq!(active_param(&help), 0, "cursor should be on first param");
         let params = param_labels(&help);
         assert!(!params.is_empty(), "should have at least one parameter");
+    }
+
+    /// Type vars are named `a`, `b`, ... consistently across the label and
+    /// parameters, not by their inference-internal index.
+    #[test]
+    fn signature_help_normalizes_type_vars() {
+        let stubs = "val lib :: { all: (a -> bool) -> [a] -> bool };";
+        let file = comment_parser::parse_tix_file(stubs).expect("parse stubs");
+        let mut registry = lang_check::aliases::TypeAliasRegistry::new();
+        registry.load_tix_file(&file);
+
+        let src = indoc! {"
+            lib.all (x: true) [ ]
+            #                  ^1
+        "};
+        let markers = parse_markers(src);
+        let t = TestAnalysis::with_registry(src, registry);
+        let help = sig_help_at(&t, markers[&1]).expect("should get signature help");
+
+        assert_eq!(sig_label(&help), "(a -> bool) -> [a] -> bool");
+        assert_eq!(param_labels(&help), ["(a -> bool)", "[a]"]);
     }
 
     #[test]

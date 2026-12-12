@@ -1117,7 +1117,7 @@ fn try_inherit_completion(
             .map(|(name, field_ty)| CompletionItem {
                 label: name.to_string(),
                 kind: Some(CompletionItemKind::FIELD),
-                detail: Some(field_ty.display_truncated(&dc)),
+                detail: Some(field_ty.normalized().display_truncated(&dc)),
                 ..Default::default()
             })
             .collect();
@@ -1150,7 +1150,7 @@ fn try_inherit_completion(
             .map(|(name, ty)| CompletionItem {
                 label: name.to_string(),
                 kind: Some(completion_kind_for_ty(ty.as_ref())),
-                detail: ty.as_ref().map(|ty| ty.display_truncated(&dc)),
+                detail: ty.as_ref().map(|ty| ty.normalized().display_truncated(&dc)),
                 ..Default::default()
             })
             .collect();
@@ -1177,7 +1177,7 @@ fn try_identifier_completion(
         .map(|(name, ty)| CompletionItem {
             label: name.to_string(),
             kind: Some(completion_kind_for_ty(ty.as_ref())),
-            detail: ty.as_ref().map(|ty| ty.display_truncated(&dc)),
+            detail: ty.as_ref().map(|ty| ty.normalized().display_truncated(&dc)),
             ..Default::default()
         })
         .collect();
@@ -1378,7 +1378,7 @@ fn fields_to_completion_items(
             CompletionItem {
                 label: name.to_string(),
                 kind: Some(CompletionItemKind::FIELD),
-                detail: Some(ty.display_truncated(&dc)),
+                detail: Some(ty.normalized().display_truncated(&dc)),
                 documentation,
                 data,
                 ..Default::default()
@@ -2762,6 +2762,42 @@ mod tests {
             Some(CompletionItemKind::FIELD),
             "expected-type items should have FIELD kind"
         );
+    }
+
+    /// Type details name vars `a`, `b`, ... like hover, not by their
+    /// inference-internal index (which shifts with unrelated edits).
+    #[test]
+    fn completion_detail_normalizes_type_vars() {
+        let stubs = "val lib :: { all: (a -> bool) -> [a] -> bool };";
+        let file = comment_parser::parse_tix_file(stubs).expect("parse stubs");
+        let mut registry = TypeAliasRegistry::new();
+        registry.load_tix_file(&file);
+
+        let src = indoc! {r#"
+            let
+              id = x: x;
+            in [ id lib.all ]
+            #     ^1    ^2
+        "#};
+        let t = TestAnalysis::with_registry(src, registry);
+        let analysis = t.snapshot();
+        let docs = DocIndex::new();
+        let markers = parse_markers(src);
+
+        let detail = |marker: u32, label: &str| {
+            let line_index = &analysis.syntax.line_index;
+            let pos = line_index.position(markers[&marker]);
+            let Some(CompletionResponse::Array(items)) =
+                completion(&analysis, pos, &t.root, &docs, line_index, None)
+            else {
+                return None;
+            };
+            items.into_iter().find(|i| i.label == label)?.detail
+        };
+
+        assert_eq!(detail(1, "id").as_deref(), Some("a -> a"));
+        let all = "(a -> bool) -> [...] -> bool";
+        assert_eq!(detail(2, "all").as_deref(), Some(all));
     }
 
     // ------------------------------------------------------------------

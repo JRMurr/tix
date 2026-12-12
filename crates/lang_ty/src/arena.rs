@@ -885,6 +885,20 @@ impl OwnedTy {
         self.arena.display_truncated(self.root, config)
     }
 
+    /// Copy with vars renamed `a`, `b`, ... in order of first appearance, so
+    /// displays don't expose inference-internal var indices.
+    pub fn normalized(&self) -> OwnedTy {
+        if !self.arena.needs_var_normalization(self.root) {
+            return self.clone();
+        }
+
+        let mut arena = TypeArena::new();
+        let mut cache = FxHashMap::default();
+        let local = import_from_arena(&mut arena, &self.arena, self.root, &mut cache);
+        let root = arena.normalize_vars(local);
+        OwnedTy::new(Arc::new(arena), root)
+    }
+
     /// The node `Extern` roots stand for.
     pub fn through_externs(&self) -> OwnedTy {
         let mut owned = self;
