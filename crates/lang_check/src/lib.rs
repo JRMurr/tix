@@ -288,6 +288,12 @@ fn resolve_typeof_in_parsed_ty(
     }
 }
 
+/// Types of `typeof` targets from partial inference, and how it ended.
+pub struct PartialInference {
+    pub binding_types: HashMap<smol_str::SmolStr, OwnedTy>,
+    pub outcome: InferOutcome,
+}
+
 /// Run partial inference on SCC groups 0..=`stop_after_group` and return the
 /// inferred types for `target_names` as portable `OwnedTy` values.
 ///
@@ -297,7 +303,7 @@ pub fn run_partial_inference(
     inputs: &InferenceInputs,
     stop_after_group: usize,
     target_names: &HashSet<smol_str::SmolStr>,
-) -> HashMap<smol_str::SmolStr, OwnedTy> {
+) -> PartialInference {
     let aliases = load_inline_aliases(Arc::clone(&inputs.registry), &inputs.module);
 
     let mut check = CheckCtx::new(
@@ -311,8 +317,11 @@ pub fn run_partial_inference(
     if let Some(limit) = inputs.rss_limit_mb {
         check = check.with_rss_limit(limit);
     }
+    if let Some(cancel) = inputs.cancel_check.clone() {
+        check = check.with_cancel_check(cancel);
+    }
 
-    let (result, _diagnostics) =
+    let (result, _diagnostics, outcome) =
         check.infer_prog_up_to_group((*inputs.grouped_defs).clone(), stop_after_group);
 
     let mut binding_types = HashMap::default();
@@ -325,7 +334,10 @@ pub fn run_partial_inference(
             );
         }
     }
-    binding_types
+    PartialInference {
+        binding_types,
+        outcome,
+    }
 }
 
 /// Load inline type aliases from doc comments, applying CoW on the registry.

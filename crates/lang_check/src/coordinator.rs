@@ -422,7 +422,8 @@ impl InferenceCoordinator {
             mode: crate::InferenceMode::Full,
         };
 
-        let binding_types = crate::run_partial_inference(&inputs, max_group, &typeof_targets);
+        let binding_types =
+            crate::run_partial_inference(&inputs, max_group, &typeof_targets).binding_types;
         TYPE_EXPORTS_IN_PROGRESS.with(|s| s.borrow_mut().remove(path));
 
         // 5. Resolve typeof references in exports

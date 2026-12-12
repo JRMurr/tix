@@ -148,10 +148,11 @@ pub fn type_exports(db: &dyn Db, file: SourceFile) -> TypeExports {
     inputs.import_types = value_imports(db, file, data).types;
     inputs.file_base_dir = None;
 
-    let binding_types = lang_check::run_partial_inference(&inputs, max_group, &typeof_targets);
+    let partial = lang_check::run_partial_inference(&inputs, max_group, &typeof_targets);
+    rerun_if_bailed(db, partial.outcome);
     TypeExports::Exports(Arc::new(lang_check::resolve_export_typeof(
         &raw,
-        &binding_types,
+        &partial.binding_types,
     )))
 }
 

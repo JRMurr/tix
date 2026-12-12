@@ -9605,7 +9605,7 @@ fn get_name_type_up_to_group(src: &str, name: &str, stop_after_group: usize) -> 
         HashMap::default(),
         Arc::default(),
     );
-    let (result, _diags) = check.infer_prog_up_to_group(r.grouped_defs, stop_after_group);
+    let (result, _diags, _outcome) = check.infer_prog_up_to_group(r.grouped_defs, stop_after_group);
 
     for (name_id, name_data) in r.module.names() {
         if name_data.text == name {
@@ -9647,15 +9647,10 @@ fn infer_prog_up_to_group_matches_full() {
     assert_eq!(format!("{full_a}"), format!("{partial_a}"));
 }
 
-#[test]
-fn run_partial_inference_basic() {
-    use rustc_hash::FxHashSet as HashSet;
-    use smol_str::SmolStr;
-
-    let nix = "let scope = { mkDeriv = x: x; }; in scope";
+/// Inference inputs for `nix`, without imports or hooks.
+fn partial_inputs(nix: &str) -> crate::InferenceInputs {
     let r = lang_ast::run_syntax_pipeline(nix);
-
-    let inputs = crate::InferenceInputs {
+    crate::InferenceInputs {
         module: Arc::new(r.module),
         module_indices: Arc::new(r.module_indices),
         name_res: Arc::new(r.name_res),
@@ -9671,12 +9666,19 @@ fn run_partial_inference_basic() {
         typeof_import_types: HashMap::default(),
         file_base_dir: None,
         mode: crate::InferenceMode::Full,
-    };
+    }
+}
 
+#[test]
+fn run_partial_inference_basic() {
+    use rustc_hash::FxHashSet as HashSet;
+    use smol_str::SmolStr;
+
+    let inputs = partial_inputs("let scope = { mkDeriv = x: x; }; in scope");
     let mut target_names = HashSet::default();
     target_names.insert(SmolStr::from("scope"));
 
-    let binding_types = crate::run_partial_inference(&inputs, 0, &target_names);
+    let binding_types = crate::run_partial_inference(&inputs, 0, &target_names).binding_types;
     assert!(
         binding_types.contains_key("scope"),
         "should have scope type"
@@ -9687,6 +9689,28 @@ fn run_partial_inference_basic() {
         display.contains("mkDeriv"),
         "scope type should contain mkDeriv field: {display}"
     );
+}
+
+/// Regression: partial inference (`typeof` exports) ignored the cancel
+/// hook, so the LSP couldn't interrupt it.
+#[test]
+fn run_partial_inference_polls_cancel() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rustc_hash::FxHashSet as HashSet;
+    use smol_str::SmolStr;
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&polls);
+    let mut inputs = partial_inputs("let scope = { mkDeriv = x: x; }; in scope");
+    inputs.cancel_check = Some(crate::CancelCheck::new(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+        false
+    }));
+    let target_names: HashSet<SmolStr> = [SmolStr::from("scope")].into_iter().collect();
+
+    crate::run_partial_inference(&inputs, 0, &target_names);
+    assert!(polls.load(Ordering::Relaxed) > 0);
 }
 
 #[test]

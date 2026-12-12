@@ -385,6 +385,24 @@ fn bailed_signature_reruns() {
     );
 }
 
+/// Like `bailed_signature_reruns`, for the partial inference behind
+/// `typeof` exports.
+#[test]
+fn bailed_type_exports_rerun() {
+    const BELOW_ANY_RSS_MB: f64 = 1.0;
+    const SCOPE: &str = "/** type S = typeof scope; */\nlet scope = { f = 1; }; in scope";
+
+    let mut fx = Fixture::new(&[("lib.nix", SCOPE), ("other.nix", "1")]);
+    fx.db.rss_limit_mb = Some(BELOW_ANY_RSS_MB);
+    let lib = fx.db.file(&fx.path("lib.nix"));
+    fx.db.file(&fx.path("other.nix"));
+    let bailed = type_exports(&fx.db, lib).clone();
+
+    fx.db.rss_limit_mb = None;
+    fx.write_disk("other.nix", "2");
+    assert_ne!(type_exports(&fx.db, lib), &bailed);
+}
+
 /// Regression: a deleted file reached through a symlinked directory (macOS
 /// `/var` → `/private/var`) kept its old text: the watcher's path no longer
 /// canonicalized to the input's key.

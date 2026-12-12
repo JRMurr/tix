@@ -131,10 +131,8 @@ impl CheckCtx<'_> {
         self,
         groups: GroupedDefs,
         stop_after_group: usize,
-    ) -> (InferenceResult, Vec<TixDiagnostic>) {
-        let (result, diagnostics, _bailed) =
-            self.infer_prog_impl(groups, Some(stop_after_group), InferenceMode::Full);
-        (result, diagnostics)
+    ) -> (InferenceResult, Vec<TixDiagnostic>, InferOutcome) {
+        self.infer_prog_impl(groups, Some(stop_after_group), InferenceMode::Full)
     }
 
     fn infer_prog_impl(

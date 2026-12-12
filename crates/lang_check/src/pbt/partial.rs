@@ -81,7 +81,8 @@ fn partial_matches_full_for_independent_bindings(tc: hegel::TestCase) {
         std::collections::HashMap::default(),
         std::sync::Arc::default(),
     );
-    let (partial_result, _diags) = check.infer_prog_up_to_group(r.grouped_defs, n_groups - 1);
+    let (partial_result, _diags, _outcome) =
+        check.infer_prog_up_to_group(r.grouped_defs, n_groups - 1);
 
     // Only compare top-level let-in bindings (which get early-canonical
     // snapshots). Skip inner names that degrade under bailed_out.
