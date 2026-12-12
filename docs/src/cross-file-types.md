@@ -65,13 +65,16 @@ val apply :: f -> Param(f) -> Return(f);  # apply (x: x.a) 1 → error
 
 ### Mapped Types (`Map(R, k -> a -> T)`)
 
-An attrset with the same keys as `R`, each value of type `T`. The mapper is always a function type: `k` receives the key (`string`), `a` the field's type. Optional fields and openness are kept. A constant mapper is written `k -> a -> T` with `T` not mentioning `a`; `Map(R, int)` is an annotation error.
+An attrset with the same keys as `R`, each value of type `T`. The mapper is always a function type: `k` receives the key (the literal `"name"`; `string` for a dynamic field), `a` the field's type. Optional fields and openness are kept. A constant mapper is written `k -> a -> T` with `T` not mentioning `a`; `Map(R, int)` is an annotation error.
 
 ```tix
-type R = { a: int, b?: string };
-# Map(R, k -> v -> bool)  → { a: bool, b?: bool }
-# Map(R, k -> v -> [v])   → { a: [int], b?: [string] }
-# Map({ _: int }, k -> v -> [v]) → { _: [int] }
+type R = { a: int, b?: string, c: bool };
+# Map(R, k -> a -> string)        → { a: string, b?: string, c: string }
+# Map(R, k -> a -> [a])           → { a: [int], b?: [string], c: [bool] }
+# Map(R, k -> a -> k)             → { a: "a", b?: "b", c: "c" }
+# Map(R, k -> a -> (a -> bool))   → { a: int -> bool, b?: string -> bool, c: bool -> bool }
+# Map({ _: int }, k -> a -> [a])  → { _: [int] }
+# Map({ a: int, ... }, k -> a -> string) → { a: string, ... }
 ```
 
 On a type variable it maps whatever record the variable stands for:
@@ -97,6 +100,36 @@ val wrap :: f -> Map(f, Wrap);   # wrap { x = 1; } → { x: [int] }
 ```
 
 Type variables used only in the mapper (`a` above) are fresh for each field, so `Map(f, k -> a -> [a])` keeps each field's own type. Variables shared with the rest of the signature are not: in `(a -> b) -> f -> Map(f, k -> x -> b)` every field is the function's `b`.
+
+More stubs that map a type variable:
+
+```tix
+val validate :: f -> Map(f, k -> v -> bool);
+# validate { port = 80; host = "h"; } → { host: bool, port: bool }
+
+val mapAttrs :: (string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b);
+# mapAttrs (n: v: [ v ]) { x = 1; y = "s"; } → { x: [int | string], y: [int | string] }
+```
+
+`mapAttrs` needs `r & { _: a, ... }` to tie the record's values to the function's input; with a bare `r`, `v` is unconstrained and the result loses the element types.
+
+Specs in, values out: check each spec against a type and hand back a value per key.
+
+```tix
+type FlagSpec  = { short?: string, default?: string };
+type FlagValue = { var: string, set: bool };
+val command :: { flags?: f & { _: FlagSpec } }
+  -> ({ flags: Map(f, k -> s -> FlagValue) } -> string)
+  -> string;
+```
+
+```nix
+command { flags = { env = { short = "e"; }; dry-run = { }; }; } ({ flags }: flags.env.var)  # string
+command { flags = { env = { }; }; } ({ flags }: flags.envv.var)  # missing field `envv`, did you mean `env`?
+command { flags = { env = { shrt = "e"; }; }; } ({ flags }: "x") # unexpected field `shrt`, did you mean `short`?
+```
+
+The mapper can't branch on a field's type: there is no type-level conditional. Mapping only `int` fields to `string` and keeping the rest is not expressible. A negation gets close but widens the other fields: `Map(R, k -> a -> (a & ~int) | string)` gives `{ a: string, b?: string, c: bool | string }`.
 
 ### `Partial(R)` and `Required(R)`
 
