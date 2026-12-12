@@ -588,6 +588,12 @@ impl LspTestHarness {
         self.complete_abs(&path, line, character).await
     }
 
+    /// Resolve a completion item (`completionItem/resolve`).
+    pub async fn resolve_completion(&mut self, item: &CompletionItem) -> Option<CompletionItem> {
+        let params = serde_json::to_value(item).expect("serialize completion item");
+        self.query("completionItem/resolve", params).await
+    }
+
     /// Go-to-type-definition at a given line/character position.
     pub async fn goto_type_def(
         &mut self,
