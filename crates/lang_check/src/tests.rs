@@ -12007,6 +12007,14 @@ fn lib_map_attrs_rejects_unknown_field() {
     lib_check("(lib.mapAttrs (n: v: v) { a = 1; }).b").expect_err("no field b");
 }
 
+#[test]
+fn lib_attrs_to_list_gives_name_value_pairs() {
+    assert_eq!(
+        lib_root("map (p: p.name) (lib.attrsToList { a = 1; })"),
+        "[string]"
+    );
+}
+
 // ==============================================================================
 // Instantiating a let-bound function keeps its result's concrete lower bounds
 // ==============================================================================

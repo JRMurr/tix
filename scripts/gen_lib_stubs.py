@@ -73,6 +73,8 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     ("attrsets", "getAttr"): "string -> { _: a, ... } -> a",
     ("attrsets", "listToAttrs"): "[{ name: k, value: a }] -> Record(k, a)",
     ("attrsets", "genAttrs"): "[k] -> (k -> a) -> Record(k, a)",
+    # The doc signature's `{ [String] :: a }` doesn't translate.
+    ("attrsets", "attrsToList"): "{ _: a, ... } -> [{ name: string, value: a }]",
     ("attrsets", "isAttrs"): "a -> a is { ... }",
     # Keep the input's field names: mapped fields share one value type,
     # filtered fields become optional.
@@ -97,6 +99,7 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     (None, "getAttr"): "string -> { _: a, ... } -> a",
     (None, "listToAttrs"): "[{ name: k, value: a }] -> Record(k, a)",
     (None, "genAttrs"): "[k] -> (k -> a) -> Record(k, a)",
+    (None, "attrsToList"): "{ _: a, ... } -> [{ name: string, value: a }]",
     (None, "isAttrs"): "a -> a is { ... }",
     (None, "findFirst"): "(a -> bool) -> b -> [a] -> (a | b)",
     (None, "replaceStrings"): "[string] -> [string] -> string -> string",

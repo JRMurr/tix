@@ -231,6 +231,11 @@ module lib {
     ## attribute name.
     @source nixpkgs:lib/attrsets.nix:553:3
     val attrValues :: { _: a, ... } -> [a];
+    ## Deconstruct an attrset to a list of name-value pairs as expected by
+    ## builtins.listToAttrs. Each element of the resulting list is an
+    ## attribute set with these attributes: - name (string): The name of ...
+    @source nixpkgs:lib/attrsets.nix:1079:23
+    val attrsToList :: { _: a, ... } -> [{ name: string, value: a }];
     ## Return the cartesian product of attribute set value combinations.
     @source nixpkgs:lib/attrsets.nix:911:5
     val cartesianProduct :: { _: [a], ... } -> [{ _: a, ... }];
@@ -1599,6 +1604,7 @@ module lib {
   val attrNames :: (r & { ... }) -> [Keys(r)];
   val attrVals :: [string] -> { _: a, ... } -> [a];
   val attrValues :: { _: a, ... } -> [a];
+  val attrsToList :: { _: a, ... } -> [{ name: string, value: a }];
   val bitNot :: int | float -> int | float;
   val boolToString :: bool -> string;
   val boolToYesNo :: bool -> string;
