@@ -55,6 +55,7 @@ Narrowing works well for most common patterns (see [Type System](./type-system.m
 ## Mapped types
 
 - A record checked against a `Map` over a type variable (`{ x = 1; }` passed where `Map(f, k -> a -> [a])` is expected) is accepted without checking its fields: the mapper can't be run backwards to constrain `f`. Two `Map`s over type variables are likewise not compared.
+- Against `Partial(f)` a record's field names are checked to be `f`'s, but not their types. Against `Required(f)` a record is accepted unchecked, like `Map`.
 - The key `k` is always `string`; there are no literal key types yet.
 - A mapper parameter that rejects a field type (`Map({ a: string }, k -> int -> T)`) makes the mapped type `any` instead of reporting an error.
 

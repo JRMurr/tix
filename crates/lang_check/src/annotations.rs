@@ -186,11 +186,11 @@ impl CheckCtx<'_> {
                 let asserted = self.intern_output_ty_guarded(arena, *asserted, var_map, ref_cache);
                 self.alloc_concrete(Ty::Pred(asserted))
             }
-            OutputTy::Map { src, mapper } => {
-                let (src, mapper) = (*src, *mapper);
+            OutputTy::Map { src, mapper, mods } => {
+                let (src, mapper, mods) = (*src, *mapper, *mods);
                 let src = self.intern_output_ty_inner(arena, src, var_map, ref_cache);
                 let mapper = self.intern_output_ty_inner(arena, mapper, var_map, ref_cache);
-                self.intern_map(src, mapper)
+                self.intern_map(src, mapper, mods)
             }
         };
 
@@ -638,10 +638,10 @@ impl CheckCtx<'_> {
                 let inner = self.intern_parsed_ty(&inner.0, substitutions, st, memo);
                 self.negate_annotation(inner)
             }
-            ParsedTy::Map { src, mapper } => {
+            ParsedTy::Map { src, mapper, mods } => {
                 let src = self.intern_parsed_ty(&src.0, substitutions, st, memo);
                 let mapper = self.intern_parsed_ty(&mapper.0, substitutions, st, memo);
-                self.intern_map(src, mapper)
+                self.intern_map(src, mapper, *mods)
             }
             ParsedTy::AttrSet(attr) => {
                 st.guard_depth += 1;

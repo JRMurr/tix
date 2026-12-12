@@ -14,7 +14,7 @@ pub use arc_ty::{DisplayConfig, OutputTy, Substitutions, TyRef, PRED_ANON_SUBJEC
 pub use arena::{
     import_from_arena, import_node_from_arena, OwnedTy, Signature, TypeArena, TypeDisplay,
 };
-pub use attrset::AttrSetTy;
+pub use attrset::{AttrSetTy, MapMods};
 use derive_more::Debug;
 pub use primitive::PrimitiveTy;
 
@@ -93,9 +93,11 @@ where
     /// `T` with `k` the key (`string`) and `a` the field's type. Optionality
     /// and openness come from `src`. Only kept while `src` is not a concrete
     /// record. In `mapper`, `TyVar`s are its own variables (fresh per field);
-    /// type variables are shared with the enclosing signature.
-    #[debug("Map({src:?}, {mapper:?})")]
-    Map { src: R, mapper: R },
+    /// type variables are shared with the enclosing signature. `mods` sets
+    /// field optionality: `Partial(R)`/`Required(R)` are an identity mapper
+    /// with `AllOptional`/`AllRequired`.
+    #[debug("Map({src:?}, {mapper:?}, {mods:?})")]
+    Map { src: R, mapper: R, mods: MapMods },
 }
 
 /// Macro for constructing types in a TypeArena. Returns TyRef (arena index).

@@ -14,7 +14,7 @@ pub const SKIP_STUB_DIRS: &[&str] = &["contexts", "generated"];
 
 use collect::collect_type_decls;
 use derive_more::Debug;
-use lang_ty::{AttrSetTy, PrimitiveTy};
+use lang_ty::{AttrSetTy, MapMods, PrimitiveTy};
 use pest::{iterators::Pairs, Parser};
 use pest_derive::Parser;
 use smol_str::SmolStr;
@@ -349,10 +349,12 @@ pub enum ParsedTy {
     #[debug("FieldAccess({_0:?}, {_1})")]
     FieldAccess(ParsedTyRef, SmolStr),
     /// `Map(src, k -> a -> T)` — `src`'s fields, each mapped through `mapper`.
-    #[debug("Map({src:?}, {mapper:?})")]
+    /// `Partial(src)`/`Required(src)` have an identity mapper and `mods`.
+    #[debug("Map({src:?}, {mapper:?}, {mods:?})")]
     Map {
         src: ParsedTyRef,
         mapper: ParsedTyRef,
+        mods: MapMods,
     },
 }
 
@@ -413,7 +415,7 @@ impl ParsedTy {
             ParsedTy::FieldAccess(inner, _) => {
                 inner.0.collect_free_vars(set);
             }
-            ParsedTy::Map { src, mapper } => {
+            ParsedTy::Map { src, mapper, .. } => {
                 src.0.collect_free_vars(set);
                 mapper.0.collect_free_vars(set);
             }
@@ -490,9 +492,10 @@ impl ParsedTy {
                 ParsedTyRef::from(inner.0.rename_generics(suffix)),
                 key.clone(),
             ),
-            ParsedTy::Map { src, mapper } => ParsedTy::Map {
+            ParsedTy::Map { src, mapper, mods } => ParsedTy::Map {
                 src: ParsedTyRef::from(src.0.rename_generics(suffix)),
                 mapper: ParsedTyRef::from(mapper.0.rename_generics(suffix)),
+                mods: *mods,
             },
         }
     }
@@ -519,7 +522,9 @@ impl ParsedTy {
                 inner.0.contains_union()
             }
             ParsedTy::FieldAccess(inner, _) => inner.0.contains_union(),
-            ParsedTy::Map { src, mapper } => src.0.contains_union() || mapper.0.contains_union(),
+            ParsedTy::Map { src, mapper, .. } => {
+                src.0.contains_union() || mapper.0.contains_union()
+            }
         }
     }
 
@@ -636,7 +641,7 @@ impl ParsedTy {
             | ParsedTy::Neg(inner)
             | ParsedTy::FieldAccess(inner, _) => search(inner),
             ParsedTy::Lambda { param, body } => search(param) || search(body),
-            ParsedTy::Map { src, mapper } => search(src) || search(mapper),
+            ParsedTy::Map { src, mapper, .. } => search(src) || search(mapper),
             ParsedTy::AttrSet(attr) => {
                 attr.fields.values().any(search) || attr.dyn_ty.as_ref().is_some_and(search)
             }
@@ -1081,6 +1086,7 @@ mod conformance_tests {
             ParsedTy::Map {
                 src: known_ty!(# "f").into(),
                 mapper: known_ty!((# "k") -> (# "a") -> [(# "a")]).into(),
+                mods: MapMods::Keep,
             },
         );
     }
@@ -1105,6 +1111,59 @@ mod conformance_tests {
             assert!(
                 parse_and_collect(&format!("type: x :: {expr}")).is_err(),
                 "doc comment accepted {expr}"
+            );
+        }
+    }
+
+    // ---- Partial / Required ----
+
+    #[test]
+    fn partial_required() {
+        for expr in [
+            "Partial(f)",
+            "Required(f)",
+            "Partial({ a: int, b?: string })",
+            "Required(Foo)",
+            "Partial(f) -> f -> f",
+            "Partial(Required(f))",
+            "Map(Partial(f), k -> a -> [a])",
+        ] {
+            assert_conformance(expr);
+        }
+    }
+
+    #[test]
+    fn partial_required_mods() {
+        for (expr, expected) in [
+            ("Partial(f)", MapMods::AllOptional),
+            ("Required(f)", MapMods::AllRequired),
+            ("Map(f, k -> a -> a)", MapMods::Keep),
+        ] {
+            let ParsedTy::Map { src, mods, .. } = parse_via_tix(expr) else {
+                panic!("{expr} is not a Map");
+            };
+            assert_eq!(src, known_ty!(# "f").into());
+            assert_eq!(mods, expected, "{expr}");
+        }
+    }
+
+    #[test]
+    fn partial_required_keyword_prefix_is_user_type() {
+        for name in ["Partials", "Required_", "RequiredFields"] {
+            assert_conformance(name);
+            assert_eq!(
+                parse_via_tix(name),
+                ParsedTy::TyVar(TypeVarValue::Reference(name.into())),
+            );
+        }
+    }
+
+    #[test]
+    fn partial_required_one_argument() {
+        for expr in ["Partial(f, g)", "Required()"] {
+            assert!(
+                parse_tix_file(&format!("val x :: {expr};")).is_err(),
+                "tix accepted {expr}"
             );
         }
     }

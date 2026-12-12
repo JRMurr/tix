@@ -1012,7 +1012,7 @@ fn collect_references_inner(ty: &ParsedTy, depth: usize, refs: &mut Vec<(SmolStr
         ParsedTy::FieldAccess(inner, _) => {
             collect_references_inner(&inner.0, depth, refs);
         }
-        ParsedTy::Map { src, mapper } => {
+        ParsedTy::Map { src, mapper, .. } => {
             collect_references_inner(&src.0, depth, refs);
             collect_references_inner(&mapper.0, depth, refs);
         }
@@ -1141,12 +1141,13 @@ fn parsed_ty_to_output_ty_inner(
             let inner = recurse!(&inner.0);
             OutputTy::Neg(arena.intern(inner))
         }
-        ParsedTy::Map { src, mapper } => {
+        ParsedTy::Map { src, mapper, mods } => {
             let src = recurse!(&src.0);
             let mapper = recurse!(&mapper.0);
             OutputTy::Map {
                 src: arena.intern(src),
                 mapper: arena.intern(mapper),
+                mods: *mods,
             }
         }
         ParsedTy::Top => OutputTy::Top,

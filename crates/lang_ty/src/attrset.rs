@@ -49,6 +49,38 @@ impl<RefType> AttrSetTy<RefType> {
     }
 }
 
+/// Field optionality a mapped type imposes on its source's named fields.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MapMods {
+    /// As in the source: `Map(R, M)`.
+    #[default]
+    Keep,
+    /// Every named field optional: `Partial(R)`.
+    AllOptional,
+    /// Every named field required: `Required(R)`.
+    AllRequired,
+}
+
+impl MapMods {
+    /// The keyword of the one-argument form, `None` for `Map`.
+    pub fn keyword(self) -> Option<&'static str> {
+        match self {
+            MapMods::Keep => None,
+            MapMods::AllOptional => Some("Partial"),
+            MapMods::AllRequired => Some("Required"),
+        }
+    }
+
+    /// The optional fields of `attr` mapped with these modifiers.
+    pub fn optional_fields<R>(self, attr: &AttrSetTy<R>) -> BTreeSet<SmolStr> {
+        match self {
+            MapMods::Keep => attr.optional_fields.clone(),
+            MapMods::AllOptional => attr.fields.keys().cloned().collect(),
+            MapMods::AllRequired => BTreeSet::new(),
+        }
+    }
+}
+
 impl<RefType: Clone + Debug> AttrSetTy<RefType> {
     /// Merge two attrsets. Fields from `other` override fields from `self` (right-biased).
     pub fn merge(self, other: Self) -> Self {

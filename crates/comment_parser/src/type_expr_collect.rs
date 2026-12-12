@@ -346,6 +346,14 @@ macro_rules! impl_type_expr_collection {
             match func_name {
                 "Param" => Ok(ParsedTy::Param(ParsedTyRef::from(inner))),
                 "Return" => Ok(ParsedTy::Return(ParsedTyRef::from(inner))),
+                "Partial" => Ok($crate::collect_shared::modify_fields(
+                    inner,
+                    lang_ty::MapMods::AllOptional,
+                )),
+                "Required" => Ok($crate::collect_shared::modify_fields(
+                    inner,
+                    lang_ty::MapMods::AllRequired,
+                )),
                 _ => Err(CollectError::new(format!(
                     "unknown type function: {func_name}"
                 ))),

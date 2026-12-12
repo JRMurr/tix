@@ -729,6 +729,7 @@ fn collect_paths(ty: &ParsedTy, visit: &mut impl FnMut(&ParsedTy)) {
         | ParsedTy::Map {
             src: param,
             mapper: body,
+            ..
         } => {
             collect_paths(&param.0, visit);
             collect_paths(&body.0, visit);

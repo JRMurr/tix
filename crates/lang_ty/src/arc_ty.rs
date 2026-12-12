@@ -73,8 +73,12 @@ pub enum OutputTy {
 
     /// Mapped type `Map(src, k -> a -> T)` whose `src` is not a record.
     /// Type variables only in `mapper` are its own (fresh per field).
-    #[debug("Map({src:?}, {mapper:?})")]
-    Map { src: TyRef, mapper: TyRef },
+    #[debug("Map({src:?}, {mapper:?}, {mods:?})")]
+    Map {
+        src: TyRef,
+        mapper: TyRef,
+        mods: crate::MapMods,
+    },
 }
 
 impl PartialOrd for OutputTy {
@@ -141,12 +145,14 @@ impl Ord for OutputTy {
                 OutputTy::Map {
                     src: sa,
                     mapper: ma,
+                    mods: da,
                 },
                 OutputTy::Map {
                     src: sb,
                     mapper: mb,
+                    mods: db,
                 },
-            ) => sa.cmp(sb).then_with(|| ma.cmp(mb)),
+            ) => sa.cmp(sb).then_with(|| ma.cmp(mb)).then_with(|| da.cmp(db)),
             (OutputTy::Extern(a), OutputTy::Extern(b)) => a.cmp(b),
             _ => unreachable!(),
         }
@@ -328,9 +334,10 @@ impl OutputTy {
             OutputTy::Named(name, inner) => OutputTy::Named(name.clone(), f(*inner)),
             OutputTy::Neg(inner) => OutputTy::Neg(f(*inner)),
             OutputTy::Pred(inner) => OutputTy::Pred(f(*inner)),
-            OutputTy::Map { src, mapper } => OutputTy::Map {
+            OutputTy::Map { src, mapper, mods } => OutputTy::Map {
                 src: f(*src),
                 mapper: f(*mapper),
+                mods: *mods,
             },
         }
     }
@@ -363,7 +370,7 @@ impl OutputTy {
             }
             OutputTy::Named(_, inner) => f(*inner),
             OutputTy::Neg(inner) | OutputTy::Pred(inner) => f(*inner),
-            OutputTy::Map { src, mapper } => {
+            OutputTy::Map { src, mapper, .. } => {
                 f(*src);
                 f(*mapper);
             }
@@ -403,7 +410,7 @@ impl OutputTy {
             }
             OutputTy::Named(_, inner) => f(*inner),
             OutputTy::Neg(inner) | OutputTy::Pred(inner) => f(*inner),
-            OutputTy::Map { src, mapper } => {
+            OutputTy::Map { src, mapper, .. } => {
                 f(*src)?;
                 f(*mapper)
             }

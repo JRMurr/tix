@@ -1024,10 +1024,11 @@ impl CheckCtx<'_> {
                         }
                         // `src` is covariant; the mapper is applied like a
                         // function at the Map's own polarity.
-                        Ty::Map { src, mapper } => {
+                        Ty::Map { src, mapper, mods } => {
                             extrude_binary!(src, mapper, |es, em| Ty::Map {
                                 src: es,
-                                mapper: em
+                                mapper: em,
+                                mods
                             })
                         }
                         Ty::Named(name, inner) => {
@@ -1439,11 +1440,11 @@ impl CheckCtx<'_> {
             let interned = self.intern_output_ty(&owned);
             return self.types.find_concrete(interned);
         }
-        if let Ty::Map { src, mapper } = current {
+        if let Ty::Map { src, mapper, mods } = current {
             // The mapped record once `src` has a concrete record.
             let src = self.types.resolve_to_concrete_id(src)?;
             let record = self.map_src_record(src)?;
-            let mapped = self.map_record(&record, mapper).ok()?;
+            let mapped = self.map_record(&record, mapper, mods).ok()?;
             return self.types.find_concrete(mapped);
         }
         Some(current)
@@ -1612,7 +1613,11 @@ impl CheckCtx<'_> {
                         self.lift_reachable_vars_inner(dyn_ty, visited);
                     }
                 }
-                Ty::Union(a, b) | Ty::Inter(a, b) | Ty::Map { src: a, mapper: b } => {
+                Ty::Union(a, b)
+                | Ty::Inter(a, b)
+                | Ty::Map {
+                    src: a, mapper: b, ..
+                } => {
                     self.lift_reachable_vars_inner(a, visited);
                     self.lift_reachable_vars_inner(b, visited);
                 }

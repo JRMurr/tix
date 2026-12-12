@@ -66,12 +66,13 @@ string_literal = @{ "\"" ~ (!"\"" ~ ANY)* ~ "\"" }
 import_type = { import_kw ~ "(" ~ string_literal ~ ")" ~ "." ~ user_type }
 
 // Param(T), Return(T) — extract parameter/return type from a function type.
+// Partial(R), Required(R) — R with every named field optional/required.
 // Map(R, k -> a -> T) — R's fields, each mapped through the function type.
 applied_type = {
     type_func ~ "(" ~ type_expr ~ ")"
   | map_kw ~ "(" ~ type_expr ~ "," ~ type_expr ~ ")"
 }
-type_func    = @{ ("Param" | "Return") ~ !(ASCII_ALPHANUMERIC | "_") }
+type_func    = @{ ("Param" | "Return" | "Partial" | "Required") ~ !(ASCII_ALPHANUMERIC | "_") }
 map_kw       = @{ "Map" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 paren_type = { "(" ~ type_expr ~ ")" }

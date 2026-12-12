@@ -621,16 +621,19 @@ impl<'a> Canonicalizer<'a> {
 
             // In positive position a Map over a record is shown as the mapped
             // record.
-            Ty::Map { src, mapper } => {
+            Ty::Map { src, mapper, mods } => {
+                let mods = *mods;
                 let src = self.canonicalize_child(*src, polarity);
                 let mapper = self.canonicalize_child(*mapper, polarity);
                 let mapped = match polarity {
-                    Positive => crate::mapped::map_output_record(&mut self.arena, src, mapper),
+                    Positive => {
+                        crate::mapped::map_output_record(&mut self.arena, src, mapper, mods)
+                    }
                     Negative => None,
                 };
                 match mapped {
                     Some(record) => self.arena[record].clone(),
-                    None => OutputTy::Map { src, mapper },
+                    None => OutputTy::Map { src, mapper, mods },
                 }
             }
 

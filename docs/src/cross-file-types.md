@@ -91,6 +91,23 @@ command { flags = { env = { }; dry-run = { }; }; }
 
 Type variables used only in the mapper (`a` above) are fresh for each field, so `Map(f, k -> a -> [a])` keeps each field's own type. Variables shared with the rest of the signature are not: in `(a -> b) -> f -> Map(f, k -> x -> b)` every field is the function's `b`.
 
+### `Partial(R)` and `Required(R)`
+
+`R`'s keys and value types, with every named field optional (`Partial`) or required (`Required`). Openness and dynamic fields are kept.
+
+```tix
+# Partial({ a: int, b: string })  → { a?: int, b?: string }
+# Required({ a?: int, ... })      → { a: int, ... }
+val withDefaults :: Partial(f) -> f -> f;
+```
+
+```nix
+withDefaults { a = 1; } { a = 2; b = "x"; }   # { a: int, b: string }
+withDefaults { aa = 1; } { a = 2; b = "x"; }  # missing field `aa`
+```
+
+On a type variable they display as `Partial(f)`/`Required(f)` until the record is known. Against `Partial(f)` only field names are checked, not their types.
+
 ## Cross-File Type Imports
 
 ### `import("./path.nix").TypeName`

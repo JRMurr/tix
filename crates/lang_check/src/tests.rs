@@ -11200,3 +11200,137 @@ fn map_merge() {
     let ty = get_inferred_root_with_aliases(nix, &registry);
     assert_eq!(ty.to_string(), "{ x: [int], y: bool }");
 }
+
+// ==============================================================================
+// `Partial(R)` / `Required(R)`
+// ==============================================================================
+
+#[test]
+fn partial_concrete() {
+    let registry = registry_from_tix("val m :: Partial({ a: int, b: string });");
+    let ty = get_inferred_root_with_aliases("m", &registry);
+    assert_eq!(ty.to_string(), "{ a?: int, b?: string }");
+}
+
+#[test]
+fn required_concrete() {
+    let registry = registry_from_tix("val m :: Required({ a?: int, b: string, ... });");
+    let ty = get_inferred_root_with_aliases("m", &registry);
+    assert_eq!(ty.to_string(), "{ a: int, b: string, ... }");
+}
+
+/// As a parameter: Partial fields may be omitted, Required ones may not.
+#[test]
+fn partial_required_params() {
+    let registry = registry_from_tix(indoc! {"
+        val opt :: Partial({ a: int, b: string }) -> int;
+        val req :: Required({ a?: int }) -> int;
+    "});
+    let (_, result) = check_str_with_aliases("opt { a = 1; }", &registry);
+    assert!(result.is_ok(), "{result:?}");
+
+    let (_, result) = check_str_with_aliases("req { }", &registry);
+    match result.map(|_| ()).map_err(|diag| diag.kind) {
+        Err(TixDiagnosticKind::MissingField { field, .. }) => assert_eq!(field.as_str(), "a"),
+        other => panic!("expected MissingField, got {other:?}"),
+    }
+}
+
+#[test]
+fn partial_on_var() {
+    let registry = registry_from_tix("val opt :: f -> Partial(f);");
+    let ty = get_inferred_root_with_aliases("opt { x = 1; y = \"s\"; }", &registry);
+    assert_eq!(ty.to_string(), "{ x?: int, y?: string }");
+}
+
+#[test]
+fn required_on_var() {
+    let registry = registry_from_tix(indoc! {"
+        val withRequired :: f -> (Required(f) -> r) -> r;
+        val m :: { a?: int, b: string };
+    "});
+    let ty = get_inferred_root_with_aliases("withRequired m (r: r.a)", &registry);
+    assert_eq!(ty.to_string(), "int");
+}
+
+const WITH_DEFAULTS: &str = "val withDefaults :: Partial(f) -> f -> f;";
+
+#[test]
+fn partial_with_defaults() {
+    let registry = registry_from_tix(WITH_DEFAULTS);
+    let nix = "withDefaults { a = 1; } { a = 2; b = \"x\"; }";
+    let ty = get_inferred_root_with_aliases(nix, &registry);
+    assert_eq!(ty.to_string(), "{ a: int, b: string }");
+}
+
+/// A default for a field `f` doesn't have is a typo.
+#[test]
+fn partial_with_defaults_typo() {
+    let registry = registry_from_tix(WITH_DEFAULTS);
+    let nix = "withDefaults { aa = 1; } { a = 2; b = \"x\"; }";
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    match result.map(|_| ()).map_err(|diag| diag.kind) {
+        Err(TixDiagnosticKind::MissingField { field, .. }) => assert_eq!(field.as_str(), "aa"),
+        other => panic!("expected MissingField, got {other:?}"),
+    }
+}
+
+/// Same check when `f` is already known.
+#[test]
+fn partial_with_defaults_typo_known_record() {
+    let registry = registry_from_tix("val withDefaults :: f -> Partial(f) -> f;");
+    let nix = "withDefaults { a = 2; b = \"x\"; } { aa = 1; }";
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    assert!(result.is_err(), "aa is not a field of f");
+
+    let nix = "withDefaults { a = 2; b = \"x\"; } { a = 1; }";
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    assert!(result.is_ok(), "{result:?}");
+}
+
+/// Partial/Required on a var display as such and parse back to themselves.
+#[test]
+fn partial_required_display_round_trips() {
+    for (stub, keyword) in [
+        ("val g :: f -> Partial(f);", "Partial("),
+        ("val g :: f -> Required(f);", "Required("),
+    ] {
+        let registry = registry_from_tix(stub);
+        let shown = get_inferred_root_with_aliases("g", &registry).to_string();
+        assert!(shown.contains(keyword), "no {keyword} in {shown}");
+        assert!(!shown.contains("Map("), "Map in {shown}");
+
+        let reparsed = registry_from_tix(&format!("val g :: {shown};"));
+        let reshown = get_inferred_root_with_aliases("g", &reparsed).to_string();
+        assert_eq!(shown, reshown);
+    }
+}
+
+/// Partial survives generalization of a module stub binding.
+#[test]
+fn partial_via_module() {
+    let registry = registry_from_tix("module lib { val opt :: f -> Partial(f); }");
+    let nix = indoc! {"
+        let
+            /** type: lib :: Lib */
+            lib = import ./lib.nix;
+        in { a = lib.opt { x = 1; }; b = lib.opt { y = \"s\"; }; }
+    "};
+    let ty = get_inferred_root_with_aliases(nix, &registry);
+    assert_eq!(ty.to_string(), "{ a: { x?: int }, b: { y?: string } }");
+}
+
+/// Partial in an imported file's type round-trips through its export.
+#[test]
+fn partial_cross_file() {
+    let registry = registry_from_tix("val opt :: f -> Partial(f);");
+    let (ty, errors, _) = check_multifile_with_aliases(
+        &[
+            ("/main.nix", "(import /lib.nix) { x = 1; y = \"s\"; }"),
+            ("/lib.nix", "opt"),
+        ],
+        &registry,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(ty.to_string(), "{ x?: int, y?: string }");
+}

@@ -31,6 +31,7 @@
 
 use super::{CheckCtx, InferenceError, LocatedError, TyId};
 
+use crate::mapped::MapTy;
 use crate::storage::TypeEntry;
 use lang_ty::{
     arc_ty::OutputTy,
@@ -359,15 +360,15 @@ impl CheckCtx<'_> {
             // After set-op decomposition: a Map sub meets a record, Map, union
             // or constructor; a Map sup meets anything but an intersection
             // (variable isolation below handles that).
-            (Ty::Map { src, mapper }, sup) => {
-                let (src, mapper) = (*src, *mapper);
+            (Ty::Map { src, mapper, mods }, sup) => {
+                let map = MapTy::new(*src, *mapper, *mods);
                 let sup = sup.clone();
-                self.constrain_map_sub(sub_id, src, mapper, sup_id, &sup)
+                self.constrain_map_sub(sub_id, map, sup_id, &sup)
             }
-            (sub, Ty::Map { src, mapper }) if !matches!(sub, Ty::Inter(..)) => {
-                let (src, mapper) = (*src, *mapper);
+            (sub, Ty::Map { src, mapper, mods }) if !matches!(sub, Ty::Inter(..)) => {
+                let map = MapTy::new(*src, *mapper, *mods);
                 let sub = sub.clone();
-                self.constrain_map_sup(&sub, sub_id, src, mapper)
+                self.constrain_map_sup(&sub, sub_id, map)
             }
 
             // Intersection on LHS — the "annoying" case (MLstruct-style).

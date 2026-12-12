@@ -86,6 +86,7 @@ fn collect_typeof_names(ty: &ParsedTy, out: &mut HashSet<smol_str::SmolStr>) {
         | ParsedTy::Map {
             src: param,
             mapper: body,
+            ..
         } => {
             collect_typeof_names(&param.0, out);
             collect_typeof_names(&body.0, out);
@@ -196,9 +197,10 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
         OutputTy::Pred(asserted) => {
             ParsedTy::Pred(ParsedTyRef::from(output_ty_to_parsed_ty(arena, *asserted)))
         }
-        OutputTy::Map { src, mapper } => ParsedTy::Map {
+        OutputTy::Map { src, mapper, mods } => ParsedTy::Map {
             src: ParsedTyRef::from(output_ty_to_parsed_ty(arena, *src)),
             mapper: ParsedTyRef::from(output_ty_to_parsed_ty(arena, *mapper)),
+            mods: *mods,
         },
         OutputTy::Top => ParsedTy::Top,
         OutputTy::Bottom => ParsedTy::Bottom,
@@ -261,9 +263,10 @@ fn resolve_typeof_in_parsed_ty(
             param: ParsedTyRef::from(resolve_typeof_in_parsed_ty(&param.0, binding_types)),
             body: ParsedTyRef::from(resolve_typeof_in_parsed_ty(&body.0, binding_types)),
         },
-        ParsedTy::Map { src, mapper } => ParsedTy::Map {
+        ParsedTy::Map { src, mapper, mods } => ParsedTy::Map {
             src: ParsedTyRef::from(resolve_typeof_in_parsed_ty(&src.0, binding_types)),
             mapper: ParsedTyRef::from(resolve_typeof_in_parsed_ty(&mapper.0, binding_types)),
+            mods: *mods,
         },
         ParsedTy::List(inner) => ParsedTy::List(ParsedTyRef::from(resolve_typeof_in_parsed_ty(
             &inner.0,

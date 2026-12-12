@@ -1,9 +1,11 @@
 // ==============================================================================
-// Mapped types — `Map(src, k -> a -> T)`
+// Mapped types — `Map(src, k -> a -> T)`, `Partial(src)`, `Required(src)`
 // ==============================================================================
 //
 // `Map(R, M)` is `R`'s fields, each of type `T[k := string, a := field]`.
-// Optionality and openness come from `R`.
+// Optionality and openness come from `R`. `Partial(R)`/`Required(R)` are a Map
+// with the identity mapper whose `MapMods` make every named field
+// optional/required.
 //
 // The mapper `M` is a template: variables local to it (occurring nowhere else
 // in the annotation) are interned as `Ty::TyVar` quantifiers and replaced per
@@ -19,7 +21,7 @@
 use std::collections::BTreeMap;
 
 use comment_parser::{ParsedTy, TypeVarValue};
-use lang_ty::{AttrSetTy, OutputTy, PrimitiveTy, Ty, TyRef, TypeArena};
+use lang_ty::{AttrSetTy, MapMods, OutputTy, PrimitiveTy, Ty, TyRef, TypeArena};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::storage::TypeEntry;
@@ -27,6 +29,28 @@ use crate::{CheckCtx, InferenceError, TyId};
 
 /// Quantifier substitution for one mapper instance.
 type Instance = FxHashMap<TyId, TyId>;
+
+/// The parts of a `Ty::Map` node.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MapTy {
+    pub src: TyId,
+    pub mapper: TyId,
+    pub mods: MapMods,
+}
+
+impl MapTy {
+    pub fn new(src: TyId, mapper: TyId, mods: MapMods) -> Self {
+        Self { src, mapper, mods }
+    }
+
+    fn ty(self) -> Ty<TyId> {
+        Ty::Map {
+            src: self.src,
+            mapper: self.mapper,
+            mods: self.mods,
+        }
+    }
+}
 
 impl CheckCtx<'_> {
     /// A mapper-local type variable. Its reserved slot gives it an id of its
@@ -39,22 +63,23 @@ impl CheckCtx<'_> {
     /// `Map(src, mapper)`: a plain record when `src` is a concrete one. A
     /// mapper that is not `k -> a -> T` (an alias to something else) degrades
     /// to ⊤.
-    pub(crate) fn intern_map(&mut self, src: TyId, mapper: TyId) -> TyId {
+    pub(crate) fn intern_map(&mut self, src: TyId, mapper: TyId, mods: MapMods) -> TyId {
         if self.mapper_parts(mapper).is_none() {
             log::debug!("Map mapper {mapper:?} is not a function type");
             return self.new_var();
         }
 
         let Some(record) = self.map_src_record(src) else {
-            return self.alloc_concrete(Ty::Map { src, mapper });
+            return self.alloc_concrete(Ty::Map { src, mapper, mods });
         };
 
         // A mapper param that rejects a field type (`k -> int -> T` over a
         // string field) degrades to ⊤ as well.
-        self.map_record(&record, mapper).unwrap_or_else(|err| {
-            log::debug!("Map over a concrete record failed: {err:?}");
-            self.new_var()
-        })
+        self.map_record(&record, mapper, mods)
+            .unwrap_or_else(|err| {
+                log::debug!("Map over a concrete record failed: {err:?}");
+                self.new_var()
+            })
     }
 
     /// `src` as a concrete record, following aliases and materializing
@@ -80,11 +105,12 @@ impl CheckCtx<'_> {
         }
     }
 
-    /// The record `Map(record, mapper)`.
+    /// The record `Map(record, mapper)` with `mods` applied.
     pub(crate) fn map_record(
         &mut self,
         record: &AttrSetTy<TyId>,
         mapper: TyId,
+        mods: MapMods,
     ) -> Result<TyId, InferenceError> {
         let mut fields = BTreeMap::new();
         for (key, &field) in &record.fields {
@@ -99,7 +125,7 @@ impl CheckCtx<'_> {
             fields,
             dyn_ty,
             open: record.open,
-            optional_fields: record.optional_fields.clone(),
+            optional_fields: mods.optional_fields(record),
         })))
     }
 
@@ -236,9 +262,10 @@ impl CheckCtx<'_> {
             Ty::Inter(a, b) => Ty::Inter(go(self, a), go(self, b)),
             Ty::Union(a, b) => Ty::Union(go(self, a), go(self, b)),
             Ty::Named(name, inner) => Ty::Named(name, go(self, inner)),
-            Ty::Map { src, mapper } => Ty::Map {
+            Ty::Map { src, mapper, mods } => Ty::Map {
                 src: go(self, src),
                 mapper,
+                mods,
             },
             Ty::TyVar(_) | Ty::Primitive(_) | Ty::Frozen(_) => unreachable!("handled above"),
         };
@@ -316,7 +343,7 @@ fn walk_parsed(
     let mut go = |child: &ParsedTy| walk_parsed(child, owner, owners);
     match ty {
         ParsedTy::TyVar(var @ TypeVarValue::Generic(_)) => record_owner(owners, var.clone(), owner),
-        ParsedTy::Map { src, mapper } => {
+        ParsedTy::Map { src, mapper, .. } => {
             go(&src.0);
             walk_parsed(&mapper.0, Owner::Mapper(ty as *const _), owners);
         }
@@ -374,7 +401,7 @@ fn walk_output(
 
     match &arena[ty] {
         OutputTy::TyVar(var) => record_owner(owners, *var, owner),
-        OutputTy::Map { src, mapper } => {
+        OutputTy::Map { src, mapper, .. } => {
             let (src, mapper) = (*src, *mapper);
             walk_output(arena, src, owner, owners, visited);
             walk_output(arena, mapper, Owner::Mapper(ty), owners, visited);
@@ -394,19 +421,40 @@ fn walk_output(
 // ==============================================================================
 
 /// `Map(src, mapper)` as a record when `src` is a record or a union of
-/// records: each field `T[k := string, a := field]`. `None` otherwise.
-pub(crate) fn map_output_record(arena: &mut TypeArena, src: TyRef, mapper: TyRef) -> Option<TyRef> {
-    let (key, value, body) = output_mapper_parts(arena, mapper)?;
-    map_output_src(arena, src, key, value, body)
-}
-
-fn map_output_src(
+/// records: each field `T[k := string, a := field]`, optionality per `mods`.
+/// `None` otherwise.
+pub(crate) fn map_output_record(
     arena: &mut TypeArena,
     src: TyRef,
+    mapper: TyRef,
+    mods: MapMods,
+) -> Option<TyRef> {
+    let (key, value, body) = output_mapper_parts(arena, mapper)?;
+    let mapper = OutputMapper {
+        key,
+        value,
+        body,
+        mods,
+    };
+    map_output_src(arena, src, mapper)
+}
+
+/// A mapper `key -> value -> body` and its `mods`.
+#[derive(Clone, Copy)]
+struct OutputMapper {
     key: TyRef,
     value: TyRef,
     body: TyRef,
-) -> Option<TyRef> {
+    mods: MapMods,
+}
+
+fn map_output_src(arena: &mut TypeArena, src: TyRef, mapper: OutputMapper) -> Option<TyRef> {
+    let OutputMapper {
+        key,
+        value,
+        body,
+        mods,
+    } = mapper;
     let src = arena.unwrap_named(src);
     match arena.get(src).clone() {
         OutputTy::AttrSet(attr) => {
@@ -430,13 +478,13 @@ fn map_output_src(
                 fields,
                 dyn_ty,
                 open: attr.open,
-                optional_fields: attr.optional_fields.clone(),
+                optional_fields: mods.optional_fields(&attr),
             })))
         }
         OutputTy::Union(members) => {
             let mapped = members
                 .iter()
-                .map(|&member| map_output_src(arena, member, key, value, body))
+                .map(|&member| map_output_src(arena, member, mapper))
                 .collect::<Option<Vec<_>>>()?;
             Some(arena.intern(OutputTy::Union(mapped)))
         }
@@ -463,37 +511,36 @@ impl CheckCtx<'_> {
     pub(crate) fn constrain_map_sub(
         &mut self,
         sub_id: TyId,
-        src: TyId,
-        mapper: TyId,
+        map: MapTy,
         sup_id: TyId,
         sup: &Ty<TyId>,
     ) -> Result<(), InferenceError> {
-        if let Some(record) = self.map_src_record(src) {
-            let record = self.map_record(&record, mapper)?;
+        if let Some(record) = self.map_src_record(map.src) {
+            let record = self.map_record(&record, map.mapper, map.mods)?;
             return self.constrain(record, sup_id);
         }
 
         match sup {
-            Ty::AttrSet(attr) => self.constrain_map_attrset(src, mapper, attr),
-            Ty::Map {
+            // Optionality is not checked here: like `{ a?: int } <: { a: int }`,
+            // a `Partial` field meets a required one.
+            Ty::AttrSet(attr) => self.constrain_map_attrset(map.src, map.mapper, attr),
+            &Ty::Map {
                 src: sup_src,
                 mapper: sup_mapper,
+                mods: sup_mods,
             } => {
-                if let Some(record) = self.map_src_record(*sup_src) {
-                    let record = self.map_record(&record, *sup_mapper)?;
+                if let Some(record) = self.map_src_record(sup_src) {
+                    let record = self.map_record(&record, sup_mapper, sup_mods)?;
                     return self.constrain(sub_id, record);
                 }
                 // Approximation: Maps over two variables are not related (the
                 // mappers can't be compared), so this never rejects.
                 Ok(())
             }
-            Ty::Union(a, b) => {
-                let sub = Ty::Map { src, mapper };
-                self.constrain_rhs_union(&sub, *a, *b, sub_id)
-            }
+            Ty::Union(a, b) => self.constrain_rhs_union(&map.ty(), *a, *b, sub_id),
             // A Map is a record: not a function, list or primitive.
             _ => Err(InferenceError::TypeMismatch(Box::new((
-                Ty::Map { src, mapper },
+                map.ty(),
                 sup.clone(),
             )))),
         }
@@ -504,22 +551,46 @@ impl CheckCtx<'_> {
         &mut self,
         sub: &Ty<TyId>,
         sub_id: TyId,
-        src: TyId,
-        mapper: TyId,
+        map: MapTy,
     ) -> Result<(), InferenceError> {
-        if let Some(record) = self.map_src_record(src) {
-            let record = self.map_record(&record, mapper)?;
+        if let Some(record) = self.map_src_record(map.src) {
+            let record = self.map_record(&record, map.mapper, map.mods)?;
             return self.constrain(sub_id, record);
         }
 
         match sub {
+            Ty::AttrSet(attr) if map.mods == MapMods::AllOptional => {
+                self.constrain_into_partial(attr, map.src)
+            }
             // Approximation: a mapper can't be inverted to bound `src` by
             // `sub`'s fields, so a record (or a set op over one) is accepted.
             Ty::AttrSet(_) | Ty::Union(..) | Ty::Neg(_) => Ok(()),
             _ => Err(InferenceError::TypeMismatch(Box::new((
                 sub.clone(),
-                Ty::Map { src, mapper },
+                map.ty(),
             )))),
         }
+    }
+
+    /// `sub <: Partial(src)`: every field of `sub` is one of `src`'s, so `src`
+    /// gets them as an upper bound. Their types are not related: the
+    /// identity mapper would need a lower bound on `src`'s fields.
+    fn constrain_into_partial(
+        &mut self,
+        sub: &AttrSetTy<TyId>,
+        src: TyId,
+    ) -> Result<(), InferenceError> {
+        let fields = sub
+            .fields
+            .keys()
+            .map(|key| (key.clone(), self.new_var()))
+            .collect();
+        let shape = self.alloc_concrete(Ty::AttrSet(AttrSetTy {
+            fields,
+            dyn_ty: None,
+            open: true,
+            optional_fields: Default::default(),
+        }));
+        self.constrain(src, shape)
     }
 }

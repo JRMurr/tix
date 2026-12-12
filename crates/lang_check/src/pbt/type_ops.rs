@@ -124,7 +124,9 @@ fn type_op_crash_freedom(tc: TestCase) {
         "int -> string",
         "{ x: int, y: string }",
     ]));
-    let op = tc.draw(generators::sampled_from(vec!["Param", "Return"]));
+    let op = tc.draw(generators::sampled_from(vec![
+        "Param", "Return", "Partial", "Required",
+    ]));
     let src = format!(
         r#"/** type T = {base_ty}; */
         let /** type: x :: {op}(T) */ x = 42; in x"#

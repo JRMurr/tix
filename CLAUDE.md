@@ -252,6 +252,7 @@ mkDerivation { name = "my-package"; src = ./.; }
 | `{ name: string, ... }` | Open attrset |
 | `{ _: int }` | Dynamic field type |
 | `Map(R, k -> a -> T)` | `R`'s fields, each `T` (`k` = key, `a` = field type); locals of the mapper are fresh per field |
+| `Partial(R)` / `Required(R)` | `R` with every named field optional / required (a Map with identity mapper and `MapMods`) |
 
 ## Testing
 

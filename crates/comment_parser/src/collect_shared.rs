@@ -6,6 +6,7 @@
 // `tix_collect.rs` (.tix file parser). These don't depend on pest's
 // grammar-specific `Rule` enums, so they can be shared without macros.
 
+use lang_ty::MapMods;
 use smol_str::SmolStr;
 
 use crate::{
@@ -163,7 +164,29 @@ pub fn map_type(src: ParsedTy, mapper: ParsedTy) -> Result<ParsedTy, CollectErro
     Ok(ParsedTy::Map {
         src: src.into(),
         mapper: mapper.into(),
+        mods: MapMods::Keep,
     })
+}
+
+/// `Partial(src)`/`Required(src)`: `src` through the identity mapper, with
+/// `mods` applied to its named fields.
+pub fn modify_fields(src: ParsedTy, mods: MapMods) -> ParsedTy {
+    // Names no annotation can spell, so they are local to this mapper.
+    let var = |name: &str| ParsedTy::TyVar(TypeVarValue::Generic(name.into()));
+    let mapper = ParsedTy::Lambda {
+        param: var("%key").into(),
+        body: ParsedTy::Lambda {
+            param: var("%value").into(),
+            body: var("%value").into(),
+        }
+        .into(),
+    };
+
+    ParsedTy::Map {
+        src: src.into(),
+        mapper: mapper.into(),
+        mods,
+    }
 }
 
 /// Arrows in a mapper: key, then field type.

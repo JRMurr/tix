@@ -683,14 +683,22 @@ impl TypeArena {
             OutputTy::Pred(_) => {
                 state.push(buf, &format!("{}", PrimitiveTy::Bool));
             }
-            OutputTy::Map { src, mapper } => {
+            OutputTy::Map { src, mapper, mods } => {
+                let keyword = mods.keyword().unwrap_or("Map");
                 if state.at_depth_limit(depth) {
-                    state.push(buf, "Map(...)");
+                    state.push(buf, &format!("{keyword}(...)"));
                     return;
                 }
-                state.push(buf, "Map(");
+                state.push(buf, &format!("{keyword}("));
                 if !state.budget_exceeded {
                     self.write_truncated(*src, buf, state, depth + 1);
+                }
+                // `Partial`/`Required` have an implied identity mapper.
+                if mods.keyword().is_some() {
+                    if !state.budget_exceeded {
+                        state.push(buf, ")");
+                    }
+                    return;
                 }
                 if !state.budget_exceeded {
                     state.push(buf, ", ");
@@ -1131,13 +1139,16 @@ fn structurally_eq_inner(
             OutputTy::Map {
                 src: a_src,
                 mapper: a_mapper,
+                mods: a_mods,
             },
             OutputTy::Map {
                 src: b_src,
                 mapper: b_mapper,
+                mods: b_mods,
             },
         ) => {
-            structurally_eq_inner(a_arena, *a_src, b_arena, *b_src, externs, visited)
+            a_mods == b_mods
+                && structurally_eq_inner(a_arena, *a_src, b_arena, *b_src, externs, visited)
                 && structurally_eq_inner(a_arena, *a_mapper, b_arena, *b_mapper, externs, visited)
         }
         (OutputTy::Extern(a_owned), _) if !externs.scopes(a_owned) => {
@@ -1512,6 +1523,7 @@ fn collect_var_contexts(
         | OutputTy::Map {
             src: param,
             mapper: body,
+            ..
         } => {
             children.push((*param, edge(&|h| 0u8.hash(h))));
             children.push((*body, edge(&|h| 1u8.hash(h))));
@@ -1695,14 +1707,15 @@ fn write_ty(arena: &TypeArena, ty: TyRef, f: &mut fmt::Formatter<'_>) -> fmt::Re
         }
         OutputTy::Bottom => write!(f, "never"),
         OutputTy::Top => write!(f, "any"),
-        OutputTy::Map { src, mapper } => {
-            write!(
+        OutputTy::Map { src, mapper, mods } => match mods.keyword() {
+            Some(keyword) => write!(f, "{keyword}({})", arena.display(*src)),
+            None => write!(
                 f,
                 "Map({}, {})",
                 arena.display(*src),
                 arena.display(*mapper)
-            )
-        }
+            ),
+        },
     })
 }
 

@@ -200,7 +200,7 @@ fn analyze_in(
                 analyze(arena, inner, !positive, path, vars);
             }
             // The mapper is applied like a function in the Map's position.
-            OutputTy::Map { src, mapper } => {
+            OutputTy::Map { src, mapper, .. } => {
                 let (src, mapper) = (*src, *mapper);
                 path.push(PathSegment::MapSrc);
                 analyze(arena, src, positive, path, vars);
@@ -487,10 +487,11 @@ fn apply_simplification_uncached(
             let new_inner = apply_simplification(arena, *inner, substitution, removable, cache);
             arena.intern(OutputTy::Pred(new_inner))
         }
-        OutputTy::Map { src, mapper } => {
+        OutputTy::Map { src, mapper, mods } => {
+            let mods = *mods;
             let src = apply_simplification(arena, *src, substitution, removable, cache);
             let mapper = apply_simplification(arena, *mapper, substitution, removable, cache);
-            arena.intern(OutputTy::Map { src, mapper })
+            arena.intern(OutputTy::Map { src, mapper, mods })
         }
     })
 }
