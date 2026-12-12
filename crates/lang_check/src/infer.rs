@@ -1145,12 +1145,11 @@ impl CheckCtx<'_> {
                             // failed its definition check is dropped (see
                             // `failed_defaults`).
                             let kept: Vec<_> = attr
-                                .defaults
-                                .iter()
+                                .defaults()
                                 .filter(|(_, v)| !self.failed_defaults.contains(v))
                                 .map(|(k, &v)| (k.clone(), v))
                                 .collect();
-                            changed |= kept.len() != attr.defaults.len();
+                            changed |= kept.len() != attr.defaults().count();
                             let new_defaults: std::collections::BTreeMap<smol_str::SmolStr, TyId> =
                                 kept.into_iter()
                                     .map(|(k, v)| {
@@ -1168,8 +1167,10 @@ impl CheckCtx<'_> {
                                 fields: new_fields,
                                 dyn_ty: new_dyn,
                                 open: attr.open,
-                                optional_fields: attr.optional_fields.clone(),
-                                defaults: new_defaults,
+                                extras: lang_ty::Extras::new(
+                                    attr.optional_fields().clone(),
+                                    new_defaults,
+                                ),
                             }));
 
                             // Link placeholder to result so any recursive
@@ -1885,7 +1886,7 @@ impl CheckCtx<'_> {
                 Ty::AttrSet(attr) => {
                     stack.extend(attr.fields.values().copied());
                     stack.extend(attr.dyn_ty);
-                    stack.extend(attr.defaults.values().copied());
+                    stack.extend(attr.defaults().map(|(_, v)| v).copied());
                 }
                 Ty::Union(a, b)
                 | Ty::Inter(a, b)
@@ -1968,7 +1969,7 @@ impl CheckCtx<'_> {
                     if let Some(dyn_ty) = attr.dyn_ty {
                         self.lift_reachable_vars_inner(dyn_ty, visited);
                     }
-                    for &default in attr.defaults.values() {
+                    for &default in attr.defaults().map(|(_, v)| v) {
                         self.lift_reachable_vars_inner(default, visited);
                     }
                 }

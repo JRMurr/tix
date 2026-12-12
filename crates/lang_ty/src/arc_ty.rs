@@ -345,17 +345,12 @@ impl OutputTy {
                     .map(|(k, &v)| (k.clone(), f(v)))
                     .collect();
                 let dyn_ty = attr.dyn_ty.map(&mut *f);
-                let defaults = attr
-                    .defaults
-                    .iter()
-                    .map(|(k, &v)| (k.clone(), f(v)))
-                    .collect();
+                let defaults = attr.defaults().map(|(k, &v)| (k.clone(), f(v))).collect();
                 OutputTy::AttrSet(AttrSetTy {
                     fields,
                     dyn_ty,
                     open: attr.open,
-                    optional_fields: attr.optional_fields.clone(),
-                    defaults,
+                    extras: crate::Extras::new(attr.optional_fields().clone(), defaults),
                 })
             }
             OutputTy::Union(members) => {
@@ -397,7 +392,7 @@ impl OutputTy {
                 if let Some(dyn_ty) = attr.dyn_ty {
                     f(dyn_ty);
                 }
-                for &v in attr.defaults.values() {
+                for &v in attr.defaults().map(|(_, v)| v) {
                     f(v);
                 }
             }
@@ -440,7 +435,7 @@ impl OutputTy {
                 if let Some(dyn_ty) = attr.dyn_ty {
                     f(dyn_ty)?;
                 }
-                for &v in attr.defaults.values() {
+                for &v in attr.defaults().map(|(_, v)| v) {
                     f(v)?;
                 }
                 ControlFlow::Continue(())

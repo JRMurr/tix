@@ -677,16 +677,14 @@ impl<'a> Canonicalizer<'a> {
                 let dyn_ty = attr.dyn_ty.map(|d| self.canonicalize_child(d, polarity));
                 // A default flows into its field: flipped like a lambda param.
                 let defaults = attr
-                    .defaults
-                    .iter()
+                    .defaults()
                     .map(|(k, &v)| (k.clone(), self.canonicalize_child(v, polarity.flip())))
                     .collect();
                 OutputTy::AttrSet(AttrSetTy {
                     fields: new_fields,
                     dyn_ty,
                     open: attr.open,
-                    optional_fields: attr.optional_fields.clone(),
-                    defaults,
+                    extras: lang_ty::Extras::new(attr.optional_fields().clone(), defaults),
                 })
             }
             // Negation flips polarity: ¬T in positive position means T
@@ -1207,7 +1205,7 @@ fn mark_subsumed(members: &[OutputTy]) -> Vec<bool> {
             if (a.dyn_ty.is_none() || a.dyn_ty == b.dyn_ty)
                 && a.fields
                     .keys()
-                    .all(|k| a.optional_fields.contains(k) || b.fields.contains_key(k))
+                    .all(|k| a.is_optional(k) || b.fields.contains_key(k))
             {
                 // B is more specific than A, so A absorbs B.
                 subsumed[j] = true;
@@ -1450,7 +1448,7 @@ fn are_output_types_disjoint(a: &OutputTy, b: &OutputTy) -> bool {
             ConstructorShape::AttrSet {
                 field_keys: &a_keys,
                 open: attr.open || attr.dyn_ty.is_some(),
-                optional: &attr.optional_fields,
+                optional: attr.optional_fields(),
             }
         }
         OutputTy::List(_) => ConstructorShape::List,
@@ -1468,7 +1466,7 @@ fn are_output_types_disjoint(a: &OutputTy, b: &OutputTy) -> bool {
             ConstructorShape::AttrSet {
                 field_keys: &b_keys,
                 open: attr.open || attr.dyn_ty.is_some(),
-                optional: &attr.optional_fields,
+                optional: attr.optional_fields(),
             }
         }
         OutputTy::List(_) => ConstructorShape::List,
@@ -1877,7 +1875,7 @@ fn merge_attrset_intersection(arena: &mut TypeArena, members: Vec<OutputTy>) -> 
             if !attr.fields.contains_key(key) {
                 return true;
             }
-            attr.optional_fields.contains(key)
+            attr.is_optional(key)
         });
         if optional_in_all {
             merged_optional.insert(key.clone());
@@ -1888,7 +1886,7 @@ fn merge_attrset_intersection(arena: &mut TypeArena, members: Vec<OutputTy>) -> 
     let defaults = merged_optional
         .iter()
         .filter_map(|key| {
-            let default = attrsets.iter().find_map(|attr| attr.defaults.get(key))?;
+            let default = attrsets.iter().find_map(|attr| attr.default_of(key))?;
             Some((key.clone(), *default))
         })
         .collect();
@@ -1897,8 +1895,7 @@ fn merge_attrset_intersection(arena: &mut TypeArena, members: Vec<OutputTy>) -> 
         fields: merged_fields,
         dyn_ty: merged_dyn,
         open: all_open,
-        optional_fields: merged_optional,
-        defaults,
+        extras: lang_ty::Extras::new(merged_optional, defaults),
     });
 
     others.push(merged);
@@ -2949,8 +2946,7 @@ mod tests {
                     fields: BTreeMap::from([(SmolStr::from(format!("f{i}")), int_ref)]),
                     dyn_ty: None,
                     open: false,
-                    optional_fields: Default::default(),
-                    defaults: Default::default(),
+                    extras: Default::default(),
                 })
             })
             .collect();
@@ -3179,15 +3175,15 @@ mod tests {
         let mut ar = TypeArena::new();
         let int_ref = arc_ty!(&mut ar, Int);
         let mut a = AttrSetTy::<TyRef>::from_internal([("x", int_ref)], false);
-        a.optional_fields = BTreeSet::from([smol_str::SmolStr::from("x")]);
+        a.set_optional_fields(BTreeSet::from([smol_str::SmolStr::from("x")]));
         let mut b = AttrSetTy::<TyRef>::from_internal([("x", int_ref)], false);
-        b.optional_fields = BTreeSet::from([smol_str::SmolStr::from("x")]);
+        b.set_optional_fields(BTreeSet::from([smol_str::SmolStr::from("x")]));
         let result =
             merge_attrset_intersection(&mut ar, vec![OutputTy::AttrSet(a), OutputTy::AttrSet(b)]);
         match &result[0] {
             OutputTy::AttrSet(attr) => {
                 assert!(
-                    attr.optional_fields.contains("x"),
+                    attr.is_optional("x"),
                     "x optional in all → optional in result"
                 );
             }
@@ -3196,14 +3192,14 @@ mod tests {
 
         // x optional in one, required in other → required.
         let mut c = AttrSetTy::<TyRef>::from_internal([("x", int_ref)], false);
-        c.optional_fields = BTreeSet::from([smol_str::SmolStr::from("x")]);
+        c.set_optional_fields(BTreeSet::from([smol_str::SmolStr::from("x")]));
         let d = AttrSetTy::<TyRef>::from_internal([("x", int_ref)], false);
         let result2 =
             merge_attrset_intersection(&mut ar, vec![OutputTy::AttrSet(c), OutputTy::AttrSet(d)]);
         match &result2[0] {
             OutputTy::AttrSet(attr) => {
                 assert!(
-                    !attr.optional_fields.contains("x"),
+                    !attr.is_optional("x"),
                     "x required in one → required in result"
                 );
             }
@@ -3370,8 +3366,7 @@ mod hegel_tests {
             fields,
             dyn_ty,
             open: tc.draw(generators::booleans()),
-            optional_fields,
-            defaults: Default::default(),
+            extras: lang_ty::Extras::new(optional_fields, Default::default()),
         })
     }
 
@@ -3406,7 +3401,7 @@ mod hegel_tests {
                     && (a.dyn_ty.is_none() || a.dyn_ty == b.dyn_ty)
                     && a.fields
                         .keys()
-                        .all(|k| a.optional_fields.contains(k) || b.fields.contains_key(k));
+                        .all(|k| a.is_optional(k) || b.fields.contains_key(k));
             }
         }
 

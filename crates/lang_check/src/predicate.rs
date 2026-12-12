@@ -351,7 +351,7 @@ impl CheckCtx<'_> {
     /// required field, of unconstrained type. Only then is its negation
     /// "lacks `f`"; `¬{ f: int, ... }` also admits a non-int `f`.
     fn sole_untyped_field(&self, attr: &AttrSetTy<TyId>) -> Option<SmolStr> {
-        if !attr.open || attr.dyn_ty.is_some() || !attr.optional_fields.is_empty() {
+        if !attr.open || attr.dyn_ty.is_some() || !attr.optional_fields().is_empty() {
             return None;
         }
 

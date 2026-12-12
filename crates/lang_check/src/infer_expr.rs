@@ -61,8 +61,7 @@ impl CheckCtx<'_> {
             fields: BTreeMap::new(),
             dyn_ty: None,
             open: true,
-            optional_fields: BTreeSet::new(),
-            defaults: Default::default(),
+            extras: Default::default(),
         }))
     }
 
@@ -88,8 +87,7 @@ impl CheckCtx<'_> {
             fields: [(field, field_ty)].into_iter().collect(),
             dyn_ty: None,
             open: true,
-            optional_fields: BTreeSet::new(),
-            defaults: Default::default(),
+            extras: Default::default(),
         }))
     }
 
@@ -275,8 +273,7 @@ impl CheckCtx<'_> {
                         fields,
                         dyn_ty: None,
                         open: pat.ellipsis,
-                        optional_fields: optional,
-                        defaults,
+                        extras: lang_ty::Extras::new(optional, defaults),
                     }));
 
                     if let Err(err) = self.constrain_equal(param_ty, attr) {
@@ -405,8 +402,7 @@ impl CheckCtx<'_> {
                                 fields: BTreeMap::new(),
                                 dyn_ty: Some(dyn_ty),
                                 open: true,
-                                optional_fields: BTreeSet::new(),
-                                defaults: Default::default(),
+                                extras: Default::default(),
                             }));
                             let dyn_attr = self.selectable(dyn_attr, has_default);
                             self.constrain_at(set_ty, dyn_attr)?;
@@ -424,8 +420,7 @@ impl CheckCtx<'_> {
                         fields: [(opt_key.clone(), value_ty)].into_iter().collect(),
                         dyn_ty: None,
                         open: true, // there may be more fields
-                        optional_fields,
-                        defaults: Default::default(),
+                        extras: lang_ty::Extras::new(optional_fields, Default::default()),
                     }));
                     let field_attr = self.selectable(field_attr, has_default);
                     self.constrain_at(set_ty, field_attr)?;
@@ -641,8 +636,7 @@ impl CheckCtx<'_> {
                             fields: [(var_name.clone(), value_ty)].into_iter().collect(),
                             dyn_ty: None,
                             open: true,
-                            optional_fields,
-                            defaults: Default::default(),
+                            extras: lang_ty::Extras::new(optional_fields, Default::default()),
                         }));
                         self.constrain_at(env_ty, field_attr)?;
 
@@ -1219,8 +1213,7 @@ impl CheckCtx<'_> {
             fields,
             dyn_ty,
             open: false,
-            optional_fields: BTreeSet::new(),
-            defaults: Default::default(),
+            extras: Default::default(),
         })
     }
 

@@ -194,7 +194,7 @@ fn analyze_in(
             OutputTy::AttrSet(attr) => {
                 let fields: Vec<_> = attr.fields.iter().map(|(k, &v)| (k.clone(), v)).collect();
                 let dyn_ty = attr.dyn_ty;
-                let defaults: Vec<_> = attr.defaults.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                let defaults: Vec<_> = attr.defaults().map(|(k, &v)| (k.clone(), v)).collect();
                 for (k, v) in fields {
                     path.push(PathSegment::AttrField(k));
                     analyze(arena, v, positive, path, vars);
@@ -430,8 +430,8 @@ fn apply_simplification_uncached(
         OutputTy::AttrSet(attr) => {
             let fields: Vec<_> = attr.fields.iter().map(|(k, &v)| (k.clone(), v)).collect();
             let dyn_ty = attr.dyn_ty;
-            let optional_fields = attr.optional_fields.clone();
-            let defaults = attr.defaults.clone();
+            let optional_fields = attr.optional_fields().clone();
+            let defaults: Vec<_> = attr.defaults().map(|(k, &v)| (k.clone(), v)).collect();
             let open = attr.open;
 
             let new_fields = fields
@@ -458,8 +458,7 @@ fn apply_simplification_uncached(
                 fields: new_fields,
                 dyn_ty: new_dyn_ty,
                 open,
-                optional_fields,
-                defaults: new_defaults,
+                extras: crate::Extras::new(optional_fields, new_defaults),
             }))
         }
         OutputTy::Union(members) => {
@@ -796,8 +795,7 @@ mod tests {
             fields: fields.iter().map(|&(k, v)| (k.into(), v)).collect(),
             dyn_ty: None,
             open: false,
-            optional_fields: Default::default(),
-            defaults: Default::default(),
+            extras: Default::default(),
         }))
     }
 

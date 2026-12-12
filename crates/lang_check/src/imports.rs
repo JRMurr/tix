@@ -11,7 +11,7 @@
 // derivation). Since callPackage applies the dependency-injection argument, we
 // peel one Lambda layer to get the return type.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -352,8 +352,7 @@ fn resolve_angle_bracket_type(path: &str, registry: &TypeAliasRegistry) -> Optio
                     fields: BTreeMap::new(),
                     dyn_ty: None,
                     open: true,
-                    optional_fields: BTreeSet::new(),
-                    defaults: Default::default(),
+                    extras: Default::default(),
                 })),
                 body: ParsedTyRef::from(ParsedTy::TyVar(TypeVarValue::Reference(SmolStr::from(
                     "Pkgs",

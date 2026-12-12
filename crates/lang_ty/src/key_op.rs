@@ -23,7 +23,7 @@ use std::collections::BTreeSet;
 
 use smol_str::SmolStr;
 
-use crate::AttrSetTy;
+use crate::{AttrSetTy, Extras};
 
 /// A literal key set: `"a" | "b"`.
 pub type KeySet = BTreeSet<SmolStr>;
@@ -161,8 +161,8 @@ impl<R: Clone> AttrSetTy<R> {
         for key in keys {
             let field = match self.fields.get(key) {
                 Some(field) => {
-                    if self.optional_fields.contains(key) {
-                        picked.optional_fields.insert(key.clone());
+                    if self.is_optional(key) {
+                        picked.insert_optional(key.clone());
                     }
                     field.clone()
                 }
@@ -172,7 +172,7 @@ impl<R: Clone> AttrSetTy<R> {
                         None if self.open => top(),
                         None => continue,
                     };
-                    picked.optional_fields.insert(key.clone());
+                    picked.insert_optional(key.clone());
                     rest
                 }
             };
@@ -193,13 +193,13 @@ impl<R: Clone> AttrSetTy<R> {
                 .collect(),
             dyn_ty: self.dyn_ty.clone(),
             open: self.open,
-            optional_fields: self.optional_fields.difference(keys).cloned().collect(),
-            defaults: self
-                .defaults
-                .iter()
-                .filter(|(key, _)| !keys.contains(*key))
-                .map(|(key, default)| (key.clone(), default.clone()))
-                .collect(),
+            extras: Extras::new(
+                self.optional_fields().difference(keys).cloned().collect(),
+                self.defaults()
+                    .filter(|(key, _)| !keys.contains(*key))
+                    .map(|(key, default)| (key.clone(), default.clone()))
+                    .collect(),
+            ),
         }
     }
 
@@ -237,8 +237,7 @@ mod tests {
                 .collect(),
             dyn_ty: None,
             open,
-            optional_fields: keys(optional),
-            defaults: Default::default(),
+            extras: Extras::new(keys(optional), Default::default()),
         }
     }
 
@@ -250,7 +249,7 @@ mod tests {
         let omitted = r.omit(&k);
         assert_eq!(picked, record(&["a", "b"], &["b"], false));
         assert_eq!(omitted.fields.keys().collect::<Vec<_>>(), ["c"]);
-        assert!(omitted.optional_fields.is_empty());
+        assert!(omitted.optional_fields().is_empty());
     }
 
     #[test]
@@ -258,7 +257,7 @@ mod tests {
         let r = record(&["a"], &[], true);
         let picked = r.pick(&keys(&["a", "b"]), || 99);
         assert_eq!(picked.fields[&SmolStr::from("b")], 99);
-        assert!(picked.optional_fields.contains("b"));
+        assert!(picked.is_optional("b"));
         assert!(!picked.open);
     }
 

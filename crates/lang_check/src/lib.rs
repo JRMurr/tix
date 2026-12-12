@@ -191,8 +191,7 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
                 .dyn_ty
                 .map(|d| ParsedTyRef::from(output_ty_to_parsed_ty(arena, d)));
             let defaults = attr
-                .defaults
-                .iter()
+                .defaults()
                 .map(|(k, v)| {
                     (
                         k.clone(),
@@ -204,8 +203,7 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
                 fields,
                 dyn_ty,
                 open: attr.open,
-                optional_fields: attr.optional_fields.clone(),
-                defaults,
+                extras: lang_ty::Extras::new(attr.optional_fields().clone(), defaults),
             })
         }
         OutputTy::Union(members) => ParsedTy::Union(
@@ -331,8 +329,7 @@ fn resolve_typeof_in_parsed_ty(
                 .as_ref()
                 .map(|d| ParsedTyRef::from(resolve_typeof_in_parsed_ty(&d.0, binding_types)));
             let defaults = attr
-                .defaults
-                .iter()
+                .defaults()
                 .map(|(k, v)| {
                     (
                         k.clone(),
@@ -344,8 +341,7 @@ fn resolve_typeof_in_parsed_ty(
                 fields,
                 dyn_ty,
                 open: attr.open,
-                optional_fields: attr.optional_fields.clone(),
-                defaults,
+                extras: lang_ty::Extras::new(attr.optional_fields().clone(), defaults),
             })
         }
         ParsedTy::Union(members) => ParsedTy::Union(

@@ -277,7 +277,7 @@ impl TypeArena {
         if let Some(dyn_ty) = attr.dyn_ty {
             self.collect_free_type_vars(dyn_ty, &mut result, &mut seen, &mut visited);
         }
-        for &v in attr.defaults.values() {
+        for &v in attr.defaults().map(|(_, v)| v) {
             self.collect_free_type_vars(v, &mut result, &mut seen, &mut visited);
         }
         result
@@ -776,11 +776,7 @@ impl TypeArena {
                         if count > 0 {
                             state.push(buf, ", ");
                         }
-                        let opt = if attr.optional_fields.contains(k) {
-                            "?"
-                        } else {
-                            ""
-                        };
+                        let opt = if attr.is_optional(k) { "?" } else { "" };
                         state.push(buf, &format!("{k}{opt}: "));
                         if !state.budget_exceeded {
                             self.write_truncated(v, buf, state, depth + 1);
@@ -925,7 +921,9 @@ fn compact_inner(
         mapping.insert(ty, new_ref);
         return new_ref;
     }
-    let new_node = node.map_children(&mut |child| compact_inner(source, child, target, mapping));
+    let new_node = node.map_children(&mut |child| {
+        crate::stack::with_stack(|| compact_inner(source, child, target, mapping))
+    });
     let new_ref = target.intern(new_node);
     mapping.insert(ty, new_ref);
     new_ref
@@ -943,7 +941,9 @@ pub fn import_from_arena(
         return cached;
     }
     let node = source[ty].clone();
-    let new_node = node.map_children(&mut |child| import_from_arena(target, source, child, cache));
+    let new_node = node.map_children(&mut |child| {
+        crate::stack::with_stack(|| import_from_arena(target, source, child, cache))
+    });
     let result = target.intern(new_node);
     cache.insert(ty, result);
     result
@@ -1151,7 +1151,7 @@ fn structurally_eq_inner(
         }
         (OutputTy::AttrSet(a_attr), OutputTy::AttrSet(b_attr)) => {
             a_attr.open == b_attr.open
-                && a_attr.optional_fields == b_attr.optional_fields
+                && a_attr.optional_fields() == b_attr.optional_fields()
                 && a_attr.fields.len() == b_attr.fields.len()
                 && a_attr.fields.keys().eq(b_attr.fields.keys())
                 && a_attr
@@ -1168,11 +1168,14 @@ fn structurally_eq_inner(
                     (None, None) => true,
                     _ => false,
                 }
-                && a_attr.defaults.keys().eq(b_attr.defaults.keys())
                 && a_attr
-                    .defaults
-                    .values()
-                    .zip(b_attr.defaults.values())
+                    .defaults()
+                    .map(|(k, _)| k)
+                    .eq(b_attr.defaults().map(|(k, _)| k))
+                && a_attr
+                    .defaults()
+                    .map(|(_, v)| v)
+                    .zip(b_attr.defaults().map(|(_, v)| v))
                     .all(|(av, bv)| {
                         structurally_eq_inner(a_arena, *av, b_arena, *bv, externs, visited)
                     })
@@ -1599,7 +1602,7 @@ fn collect_var_contexts(
             if let Some(dyn_ty) = attr.dyn_ty {
                 children.push((dyn_ty, edge(&|h| None::<&smol_str::SmolStr>.hash(h))));
             }
-            for (name, &default) in &attr.defaults {
+            for (name, &default) in attr.defaults() {
                 children.push((default, edge(&|h| (name, "default").hash(h))));
             }
         }
@@ -1672,10 +1675,12 @@ fn structural_hash(
         OutputTy::Named(name, _) => name.hash(&mut hasher),
         OutputTy::AttrSet(attr) => {
             attr.open.hash(&mut hasher);
-            attr.optional_fields.hash(&mut hasher);
+            attr.optional_fields().hash(&mut hasher);
             attr.fields.keys().for_each(|name| name.hash(&mut hasher));
             attr.dyn_ty.is_some().hash(&mut hasher);
-            attr.defaults.keys().for_each(|name| name.hash(&mut hasher));
+            attr.defaults()
+                .map(|(k, _)| k)
+                .for_each(|name| name.hash(&mut hasher));
         }
         OutputTy::Union(members) | OutputTy::Intersection(members) => {
             members.len().hash(&mut hasher);
@@ -1819,11 +1824,7 @@ fn write_attrset_display(
             write!(f, ", ")?;
         }
         first = false;
-        let opt = if attr.optional_fields.contains(k) {
-            "?"
-        } else {
-            ""
-        };
+        let opt = if attr.is_optional(k) { "?" } else { "" };
         write!(f, "{k}{opt}: {}", arena.display(v))?;
         if let Some(default) = attr.shown_default(k) {
             write!(f, " = {}", arena.display(default))?;
@@ -1900,6 +1901,30 @@ mod tests {
 
     fn prim(prim: PrimitiveTy) -> OwnedTy {
         make_owned(|a| a.intern(OutputTy::Primitive(prim)))
+    }
+
+    /// Imports follow type nesting, which machine-generated Nix makes deep
+    /// (hackage-packages.nix); they must not overflow a small stack.
+    #[test]
+    fn deep_import_does_not_overflow() {
+        const DEPTH: usize = 20_000;
+        const SMALL_STACK: usize = 256 * 1024;
+
+        let mut source = TypeArena::new();
+        let mut ty = source.intern(OutputTy::Primitive(PrimitiveTy::Int));
+        for _ in 0..DEPTH {
+            ty = source.intern(OutputTy::List(ty));
+        }
+
+        std::thread::Builder::new()
+            .stack_size(SMALL_STACK)
+            .spawn(move || {
+                let mut target = TypeArena::new();
+                import_from_arena(&mut target, &source, ty, &mut FxHashMap::default());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// `int -> Extern(ext)`: both `int` nodes land at index 0, as does `ext`'s
@@ -2090,8 +2115,7 @@ mod tests {
             .collect();
         let attrs = arena.intern(OutputTy::AttrSet(crate::AttrSetTy {
             fields,
-            optional_fields: Default::default(),
-            defaults: Default::default(),
+            extras: Default::default(),
             dyn_ty: None,
             open: false,
         }));

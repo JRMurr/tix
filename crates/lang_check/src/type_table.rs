@@ -271,7 +271,9 @@ impl TypeTable {
                 Ty::AttrSet(a) => {
                     a.fields.values().all(|v| self.variable_free.contains(v))
                         && a.dyn_ty.is_none_or(|d| self.variable_free.contains(&d))
-                        && a.defaults.values().all(|v| self.variable_free.contains(v))
+                        && a.defaults()
+                            .map(|(_, v)| v)
+                            .all(|v| self.variable_free.contains(v))
                 }
                 Ty::Union(a, b) | Ty::Inter(a, b) => {
                     self.variable_free.contains(a) && self.variable_free.contains(b)

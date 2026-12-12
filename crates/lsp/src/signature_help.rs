@@ -279,7 +279,7 @@ fn format_param_doc(ty: &OwnedTy) -> Option<String> {
         OutputTy::AttrSet(ref attr) if !attr.fields.is_empty() => {
             let mut lines = vec!["**Fields:**".to_string()];
             for (name, &field_ty) in &attr.fields {
-                let opt = if attr.optional_fields.contains(name) {
+                let opt = if attr.is_optional(name) {
                     " (optional)"
                 } else {
                     ""

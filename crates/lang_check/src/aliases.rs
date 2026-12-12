@@ -1061,8 +1061,7 @@ fn module_to_attrset_inner(declarations: &[TixDeclaration], counter: &mut usize)
         fields,
         dyn_ty: None,
         open: true,
-        optional_fields: std::collections::BTreeSet::new(),
-        defaults: Default::default(),
+        extras: Default::default(),
     })
 }
 
@@ -1105,12 +1104,14 @@ fn merge_parsed_attrsets(
         fields: merged_fields,
         dyn_ty: new.dyn_ty.clone().or_else(|| old.dyn_ty.clone()),
         open: old.open || new.open,
-        optional_fields: old
-            .optional_fields
-            .union(&new.optional_fields)
-            .cloned()
-            .collect(),
-        defaults: Default::default(),
+        // Annotations can't spell defaults.
+        extras: lang_ty::Extras::new(
+            old.optional_fields()
+                .union(new.optional_fields())
+                .cloned()
+                .collect(),
+            Default::default(),
+        ),
     }
 }
 
@@ -1277,8 +1278,7 @@ fn parsed_ty_to_output_ty_inner(
                 fields,
                 dyn_ty,
                 open: attr.open,
-                optional_fields: attr.optional_fields.clone(),
-                defaults: Default::default(),
+                extras: lang_ty::Extras::new(attr.optional_fields().clone(), Default::default()),
             })
         }
         ParsedTy::Union(members) => OutputTy::Union(

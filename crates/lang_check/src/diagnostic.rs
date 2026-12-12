@@ -522,8 +522,7 @@ fn canonicalize_ty_structural(
                 fields,
                 dyn_ty,
                 open: attr.open,
-                optional_fields: attr.optional_fields.clone(),
-                defaults: Default::default(),
+                extras: lang_ty::Extras::new(attr.optional_fields().clone(), Default::default()),
             }))
         }
         lang_ty::Ty::Neg(inner) => {

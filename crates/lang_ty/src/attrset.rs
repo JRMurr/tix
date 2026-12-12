@@ -17,13 +17,98 @@ pub struct AttrSetTy<RefType> {
     /// `true` means "open" (e.g. a pattern with `...`), `false` means "exactly these fields".
     pub open: bool,
 
+    /// Optional fields and their defaults; see `optional_fields` and
+    /// `defaults`.
+    pub extras: Extras<RefType>,
+}
+
+/// The rarely set parts of an attrset type, boxed: every type value embeds
+/// an `AttrSetTy`, so keeping these inline would grow all of them.
+///
+/// Empty is always `None`, so the derived comparisons and hash see equal
+/// contents as equal.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Extras<RefType>(Option<Box<ExtrasInner<RefType>>>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct ExtrasInner<RefType> {
     /// Fields that may be omitted by the caller because they have default values.
-    pub optional_fields: BTreeSet<SmolStr>,
+    optional_fields: BTreeSet<SmolStr>,
 
     /// Types of a lambda pattern's default values (`{ x ? d }`), by field.
     /// A default reaches its field only where an argument lacks the field;
     /// it is never mixed with a passed value.
-    pub defaults: BTreeMap<SmolStr, RefType>,
+    defaults: BTreeMap<SmolStr, RefType>,
+}
+
+impl<RefType> Default for Extras<RefType> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+static NO_OPTIONAL_FIELDS: BTreeSet<SmolStr> = BTreeSet::new();
+
+impl<RefType> Extras<RefType> {
+    pub fn new(optional_fields: BTreeSet<SmolStr>, defaults: BTreeMap<SmolStr, RefType>) -> Self {
+        let inner = ExtrasInner {
+            optional_fields,
+            defaults,
+        };
+        Self(Some(Box::new(inner))).normalized()
+    }
+
+    fn normalized(mut self) -> Self {
+        let empty = self
+            .0
+            .as_ref()
+            .is_some_and(|e| e.optional_fields.is_empty() && e.defaults.is_empty());
+        if empty {
+            self.0 = None;
+        }
+        self
+    }
+
+    pub fn optional_fields(&self) -> &BTreeSet<SmolStr> {
+        self.0
+            .as_ref()
+            .map_or(&NO_OPTIONAL_FIELDS, |e| &e.optional_fields)
+    }
+
+    pub fn defaults(&self) -> Option<&BTreeMap<SmolStr, RefType>> {
+        self.0.as_ref().map(|e| &e.defaults)
+    }
+
+    /// Both parts, owned.
+    pub fn into_parts(self) -> (BTreeSet<SmolStr>, BTreeMap<SmolStr, RefType>) {
+        match self.0 {
+            Some(e) => (e.optional_fields, e.defaults),
+            None => Default::default(),
+        }
+    }
+
+    /// The same extras with each default mapped.
+    pub fn map<T>(&self, f: impl FnMut(&RefType) -> T) -> Extras<T> {
+        self.filter_map(f, |_| true)
+    }
+
+    /// The same extras with the defaults `keep` accepts, each mapped.
+    pub fn filter_map<T>(
+        &self,
+        mut f: impl FnMut(&RefType) -> T,
+        mut keep: impl FnMut(&RefType) -> bool,
+    ) -> Extras<T> {
+        let Some(e) = &self.0 else {
+            return Extras(None);
+        };
+        let defaults = e
+            .defaults
+            .iter()
+            .filter(|(_, d)| keep(d))
+            .map(|(k, d)| (k.clone(), f(d)))
+            .collect();
+        Extras::new(e.optional_fields.clone(), defaults)
+    }
 }
 
 impl<RefType> AttrSetTy<RefType> {
@@ -32,8 +117,7 @@ impl<RefType> AttrSetTy<RefType> {
             fields: Default::default(),
             dyn_ty: None,
             open: false,
-            optional_fields: BTreeSet::new(),
-            defaults: BTreeMap::new(),
+            extras: Extras::default(),
         }
     }
 
@@ -42,8 +126,7 @@ impl<RefType> AttrSetTy<RefType> {
             fields,
             dyn_ty: None,
             open: false,
-            optional_fields: BTreeSet::new(),
-            defaults: BTreeMap::new(),
+            extras: Extras::default(),
         }
     }
 
@@ -53,6 +136,38 @@ impl<RefType> AttrSetTy<RefType> {
 
     pub fn get(&self, key: &SmolStr) -> Option<&RefType> {
         self.fields.get(key)
+    }
+
+    /// Fields that may be omitted by the caller because they have default values.
+    pub fn optional_fields(&self) -> &BTreeSet<SmolStr> {
+        self.extras.optional_fields()
+    }
+
+    pub fn is_optional(&self, key: &str) -> bool {
+        self.optional_fields().contains(key)
+    }
+
+    /// The default value type of field `key` (`{ key ? d }`).
+    pub fn default_of(&self, key: &str) -> Option<&RefType> {
+        self.extras.defaults()?.get(key)
+    }
+
+    /// All `(field, default)` pairs.
+    pub fn defaults(&self) -> impl Iterator<Item = (&SmolStr, &RefType)> {
+        self.extras.defaults().into_iter().flatten()
+    }
+
+    /// Replace the optional fields, keeping the defaults.
+    pub fn set_optional_fields(&mut self, optional_fields: BTreeSet<SmolStr>) {
+        let (_, defaults) = std::mem::take(&mut self.extras).into_parts();
+        self.extras = Extras::new(optional_fields, defaults);
+    }
+
+    /// Mark `key` optional.
+    pub fn insert_optional(&mut self, key: SmolStr) {
+        let (mut optional, defaults) = std::mem::take(&mut self.extras).into_parts();
+        optional.insert(key);
+        self.extras = Extras::new(optional, defaults);
     }
 }
 
@@ -81,7 +196,7 @@ impl MapMods {
     /// The optional fields of `attr` mapped with these modifiers.
     pub fn optional_fields<R>(self, attr: &AttrSetTy<R>) -> BTreeSet<SmolStr> {
         match self {
-            MapMods::Keep => attr.optional_fields.clone(),
+            MapMods::Keep => attr.optional_fields().clone(),
             MapMods::AllOptional => attr.fields.keys().cloned().collect(),
             MapMods::AllRequired => BTreeSet::new(),
         }
@@ -91,20 +206,20 @@ impl MapMods {
 impl<RefType: Clone + Debug> AttrSetTy<RefType> {
     /// Merge two attrsets. Fields from `other` override fields from `self` (right-biased).
     pub fn merge(self, other: Self) -> Self {
-        let mut optional = self.optional_fields;
+        let (mut optional, mut defaults) = self.extras.into_parts();
+        let (other_optional, other_defaults) = other.extras.into_parts();
         for key in other.fields.keys() {
-            if !other.optional_fields.contains(key) {
+            if !other_optional.contains(key) {
                 optional.remove(key);
             }
         }
-        optional.extend(other.optional_fields);
+        optional.extend(other_optional);
 
         // A field's default comes from the side that last wrote the field.
-        let mut defaults = self.defaults;
         for key in other.fields.keys() {
             defaults.remove(key);
         }
-        defaults.extend(other.defaults);
+        defaults.extend(other_defaults);
 
         let mut fields = self.fields;
         for (k, v) in other.fields {
@@ -115,8 +230,7 @@ impl<RefType: Clone + Debug> AttrSetTy<RefType> {
             fields,
             dyn_ty: other.dyn_ty.or(self.dyn_ty),
             open: self.open || other.open,
-            optional_fields: optional,
-            defaults,
+            extras: Extras::new(optional, defaults),
         }
     }
 }
@@ -133,8 +247,7 @@ impl Ord for AttrSetTy<TyRef> {
             .cmp(&other.fields)
             .then_with(|| self.dyn_ty.cmp(&other.dyn_ty))
             .then_with(|| self.open.cmp(&other.open))
-            .then_with(|| self.optional_fields.cmp(&other.optional_fields))
-            .then_with(|| self.defaults.cmp(&other.defaults))
+            .then_with(|| self.extras.cmp(&other.extras))
     }
 }
 
@@ -142,7 +255,7 @@ impl AttrSetTy<TyRef> {
     /// The default to display after field `key`'s type: none when it
     /// adds nothing (it is the field's type itself).
     pub fn shown_default(&self, key: &SmolStr) -> Option<TyRef> {
-        let default = *self.defaults.get(key)?;
+        let default = *self.default_of(key)?;
         (self.fields.get(key) != Some(&default)).then_some(default)
     }
 
@@ -156,8 +269,7 @@ impl AttrSetTy<TyRef> {
             fields,
             open,
             dyn_ty: None,
-            optional_fields: BTreeSet::new(),
-            defaults: BTreeMap::new(),
+            extras: Default::default(),
         }
     }
 }
@@ -177,8 +289,7 @@ mod tests {
             fields: map,
             dyn_ty: None,
             open: false,
-            optional_fields: BTreeSet::new(),
-            defaults: BTreeMap::new(),
+            extras: Default::default(),
         }
     }
 
@@ -226,14 +337,14 @@ mod tests {
             &mut arena,
             &[("y", crate::OutputTy::Primitive(crate::PrimitiveTy::Int))],
         );
-        a.optional_fields.insert(SmolStr::from("y"));
+        a.insert_optional(SmolStr::from("y"));
         let b = make_attrset(
             &mut arena,
             &[("y", crate::OutputTy::Primitive(crate::PrimitiveTy::String))],
         );
         let merged = a.merge(b);
         assert!(
-            !merged.optional_fields.contains("y"),
+            !merged.is_optional("y"),
             "y should be required after merge with required y"
         );
         assert_eq!(merged.fields["y"], str_ref);
@@ -251,10 +362,10 @@ mod tests {
             &mut arena,
             &[("x", crate::OutputTy::Primitive(crate::PrimitiveTy::String))],
         );
-        b.optional_fields.insert(SmolStr::from("x"));
+        b.insert_optional(SmolStr::from("x"));
         let merged = a.merge(b);
         assert!(
-            merged.optional_fields.contains("x"),
+            merged.is_optional("x"),
             "x should be optional because other marks it optional"
         );
         assert_eq!(merged.fields["x"], str_ref);
@@ -267,15 +378,15 @@ mod tests {
             &mut arena,
             &[("x", crate::OutputTy::Primitive(crate::PrimitiveTy::Int))],
         );
-        a.optional_fields.insert(SmolStr::from("x"));
+        a.insert_optional(SmolStr::from("x"));
         let mut b = make_attrset(
             &mut arena,
             &[("x", crate::OutputTy::Primitive(crate::PrimitiveTy::String))],
         );
-        b.optional_fields.insert(SmolStr::from("x"));
+        b.insert_optional(SmolStr::from("x"));
         let merged = a.merge(b);
         assert!(
-            merged.optional_fields.contains("x"),
+            merged.is_optional("x"),
             "x should stay optional when both sides are optional"
         );
     }
@@ -383,8 +494,7 @@ mod hegel_tests {
             fields,
             dyn_ty: tc.draw(generators::optional(generators::integers::<u32>())),
             open: tc.draw(generators::booleans()),
-            optional_fields,
-            defaults: BTreeMap::new(),
+            extras: Extras::new(optional_fields, Default::default()),
         }
     }
 
@@ -438,11 +548,27 @@ mod hegel_tests {
 
         for k in merged.keys() {
             let expected = if b.fields.contains_key(k) {
-                b.optional_fields.contains(k)
+                b.is_optional(k)
             } else {
-                a.optional_fields.contains(k)
+                a.is_optional(k)
             };
-            assert_eq!(merged.optional_fields.contains(k), expected, "field {k}");
+            assert_eq!(merged.is_optional(k), expected, "field {k}");
         }
     }
+}
+
+/// Every type value embeds an `AttrSetTy`; growing it grows them all.
+#[test]
+fn attrset_stays_small() {
+    use std::mem::size_of;
+    assert!(
+        size_of::<AttrSetTy<TyRef>>() <= 48,
+        "{}",
+        size_of::<AttrSetTy<TyRef>>()
+    );
+    assert!(
+        size_of::<crate::OutputTy>() <= 48,
+        "{}",
+        size_of::<crate::OutputTy>()
+    );
 }

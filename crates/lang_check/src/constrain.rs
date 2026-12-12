@@ -816,8 +816,7 @@ impl CheckCtx<'_> {
                 let lacks_required = !sub_attr.open
                     && sub_attr.dyn_ty.is_none()
                     && sup_attr.fields.keys().any(|key| {
-                        !sub_attr.fields.contains_key(key)
-                            && !sup_attr.optional_fields.contains(key)
+                        !sub_attr.fields.contains_key(key) && !sup_attr.is_optional(key)
                     });
                 if lacks_required {
                     return true;
@@ -927,7 +926,7 @@ impl CheckCtx<'_> {
                 None => {
                     // The argument may omit the field: a pattern default
                     // then takes its place.
-                    if let Some(&default) = sup_attr.defaults.get(key) {
+                    if let Some(&default) = sup_attr.default_of(key) {
                         if !self.failed_defaults.contains(&default) {
                             pairs.push((default, sup_field));
                         }
@@ -937,7 +936,7 @@ impl CheckCtx<'_> {
                     // explicitly listed, so sub.dyn_ty <: sup_field must hold.
                     if let Some(sub_dyn) = sub_attr.dyn_ty {
                         pairs.push((sub_dyn, sup_field));
-                    } else if !sub_attr.open && !sup_attr.optional_fields.contains(key) {
+                    } else if !sub_attr.open && !sup_attr.is_optional(key) {
                         // Skip the error if the field is optional in the supertype
                         // (it has a default value in the lambda pattern).
                         return Err(InferenceError::MissingField {
@@ -1024,7 +1023,7 @@ impl CheckCtx<'_> {
                             self.constrain(field_ty, *sup_field)?;
                         }
                         None => {
-                            if let Some(&default) = sup_attr.defaults.get(key) {
+                            if let Some(&default) = sup_attr.default_of(key) {
                                 if !self.failed_defaults.contains(&default) {
                                     self.constrain(default, *sup_field)?;
                                 }
@@ -1033,7 +1032,7 @@ impl CheckCtx<'_> {
                                 let dyn_owned = OwnedTy::new(owned.arena.clone(), frozen_dyn);
                                 let dyn_ty = self.intern_frozen_owned_ty(&dyn_owned);
                                 self.constrain(dyn_ty, *sup_field)?;
-                            } else if !frozen_attr.open && !sup_attr.optional_fields.contains(key) {
+                            } else if !frozen_attr.open && !sup_attr.is_optional(key) {
                                 return Err(InferenceError::MissingField {
                                     field: key.clone(),
                                     available: frozen_attr.fields.keys().cloned().collect(),
@@ -1307,7 +1306,7 @@ fn are_types_disjoint(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
             ConstructorShape::AttrSet {
                 field_keys: &a_keys,
                 open: attr.open || attr.dyn_ty.is_some(),
-                optional: &attr.optional_fields,
+                optional: attr.optional_fields(),
             }
         }
         Ty::List(_) => ConstructorShape::List,
@@ -1326,7 +1325,7 @@ fn are_types_disjoint(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
             ConstructorShape::AttrSet {
                 field_keys: &b_keys,
                 open: attr.open || attr.dyn_ty.is_some(),
-                optional: &attr.optional_fields,
+                optional: attr.optional_fields(),
             }
         }
         Ty::List(_) => ConstructorShape::List,

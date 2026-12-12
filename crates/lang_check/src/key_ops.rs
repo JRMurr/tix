@@ -274,7 +274,7 @@ impl CheckCtx<'_> {
                 let fields = keys.iter().map(|key| (key.clone(), self.new_var()));
                 AttrSetTy {
                     fields: fields.collect(),
-                    optional_fields: keys,
+                    extras: lang_ty::Extras::new(keys, Default::default()),
                     ..AttrSetTy::new()
                 }
             }
@@ -308,8 +308,8 @@ impl CheckCtx<'_> {
                 (None, Some(dyn_ty)) => dyn_ty,
                 (None, None) => continue,
             };
-            if !sup.fields.contains_key(key) || sup.optional_fields.contains(key) {
-                shape.optional_fields.insert(key.clone());
+            if !sup.fields.contains_key(key) || sup.is_optional(key) {
+                shape.insert_optional(key.clone());
             }
             shape.fields.insert(key.clone(), field);
         }
@@ -337,7 +337,7 @@ impl CheckCtx<'_> {
         if !sup.open {
             for key in keys {
                 shape.fields.insert(key.clone(), self.new_var());
-                shape.optional_fields.insert(key.clone());
+                shape.insert_optional(key.clone());
             }
         }
 
@@ -392,7 +392,7 @@ fn removed_required_field(
 ) -> Option<SmolStr> {
     sup.fields
         .keys()
-        .find(|key| removed(key) && !sup.optional_fields.contains(*key))
+        .find(|key| removed(key) && !sup.is_optional(key))
         .cloned()
 }
 

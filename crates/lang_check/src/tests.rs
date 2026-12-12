@@ -9520,8 +9520,7 @@ fn import_type_constrains() {
         .collect(),
         dyn_ty: None,
         open: false,
-        optional_fields: std::collections::BTreeSet::new(),
-        defaults: Default::default(),
+        extras: Default::default(),
     });
     exports.insert(smol_str::SmolStr::from("Config"), config_ty);
 
@@ -9860,8 +9859,7 @@ fn owned_ty_to_parsed_ty_attrset() {
         fields,
         dyn_ty: None,
         open: false,
-        optional_fields: Default::default(),
-        defaults: Default::default(),
+        extras: Default::default(),
     };
     let root = arena.intern(OutputTy::AttrSet(attrset));
     let owned = OwnedTy::new(Arc::new(arena), root);
@@ -9960,8 +9958,7 @@ fn resolve_export_typeof_nested() {
             fields,
             dyn_ty: None,
             open: false,
-            optional_fields: Default::default(),
-            defaults: Default::default(),
+            extras: Default::default(),
         }),
     );
 

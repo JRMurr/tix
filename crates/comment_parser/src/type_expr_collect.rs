@@ -583,8 +583,7 @@ macro_rules! impl_type_expr_collection {
                 fields,
                 dyn_ty,
                 open,
-                optional_fields,
-                defaults: Default::default(),
+                extras: lang_ty::Extras::new(optional_fields, Default::default()),
             }))
         }
     };

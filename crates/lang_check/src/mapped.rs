@@ -128,8 +128,7 @@ impl CheckCtx<'_> {
             fields,
             dyn_ty,
             open: record.open,
-            optional_fields: mods.optional_fields(record),
-            defaults: Default::default(),
+            extras: lang_ty::Extras::new(mods.optional_fields(record), Default::default()),
         })))
     }
 
@@ -152,8 +151,7 @@ impl CheckCtx<'_> {
             fields: src_fields.clone(),
             dyn_ty: src_dyn,
             open: sup.open,
-            optional_fields: sup.optional_fields.clone(),
-            defaults: Default::default(),
+            extras: lang_ty::Extras::new(sup.optional_fields().clone(), Default::default()),
         }));
         self.constrain(src, src_shape)?;
 
@@ -269,12 +267,12 @@ impl CheckCtx<'_> {
                     .collect(),
                 dyn_ty: attr.dyn_ty.map(|d| go(self, d)),
                 open: attr.open,
-                optional_fields: attr.optional_fields.clone(),
-                defaults: attr
-                    .defaults
-                    .iter()
-                    .map(|(key, &default)| (key.clone(), go(self, default)))
-                    .collect(),
+                extras: lang_ty::Extras::new(
+                    attr.optional_fields().clone(),
+                    attr.defaults()
+                        .map(|(key, &default)| (key.clone(), go(self, default)))
+                        .collect(),
+                ),
             }),
             Ty::Neg(inner) => Ty::Neg(go(self, inner)),
             Ty::Pred(inner) => Ty::Pred(go(self, inner)),
@@ -509,8 +507,7 @@ fn map_output_src(arena: &mut TypeArena, src: TyRef, mapper: OutputMapper) -> Op
                 fields,
                 dyn_ty,
                 open: attr.open,
-                optional_fields: mods.optional_fields(&attr),
-                defaults: Default::default(),
+                extras: lang_ty::Extras::new(mods.optional_fields(&attr), Default::default()),
             })))
         }
         OutputTy::Union(members) => {
@@ -621,8 +618,7 @@ impl CheckCtx<'_> {
             fields,
             dyn_ty: None,
             open: true,
-            optional_fields: Default::default(),
-            defaults: Default::default(),
+            extras: Default::default(),
         }));
         self.constrain(src, shape)
     }

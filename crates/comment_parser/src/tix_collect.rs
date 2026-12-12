@@ -720,10 +720,7 @@ mod tests {
         match body {
             crate::ParsedTy::AttrSet(attr) => {
                 assert!(attr.fields.contains_key("x"), "should have field 'x'");
-                assert!(
-                    attr.optional_fields.contains("x"),
-                    "field 'x' should be optional"
-                );
+                assert!(attr.is_optional("x"), "field 'x' should be optional");
             }
             other => panic!("expected AttrSet, got: {other:?}"),
         }
@@ -737,8 +734,8 @@ mod tests {
             crate::ParsedTy::AttrSet(attr) => {
                 assert!(attr.fields.contains_key("x"));
                 assert!(attr.fields.contains_key("y"));
-                assert!(attr.optional_fields.contains("x"), "x should be optional");
-                assert!(!attr.optional_fields.contains("y"), "y should be required");
+                assert!(attr.is_optional("x"), "x should be optional");
+                assert!(!attr.is_optional("y"), "y should be required");
             }
             other => panic!("expected AttrSet, got: {other:?}"),
         }
@@ -750,7 +747,7 @@ mod tests {
         let (_, body) = expect_type_alias(&file.declarations, 0);
         match body {
             crate::ParsedTy::AttrSet(attr) => {
-                assert!(attr.optional_fields.contains("x"));
+                assert!(attr.is_optional("x"));
                 assert_eq!(
                     *attr.fields["x"].0,
                     crate::ParsedTy::Top,

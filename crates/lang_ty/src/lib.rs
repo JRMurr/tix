@@ -15,7 +15,7 @@ pub use arc_ty::{quote_str_lit, DisplayConfig, OutputTy, Substitutions, TyRef, P
 pub use arena::{
     import_from_arena, import_node_from_arena, OwnedTy, Signature, TypeArena, TypeDisplay,
 };
-pub use attrset::{AttrSetTy, MapMods};
+pub use attrset::{AttrSetTy, Extras, MapMods};
 use derive_more::Debug;
 pub use key_op::{display_key_set, KeyOp, KeySet, RecordKeys};
 pub use primitive::PrimitiveTy;
