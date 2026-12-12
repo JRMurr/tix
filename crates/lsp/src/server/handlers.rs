@@ -94,7 +94,8 @@ pub fn signature_help(
     })
 }
 
-/// Cross-file: may read import targets, through queries.
+/// Cross-file: may read import targets, through queries. Needs inference:
+/// config option keys resolve through the module's config type.
 pub fn goto_definition(
     db: &TixDatabase,
     _: &Ctx,
@@ -102,7 +103,7 @@ pub fn goto_definition(
 ) -> Deferred<Option<GotoDefinitionResponse>> {
     let pos = params.text_document_position_params;
     let uri = &pos.text_document.uri;
-    let Some(snap) = snapshot(db, uri, Need::Syntax) else {
+    let Some(snap) = snapshot(db, uri, Need::Inference) else {
         return ready(None);
     };
     let root = snap.syntax.parsed.tree();

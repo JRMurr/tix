@@ -322,6 +322,17 @@ impl LspTestHarness {
         .await
     }
 
+    /// Create a harness whose registry `make_registry` builds from the
+    /// workspace root (e.g. to register `@source` roots inside it).
+    pub async fn with_registry(
+        files: &[(&str, &str)],
+        make_registry: impl FnOnce(&Path) -> TypeAliasRegistry,
+    ) -> Self {
+        let workspace = TempProject::new(files);
+        let registry = make_registry(&workspace.root_dir());
+        Self::start(workspace, registry, None, ClientDiagnostics::Push).await
+    }
+
     /// Create a harness whose inferences bail once RSS exceeds `rss_limit_mb`.
     pub async fn with_rss_limit(files: &[(&str, &str)], rss_limit_mb: f64) -> Self {
         Self::start(
