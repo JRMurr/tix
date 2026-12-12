@@ -102,9 +102,9 @@ Casing matters: lowercase names like `a` and `b` are generic type variables (imp
 | `typeof varname` | Inferred type of a binding |
 | `typeof import("./path.nix")` | Inferred root type of another file |
 | `import("./path.nix").Name` | Type declaration from another file |
-| `Param(T)` | Parameter type of a function type |
-| `Return(T)` | Return type of a function type |
-| `T.key` | Field type from an attrset type |
+| `Param(T)` | Parameter type of a function type (also on type variables) |
+| `Return(T)` | Return type of a function type (also on type variables) |
+| `T.key` | Field type from an attrset type (also on type variables) |
 
 Precedence (low to high): `->` then `|` then `&` then atoms. Use parens to override.
 

@@ -9137,6 +9137,104 @@ fn field_access_on_alias() {
     assert_eq!(format!("{ty}"), "string");
 }
 
+// Type operators on generic vars extract by constraint instead of degrading.
+
+/// `f.name` on a stub generic: the result is linked to the argument's field.
+#[test]
+fn field_access_on_generic_covariant() {
+    let registry = registry_from_tix("val get :: f -> f.name;");
+    let ty = get_inferred_root_with_aliases("get { name = 1; }", &registry);
+    assert_eq!(format!("{ty}"), "int");
+}
+
+/// The operand is constrained to have the field, so a typo is a missing-field error.
+#[test]
+fn field_access_on_generic_missing_field() {
+    let registry = registry_from_tix("val get :: f -> f.name;");
+    let (_, result) = check_str_with_aliases("get { nmae = 1; }", &registry);
+    let err = result.expect_err("get on a record without `name` should error");
+    match &err.kind {
+        TixDiagnosticKind::MissingField {
+            field, suggestion, ..
+        } => {
+            assert_eq!(field.as_str(), "name");
+            assert_eq!(suggestion.as_deref(), Some("nmae"));
+        }
+        other => panic!("expected MissingField, got {other:?}"),
+    }
+}
+
+/// `f.name` in a contravariant position only gets the argument's field as a
+/// lower bound, so it never rejects a correct call (it is permissive).
+#[test]
+fn field_access_on_generic_contravariant() {
+    let registry = registry_from_tix("val put :: f -> f.name -> bool;");
+    let ty = get_inferred_root_with_aliases("put { name = 1; } 2", &registry);
+    assert_eq!(format!("{ty}"), "bool");
+}
+
+/// Generic type operators survive generalization of a module stub binding.
+#[test]
+fn field_access_on_generic_via_module() {
+    let registry = registry_from_tix("module lib { val get :: f -> f.name; }");
+    let nix = indoc! {"
+        let
+            /** type: lib :: Lib */
+            lib = import ./lib.nix;
+        in { a = lib.get { name = 1; }; b = lib.get { name = \"s\"; }; }
+    "};
+    let ty = get_inferred_root_with_aliases(nix, &registry);
+    assert_eq!(format!("{ty}"), "{ a: int, b: string }");
+}
+
+/// `Return(f)` on a stub generic is the argument's return type.
+#[test]
+fn return_of_generic_covariant() {
+    let registry = registry_from_tix("val ret :: f -> Return(f);");
+    let ty = get_inferred_root_with_aliases("ret (x: builtins.length x)", &registry);
+    assert_eq!(format!("{ty}"), "int");
+
+    // An unresolved overload's return is only displayed as `number` on the
+    // var itself; the result matches the explicit `(a -> b) -> b` signature.
+    let nix = "{ r = ret (x: x + 1); }";
+    let explicit = registry_from_tix("val ret :: (a -> b) -> b;");
+    let via_operator = get_inferred_root_with_aliases(nix, &registry);
+    let via_explicit = get_inferred_root_with_aliases(nix, &explicit);
+    assert_eq!(format!("{via_operator}"), format!("{via_explicit}"));
+}
+
+/// `Return(f)` in a contravariant position is permissive (lower bound only).
+#[test]
+fn return_of_generic_contravariant() {
+    let registry = registry_from_tix("val check :: f -> Return(f) -> bool;");
+    let ty = get_inferred_root_with_aliases("check (x: 1) 2", &registry);
+    assert_eq!(format!("{ty}"), "bool");
+}
+
+/// `Param(f)` in a contravariant position is checked against the argument's
+/// parameter type.
+#[test]
+fn param_of_generic_contravariant() {
+    let registry = registry_from_tix("val apply :: f -> Param(f) -> Return(f);");
+    let ty = get_inferred_root_with_aliases("apply (x: x.a) { a = 1; }", &registry);
+    assert_eq!(format!("{ty}"), "int");
+
+    let (_, result) = check_str_with_aliases("apply (x: x.a) 1", &registry);
+    assert!(result.is_err(), "int is not a valid Param of `x: x.a`");
+}
+
+/// `Param(f)` in a covariant position only gets the argument's parameter as an
+/// upper bound, like the explicit `(a -> b) -> a`: permissive, never an error.
+#[test]
+fn param_of_generic_covariant() {
+    let nix = "let p = par (x: x.a); in p.b";
+    let operator = registry_from_tix("val par :: f -> Param(f);");
+    let explicit = registry_from_tix("val par :: (a -> b) -> a;");
+    let via_operator = get_inferred_root_with_aliases(nix, &operator);
+    let via_explicit = get_inferred_root_with_aliases(nix, &explicit);
+    assert_eq!(format!("{via_operator}"), format!("{via_explicit}"));
+}
+
 // ==============================================================================
 // Cross-file type imports: import("./path.nix").TypeName
 // ==============================================================================

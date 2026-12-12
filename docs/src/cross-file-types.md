@@ -51,6 +51,18 @@ Extract the type of a field from an attrset type:
 
 Chained access works: `Config.meta.name` extracts nested fields.
 
+### On Generic Type Variables
+
+The operators also apply to type variables, so generic stubs keep the link to the argument:
+
+```tix
+val get :: f -> f.name;            # get { name = 1; } → int; get { nmae = 1; } → missing field `name`
+val ret :: f -> Return(f);         # ret (x: builtins.length x) → int
+val apply :: f -> Param(f) -> Return(f);  # apply (x: x.a) 1 → error
+```
+
+`f.key` and `Return(f)` are exact where the result is produced (e.g. a return type); `Param(f)` is exact where it is consumed (e.g. a parameter type). In the opposite position the result is not checked against the argument.
+
 ## Cross-File Type Imports
 
 ### `import("./path.nix").TypeName`

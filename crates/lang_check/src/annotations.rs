@@ -749,29 +749,43 @@ impl CheckCtx<'_> {
     }
 
     /// Extract the parameter type from a TyId that should be a Lambda.
-    /// Follows Named wrappers and single-lower-bound variables.
+    /// On a type variable `f`, returns β with `f <: β -> ⊤` (see `extract_by_constraint`).
     pub(crate) fn extract_param_ty(&mut self, ty: TyId) -> TyId {
         match self.types.storage.get(ty).clone() {
             crate::storage::TypeEntry::Concrete(Ty::Lambda { param, .. }) => param,
             crate::storage::TypeEntry::Concrete(Ty::Named(_, inner)) => {
                 self.extract_param_ty(inner)
             }
+            crate::storage::TypeEntry::Variable(_) => {
+                self.extract_by_constraint(ty, |this, param| {
+                    let body = this.new_var();
+                    Ty::Lambda { param, body }
+                })
+            }
             _ => self.new_var(), // Not a function — degrade
         }
     }
 
     /// Extract the return type from a TyId that should be a Lambda.
+    /// On a type variable `f`, returns β with `f <: ⊤ -> β`.
     pub(crate) fn extract_return_ty(&mut self, ty: TyId) -> TyId {
         match self.types.storage.get(ty).clone() {
             crate::storage::TypeEntry::Concrete(Ty::Lambda { body, .. }) => body,
             crate::storage::TypeEntry::Concrete(Ty::Named(_, inner)) => {
                 self.extract_return_ty(inner)
             }
+            crate::storage::TypeEntry::Variable(_) => {
+                self.extract_by_constraint(ty, |this, body| {
+                    let param = this.new_var();
+                    Ty::Lambda { param, body }
+                })
+            }
             _ => self.new_var(),
         }
     }
 
     /// Extract a field's type from a TyId that should be an AttrSet.
+    /// On a type variable `f`, returns β with `f <: { key: β, ... }`.
     pub(crate) fn extract_field_ty(&mut self, ty: TyId, key: &str) -> TyId {
         match self.types.storage.get(ty).clone() {
             crate::storage::TypeEntry::Concrete(Ty::AttrSet(ref attr)) => {
@@ -784,8 +798,48 @@ impl CheckCtx<'_> {
             crate::storage::TypeEntry::Concrete(Ty::Named(_, inner)) => {
                 self.extract_field_ty(inner, key)
             }
+            crate::storage::TypeEntry::Variable(_) => self.extract_by_constraint(ty, |_, field| {
+                Ty::AttrSet(lang_ty::AttrSetTy {
+                    fields: [(SmolStr::from(key), field)].into_iter().collect(),
+                    dyn_ty: None,
+                    open: true,
+                    optional_fields: Default::default(),
+                })
+            }),
             _ => self.new_var(),
         }
+    }
+
+    /// Type operator on a type variable `operand`: return a fresh β and
+    /// constrain `operand <: shape(β)`, where `shape` places β at the
+    /// extracted position and ⊤ (an unbounded var) elsewhere.
+    ///
+    /// The operand's lower bounds (the actual argument) then flow into β
+    /// through `shape`. For `.key` and `Return` β receives lower bounds, so it
+    /// is exact in covariant positions; for `Param` β receives upper bounds,
+    /// so it is exact in contravariant positions. The reverse bound is not
+    /// expressible as a subtyping constraint on `operand`, so in the opposite
+    /// position β is permissive (never rejects a correct use).
+    ///
+    /// The constraint lives on this instance's vars, so each `intern_fresh_ty`
+    /// call (global vals) gets its own; generalized bindings (module stubs)
+    /// carry it through extrusion as an upper bound of the operand.
+    fn extract_by_constraint(
+        &mut self,
+        operand: TyId,
+        shape: impl FnOnce(&mut Self, TyId) -> Ty<TyId>,
+    ) -> TyId {
+        let extracted = self.new_var();
+        let shape = shape(self, extracted);
+        let shape = self.alloc_concrete(shape);
+
+        // Only fails if the operand already has incompatible lower bounds;
+        // the extracted var then stays unbounded, as before.
+        if let Err(err) = self.constrain(operand, shape) {
+            log::debug!("type operator on {operand:?} failed to constrain: {err:?}");
+        }
+
+        extracted
     }
 
     /// Check whether a lambda expression has a `/** context: <name> */` doc
