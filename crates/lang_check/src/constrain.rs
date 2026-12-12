@@ -29,13 +29,14 @@
 // directional constraints preserve the subtyping relationship and naturally
 // produce union/intersection types during canonicalization.
 
-use super::{CheckCtx, InferenceError, LocatedError, TyId};
+use super::{CheckCtx, InferenceError, LocatedError, Polarity, TyId};
 
+use crate::mapped::MapTy;
 use crate::storage::TypeEntry;
 use lang_ty::{
     arc_ty::OutputTy,
     disjoint::{are_shapes_disjoint, ConstructorShape},
-    AttrSetTy, OwnedTy, Ty, TyRef, TypeArena,
+    AttrSetTy, KeyOp, OwnedTy, PrimitiveTy, Ty, TyRef, TypeArena,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -44,6 +45,21 @@ use smol_str::SmolStr;
 /// decomposition (separate Frozen wrappers for param/body). Below this
 /// threshold, full interning preserves TyVar sharing for polymorphic types.
 const FROZEN_LAMBDA_FIELD_THRESHOLD: usize = 64;
+
+/// What union routing counts as ruling a member out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Disjointness {
+    /// Any provable disjointness, including missing or extra record fields.
+    Full,
+    /// Only a shared record field with disjoint types (the union's tag) or
+    /// a required field the value lacks. Extra fields and other field
+    /// mismatches don't count, so the error is reported against the member
+    /// the value was meant for.
+    Intended,
+}
+
+/// How deep union-routing disjointness follows aliases, unions and bounds.
+const MAX_DISJOINT_DEPTH: u8 = 8;
 
 impl CheckCtx<'_> {
     /// Constrain sub <: sup, locating any error at the current expression.
@@ -92,6 +108,12 @@ impl CheckCtx<'_> {
         let sub = self.demote_pred(sub);
         let sup = self.demote_pred(sup);
 
+        // A string literal expression's type bounds others from below only.
+        // Where `constrain_equal` (or an annotation check) makes it an upper
+        // bound, it stands for `string`: `"a" < "b"` must not require
+        // `"b" <: "a"`.
+        let sup = self.demote_value_lit(sup);
+
         // Reflexivity: identical ids are trivially subtypes.
         if sub == sup {
             return Ok(());
@@ -105,7 +127,7 @@ impl CheckCtx<'_> {
         // Guard against stack overflow: constrain() recurses through variable
         // bounds chains and structural children, which can be very deep on
         // complex type graphs.
-        lang_ast::stack::with_stack(|| {
+        let result = lang_ast::stack::with_stack(|| {
             // Check entry discriminants without cloning. We only clone the data
             // we actually need for each case: bounds Vecs for variables (cheap —
             // Vec<TyId> is Vec<u32>), or the full Ty for concrete types.
@@ -123,15 +145,7 @@ impl CheckCtx<'_> {
                         self.current_expr = expr;
                     }
                     self.types.storage.add_upper_bound(sub, sup);
-                    // Propagate the default-param marker: if sub is a marked
-                    // pattern-field param (`? default`), its lower bounds carry
-                    // the default's null which will propagate to sup below.
-                    // Mark sup so canonicalization's empty-fallback recognizes
-                    // sup's inherited null as default-derived rather than as
-                    // a stub-declared lower bound.
-                    if sup_is_var && self.types.storage.is_default_marked_param(sub) {
-                        self.types.storage.mark_default_param(sup);
-                    }
+                    self.lower_escapes_into(sub, sup);
                     // Clone just the bounds Vec (Vec<TyId> ~ Vec<u32>, cheap)
                     // to release the borrow on storage before recursive calls.
                     let lower_bounds = self
@@ -152,6 +166,7 @@ impl CheckCtx<'_> {
                         self.current_expr = expr;
                     }
                     self.types.storage.add_lower_bound(sup, sub);
+                    self.lower_escapes_into(sup, sub);
                     let upper_bounds = self
                         .types
                         .storage
@@ -168,7 +183,17 @@ impl CheckCtx<'_> {
                 // Both concrete — structural subtyping.
                 (false, false) => self.constrain_concrete(sub, sup),
             }
-        })
+        });
+
+        // Atoms (primitives, literals) are interned, so the same failing
+        // atom pair recurs at unrelated sites (`stringLength null` twice):
+        // check it again next time. Other failed pairs stay cached: they
+        // only recur when linking variables re-walks bounds that already
+        // failed, and re-reporting those would hide the new site's error.
+        if result.is_err() && self.is_atom(sub) && self.is_atom(sup) {
+            self.types.constrain_cache.remove(&(sub, sup));
+        }
+        result
     }
 
     /// `bool` if `ty` is a predicate type, `ty` otherwise.
@@ -178,6 +203,15 @@ impl CheckCtx<'_> {
         }
 
         self.alloc_prim(lang_ty::PrimitiveTy::Bool)
+    }
+
+    /// `string` if `ty` is the literal type of a string literal expression.
+    fn demote_value_lit(&mut self, ty: TyId) -> TyId {
+        if !self.types.storage.is_value_lit(ty) {
+            return ty;
+        }
+
+        self.alloc_prim(PrimitiveTy::String)
     }
 
     /// Structural subtyping between two concrete types.
@@ -306,6 +340,10 @@ impl CheckCtx<'_> {
             // Primitive subtyping: Int <: Number, Float <: Number.
             (Ty::Primitive(p1), Ty::Primitive(p2)) if p1.is_subtype_of(p2) => Ok(()),
 
+            // Literal strings: `"a" <: "a"` and `"a" <: string`.
+            (Ty::StrLit(a), Ty::StrLit(b)) if a == b => Ok(()),
+            (Ty::StrLit(_), Ty::Primitive(PrimitiveTy::String)) => Ok(()),
+
             // ── Negation rules (BAS) ────────────────────────────────────────
             //
             // Neg(A) <: Neg(B) iff B <: A (contravariant flip).
@@ -352,6 +390,34 @@ impl CheckCtx<'_> {
                 let (a, b) = (*a, *b);
                 self.constrain(a, sup_id)?;
                 self.constrain(b, sup_id)
+            }
+
+            // ── Key operators ───────────────────────────────────────────────
+            //
+            // Same placement as Map below: after set-op decomposition.
+            (Ty::KeyOp(op), sup) => {
+                let (op, sup) = (op.clone(), sup.clone());
+                self.constrain_key_op_sub(sub_id, &op, sup_id, &sup)
+            }
+            (sub, Ty::KeyOp(op)) if !matches!(sub, Ty::Inter(..)) => {
+                let (sub, op) = (sub.clone(), op.clone());
+                self.constrain_key_op_sup(&sub, sub_id, &op)
+            }
+
+            // ── Mapped types ────────────────────────────────────────────────
+            //
+            // After set-op decomposition: a Map sub meets a record, Map, union
+            // or constructor; a Map sup meets anything but an intersection
+            // (variable isolation below handles that).
+            (Ty::Map { src, mapper, mods }, sup) => {
+                let map = MapTy::new(*src, *mapper, *mods);
+                let sup = sup.clone();
+                self.constrain_map_sub(sub_id, map, sup_id, &sup)
+            }
+            (sub, Ty::Map { src, mapper, mods }) if !matches!(sub, Ty::Inter(..)) => {
+                let map = MapTy::new(*src, *mapper, *mods);
+                let sub = sub.clone();
+                self.constrain_map_sup(&sub, sub_id, map)
             }
 
             // Intersection on LHS — the "annoying" case (MLstruct-style).
@@ -437,6 +503,10 @@ impl CheckCtx<'_> {
                         sup.clone(),
                     ))));
                 }
+                // C <: U already gives α ∧ C <: U, whatever α is.
+                if self.is_prim_below_sup(b, sup) {
+                    return Ok(());
+                }
                 // α ∧ C <: U → α <: U ∨ ¬C (α side absorbs the constraint)
                 let neg_b = self.alloc_concrete(Ty::Neg(b));
                 // Union absorption: (A ∨ B) ∨ B = A ∨ B. If sup_id's union
@@ -458,6 +528,9 @@ impl CheckCtx<'_> {
                         Ty::Inter(a, b),
                         sup.clone(),
                     ))));
+                }
+                if self.is_prim_below_sup(a, sup) {
+                    return Ok(());
                 }
                 // C ∧ α <: U → α <: U ∨ ¬C
                 let neg_a = self.alloc_concrete(Ty::Neg(a));
@@ -499,6 +572,29 @@ impl CheckCtx<'_> {
                     })
             }
             TypeEntry::Concrete(ty) => are_types_disjoint(ty, sup),
+            _ => false,
+        }
+    }
+
+    /// Whether a concrete (possibly composed `Inter`) narrowing `id` has a
+    /// primitive member that is a subtype of a primitive `sup`. Then `id <: sup`,
+    /// since `A ∧ B ⊆ A`.
+    fn is_prim_below_sup(&self, id: TyId, sup: &Ty<TyId>) -> bool {
+        let Ty::Primitive(sup_prim) = sup else {
+            return false;
+        };
+
+        match self.types.storage.get(id) {
+            TypeEntry::Concrete(Ty::Inter(a, b)) => {
+                let (a, b) = (*a, *b);
+                lang_ast::stack::with_stack(|| {
+                    self.is_prim_below_sup(a, sup) || self.is_prim_below_sup(b, sup)
+                })
+            }
+            TypeEntry::Concrete(Ty::Primitive(prim)) => {
+                prim == sup_prim || prim.is_subtype_of(sup_prim)
+            }
+            TypeEntry::Concrete(Ty::StrLit(_)) => *sup_prim == PrimitiveTy::String,
             _ => false,
         }
     }
@@ -570,7 +666,7 @@ impl CheckCtx<'_> {
     /// Uses a two-phase approach: try concrete match first, fall to variable.
     /// This avoids speculative constraint tries which would cause spurious
     /// bounds (the constrain_cache is non-rollbackable).
-    fn constrain_rhs_union(
+    pub(crate) fn constrain_rhs_union(
         &mut self,
         sub: &Ty<TyId>,
         a: TyId,
@@ -598,27 +694,54 @@ impl CheckCtx<'_> {
             }
             // Both concrete: use disjointness analysis.
             (false, false) => {
+                let disjoint_a = self.is_disjoint_from_member(sub, a, Disjointness::Full, 0);
+                let disjoint_b = self.is_disjoint_from_member(sub, b, Disjointness::Full, 0);
+
                 // Borrow both entries just long enough to compute the
-                // routing predicates — no clones.
-                let (a_ty, b_ty) = (self.types.concrete_ref(a), self.types.concrete_ref(b));
-                let disjoint_a = are_types_disjoint(sub, a_ty);
-                let disjoint_b = are_types_disjoint(sub, b_ty);
+                // tiebreak predicates — no clones.
+                let (a_ty, b_ty) = (
+                    self.types.concrete_ref(self.unwrap_named(a)),
+                    self.types.concrete_ref(self.unwrap_named(b)),
+                );
                 let disc_a = discriminant_matches(sub, a_ty);
                 let disc_b = discriminant_matches(sub, b_ty);
+                let neg_a = matches!(a_ty, Ty::Neg(_));
+                let neg_b = matches!(b_ty, Ty::Neg(_));
 
                 match (disjoint_a, disjoint_b) {
                     (true, false) => self.constrain(sub_id, b),
                     (false, true) => self.constrain(sub_id, a),
-                    (true, true) => Err(InferenceError::TypeMismatch(Box::new((
-                        sub.clone(),
-                        Ty::Union(a, b),
-                    )))),
+                    (true, true) => {
+                        // Nothing fits. If one member is the intended one,
+                        // report against it (`unexpected field default`)
+                        // rather than against the whole union.
+                        let tag_a = self.is_disjoint_from_member(sub, a, Disjointness::Intended, 0);
+                        let tag_b = self.is_disjoint_from_member(sub, b, Disjointness::Intended, 0);
+                        match (tag_a, tag_b) {
+                            (false, true) => self.constrain(sub_id, a),
+                            (true, false) => self.constrain(sub_id, b),
+                            _ => Err(InferenceError::TypeMismatch(Box::new((
+                                sub.clone(),
+                                Ty::Union(a, b),
+                            )))),
+                        }
+                    }
                     (false, false) => {
                         // Tiebreaker: same-constructor match.
                         if disc_a && !disc_b {
                             self.constrain(sub_id, a)
                         } else if disc_b && !disc_a {
                             self.constrain(sub_id, b)
+                        } else if !disc_a && !disc_b && neg_a != neg_b {
+                            // Prefer the positive side: in
+                            // `({ d?: e, ... } | ~{ ... }) | ~{ d: f, ... }`
+                            // (an `or` select under `? d`), a record fits the
+                            // left. One member is never stricter than both.
+                            if neg_b {
+                                self.constrain(sub_id, a)
+                            } else {
+                                self.constrain(sub_id, b)
+                            }
                         } else {
                             // Can't route deterministically — constrain to both.
                             // Sound but over-constraining.
@@ -635,6 +758,151 @@ impl CheckCtx<'_> {
                 self.constrain(sub_id, a)?;
                 self.constrain(sub_id, b)
             }
+        }
+    }
+
+    /// An interned leaf type: a primitive or a literal string.
+    fn is_atom(&self, ty: TyId) -> bool {
+        matches!(
+            self.types.storage.get(ty),
+            TypeEntry::Concrete(Ty::Primitive(_) | Ty::StrLit(_))
+        )
+    }
+
+    /// Follow `Named` wrappers to the aliased type.
+    fn unwrap_named(&self, mut ty: TyId) -> TyId {
+        while let TypeEntry::Concrete(Ty::Named(_, inner)) = self.types.storage.get(ty) {
+            ty = *inner;
+        }
+        ty
+    }
+
+    /// Whether concrete `sub` provably can't be a value of union member
+    /// `member`. Sees through aliases and nested unions, and treats records
+    /// as disjoint when a shared field's types are (`type: "bool"` vs
+    /// `type?: "string"`), so discriminated unions route by their tag.
+    fn is_disjoint_from_member(
+        &self,
+        sub: &Ty<TyId>,
+        member: TyId,
+        mode: Disjointness,
+        depth: u8,
+    ) -> bool {
+        if depth > MAX_DISJOINT_DEPTH {
+            return false;
+        }
+
+        let member = self.unwrap_named(member);
+        let TypeEntry::Concrete(member_ty) = self.types.storage.get(member) else {
+            return false;
+        };
+
+        match member_ty {
+            Ty::Union(x, y) => {
+                self.is_disjoint_from_member(sub, *x, mode, depth + 1)
+                    && self.is_disjoint_from_member(sub, *y, mode, depth + 1)
+            }
+            // A record is never a `~{ ... }` (the `or` select's non-attrset side).
+            Ty::Neg(inner) => is_record_like(sub) && self.is_any_attrset(*inner),
+            Ty::AttrSet(sup_attr) => {
+                if mode == Disjointness::Full && are_types_disjoint(sub, member_ty) {
+                    return true;
+                }
+
+                let Ty::AttrSet(sub_attr) = sub else {
+                    return false;
+                };
+
+                let lacks_required = !sub_attr.open
+                    && sub_attr.dyn_ty.is_none()
+                    && sup_attr.fields.keys().any(|key| {
+                        !sub_attr.fields.contains_key(key) && !sup_attr.is_optional(key)
+                    });
+                if lacks_required {
+                    return true;
+                }
+
+                sub_attr.fields.iter().any(|(key, &sub_field)| {
+                    let Some(&sup_field) = sup_attr.fields.get(key) else {
+                        return false;
+                    };
+
+                    let counts = mode == Disjointness::Full || self.is_tag(sup_field);
+                    counts && self.are_fields_disjoint(sub_field, sup_field)
+                })
+            }
+            _ => are_types_disjoint(sub, member_ty),
+        }
+    }
+
+    /// `{ ... }`: every attrset.
+    fn is_any_attrset(&self, ty: TyId) -> bool {
+        matches!(
+            self.types.storage.get(self.unwrap_named(ty)),
+            TypeEntry::Concrete(Ty::AttrSet(attr))
+                if attr.open && attr.fields.is_empty() && attr.dyn_ty.is_none()
+        )
+    }
+
+    /// Whether a record field's type is a tag: literal strings only.
+    fn is_tag(&self, field: TyId) -> bool {
+        self.disjoint_atoms(field, Polarity::Negative, 0)
+            .is_some_and(|atoms| {
+                atoms
+                    .iter()
+                    .all(|&atom| matches!(self.types.concrete_ref(atom), Ty::StrLit(_)))
+            })
+    }
+
+    /// Whether every concrete type a sub field can hold is disjoint from
+    /// every member of the sup field's type. Unknown (unbounded) types are
+    /// never disjoint.
+    fn are_fields_disjoint(&self, sub_field: TyId, sup_field: TyId) -> bool {
+        let (Some(sub_atoms), Some(sup_atoms)) = (
+            self.disjoint_atoms(sub_field, Polarity::Positive, 0),
+            self.disjoint_atoms(sup_field, Polarity::Negative, 0),
+        ) else {
+            return false;
+        };
+
+        sub_atoms.iter().all(|&sub_atom| {
+            sup_atoms.iter().all(|&sup_atom| {
+                are_types_disjoint(
+                    self.types.concrete_ref(sub_atom),
+                    self.types.concrete_ref(sup_atom),
+                )
+            })
+        })
+    }
+
+    /// The concrete non-union types `ty` stands for: through aliases and
+    /// unions, and for a sub-side variable its concrete lower bounds. `None`
+    /// when unknown.
+    fn disjoint_atoms(&self, ty: TyId, polarity: Polarity, depth: u8) -> Option<Vec<TyId>> {
+        if depth > MAX_DISJOINT_DEPTH {
+            return None;
+        }
+
+        let ty = self.unwrap_named(ty);
+        match self.types.storage.get(ty) {
+            TypeEntry::Concrete(Ty::Union(x, y)) => {
+                let mut atoms = self.disjoint_atoms(*x, polarity, depth + 1)?;
+                atoms.extend(self.disjoint_atoms(*y, polarity, depth + 1)?);
+                Some(atoms)
+            }
+            TypeEntry::Concrete(_) => Some(vec![ty]),
+            TypeEntry::Variable(var) if polarity == Polarity::Positive => {
+                if var.lower_bounds.is_empty() {
+                    return None;
+                }
+
+                let mut atoms = Vec::new();
+                for &lower in &var.lower_bounds {
+                    atoms.extend(self.disjoint_atoms(lower, polarity, depth + 1)?);
+                }
+                Some(atoms)
+            }
+            TypeEntry::Variable(_) => None,
         }
     }
 
@@ -656,12 +924,19 @@ impl CheckCtx<'_> {
             match sub_attr.fields.get(key) {
                 Some(&sub_field) => pairs.push((sub_field, sup_field)),
                 None => {
+                    // The argument may omit the field: a pattern default
+                    // then takes its place.
+                    if let Some(&default) = sup_attr.default_of(key) {
+                        if !self.failed_defaults.contains(&default) {
+                            pairs.push((default, sup_field));
+                        }
+                    }
                     // If the sub has a dyn_ty, use it to satisfy the missing
                     // named field: dyn_ty represents the type of any field not
                     // explicitly listed, so sub.dyn_ty <: sup_field must hold.
                     if let Some(sub_dyn) = sub_attr.dyn_ty {
                         pairs.push((sub_dyn, sup_field));
-                    } else if !sub_attr.open && !sup_attr.optional_fields.contains(key) {
+                    } else if !sub_attr.open && !sup_attr.is_optional(key) {
                         // Skip the error if the field is optional in the supertype
                         // (it has a default value in the lambda pattern).
                         return Err(InferenceError::MissingField {
@@ -682,10 +957,36 @@ impl CheckCtx<'_> {
             }
         }
 
+        // A closed sup without a dyn field accepts no other fields: Nix rejects
+        // `({ a }: a) { a = 1; b = 2; }` with "unexpected argument". Only the
+        // sub's named fields are known to exist, so its open rest and dyn
+        // fields can't be rejected.
+        if !sup_attr.open && sup_attr.dyn_ty.is_none() {
+            if let Some(extra) = sub_attr
+                .fields
+                .keys()
+                .find(|key| !sup_attr.fields.contains_key(*key))
+            {
+                return Err(InferenceError::UnexpectedField {
+                    field: extra.clone(),
+                    expected: sup_attr.fields.keys().cloned().collect(),
+                });
+            }
+        }
+
         // Propagate dyn_ty constraints: if both attrsets have a dynamic field
         // type, the sub's dyn_ty must be a subtype of the sup's dyn_ty.
         if let (Some(sub_dyn), Some(sup_dyn)) = (sub_attr.dyn_ty, sup_attr.dyn_ty) {
             pairs.push((sub_dyn, sup_dyn));
+        }
+
+        // Sub fields the sup doesn't name fall under the sup's dyn_ty.
+        if let Some(sup_dyn) = sup_attr.dyn_ty {
+            for (key, &sub_field) in &sub_attr.fields {
+                if !sup_attr.fields.contains_key(key) {
+                    pairs.push((sub_field, sup_dyn));
+                }
+            }
         }
 
         for (sub_field, sup_field) in pairs {
@@ -722,11 +1023,16 @@ impl CheckCtx<'_> {
                             self.constrain(field_ty, *sup_field)?;
                         }
                         None => {
+                            if let Some(&default) = sup_attr.default_of(key) {
+                                if !self.failed_defaults.contains(&default) {
+                                    self.constrain(default, *sup_field)?;
+                                }
+                            }
                             if let Some(frozen_dyn) = frozen_attr.dyn_ty {
                                 let dyn_owned = OwnedTy::new(owned.arena.clone(), frozen_dyn);
                                 let dyn_ty = self.intern_frozen_owned_ty(&dyn_owned);
                                 self.constrain(dyn_ty, *sup_field)?;
-                            } else if !frozen_attr.open && !sup_attr.optional_fields.contains(key) {
+                            } else if !frozen_attr.open && !sup_attr.is_optional(key) {
                                 return Err(InferenceError::MissingField {
                                     field: key.clone(),
                                     available: frozen_attr.fields.keys().cloned().collect(),
@@ -736,11 +1042,39 @@ impl CheckCtx<'_> {
                     }
                 }
 
+                // Same rules as `constrain_attrsets`: a closed sup without a
+                // dyn field rejects fields it doesn't name.
+                if !sup_attr.open && sup_attr.dyn_ty.is_none() {
+                    if let Some(extra) = frozen_attr
+                        .fields
+                        .keys()
+                        .find(|key| !sup_attr.fields.contains_key(*key))
+                    {
+                        return Err(InferenceError::UnexpectedField {
+                            field: extra.clone(),
+                            expected: sup_attr.fields.keys().cloned().collect(),
+                        });
+                    }
+                }
+
                 // Propagate dyn_ty constraints.
                 if let (Some(frozen_dyn), Some(sup_dyn)) = (frozen_attr.dyn_ty, sup_attr.dyn_ty) {
                     let dyn_owned = OwnedTy::new(owned.arena.clone(), frozen_dyn);
                     let dyn_ty = self.intern_frozen_owned_ty(&dyn_owned);
                     self.constrain(dyn_ty, sup_dyn)?;
+                }
+
+                // Fields the sup doesn't name fall under the sup's dyn_ty.
+                if let Some(sup_dyn) = sup_attr.dyn_ty {
+                    for (key, &frozen_field_ref) in &frozen_attr.fields {
+                        if sup_attr.fields.contains_key(key) {
+                            continue;
+                        }
+
+                        let field_owned = OwnedTy::new(owned.arena.clone(), frozen_field_ref);
+                        let field_ty = self.intern_frozen_owned_ty(&field_owned);
+                        self.constrain(field_ty, sup_dyn)?;
+                    }
                 }
 
                 Ok(())
@@ -916,9 +1250,27 @@ fn is_concrete_compatible(sub: &Ty<TyId>, target: &TypeEntry) -> bool {
     }
 }
 
+/// A record, a Map or a key operator producing a record.
+fn is_record_like(ty: &Ty<TyId>) -> bool {
+    match ty {
+        Ty::AttrSet(_) | Ty::Map { .. } => true,
+        Ty::KeyOp(op) => op.is_record(),
+        _ => false,
+    }
+}
+
 /// Check if two types have the same top-level constructor (discriminant).
+/// A Map is a record; a literal string and `Keys(..)` are primitives.
 fn discriminant_matches(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
+    let prim_or_lit = |ty: &Ty<TyId>| {
+        matches!(
+            ty,
+            Ty::Primitive(_) | Ty::StrLit(_) | Ty::KeyOp(KeyOp::Keys(_))
+        )
+    };
     std::mem::discriminant(a) == std::mem::discriminant(b)
+        || (is_record_like(a) && is_record_like(b))
+        || (prim_or_lit(a) && prim_or_lit(b))
 }
 
 /// Check whether two concrete types are provably disjoint (their intersection
@@ -936,14 +1288,25 @@ fn are_types_disjoint(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
     let a_keys: SmallVec<[SmolStr; 8]>;
     let b_keys: SmallVec<[SmolStr; 8]>;
 
+    // A Map is a record whose keys are not known here.
+    let no_optional = std::collections::BTreeSet::new();
+    let map_shape = || ConstructorShape::AttrSet {
+        field_keys: &[],
+        open: true,
+        optional: &no_optional,
+    };
+
     let a_shape = match a {
         Ty::Primitive(p) => ConstructorShape::Primitive(*p),
+        Ty::StrLit(text) => ConstructorShape::StrLit(text),
+        Ty::KeyOp(KeyOp::Keys(_)) => ConstructorShape::Primitive(PrimitiveTy::String),
+        ty if is_record_like(ty) && !matches!(ty, Ty::AttrSet(_)) => map_shape(),
         Ty::AttrSet(attr) => {
             a_keys = attr.fields.keys().cloned().collect();
             ConstructorShape::AttrSet {
                 field_keys: &a_keys,
-                open: attr.open,
-                optional: &attr.optional_fields,
+                open: attr.open || attr.dyn_ty.is_some(),
+                optional: attr.optional_fields(),
             }
         }
         Ty::List(_) => ConstructorShape::List,
@@ -954,12 +1317,15 @@ fn are_types_disjoint(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
 
     let b_shape = match b {
         Ty::Primitive(p) => ConstructorShape::Primitive(*p),
+        Ty::StrLit(text) => ConstructorShape::StrLit(text),
+        Ty::KeyOp(KeyOp::Keys(_)) => ConstructorShape::Primitive(PrimitiveTy::String),
+        ty if is_record_like(ty) && !matches!(ty, Ty::AttrSet(_)) => map_shape(),
         Ty::AttrSet(attr) => {
             b_keys = attr.fields.keys().cloned().collect();
             ConstructorShape::AttrSet {
                 field_keys: &b_keys,
-                open: attr.open,
-                optional: &attr.optional_fields,
+                open: attr.open || attr.dyn_ty.is_some(),
+                optional: attr.optional_fields(),
             }
         }
         Ty::List(_) => ConstructorShape::List,

@@ -12,6 +12,8 @@ pub mod imports;
 mod infer;
 pub use infer::rss_mb;
 pub(crate) mod infer_expr;
+mod key_ops;
+mod mapped;
 mod narrow;
 mod operators;
 mod predicate;
@@ -26,6 +28,15 @@ mod pbt;
 
 #[cfg(test)]
 mod signature_tests;
+
+#[cfg(test)]
+mod alias_app_tests;
+
+#[cfg(test)]
+mod stress_programs;
+
+#[cfg(test)]
+mod scaling_tests;
 
 use aliases::TypeAliasRegistry;
 use comment_parser::{ParsedTy, TypeVarValue};
@@ -77,15 +88,26 @@ fn collect_typeof_names(ty: &ParsedTy, out: &mut HashSet<smol_str::SmolStr>) {
         ParsedTy::Param(inner)
         | ParsedTy::Return(inner)
         | ParsedTy::Pred(inner)
+        | ParsedTy::Neg(inner)
         | ParsedTy::FieldAccess(inner, _) => {
             collect_typeof_names(&inner.0, out);
         }
-        ParsedTy::Lambda { param, body } => {
+        ParsedTy::Lambda { param, body }
+        | ParsedTy::Map {
+            src: param,
+            mapper: body,
+            ..
+        } => {
             collect_typeof_names(&param.0, out);
             collect_typeof_names(&body.0, out);
         }
         ParsedTy::List(inner) => {
             collect_typeof_names(&inner.0, out);
+        }
+        ParsedTy::KeyOp(op) => {
+            for arg in op.args().chain(op.key_set()) {
+                collect_typeof_names(&arg.0, out);
+            }
         }
         ParsedTy::AttrSet(attr) => {
             for val in attr.fields.values() {
@@ -99,6 +121,9 @@ fn collect_typeof_names(ty: &ParsedTy, out: &mut HashSet<smol_str::SmolStr>) {
             for m in members {
                 collect_typeof_names(&m.0, out);
             }
+        }
+        ParsedTy::Abs { .. } | ParsedTy::App { .. } => {
+            ty.for_each_child(&mut |child| collect_typeof_names(child, out));
         }
         // Leaf variants: Primitive, TyVar, Top, Bottom, ImportType, TypeOfImport
         _ => {}
@@ -136,6 +161,7 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
 
     match arena.get(ty_ref) {
         OutputTy::Primitive(p) => ParsedTy::Primitive(*p),
+        OutputTy::StrLit(text) => ParsedTy::StrLit(text.clone()),
         OutputTy::TyVar(n) => {
             // Map variable index to a letter name: 0→"a", 1→"b", ...
             let letter = (b'a' + (*n as u8 % 26)) as char;
@@ -164,11 +190,20 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
             let dyn_ty = attr
                 .dyn_ty
                 .map(|d| ParsedTyRef::from(output_ty_to_parsed_ty(arena, d)));
+            let defaults = attr
+                .defaults()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        ParsedTyRef::from(output_ty_to_parsed_ty(arena, *v)),
+                    )
+                })
+                .collect();
             ParsedTy::AttrSet(lang_ty::AttrSetTy {
                 fields,
                 dyn_ty,
                 open: attr.open,
-                optional_fields: attr.optional_fields.clone(),
+                extras: lang_ty::Extras::new(attr.optional_fields().clone(), defaults),
             })
         }
         OutputTy::Union(members) => ParsedTy::Union(
@@ -184,10 +219,24 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
                 .collect(),
         ),
         OutputTy::Named(_, inner) => output_ty_to_parsed_ty(arena, *inner),
-        OutputTy::Neg(_) => ParsedTy::Top, // approximation
+        OutputTy::Neg(inner) => {
+            ParsedTy::Neg(ParsedTyRef::from(output_ty_to_parsed_ty(arena, *inner)))
+        }
         OutputTy::Pred(asserted) => {
             ParsedTy::Pred(ParsedTyRef::from(output_ty_to_parsed_ty(arena, *asserted)))
         }
+        OutputTy::Map { src, mapper, mods } => ParsedTy::Map {
+            src: ParsedTyRef::from(output_ty_to_parsed_ty(arena, *src)),
+            mapper: ParsedTyRef::from(output_ty_to_parsed_ty(arena, *mapper)),
+            mods: *mods,
+        },
+        OutputTy::KeyOp(op) => ParsedTy::KeyOp(op.map_both(
+            |&arg| ParsedTyRef::from(output_ty_to_parsed_ty(arena, arg)),
+            |keys| {
+                let lits = keys.iter().map(|key| ParsedTy::StrLit(key.clone()).into());
+                ParsedTyRef::from(ParsedTy::Union(lits.collect()))
+            },
+        )),
         OutputTy::Top => ParsedTy::Top,
         OutputTy::Bottom => ParsedTy::Bottom,
         OutputTy::Extern(ext) => owned_ty_to_parsed_ty(ext),
@@ -237,6 +286,10 @@ fn resolve_typeof_in_parsed_ty(
             &inner.0,
             binding_types,
         ))),
+        ParsedTy::Neg(inner) => ParsedTy::Neg(ParsedTyRef::from(resolve_typeof_in_parsed_ty(
+            &inner.0,
+            binding_types,
+        ))),
         ParsedTy::FieldAccess(inner, field) => ParsedTy::FieldAccess(
             ParsedTyRef::from(resolve_typeof_in_parsed_ty(&inner.0, binding_types)),
             field.clone(),
@@ -245,6 +298,17 @@ fn resolve_typeof_in_parsed_ty(
             param: ParsedTyRef::from(resolve_typeof_in_parsed_ty(&param.0, binding_types)),
             body: ParsedTyRef::from(resolve_typeof_in_parsed_ty(&body.0, binding_types)),
         },
+        ParsedTy::Map { src, mapper, mods } => ParsedTy::Map {
+            src: ParsedTyRef::from(resolve_typeof_in_parsed_ty(&src.0, binding_types)),
+            mapper: ParsedTyRef::from(resolve_typeof_in_parsed_ty(&mapper.0, binding_types)),
+            mods: *mods,
+        },
+        ParsedTy::KeyOp(op) => {
+            let resolve = |arg: &ParsedTyRef| {
+                ParsedTyRef::from(resolve_typeof_in_parsed_ty(&arg.0, binding_types))
+            };
+            ParsedTy::KeyOp(op.map_both(resolve, resolve))
+        }
         ParsedTy::List(inner) => ParsedTy::List(ParsedTyRef::from(resolve_typeof_in_parsed_ty(
             &inner.0,
             binding_types,
@@ -264,11 +328,20 @@ fn resolve_typeof_in_parsed_ty(
                 .dyn_ty
                 .as_ref()
                 .map(|d| ParsedTyRef::from(resolve_typeof_in_parsed_ty(&d.0, binding_types)));
+            let defaults = attr
+                .defaults()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        ParsedTyRef::from(resolve_typeof_in_parsed_ty(&v.0, binding_types)),
+                    )
+                })
+                .collect();
             ParsedTy::AttrSet(lang_ty::AttrSetTy {
                 fields,
                 dyn_ty,
                 open: attr.open,
-                optional_fields: attr.optional_fields.clone(),
+                extras: lang_ty::Extras::new(attr.optional_fields().clone(), defaults),
             })
         }
         ParsedTy::Union(members) => ParsedTy::Union(
@@ -441,6 +514,28 @@ impl From<TyId> for usize {
     }
 }
 
+/// A lambda pattern default `{ x ? d }` awaiting its definition-site check.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingDefault {
+    /// The field's type variable.
+    field: TyId,
+    default: TyId,
+    /// The default expression, where a mismatch is reported.
+    at: ExprId,
+}
+
+/// A generalized name's type: variables at or above `level` (the level its
+/// SCC group was inferred at) are quantified; lower ones belong to enclosing
+/// scopes still being inferred and are shared by every instance.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PolyTy {
+    pub ty: TyId,
+    pub level: u32,
+    /// Storage length when the group finished: later slots are not part of
+    /// the scheme.
+    pub end: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct InferenceResult {
     pub arena: Arc<TypeArena>,
@@ -480,6 +575,13 @@ pub enum InferenceError {
     MissingField {
         field: smol_str::SmolStr,
         available: Vec<smol_str::SmolStr>,
+    },
+
+    /// A closed attrset type was given a field it doesn't declare.
+    #[error("Unexpected field: {field:?}")]
+    UnexpectedField {
+        field: smol_str::SmolStr,
+        expected: Vec<smol_str::SmolStr>,
     },
 
     #[error("Can not do binary operation ({:?}) ({:?}) ({:?})", .0.0, .0.1, .0.2)]
@@ -932,15 +1034,37 @@ pub struct CheckCtx<'db> {
 
     types: TypeTable,
 
-    /// Maps generalized names to their polymorphic TyId.
-    /// The TyId + variable levels encode the polymorphic scheme.
-    poly_type_env: ArenaMap<NameId, TyId>,
+    /// Maps generalized names to their polymorphic schemes.
+    poly_type_env: ArenaMap<NameId, PolyTy>,
 
     /// Constraints whose resolution is deferred until operand types are known.
     deferred: DeferredConstraints,
 
+    /// Pattern defaults to check against their field once the lambda body
+    /// is inferred (see `check_defaults`).
+    pending_defaults: Vec<PendingDefault>,
+
+    /// Defaults whose definition-site check failed. Call sites omitting the
+    /// field skip them: the error is the definition's, already reported.
+    failed_defaults: FxHashSet<TyId>,
+
     /// Reusable scratch map for `extrude` — cleared per call, kept allocated.
     extrude_scratch: FxHashMap<TyId, TyId>,
+
+    /// Variables at or above this level are copied by the running `extrude`.
+    extrude_floor: u32,
+
+    /// Upper bounds allocated at or after this slot are not copied by the
+    /// running `extrude` (see `freshen_var`).
+    extrude_end: usize,
+
+    /// The running `extrude` copies upper bounds only, unlinked from the
+    /// originals: a probe of what a type requires (see `check_defaults`).
+    extrude_upper_only: bool,
+
+    /// Reusable scratch for `lower_escaped`: its work stack and the concrete
+    /// types it has visited.
+    escape_scratch: (Vec<TyId>, FxHashSet<TyId>),
 
     /// Early-canonicalized types for names, captured at generalization time
     /// before use-site extrusions contaminate polymorphic variables with
@@ -1059,7 +1183,13 @@ impl<'db> CheckCtx<'db> {
             types: TypeTable::with_capacity(module.names().len() + module.exprs().len()),
             poly_type_env: ArenaMap::new(),
             deferred: DeferredConstraints::default(),
+            pending_defaults: Vec::new(),
+            failed_defaults: FxHashSet::default(),
             extrude_scratch: FxHashMap::default(),
+            extrude_floor: 0,
+            extrude_end: usize::MAX,
+            extrude_upper_only: false,
+            escape_scratch: Default::default(),
             early_canonical: ArenaMap::new(),
             type_aliases,
             import_types,
@@ -1165,6 +1295,70 @@ impl<'db> CheckCtx<'db> {
         self.types.alloc_prim(prim)
     }
 
+    /// Infer a default-value expression (`{ x ? d }`, `s.a or d`) and return
+    /// a var whose lower bounds are all marked as default values, so the
+    /// Negative empty-fallback in canonicalization does not mistake the
+    /// default for a declared parameter type.
+    ///
+    /// Types allocated while inferring `d` are marked directly. Types it
+    /// only references (`{ x ? empty }`, cached primitives) are shared with
+    /// other uses, so the returned var gets marked shallow copies instead.
+    fn infer_default(&mut self, e: ExprId) -> Result<TyId, LocatedError> {
+        let start = self.types.storage.len();
+
+        self.types.default_depth += 1;
+        let result = self.infer_expr(e);
+        self.types.default_depth -= 1;
+        let default_ty = result?;
+
+        let end = self.types.storage.len();
+        for raw in start..end {
+            let id = TyId(raw as u32);
+            if self.types.is_var(id) {
+                continue;
+            }
+            self.types.storage.mark_default_value(id);
+        }
+
+        let source = self.new_var();
+        for lower in self.concrete_lower_closure(default_ty) {
+            let marked = if self.types.storage.is_default_value(lower) {
+                lower
+            } else {
+                let copy = self.types.concrete_ref(lower).clone();
+                let copy = self.types.storage.new_concrete(copy);
+                self.types.storage.mark_default_value(copy);
+                self.types.storage.copy_value_lit_mark(lower, copy);
+                copy
+            };
+            self.constrain_at(marked, source)?;
+        }
+
+        Ok(source)
+    }
+
+    /// Concrete types reachable from `ty` through variable lower bounds
+    /// (`ty` itself if concrete).
+    fn concrete_lower_closure(&self, ty: TyId) -> Vec<TyId> {
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![ty];
+        let mut concrete = Vec::new();
+
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+
+            let Some(var) = self.types.storage.get_var(id) else {
+                concrete.push(id);
+                continue;
+            };
+            stack.extend(var.lower_bounds.iter().copied());
+        }
+
+        concrete
+    }
+
     /// Count the number of visible nested lambda parameters in an expression.
     /// For `x: y: body`, this returns 2. For a non-lambda, returns 0.
     fn expr_lambda_arity(&self, expr: ExprId) -> usize {
@@ -1198,6 +1392,12 @@ impl<'db> CheckCtx<'db> {
             self.types.storage.len()
         );
         id
+    }
+
+    /// True iff `ty` is a name or expression slot of this module.
+    fn is_module_slot(&self, ty: TyId) -> bool {
+        let slots = self.module.names().len() + self.module.exprs().len();
+        usize::from(ty) < slots
     }
 
     /// Reverse of `ty_for_expr`: given a TyId, return the ExprId it was

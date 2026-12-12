@@ -15,7 +15,7 @@ use lang_ast::{AstPtr, Expr, ExprId, Module, OverloadBinOp};
 use lang_ty::{DisplayConfig, OutputTy, OwnedTy, TypeArena};
 use smol_str::SmolStr;
 
-use crate::collect::canonicalize_standalone;
+use crate::collect::{canonicalize_standalone_lits, ValueLits};
 use crate::storage::TypeStorage;
 use crate::{InferenceError, Located, LocatedError, LocatedWarning, Polarity, TyId, Warning};
 
@@ -84,6 +84,11 @@ pub enum TixDiagnosticKind {
     MissingField {
         field: SmolStr,
         available_fields: Vec<SmolStr>,
+        suggestion: Option<SmolStr>,
+    },
+    UnexpectedField {
+        field: SmolStr,
+        expected_fields: Vec<SmolStr>,
         suggestion: Option<SmolStr>,
     },
     InvalidBinOp {
@@ -165,7 +170,7 @@ pub enum TixDiagnosticKind {
 // Diagnostic Error Codes
 // ==============================================================================
 //
-// Every diagnostic has a stable error code (E001–E016) that appears in CLI
+// Every diagnostic has a stable error code (E001–E017) that appears in CLI
 // output (`error[E001]: ...`) and as a clickable link in the LSP.  Once
 // assigned, a code never changes meaning — new diagnostics get new codes.
 
@@ -190,6 +195,7 @@ impl TixDiagnosticKind {
             TixDiagnosticKind::ImportUnresolved { .. } => "E013",
             TixDiagnosticKind::InvalidInterpolation { .. } => "E015",
             TixDiagnosticKind::CyclicTypeImport { .. } => "E016",
+            TixDiagnosticKind::UnexpectedField { .. } => "E017",
         }
     }
 
@@ -249,6 +255,27 @@ impl fmt::Display for TixDiagnosticKind {
                 if !available_fields.is_empty() {
                     write!(f, " (available fields: ")?;
                     for (i, name) in available_fields.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "`{name}`")?;
+                    }
+                    write!(f, ")")?;
+                }
+                Ok(())
+            }
+            TixDiagnosticKind::UnexpectedField {
+                field,
+                expected_fields,
+                suggestion,
+            } => {
+                write!(f, "unexpected field `{field}`")?;
+                if let Some(suggestion) = suggestion {
+                    write!(f, ", did you mean `{suggestion}`?")?;
+                }
+                if !expected_fields.is_empty() {
+                    write!(f, " (expected fields: ")?;
+                    for (i, name) in expected_fields.iter().enumerate() {
                         if i > 0 {
                             write!(f, ", ")?;
                         }
@@ -441,6 +468,7 @@ fn canonicalize_ty_structural(
     ty: &lang_ty::Ty<TyId>,
     table: &TypeStorage,
     arena: &mut TypeArena,
+    lit: LitDisplay,
 ) -> lang_ty::TyRef {
     // Inline helper: canonicalize a child TyId and intern the resulting OutputTy.
     // Defined as a macro rather than a closure to avoid borrow-checker complaints
@@ -450,7 +478,11 @@ fn canonicalize_ty_structural(
     // and return `TyRef` directly, remove the `arena.intern(...)` wrapper here.
     macro_rules! child {
         ($ty_id:expr, $pol:expr) => {{
-            let (src_arena, src_ty) = canonicalize_standalone(table, $ty_id, $pol);
+            let value_lits = match lit {
+                LitDisplay::Exact => ValueLits::Exact,
+                LitDisplay::Widened => ValueLits::Widened,
+            };
+            let (src_arena, src_ty) = canonicalize_standalone_lits(table, $ty_id, $pol, value_lits);
             let mut cache = rustc_hash::FxHashMap::default();
             lang_ty::arena::import_from_arena(arena, &src_arena, src_ty, &mut cache)
         }};
@@ -458,6 +490,10 @@ fn canonicalize_ty_structural(
 
     match ty {
         lang_ty::Ty::Primitive(p) => arena.intern(OutputTy::Primitive(*p)),
+        lang_ty::Ty::StrLit(text) => match lit {
+            LitDisplay::Exact => arena.intern(OutputTy::StrLit(text.clone())),
+            LitDisplay::Widened => arena.intern(OutputTy::Primitive(lang_ty::PrimitiveTy::String)),
+        },
         lang_ty::Ty::TyVar(x) => arena.intern(OutputTy::TyVar(*x)),
         lang_ty::Ty::List(elem) => {
             let c_elem = child!(*elem, Polarity::Positive);
@@ -481,11 +517,12 @@ fn canonicalize_ty_structural(
                 .map(|(k, &v)| (k.clone(), child!(v, Polarity::Positive)))
                 .collect();
             let dyn_ty = attr.dyn_ty.map(|d| child!(d, Polarity::Positive));
+            // Defaults are left out: they are noise in an error message.
             arena.intern(OutputTy::AttrSet(lang_ty::AttrSetTy {
                 fields,
                 dyn_ty,
                 open: attr.open,
-                optional_fields: attr.optional_fields.clone(),
+                extras: lang_ty::Extras::new(attr.optional_fields().clone(), Default::default()),
             }))
         }
         lang_ty::Ty::Neg(inner) => {
@@ -512,7 +549,39 @@ fn canonicalize_ty_structural(
         }
         // Frozen types carry their own arena; reference it zero-copy.
         lang_ty::Ty::Frozen(owned) => arena.intern(OutputTy::Extern(owned.clone())),
+        lang_ty::Ty::Map { src, mapper, mods } => {
+            let src = child!(*src, Polarity::Positive);
+            let mapper = child!(*mapper, Polarity::Positive);
+            let mods = *mods;
+            arena.intern(OutputTy::Map { src, mapper, mods })
+        }
+        lang_ty::Ty::KeyOp(op) => {
+            let op = op.map(|&arg| child!(arg, Polarity::Positive));
+            crate::key_ops::reduce_output_key_op(arena, &op, None)
+                .unwrap_or_else(|| arena.intern(OutputTy::KeyOp(op)))
+        }
     }
+}
+
+/// How a diagnostic shows a literal string type at the top of a mismatch.
+#[derive(Clone, Copy)]
+enum LitDisplay {
+    Exact,
+    /// As `string`: the literal is not what the mismatch is about.
+    Widened,
+}
+
+/// Whether a literal string type occurs in `ty`.
+fn mentions_str_lit(arena: &TypeArena, ty: lang_ty::TyRef) -> bool {
+    if matches!(arena.get(ty), OutputTy::StrLit(_)) {
+        return true;
+    }
+
+    let mut found = false;
+    arena
+        .get(ty)
+        .for_each_child(&mut |child| found = found || mentions_str_lit(arena, child));
+    found
 }
 
 /// Wrap a `TyRef` and the arena it lives in as a self-contained `DiagTy`.
@@ -556,23 +625,35 @@ fn type_mismatch_hint(
         arena.get(expected),
         OutputTy::Primitive(PrimitiveTy::String)
     );
-    if is_expected_string && !is_actual_string {
-        if supports_string_interpolation(arena, actual) {
-            return Some(
-                "Nix coerces this type to `string` implicitly; \
-                 use `toString expr` or `\"${...}\"` to make the conversion explicit"
-                    .to_string(),
-            );
-        } else {
-            return Some(
-                "Nix coerces this type to `string` implicitly; \
-                 use `toString expr` to make the conversion explicit"
-                    .to_string(),
-            );
-        }
+    if !is_expected_string || is_actual_string {
+        return None;
+    }
+
+    if supports_string_interpolation(arena, actual) {
+        return Some(
+            "Nix coerces this type to `string` implicitly; \
+             use `toString expr` or `\"${...}\"` to make the conversion explicit"
+                .to_string(),
+        );
+    }
+
+    if supports_to_string(arena, actual) {
+        return Some("use `toString expr` to convert it to `string`".to_string());
     }
 
     None
+}
+
+/// Whether `builtins.toString` accepts a type: everything interpolation
+/// accepts, plus int, float, bool, null and lists of those. Functions fail.
+fn supports_to_string(arena: &TypeArena, ty: lang_ty::TyRef) -> bool {
+    match arena.get(ty) {
+        OutputTy::Primitive(_) => true,
+        OutputTy::List(elem) => supports_to_string(arena, *elem),
+        OutputTy::Named(_, inner) => supports_to_string(arena, *inner),
+        OutputTy::Union(members) => members.iter().all(|m| supports_to_string(arena, *m)),
+        _ => supports_string_interpolation(arena, ty),
+    }
 }
 
 /// Whether a type supports Nix's `"${expr}"` string interpolation.
@@ -584,6 +665,7 @@ fn supports_string_interpolation(arena: &TypeArena, ty: lang_ty::TyRef) -> bool 
     match arena.get(ty) {
         OutputTy::Primitive(lang_ty::PrimitiveTy::String)
         | OutputTy::Primitive(lang_ty::PrimitiveTy::Path)
+        | OutputTy::StrLit(_)
         | OutputTy::AttrSet(_) => true,
         OutputTy::Named(_, inner) => supports_string_interpolation(arena, *inner),
         OutputTy::Union(members) => members
@@ -605,8 +687,15 @@ fn error_to_diagnostic(
     let kind = match &error.payload {
         InferenceError::TypeMismatch(pair) => {
             let mut arena = TypeArena::new();
-            let actual = canonicalize_ty_structural(&pair.0, table, &mut arena);
-            let expected = canonicalize_ty_structural(&pair.1, table, &mut arena);
+            let expected =
+                canonicalize_ty_structural(&pair.1, table, &mut arena, LitDisplay::Exact);
+            // `"c"` against `"a" | "b"`, but `string` against `int`.
+            let actual_lit = if mentions_str_lit(&arena, expected) {
+                LitDisplay::Exact
+            } else {
+                LitDisplay::Widened
+            };
+            let actual = canonicalize_ty_structural(&pair.0, table, &mut arena, actual_lit);
             let arena = Arc::new(arena);
 
             // When expected=path and actual=string, check if the expression is
@@ -627,10 +716,20 @@ fn error_to_diagnostic(
                 suggestion,
             }
         }
+        InferenceError::UnexpectedField { field, expected } => {
+            let suggestion = suggest_similar(field, expected.iter());
+            TixDiagnosticKind::UnexpectedField {
+                field: field.clone(),
+                expected_fields: expected.clone(),
+                suggestion,
+            }
+        }
         InferenceError::InvalidBinOp(triple) => {
             let mut arena = TypeArena::new();
-            let lhs_ty = canonicalize_ty_structural(&triple.1, table, &mut arena);
-            let rhs_ty = canonicalize_ty_structural(&triple.2, table, &mut arena);
+            let lhs_ty =
+                canonicalize_ty_structural(&triple.1, table, &mut arena, LitDisplay::Widened);
+            let rhs_ty =
+                canonicalize_ty_structural(&triple.2, table, &mut arena, LitDisplay::Widened);
             let arena = Arc::new(arena);
             TixDiagnosticKind::InvalidBinOp {
                 op: triple.0,
@@ -640,8 +739,10 @@ fn error_to_diagnostic(
         }
         InferenceError::InvalidAttrMerge(pair) => {
             let mut arena = TypeArena::new();
-            let lhs_ty = canonicalize_ty_structural(&pair.0, table, &mut arena);
-            let rhs_ty = canonicalize_ty_structural(&pair.1, table, &mut arena);
+            let lhs_ty =
+                canonicalize_ty_structural(&pair.0, table, &mut arena, LitDisplay::Widened);
+            let rhs_ty =
+                canonicalize_ty_structural(&pair.1, table, &mut arena, LitDisplay::Widened);
             let arena = Arc::new(arena);
             TixDiagnosticKind::InvalidAttrMerge {
                 lhs_ty: make_diag_ty(Arc::clone(&arena), lhs_ty),

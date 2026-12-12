@@ -8,6 +8,7 @@
 // - Negative position (input): variable → intersection of upper bounds
 // Lambda params flip polarity.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -18,10 +19,12 @@ use smol_str::SmolStr;
 
 use super::{CancelCheck, CheckCtx, InferenceMode, InferenceResult, Polarity, TyId};
 use crate::storage::{TypeEntry, TypeStorage};
+use lang_ast::{Expr, NameKind};
+use lang_ty::simplify::simplify;
 use lang_ty::{
     arena::import_from_arena,
     disjoint::{are_shapes_disjoint, ConstructorShape},
-    AttrSetTy, OutputTy, Ty, TyRef, TypeArena,
+    AttrSetTy, KeyOp, OutputTy, PrimitiveTy, Ty, TyRef, TypeArena,
 };
 
 use Polarity::{Negative, Positive};
@@ -138,6 +141,8 @@ struct Canonicalizer<'a> {
     cancel: Option<CancelCheck>,
     /// Set when `cancel` fires. Implies `bailed_out`.
     cancelled: bool,
+    /// How string literal expressions display.
+    value_lits: ValueLits,
     /// Variables that appear at both positive and negative polarity in the
     /// type graph. These are preserved as TyVars alongside their bounds
     /// in the canonicalized output, maintaining polymorphism for cross-file
@@ -170,9 +175,51 @@ impl<'a> Canonicalizer<'a> {
             bailed_out: false,
             cancel: None,
             cancelled: false,
+            value_lits: ValueLits::Widened,
             cooccurring: FxHashSet::default(),
             var_polarities: FxHashMap::default(),
             equiv,
+        }
+    }
+
+    /// A member of a narrowing intersection `α ∧ T`. At positive polarity, a
+    /// var with no lower bounds would drop out as a bare var; its upper
+    /// bounds (what it must be) say more: `(string | null) ∧ ¬null` reads
+    /// `string`, not `¬null`.
+    ///
+    /// Only a plain expansion (no `&` or `~`) is used: a var narrowed many
+    /// times over has an upper bound per narrowing, and spelling them all
+    /// out reads worse than the bare var.
+    fn canonicalize_inter_member(&mut self, id: TyId, polarity: Polarity) -> OutputTy {
+        if polarity == Positive {
+            if let Some(required) = self.plain_requirement(id) {
+                return required;
+            }
+        }
+        self.canonicalize(id, polarity)
+    }
+
+    /// The plain (no `&` or `~`) expansion of a var's upper bounds, if it
+    /// has no lower bounds: what it must be, when nothing flows in.
+    fn plain_requirement(&mut self, id: TyId) -> Option<OutputTy> {
+        let only_upper = self
+            .table
+            .get_var(id)
+            .is_some_and(|v| v.lower_bounds.is_empty() && !v.upper_bounds.is_empty());
+        if !only_upper {
+            return None;
+        }
+
+        let required = self.canonicalize(id, Negative);
+        is_plain(&self.arena, &required).then_some(required)
+    }
+
+    /// `id` at positive polarity, or what it must be (`plain_requirement`)
+    /// when nothing flows into it.
+    fn canonicalize_required(&mut self, id: TyId) -> TyRef {
+        match self.plain_requirement(id) {
+            Some(required) => self.arena.intern(required),
+            None => self.canonicalize_child(id, Positive),
         }
     }
 
@@ -184,6 +231,11 @@ impl<'a> Canonicalizer<'a> {
 
     fn with_deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
+        self
+    }
+
+    fn with_value_lits(mut self, value_lits: ValueLits) -> Self {
+        self.value_lits = value_lits;
         self
     }
 
@@ -401,7 +453,17 @@ impl<'a> Canonicalizer<'a> {
                 TypeEntry::Concrete(ty) => ty.clone(),
                 _ => unreachable!(),
             };
-            self.canonicalize_concrete(&ty, polarity)
+            self.canonicalize_concrete(ty_id, &ty, polarity)
+        }
+    }
+
+    /// Whether `m` is filler in a narrowing `Inter` at `polarity`. In
+    /// positive position a narrowed var reads as its narrowed type: `a & T`
+    /// widens to `T`.
+    fn drops_inter_member(&self, m: &OutputTy, polarity: Polarity) -> bool {
+        match (m, polarity) {
+            (OutputTy::TyVar(_), Positive) => true,
+            _ => should_drop_filler(m, &self.cooccurring, self.table.len()),
         }
     }
 
@@ -466,10 +528,12 @@ impl<'a> Canonicalizer<'a> {
             Positive => {
                 // Tautology detection: A ∨ ¬A = ⊤, drop both.
                 let concrete = remove_tautological_pairs(&self.arena, concrete);
+                let concrete = absorb_non_attrsets(&self.arena, concrete);
                 // Absorb open attrsets subsumed by more general open attrsets.
                 absorb_subsumed_union_members(concrete)
             }
             Negative => {
+                let concrete = narrow_non_attrsets(&mut self.arena, concrete);
                 // Merge multiple attrsets into one (intersection of records =
                 // record with all fields).
                 let concrete = merge_attrset_intersection(&mut self.arena, concrete);
@@ -537,21 +601,19 @@ impl<'a> Canonicalizer<'a> {
             // so genuinely generic params (like `x` in `x -> x`) still return TyVar
             // since both bounds are empty.
             //
-            // Exception: pattern-field params with `? default` defaults
-            // (marked by `mark_default_param` in infer_expr) — their lower
-            // bound is the default *value*, not a declared parameter *type*.
-            // Expanding it would collapse cross-file callers (e.g.
-            // `{ x ? null }: toString x` rejecting `bake { x = ["v"]; }`).
-            // Check both the original id and the DSU rep in case
-            // `constrain_equal` linked the slot to another (e.g. via a
-            // doc-comment annotation on the same param).
+            // Default values (`{ x ? d }`, `s.a or d`) are skipped: a
+            // fallback value is not a declared type. Expanding it would
+            // collapse cross-file callers (e.g. `{ x ? null }: toString x`
+            // rejecting `bake { x = ["v"]; }`).
             if let Some(v) = self.table.get_var(var_id) {
-                let rep = self.rep(var_id);
-                let is_default_marked = self.table.is_default_marked_param(var_id)
-                    || self.table.is_default_marked_param(rep);
-                if !is_default_marked && !v.lower_bounds.is_empty() {
-                    let lower = v.lower_bounds.clone();
-                    return self.expand_bounds(&lower, var_id, Positive);
+                let declared: Vec<TyId> = v
+                    .lower_bounds
+                    .iter()
+                    .copied()
+                    .filter(|&lb| !self.table.is_default_value(lb))
+                    .collect();
+                if !declared.is_empty() {
+                    return self.expand_bounds(&declared, var_id, Positive);
                 }
             }
             return OutputTy::TyVar(self.rep(var_id).0);
@@ -564,11 +626,11 @@ impl<'a> Canonicalizer<'a> {
                 .iter()
                 .copied()
                 .filter(|&ub| match self.table.get(ub) {
-                    TypeEntry::Concrete(Ty::Primitive(_)) => true,
+                    TypeEntry::Concrete(Ty::Primitive(_) | Ty::StrLit(_)) => true,
                     TypeEntry::Concrete(Ty::Neg(inner)) => {
                         matches!(
                             self.table.get(*inner),
-                            TypeEntry::Concrete(Ty::Primitive(_))
+                            TypeEntry::Concrete(Ty::Primitive(_) | Ty::StrLit(_))
                         )
                     }
                     _ => false,
@@ -581,9 +643,21 @@ impl<'a> Canonicalizer<'a> {
         OutputTy::TyVar(self.rep(var_id).0)
     }
 
-    fn canonicalize_concrete(&mut self, ty: &Ty<TyId>, polarity: Polarity) -> OutputTy {
+    fn canonicalize_concrete(
+        &mut self,
+        ty_id: TyId,
+        ty: &Ty<TyId>,
+        polarity: Polarity,
+    ) -> OutputTy {
         match ty {
             Ty::Primitive(p) => OutputTy::Primitive(*p),
+            // A string literal expression's type is shown as `string`.
+            Ty::StrLit(_)
+                if self.value_lits == ValueLits::Widened && self.table.is_value_lit(ty_id) =>
+            {
+                OutputTy::Primitive(PrimitiveTy::String)
+            }
+            Ty::StrLit(text) => OutputTy::StrLit(text.clone()),
             Ty::TyVar(x) => OutputTy::TyVar(self.rep(TyId(*x)).0),
             // Structural children use canonicalize_child to get shared TyRefs.
             Ty::List(elem) => OutputTy::List(self.canonicalize_child(*elem, polarity)),
@@ -601,11 +675,16 @@ impl<'a> Canonicalizer<'a> {
                     new_fields.insert(k.clone(), self.canonicalize_child(v, polarity));
                 }
                 let dyn_ty = attr.dyn_ty.map(|d| self.canonicalize_child(d, polarity));
+                // A default flows into its field: flipped like a lambda param.
+                let defaults = attr
+                    .defaults()
+                    .map(|(k, &v)| (k.clone(), self.canonicalize_child(v, polarity.flip())))
+                    .collect();
                 OutputTy::AttrSet(AttrSetTy {
                     fields: new_fields,
                     dyn_ty,
                     open: attr.open,
-                    optional_fields: attr.optional_fields.clone(),
+                    extras: lang_ty::Extras::new(attr.optional_fields().clone(), defaults),
                 })
             }
             // Negation flips polarity: ¬T in positive position means T
@@ -619,6 +698,45 @@ impl<'a> Canonicalizer<'a> {
 
             Ty::Pred(asserted) => OutputTy::Pred(self.canonicalize_child(*asserted, polarity)),
 
+            // In positive position a Map over a record is shown as the mapped
+            // record.
+            Ty::Map { src, mapper, mods } => {
+                let mods = *mods;
+                let src = self.canonicalize_child(*src, polarity);
+                let mapper = self.canonicalize_child(*mapper, polarity);
+                let mapped = match polarity {
+                    Positive => {
+                        crate::mapped::map_output_record(&mut self.arena, src, mapper, mods)
+                    }
+                    Negative => None,
+                };
+                match mapped {
+                    Some(record) => self.arena[record].clone(),
+                    None => OutputTy::Map { src, mapper, mods },
+                }
+            }
+
+            // In positive position a key operator over a record (or keys
+            // with literal lower bounds) is shown rewritten.
+            Ty::KeyOp(op) => {
+                let out = op.map(|&arg| self.canonicalize_child(arg, polarity));
+                let reduced = match (polarity, op) {
+                    (Positive, &KeyOp::Record { keys, .. }) => {
+                        crate::key_ops::lower_record_keys(self.table, keys).and_then(|keys| {
+                            crate::key_ops::reduce_output_key_op(&mut self.arena, &out, Some(keys))
+                        })
+                    }
+                    (Positive, _) => {
+                        crate::key_ops::reduce_output_key_op(&mut self.arena, &out, None)
+                    }
+                    (Negative, _) => None,
+                };
+                match reduced {
+                    Some(reduced) => self.arena[reduced].clone(),
+                    None => OutputTy::KeyOp(out),
+                }
+            }
+
             // Named: canonicalize the inner type and wrap in OutputTy::Named.
             Ty::Named(name, inner) => {
                 OutputTy::Named(name.clone(), self.canonicalize_child(*inner, polarity))
@@ -630,16 +748,21 @@ impl<'a> Canonicalizer<'a> {
             // Intersection: canonicalize both members and flatten/normalize
             // using the same logic as variable bound expansion.
             Ty::Inter(a, b) => {
-                let ca = self.canonicalize(*a, polarity);
-                let cb = self.canonicalize(*b, polarity);
+                let ca = self.canonicalize_inter_member(*a, polarity);
+                let cb = self.canonicalize_inter_member(*b, polarity);
                 let members = flatten_intersection(&self.arena, vec![ca, cb]);
+                // `⊥` absorbs: a contradictory narrowing (`a & int & ~int`)
+                // must not fall back to its var.
+                if members.contains(&OutputTy::Bottom) {
+                    return OutputTy::Bottom;
+                }
                 // Filter bare TyVar, Bottom, and Top. Keep all members
                 // around for fallback if every concrete member is filtered out.
-                // Cooccurring TyVars survive — see `should_drop_filler`.
+                // See `drops_inter_member`.
                 let all_members = members.clone();
                 let concrete: Vec<OutputTy> = members
                     .into_iter()
-                    .filter(|m| !should_drop_filler(m, &self.cooccurring, self.table.len()))
+                    .filter(|m| !self.drops_inter_member(m, polarity))
                     .collect();
                 // Check for contradictions in all polarities for Inter types.
                 // Unlike variable-bound intersections (negative polarity only),
@@ -674,7 +797,7 @@ impl<'a> Canonicalizer<'a> {
                             flatten_intersection(&self.arena, vec![ca_retry, cb_retry]);
                         let retry_concrete: Vec<OutputTy> = retry_members
                             .into_iter()
-                            .filter(|m| !should_drop_filler(m, &self.cooccurring, self.table.len()))
+                            .filter(|m| !self.drops_inter_member(m, polarity))
                             .collect();
                         // Distribute negations into unions before re-checking.
                         let retry_concrete =
@@ -697,7 +820,8 @@ impl<'a> Canonicalizer<'a> {
                         remove_tautological_pairs(&self.arena, c)
                     }
                     Negative => {
-                        let c = merge_attrset_intersection(&mut self.arena, concrete);
+                        let c = narrow_non_attrsets(&mut self.arena, concrete);
+                        let c = merge_attrset_intersection(&mut self.arena, c);
                         remove_redundant_negations(&self.arena, c)
                     }
                 };
@@ -707,6 +831,7 @@ impl<'a> Canonicalizer<'a> {
                 // Factor shared members from intersections of unions:
                 // (A|C) & (B|C) = C | (A&B).
                 let concrete = factor_shared_from_intersection(&mut self.arena, concrete);
+                let concrete = absorb_unions(&mut self.arena, concrete);
                 match concrete.len() {
                     // Tautology removal emptied a non-empty vec in positive
                     // position — return Top.
@@ -735,6 +860,7 @@ impl<'a> Canonicalizer<'a> {
                     .filter(|m| !should_drop_filler(m, &self.cooccurring, self.table.len()))
                     .collect();
                 let had_concrete = !concrete.is_empty();
+                let concrete = absorb_non_attrsets(&self.arena, concrete);
                 let concrete = match polarity {
                     Positive => {
                         let c = remove_tautological_pairs(&self.arena, concrete);
@@ -760,6 +886,14 @@ impl<'a> Canonicalizer<'a> {
     }
 }
 
+/// Whether `Collector::canonicalize_linked` runs co-occurrence simplification,
+/// as name types get.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Linked {
+    Simplified,
+    Raw,
+}
+
 /// Canonicalize a TyId into an OutputTy using only a TypeStorage reference.
 /// This captures the type's canonical form at the current moment — before
 /// use-site extrusions add concrete bounds back onto polymorphic variables.
@@ -771,6 +905,25 @@ pub fn canonicalize_standalone(
     canonicalize_standalone_with_deadline(table, ty_id, polarity, None, None)
 }
 
+/// How canonicalization shows the type of a string literal expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ValueLits {
+    /// As `string`, the default: the exact text is rarely what a type says.
+    Widened,
+    /// As written, for diagnostics where the expected type is made of literals.
+    Exact,
+}
+
+/// `canonicalize_standalone` with a choice of how value literals display.
+pub(crate) fn canonicalize_standalone_lits(
+    table: &TypeStorage,
+    ty_id: TyId,
+    polarity: Polarity,
+    value_lits: ValueLits,
+) -> (TypeArena, TyRef) {
+    canonicalize_two_pass(table, ty_id, polarity, None, None, value_lits)
+}
+
 pub fn canonicalize_standalone_with_deadline(
     table: &TypeStorage,
     ty_id: TyId,
@@ -778,13 +931,42 @@ pub fn canonicalize_standalone_with_deadline(
     deadline: Option<Instant>,
     cancel: Option<CancelCheck>,
 ) -> (TypeArena, TyRef) {
+    canonicalize_two_pass(table, ty_id, polarity, deadline, cancel, ValueLits::Widened)
+}
+
+fn canonicalize_two_pass(
+    table: &TypeStorage,
+    ty_id: TyId,
+    polarity: Polarity,
+    deadline: Option<Instant>,
+    cancel: Option<CancelCheck>,
+    value_lits: ValueLits,
+) -> (TypeArena, TyRef) {
+    let equiv = EquivDsu::from_storage(table);
+    let (arena, ty, _) =
+        canonicalize_two_pass_with(table, ty_id, polarity, deadline, cancel, value_lits, equiv);
+    (arena, ty)
+}
+
+/// `canonicalize_two_pass` with a caller-owned DSU, handed back for reuse.
+/// Building one is O(storage), so callers canonicalizing many types from
+/// the same storage must share it or the total goes quadratic.
+fn canonicalize_two_pass_with(
+    table: &TypeStorage,
+    ty_id: TyId,
+    polarity: Polarity,
+    deadline: Option<Instant>,
+    cancel: Option<CancelCheck>,
+    value_lits: ValueLits,
+    equiv: EquivDsu,
+) -> (TypeArena, TyRef, EquivDsu) {
     // Two-pass strategy for co-occurring variable detection:
     // Pass 1: canonicalize normally, tracking variable polarities.
-    // Build the DSU once and move it between passes — `equiv_pairs` is
-    // stable within this call and Pass 2 benefits from Pass 1's path
-    // compression.
-    let mut canon = Canonicalizer::new_with_equiv(table, EquivDsu::from_storage(table))
-        .with_cancel(cancel.clone());
+    // The DSU moves between passes — `equiv_pairs` is stable within this
+    // call and Pass 2 benefits from Pass 1's path compression.
+    let mut canon = Canonicalizer::new_with_equiv(table, equiv)
+        .with_cancel(cancel.clone())
+        .with_value_lits(value_lits);
     if let Some(d) = deadline {
         canon = canon.with_deadline(d);
     }
@@ -792,23 +974,56 @@ pub fn canonicalize_standalone_with_deadline(
     let cooccurring = canon.detected_cooccurring();
 
     if cooccurring.is_empty() {
-        (canon.arena, ty)
-    } else {
-        // Pass 2: re-canonicalize preserving co-occurring variables.
-        let mut canon2 = Canonicalizer::new_with_equiv(table, canon.equiv)
-            .with_cooccurring(cooccurring)
-            .with_cancel(cancel);
-        if let Some(d) = deadline {
-            canon2 = canon2.with_deadline(d);
-        }
-        let ty2 = canon2.canonicalize_child(ty_id, polarity);
-        (canon2.arena, ty2)
+        return (canon.arena, ty, canon.equiv);
     }
+
+    // Pass 2: re-canonicalize preserving co-occurring variables.
+    let mut canon2 = Canonicalizer::new_with_equiv(table, canon.equiv)
+        .with_cooccurring(cooccurring)
+        .with_cancel(cancel)
+        .with_value_lits(value_lits);
+    if let Some(d) = deadline {
+        canon2 = canon2.with_deadline(d);
+    }
+    let ty2 = canon2.canonicalize_child(ty_id, polarity);
+    (canon2.arena, ty2, canon2.equiv)
 }
 
 // ==============================================================================
 // Shared helpers
 // ==============================================================================
+
+/// Absorption: `A & (A | B)` is `A`. Drops each union member of an
+/// intersection that has another of its members as an alternative.
+fn absorb_unions(arena: &mut TypeArena, members: Vec<OutputTy>) -> Vec<OutputTy> {
+    let refs: Vec<TyRef> = members.iter().map(|m| arena.intern(m.clone())).collect();
+    members
+        .into_iter()
+        .enumerate()
+        .filter(|(i, member)| {
+            let OutputTy::Union(alts) = member else {
+                return true;
+            };
+            !refs
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j != *i && alts.contains(other))
+        })
+        .map(|(_, member)| member)
+        .collect()
+}
+
+/// No intersection or negation anywhere at the top: an atom, a list, an
+/// attrset, or a union of those. Functions are excluded: their upper bounds
+/// carry use-site types (`apply = fn: args: fn args` would read `int -> never`).
+fn is_plain(arena: &TypeArena, ty: &OutputTy) -> bool {
+    match ty {
+        OutputTy::Union(members) => members.iter().all(|&m| is_plain(arena, &arena[m])),
+        OutputTy::Intersection(_) | OutputTy::Neg(_) | OutputTy::TyVar(_) => false,
+        OutputTy::Top | OutputTy::Bottom | OutputTy::Lambda { .. } => false,
+        _ => true,
+    }
+}
 
 /// Negate an OutputTy, applying normalization rules:
 ///
@@ -939,6 +1154,8 @@ fn remove_tautological_pairs(arena: &TypeArena, members: Vec<OutputTy>) -> Vec<O
 /// This is exact: `A | B = A` when `B <: A` structurally. The common case is
 /// `{ ... }` (open, no fields) absorbing any open attrset. Closed attrsets
 /// are never absorbed because they assert "exactly these fields".
+///
+/// `string` likewise absorbs literal strings: `"a" | string` is `string`.
 fn absorb_subsumed_union_members(members: Vec<OutputTy>) -> Vec<OutputTy> {
     let subsumed = mark_subsumed(&members);
     if !subsumed.contains(&true) {
@@ -952,9 +1169,16 @@ fn absorb_subsumed_union_members(members: Vec<OutputTy>) -> Vec<OutputTy> {
         .collect()
 }
 
-/// Flags members subsumed by another open attrset in the union.
+/// Flags members subsumed by another open attrset in the union, and literal
+/// strings subsumed by `string`.
 fn mark_subsumed(members: &[OutputTy]) -> Vec<bool> {
-    let mut subsumed = vec![false; members.len()];
+    let has_string = members
+        .iter()
+        .any(|m| matches!(m, OutputTy::Primitive(PrimitiveTy::String)));
+    let mut subsumed: Vec<bool> = members
+        .iter()
+        .map(|m| has_string && matches!(m, OutputTy::StrLit(_)))
+        .collect();
 
     // Only open attrsets take part (closed ones assert exact fields), so a
     // union of many closed records skips the pairwise scan.
@@ -981,7 +1205,7 @@ fn mark_subsumed(members: &[OutputTy]) -> Vec<bool> {
             if (a.dyn_ty.is_none() || a.dyn_ty == b.dyn_ty)
                 && a.fields
                     .keys()
-                    .all(|k| a.optional_fields.contains(k) || b.fields.contains_key(k))
+                    .all(|k| a.is_optional(k) || b.fields.contains_key(k))
             {
                 // B is more specific than A, so A absorbs B.
                 subsumed[j] = true;
@@ -1072,6 +1296,9 @@ fn factor_shared_from_intersection(arena: &mut TypeArena, members: Vec<OutputTy>
     // Build the intersection of remainders + non_unions.
     let mut intersection_parts: SmallVec<[OutputTy; 8]> = remainders;
     intersection_parts.extend(non_unions);
+    // `~{ ... } | { a?: b, ... } & { c?: d, ... }` reads better merged.
+    let intersection_parts: SmallVec<[OutputTy; 8]> =
+        merge_attrset_intersection(arena, intersection_parts.into_vec()).into();
 
     if intersection_parts.is_empty() {
         // All union members were shared — result is just the shared union.
@@ -1155,7 +1382,7 @@ fn has_type_contradiction(arena: &TypeArena, members: &[OutputTy]) -> bool {
         let all_same_non_primitive = positives
             .windows(2)
             .all(|w| std::mem::discriminant(w[0]) == std::mem::discriminant(w[1]))
-            && !matches!(positives[0], OutputTy::Primitive(_));
+            && !matches!(positives[0], OutputTy::Primitive(_) | OutputTy::StrLit(_));
 
         if !all_same_non_primitive {
             for i in 0..positives.len() {
@@ -1184,6 +1411,7 @@ fn has_type_contradiction(arena: &TypeArena, members: &[OutputTy]) -> bool {
 fn is_output_subtype_or_equal(sub: &OutputTy, sup: &OutputTy) -> bool {
     match (sub, sup) {
         (OutputTy::Primitive(p1), OutputTy::Primitive(p2)) => p1 == p2 || p1.is_subtype_of(p2),
+        (OutputTy::StrLit(_), OutputTy::Primitive(PrimitiveTy::String)) => true,
         // Same structural compound types → equal (conservative).
         (a, b) if a == b => true,
         // Different constructors or non-trivially-comparable → not a subtype.
@@ -1202,14 +1430,25 @@ fn are_output_types_disjoint(a: &OutputTy, b: &OutputTy) -> bool {
     let a_keys: SmallVec<[SmolStr; 8]>;
     let b_keys: SmallVec<[SmolStr; 8]>;
 
+    // A Map is a record whose keys are not known here.
+    let no_optional = std::collections::BTreeSet::new();
+    let map_shape = || ConstructorShape::AttrSet {
+        field_keys: &[],
+        open: true,
+        optional: &no_optional,
+    };
+
     let a_shape = match a {
         OutputTy::Primitive(p) => ConstructorShape::Primitive(*p),
+        OutputTy::StrLit(text) => ConstructorShape::StrLit(text),
+        OutputTy::KeyOp(KeyOp::Keys(_)) => ConstructorShape::Primitive(PrimitiveTy::String),
+        OutputTy::Map { .. } | OutputTy::KeyOp(_) => map_shape(),
         OutputTy::AttrSet(attr) => {
             a_keys = attr.fields.keys().cloned().collect();
             ConstructorShape::AttrSet {
                 field_keys: &a_keys,
-                open: attr.open,
-                optional: &attr.optional_fields,
+                open: attr.open || attr.dyn_ty.is_some(),
+                optional: attr.optional_fields(),
             }
         }
         OutputTy::List(_) => ConstructorShape::List,
@@ -1219,12 +1458,15 @@ fn are_output_types_disjoint(a: &OutputTy, b: &OutputTy) -> bool {
 
     let b_shape = match b {
         OutputTy::Primitive(p) => ConstructorShape::Primitive(*p),
+        OutputTy::StrLit(text) => ConstructorShape::StrLit(text),
+        OutputTy::KeyOp(KeyOp::Keys(_)) => ConstructorShape::Primitive(PrimitiveTy::String),
+        OutputTy::Map { .. } | OutputTy::KeyOp(_) => map_shape(),
         OutputTy::AttrSet(attr) => {
             b_keys = attr.fields.keys().cloned().collect();
             ConstructorShape::AttrSet {
                 field_keys: &b_keys,
-                open: attr.open,
-                optional: &attr.optional_fields,
+                open: attr.open || attr.dyn_ty.is_some(),
+                optional: attr.optional_fields(),
             }
         }
         OutputTy::List(_) => ConstructorShape::List,
@@ -1254,6 +1496,7 @@ fn remove_redundant_negations(arena: &TypeArena, members: Vec<OutputTy>) -> Vec<
         matches!(
             m,
             OutputTy::Primitive(_)
+                | OutputTy::StrLit(_)
                 | OutputTy::AttrSet(_)
                 | OutputTy::List(_)
                 | OutputTy::Lambda { .. }
@@ -1272,6 +1515,7 @@ fn remove_redundant_negations(arena: &TypeArena, members: Vec<OutputTy>) -> Vec<
             matches!(
                 m,
                 OutputTy::Primitive(_)
+                    | OutputTy::StrLit(_)
                     | OutputTy::AttrSet(_)
                     | OutputTy::List(_)
                     | OutputTy::Lambda { .. }
@@ -1387,6 +1631,100 @@ fn simplify_union_neg_intersection(arena: &mut TypeArena, members: Vec<OutputTy>
     } else {
         result
     }
+}
+
+/// Drop union members covered by `~{ ... }` in the same union: in
+/// `~{ ... } | null`, `null` is already a non-attrset. Other negations keep
+/// their covered members (`int | ~null` says more than `~null`).
+fn absorb_non_attrsets(arena: &TypeArena, members: Vec<OutputTy>) -> Vec<OutputTy> {
+    let any_attrset = members.iter().find_map(|m| match m {
+        OutputTy::Neg(inner) if is_any_attrset(&arena[*inner]) => Some(&arena[*inner]),
+        _ => None,
+    });
+    let Some(any_attrset) = any_attrset else {
+        return members;
+    };
+
+    let covered: SmallVec<[bool; 8]> = members
+        .iter()
+        .map(|m| are_output_types_disjoint(m, any_attrset))
+        .collect();
+
+    members
+        .into_iter()
+        .zip(covered)
+        .filter_map(|(m, c)| (!c).then_some(m))
+        .collect()
+}
+
+/// In an intersection, narrow `~{ ... }` inside unions by a member `W` of
+/// known constructors: `(X | ~{ ... }) & W` is `(X | N) & W`, where `N` is
+/// the non-attrset part of `W`. So
+/// `{ x: a, ... } & ({ y?: b, ... } | ~{ ... })` is `{ x: a, ... } & { y?: b, ... }`
+/// and `({ a?: b, ... } | ~{ ... }) & ({ c: d, ... } | null)` factors to
+/// `null | { a?: b, ... } & { c: d, ... }`.
+fn narrow_non_attrsets(arena: &mut TypeArena, members: Vec<OutputTy>) -> Vec<OutputTy> {
+    let Some(non_attrsets) = members.iter().find_map(|m| known_non_attrsets(arena, m)) else {
+        return members;
+    };
+
+    members
+        .into_iter()
+        .map(|m| {
+            let OutputTy::Union(union_members) = &m else {
+                return m;
+            };
+            let is_non_attrset = |r: &TyRef| matches!(&arena[*r], OutputTy::Neg(inner) if is_any_attrset(&arena[*inner]));
+            if !union_members.iter().any(is_non_attrset) {
+                return m;
+            }
+
+            let mut narrowed: Vec<TyRef> = union_members
+                .iter()
+                .copied()
+                .filter(|r| !is_non_attrset(r))
+                .collect();
+            for ty in &non_attrsets {
+                let r = arena.intern(ty.clone());
+                if !narrowed.contains(&r) {
+                    narrowed.push(r);
+                }
+            }
+            match narrowed.len() {
+                1 => arena[narrowed[0]].clone(),
+                _ => OutputTy::Union(narrowed),
+            }
+        })
+        .collect()
+}
+
+/// The non-attrset members of `ty` if every member's constructor is known:
+/// `[]` for a record, `[null]` for `{ c: d, ... } | null`.
+fn known_non_attrsets(arena: &TypeArena, ty: &OutputTy) -> Option<Vec<OutputTy>> {
+    let members: Vec<&OutputTy> = match ty {
+        OutputTy::Union(refs) => refs.iter().map(|r| &arena[*r]).collect(),
+        other => vec![other],
+    };
+
+    let mut non_attrsets = Vec::new();
+    for m in members {
+        match m {
+            OutputTy::AttrSet(_) | OutputTy::Map { .. } => {}
+            OutputTy::KeyOp(op) if op.is_record() => {}
+            OutputTy::KeyOp(_) => non_attrsets.push(m.clone()),
+            OutputTy::Primitive(_)
+            | OutputTy::StrLit(_)
+            | OutputTy::List(_)
+            | OutputTy::Lambda { .. } => non_attrsets.push(m.clone()),
+            _ => return None,
+        }
+    }
+    Some(non_attrsets)
+}
+
+/// `{ ... }`: every attrset.
+fn is_any_attrset(ty: &OutputTy) -> bool {
+    matches!(ty, OutputTy::AttrSet(attr) if attr.open && attr.fields.is_empty() && attr.dyn_ty.is_none())
 }
 
 /// Flatten a nested composite type (union or intersection) and deduplicate
@@ -1537,18 +1875,27 @@ fn merge_attrset_intersection(arena: &mut TypeArena, members: Vec<OutputTy>) -> 
             if !attr.fields.contains_key(key) {
                 return true;
             }
-            attr.optional_fields.contains(key)
+            attr.is_optional(key)
         });
         if optional_in_all {
             merged_optional.insert(key.clone());
         }
     }
 
+    // Defaults only matter where the field stays optional.
+    let defaults = merged_optional
+        .iter()
+        .filter_map(|key| {
+            let default = attrsets.iter().find_map(|attr| attr.default_of(key))?;
+            Some((key.clone(), *default))
+        })
+        .collect();
+
     let merged = OutputTy::AttrSet(AttrSetTy {
         fields: merged_fields,
         dyn_ty: merged_dyn,
         open: all_open,
-        optional_fields: merged_optional,
+        extras: lang_ty::Extras::new(merged_optional, defaults),
     });
 
     others.push(merged);
@@ -1563,6 +1910,9 @@ pub(crate) struct Collector<'db> {
     ctx: CheckCtx<'db>,
     /// Set when the cancel hook fired during canonicalization.
     cancelled: bool,
+    /// DSU shared by every `canonicalize_linked` call: storage is fixed once
+    /// inference ends, and building one per call is O(storage).
+    linked_equiv: RefCell<Option<EquivDsu>>,
 }
 
 impl<'db> Collector<'db> {
@@ -1570,6 +1920,7 @@ impl<'db> Collector<'db> {
         Self {
             ctx,
             cancelled: false,
+            linked_equiv: RefCell::new(None),
         }
     }
 
@@ -1652,7 +2003,11 @@ impl<'db> Collector<'db> {
                 canon.arena.intern(OutputTy::TyVar(0))
             } else {
                 late_canon_count += 1;
-                canon.canonicalize_child(ty, Positive)
+                match self.ctx.module[name].kind {
+                    // A param shows what it must be when nothing flows in.
+                    NameKind::Param | NameKind::PatField => canon.canonicalize_required(ty),
+                    _ => canon.canonicalize_child(ty, Positive),
+                }
             };
             name_ty_map.insert(name, tyref);
         }
@@ -1687,7 +2042,19 @@ impl<'db> Collector<'db> {
                 .collect();
 
             for (expr, ty) in expr_tys {
-                let tyref = canon.canonicalize_child(ty, Positive);
+                // A lambda's display links its param to its body through
+                // co-occurring vars, which the shared single-pass
+                // canonicalizer drops (`x: f x` would read `a -> b`).
+                let tyref = if matches!(self.ctx.module[expr], Expr::Lambda { .. }) {
+                    self.canonicalize_linked(
+                        &mut canon.arena,
+                        ty,
+                        canon_deadline,
+                        Linked::Simplified,
+                    )
+                } else {
+                    canon.canonicalize_child(ty, Positive)
+                };
                 expr_ty_map.insert(expr, tyref);
             }
             let exprs_elapsed = t_exprs.elapsed();
@@ -1779,16 +2146,39 @@ impl<'db> Collector<'db> {
     /// detects co-occurring variables within this specific type graph.
     fn file_sig_ty(&self, arena: &mut TypeArena, deadline: Option<Instant>) -> TyRef {
         let entry_ty = self.ctx.ty_for_expr(self.ctx.module.entry_expr);
-        let (sig_arena, sig_ref) = canonicalize_standalone_with_deadline(
-            &self.ctx.types.storage,
-            entry_ty,
+        let linked = self.canonicalize_linked(arena, entry_ty, deadline, Linked::Raw);
+        arena.normalize_vars(linked)
+    }
+
+    /// Two-pass (co-occurrence-aware) canonicalization of `ty` at positive
+    /// polarity, imported into `arena`.
+    fn canonicalize_linked(
+        &self,
+        arena: &mut TypeArena,
+        ty: TyId,
+        deadline: Option<Instant>,
+        linked: Linked,
+    ) -> TyRef {
+        let storage = &self.ctx.types.storage;
+        let equiv = self
+            .linked_equiv
+            .take()
+            .unwrap_or_else(|| EquivDsu::from_storage(storage));
+        let (mut src_arena, mut src_ref, equiv) = canonicalize_two_pass_with(
+            storage,
+            ty,
             Positive,
             deadline,
             self.ctx.cancel_check.clone(),
+            ValueLits::Widened,
+            equiv,
         );
+        self.linked_equiv.replace(Some(equiv));
+        if linked == Linked::Simplified {
+            src_ref = simplify(&mut src_arena, src_ref);
+        }
         let mut import_cache = FxHashMap::default();
-        let imported = import_from_arena(arena, &sig_arena, sig_ref, &mut import_cache);
-        arena.normalize_vars(imported)
+        import_from_arena(arena, &src_arena, src_ref, &mut import_cache)
     }
 }
 
@@ -2556,7 +2946,7 @@ mod tests {
                     fields: BTreeMap::from([(SmolStr::from(format!("f{i}")), int_ref)]),
                     dyn_ty: None,
                     open: false,
-                    optional_fields: Default::default(),
+                    extras: Default::default(),
                 })
             })
             .collect();
@@ -2785,15 +3175,15 @@ mod tests {
         let mut ar = TypeArena::new();
         let int_ref = arc_ty!(&mut ar, Int);
         let mut a = AttrSetTy::<TyRef>::from_internal([("x", int_ref)], false);
-        a.optional_fields = BTreeSet::from([smol_str::SmolStr::from("x")]);
+        a.set_optional_fields(BTreeSet::from([smol_str::SmolStr::from("x")]));
         let mut b = AttrSetTy::<TyRef>::from_internal([("x", int_ref)], false);
-        b.optional_fields = BTreeSet::from([smol_str::SmolStr::from("x")]);
+        b.set_optional_fields(BTreeSet::from([smol_str::SmolStr::from("x")]));
         let result =
             merge_attrset_intersection(&mut ar, vec![OutputTy::AttrSet(a), OutputTy::AttrSet(b)]);
         match &result[0] {
             OutputTy::AttrSet(attr) => {
                 assert!(
-                    attr.optional_fields.contains("x"),
+                    attr.is_optional("x"),
                     "x optional in all → optional in result"
                 );
             }
@@ -2802,14 +3192,14 @@ mod tests {
 
         // x optional in one, required in other → required.
         let mut c = AttrSetTy::<TyRef>::from_internal([("x", int_ref)], false);
-        c.optional_fields = BTreeSet::from([smol_str::SmolStr::from("x")]);
+        c.set_optional_fields(BTreeSet::from([smol_str::SmolStr::from("x")]));
         let d = AttrSetTy::<TyRef>::from_internal([("x", int_ref)], false);
         let result2 =
             merge_attrset_intersection(&mut ar, vec![OutputTy::AttrSet(c), OutputTy::AttrSet(d)]);
         match &result2[0] {
             OutputTy::AttrSet(attr) => {
                 assert!(
-                    !attr.optional_fields.contains("x"),
+                    !attr.is_optional("x"),
                     "x required in one → required in result"
                 );
             }
@@ -2976,7 +3366,7 @@ mod hegel_tests {
             fields,
             dyn_ty,
             open: tc.draw(generators::booleans()),
-            optional_fields,
+            extras: lang_ty::Extras::new(optional_fields, Default::default()),
         })
     }
 
@@ -3011,7 +3401,7 @@ mod hegel_tests {
                     && (a.dyn_ty.is_none() || a.dyn_ty == b.dyn_ty)
                     && a.fields
                         .keys()
-                        .all(|k| a.optional_fields.contains(k) || b.fields.contains_key(k));
+                        .all(|k| a.is_optional(k) || b.fields.contains_key(k));
             }
         }
 

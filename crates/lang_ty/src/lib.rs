@@ -2,6 +2,7 @@ pub mod arc_ty;
 pub mod arena;
 mod attrset;
 pub mod disjoint;
+mod key_op;
 pub mod simplify;
 pub mod stack;
 
@@ -10,12 +11,13 @@ pub mod hegel_gen;
 #[cfg(any(test, feature = "hegel_support"))]
 pub mod raw_ty;
 
-pub use arc_ty::{DisplayConfig, OutputTy, Substitutions, TyRef, PRED_ANON_SUBJECT};
+pub use arc_ty::{quote_str_lit, DisplayConfig, OutputTy, Substitutions, TyRef, PRED_ANON_SUBJECT};
 pub use arena::{
     import_from_arena, import_node_from_arena, OwnedTy, Signature, TypeArena, TypeDisplay,
 };
-pub use attrset::AttrSetTy;
+pub use attrset::{AttrSetTy, Extras, MapMods};
 use derive_more::Debug;
+pub use key_op::{display_key_set, KeyOp, KeySet, RecordKeys};
 pub use primitive::PrimitiveTy;
 
 mod primitive;
@@ -38,9 +40,12 @@ where
     #[debug("TyVar({_0:?})")]
     TyVar(VarType),
 
-    // TODO: could we track literals in the type system like typescript does?
     #[debug("{_0:?}")]
     Primitive(PrimitiveTy),
+
+    /// Literal string type `"a"`: a subtype of `string` holding only `a`.
+    #[debug("StrLit({_0:?})")]
+    StrLit(smol_str::SmolStr),
 
     #[debug("List({_0:?})")]
     List(R),
@@ -88,6 +93,21 @@ where
     /// Frozen type.
     #[debug("Frozen({_0:?})")]
     Frozen(crate::arena::OwnedTy),
+
+    /// Mapped type — `Map(src, k -> a -> T)`: `src`'s fields, each of type
+    /// `T` with `k` the key (`string`) and `a` the field's type. Optionality
+    /// and openness come from `src`. Only kept while `src` is not a concrete
+    /// record. In `mapper`, `TyVar`s are its own variables (fresh per field);
+    /// type variables are shared with the enclosing signature. `mods` sets
+    /// field optionality: `Partial(R)`/`Required(R)` are an identity mapper
+    /// with `AllOptional`/`AllRequired`.
+    #[debug("Map({src:?}, {mapper:?}, {mods:?})")]
+    Map { src: R, mapper: R, mods: MapMods },
+
+    /// Key operator — `Keys(R)`, `Pick(R, K)`, `Omit(R, K)`, `Record(K, T)`.
+    /// Only kept while an argument is not concrete. See `key_op` for variance.
+    #[debug("{_0:?}")]
+    KeyOp(KeyOp<R>),
 }
 
 /// Macro for constructing types in a TypeArena. Returns TyRef (arena index).

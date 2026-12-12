@@ -1055,6 +1055,10 @@ fn compare_types(
             );
         }
 
+        // A Map or key operator over a variable can't be compared structurally.
+        (OutputTy::Map { .. } | OutputTy::KeyOp(_), _)
+        | (_, OutputTy::Map { .. } | OutputTy::KeyOp(_)) => {}
+
         // Type kind mismatch.
         _ => {
             mismatches.push(format!(
@@ -1137,8 +1141,10 @@ fn run_check(
         }
     }
 
-    if let Err(cycles) = registry.validate() {
-        eprintln!("Error: cyclic type aliases detected: {:?}", cycles);
+    if let Err(errors) = registry.validate() {
+        for error in errors {
+            eprintln!("Error: invalid type alias: {error}");
+        }
         std::process::exit(1);
     }
 
@@ -1502,6 +1508,10 @@ fn render_diagnostics(
             TixDiagnosticKind::MissingField {
                 suggestion: Some(s),
                 ..
+            }
+            | TixDiagnosticKind::UnexpectedField {
+                suggestion: Some(s),
+                ..
             } => Some(format!("did you mean `{s}`?")),
             _ => None,
         };
@@ -1585,8 +1595,10 @@ fn build_registry(
         load_stubs(&mut registry, stub_path)?;
     }
 
-    if let Err(cycles) = registry.validate() {
-        eprintln!("Error: cyclic type aliases detected: {:?}", cycles);
+    if let Err(errors) = registry.validate() {
+        for error in errors {
+            eprintln!("Error: invalid type alias: {error}");
+        }
         std::process::exit(1);
     }
 
@@ -1667,7 +1679,7 @@ mod tests {
             fields: std::collections::BTreeMap::new(),
             dyn_ty: None,
             open: false,
-            optional_fields: std::collections::BTreeSet::new(),
+            extras: Default::default(),
         }));
         let mut decl_arena = TypeArena::new();
         let x_int = decl_arena.intern(oty_int());
@@ -1677,7 +1689,7 @@ mod tests {
             fields: decl_fields,
             dyn_ty: None,
             open: false,
-            optional_fields: std::collections::BTreeSet::new(),
+            extras: Default::default(),
         }));
         let mut m = Vec::new();
         compare_types(&ia, ir, &decl_arena, dr, "root", &mut m);

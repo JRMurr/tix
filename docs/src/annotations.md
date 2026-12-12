@@ -86,13 +86,16 @@ Casing matters: lowercase names like `a` and `b` are generic type variables (imp
 | Syntax | Meaning |
 |--------|---------|
 | `int`, `string`, `bool`, `float`, `path`, `null` | Primitives |
+| `"circle"` | [Literal string](./type-system.md#literal-types): only that string. Escape `"` and `\` with `\` |
 | `Int`, `String`, `Bool`, `Float`, `Path`, `Null` | Uppercase aliases (same as lowercase) |
 | `a`, `b` (lowercase) | Generic type variables |
 | `Foo` (uppercase) | Type alias reference |
+| `Foo(T, U)` | [Parameterized alias](#parameterized-aliases) applied to `T` and `U` |
 | `[a]` | List of `a` |
 | `a -> b` | Function (right-associative) |
 | `a \| b` | Union |
 | `a & b` | Intersection |
+| `~T` | Negation: any type except `T`. `T` must be a primitive, literal string, type variable, or alias of one (or a union/intersection of those); `~~T` is `T` |
 | `a -> a is T` | [Predicate](./type-system.md#predicate-types): returns `true` exactly when the argument is a `T`. Write `_ is T` when the parameter isn't a type variable |
 | `{ name: string, age: int }` | Closed attrset |
 | `{}` | Empty closed attrset |
@@ -102,17 +105,33 @@ Casing matters: lowercase names like `a` and `b` are generic type variables (imp
 | `typeof varname` | Inferred type of a binding |
 | `typeof import("./path.nix")` | Inferred root type of another file |
 | `import("./path.nix").Name` | Type declaration from another file |
-| `Param(T)` | Parameter type of a function type |
-| `Return(T)` | Return type of a function type |
-| `T.key` | Field type from an attrset type |
+| `Param(T)` | Parameter type of a function type (also on type variables) |
+| `Return(T)` | Return type of a function type (also on type variables) |
+| `T.key` | Field type from an attrset type (also on type variables) |
+| `Map(R, k -> a -> T)` | `R`'s fields, each of type `T`: `k` is the key (the literal `"name"`; `string` for a dynamic field), `a` the field's type. Optionality and openness come from `R` |
+| `Partial(R)` | `R` with every named field optional |
+| `Required(R)` | `R` with every named field required |
+| `Keys(R)` | Union of `R`'s keys as literals (`"a" \| "b"`); `string` if `R` is open or has a dynamic field |
+| `Pick(R, K)` | `R`'s fields named in `K`, a union of literals (`"a" \| "b"`) or a param of the enclosing alias (`type Only(r, k) = Pick(r, k);`) |
+| `Omit(R, K)` | `R`'s fields not named in `K` |
+| `Record(K, T)` | A field of type `T` for each key in `K`; `{ _: T }` if `K` is `string` |
 
-Precedence (low to high): `->` then `|` then `&` then atoms. Use parens to override.
+Precedence (low to high): `->` then `|` then `&` then `~` then atoms. Use parens to override.
 
 ```
 (int | string) -> bool        # function from union to bool
 (int -> int) & (string -> string)  # intersection of two function types
 Param(typeof f)               # parameter type of f
+Map(f, k -> a -> [a])         # each field of f wrapped in a list
+Partial(f) -> f -> f          # defaults for some of f's fields
+r -> [Keys(r)]                # r's field names
+Omit(f, "password" | "token") # f without two fields
+[k] -> (k -> a) -> Record(k, a)  # a record with the list's names as keys
+(a & ~null) -> a              # any non-null argument
+~(int | null)                 # same as ~int & ~null
 ```
+
+`builtins.mapAttrs` and the shipped `lib.mapAttrs` / `lib.filterAttrs` stubs use these, so their results keep the input's field names: `builtins.mapAttrs (n: v: toString v) { a = 1; }` is `{ a: string }`, and `lib.filterAttrs` makes each field optional. Likewise `attrNames { a = 1; }` is `["a"]`, and `genAttrs [ "a" "b" ] f` / `listToAttrs` with literal names give `{ a: …, b: … }`.
 
 See [Cross-File Types](./cross-file-types.md) for details on `typeof`, type operators, and cross-file type imports.
 
@@ -156,6 +175,27 @@ Two rules follow from how the knot is tied:
 
 - A cycle with no constructor on it — `type A = A;`, `type A = A | int;`, `type A = B; type B = A;` — has no finite meaning. In `.tix` stubs it is rejected as an "unguarded cyclic type alias"; inline, the self-reference degrades to `any`.
 - Generic variables are shared across unfoldings. In `type Tree = { v: a, kids: [Tree] }`, every `v` in one tree is the same `a`, so a tree mixing `int` and `string` values is a type error.
+
+### Parameterized aliases
+
+An alias can take type parameters, listed lowercase after its name. Apply it with the same call syntax as `Map` or `Partial`:
+
+```nix
+# type Overridable(t) = t | (t -> t);
+# type Pair(a, b) = { fst: a, snd: b };
+
+let
+  /** type: withOverride :: Overridable(int) -> int */
+  withOverride = o: if builtins.isFunction o then o 0 else o;
+in withOverride (x: x + 1)
+```
+
+- Each argument replaces its parameter in the body. An argument may mention the annotation's own type variables: in `val apply :: Endo(a) -> a -> a` with `type Endo(t) = t -> t`, `Endo(a)` is `a -> a` with the same `a`.
+- Other lowercase variables in the body are fresh for each use, as in a plain alias.
+- An application whose arguments have no type variables displays as written (`Overridable(int)`); otherwise it displays expanded (`int | (int -> int)`).
+- `Foo(int, int)` for a one-parameter `Foo`, a parameterized alias without arguments, arguments to a plain alias, and an application of an unknown alias are errors ([E011](./diagnostics/e011.md) in annotations; `tix` rejects such stubs at load).
+- A two-parameter alias can be a `Map` mapper: `Map(R, Wrap)` with `type Wrap(k, a) = [a];` is `Map(R, k -> a -> Wrap(k, a))`. The first parameter gets the key, the second the field type, like `mapAttrs`.
+- Recursion must pass the parameters unchanged: `type Tree(a) = { value: a, children: [Tree(a)] };` is fine. `type Nest(a) = { next: Nest([a]) };` or `type DeepPartial(r) = Map(r, k -> a -> DeepPartial(a));` change the arguments on each unfolding, so they have no finite expansion: stubs with them are rejected, and inline the recursive use degrades to `any`.
 
 **Disambiguation:** `type:` (with a colon) triggers a binding annotation (`type: name :: Type`). `type ` (with a space followed by an uppercase letter) triggers an alias declaration (`type Name = ...;`).
 

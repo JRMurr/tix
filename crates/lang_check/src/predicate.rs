@@ -17,6 +17,7 @@ use smol_str::SmolStr;
 
 use super::{CheckCtx, TyId};
 use crate::storage::TypeEntry;
+use crate::type_table::LitOrigin;
 
 /// Bound on alias/variable hops when looking through a type.
 const MAX_SHALLOW_DEPTH: u8 = 16;
@@ -95,7 +96,10 @@ impl CheckCtx<'_> {
             _ => fact,
         };
 
-        matches!(self.types.concrete_ref(atom), Ty::Primitive(_))
+        matches!(
+            self.types.concrete_ref(atom),
+            Ty::Primitive(_) | Ty::StrLit(_)
+        )
     }
 
     /// Collect the usable members of the intersection `fact` into `out`.
@@ -122,7 +126,7 @@ impl CheckCtx<'_> {
                     return;
                 };
                 let is_usable = match self.types.concrete_ref(inner) {
-                    Ty::Primitive(_) => true,
+                    Ty::Primitive(_) | Ty::StrLit(_) => true,
                     Ty::AttrSet(attr) => self.sole_untyped_field(attr).is_some(),
                     _ => false,
                 };
@@ -162,7 +166,7 @@ impl CheckCtx<'_> {
     /// callee in it is not a predicate.
     fn shape_ty(&mut self, shape: &PredShape) -> Option<TyId> {
         match shape {
-            PredShape::Test(test) => Some(self.test_ty(test)),
+            PredShape::Test(test) => Some(self.test_ty(test, LitOrigin::Declared)),
             PredShape::Callee(fun) => self.asserted_by_callee(*fun),
             // `isAttrs v && v ? f`: the field test already implies an
             // attrset, and `{ f: β, ... }` alone keeps a usable negation.
@@ -276,7 +280,7 @@ impl CheckCtx<'_> {
     fn peek_callee_ty(&mut self, fun: ExprId) -> Option<TyId> {
         match self.module[fun].clone() {
             Expr::Reference(name) => match self.name_res.get(fun) {
-                Some(&ResolveResult::Definition(def)) => self.poly_type_env.get(def).copied(),
+                Some(&ResolveResult::Definition(def)) => self.poly_type_env.get(def).map(|p| p.ty),
                 Some(_) => None,
                 None => {
                     let declared = self.type_aliases.global_vals().get(&name).cloned()?;
@@ -347,7 +351,7 @@ impl CheckCtx<'_> {
     /// required field, of unconstrained type. Only then is its negation
     /// "lacks `f`"; `¬{ f: int, ... }` also admits a non-int `f`.
     fn sole_untyped_field(&self, attr: &AttrSetTy<TyId>) -> Option<SmolStr> {
-        if !attr.open || attr.dyn_ty.is_some() || !attr.optional_fields.is_empty() {
+        if !attr.open || attr.dyn_ty.is_some() || !attr.optional_fields().is_empty() {
             return None;
         }
 

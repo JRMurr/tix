@@ -27,6 +27,10 @@ pub enum OutputTy {
     #[debug("{_0:?}")]
     Primitive(PrimitiveTy),
 
+    /// Literal string type `"a"`. Displayed quoted, with `"` and `\\` escaped.
+    #[debug("StrLit({_0:?})")]
+    StrLit(smol_str::SmolStr),
+
     #[debug("List({_0:?})")]
     List(TyRef),
 
@@ -70,6 +74,19 @@ pub enum OutputTy {
     /// Treated as a leaf: no TyRef children in the owning arena.
     #[debug("Extern({_0:?})")]
     Extern(crate::arena::OwnedTy),
+
+    /// Mapped type `Map(src, k -> a -> T)` whose `src` is not a record.
+    /// Type variables only in `mapper` are its own (fresh per field).
+    #[debug("Map({src:?}, {mapper:?}, {mods:?})")]
+    Map {
+        src: TyRef,
+        mapper: TyRef,
+        mods: crate::MapMods,
+    },
+
+    /// Key operator whose arguments are not concrete.
+    #[debug("{_0:?}")]
+    KeyOp(crate::KeyOp<TyRef>),
 }
 
 impl PartialOrd for OutputTy {
@@ -98,6 +115,9 @@ impl Ord for OutputTy {
                 OutputTy::Neg(_) => 10,
                 OutputTy::Extern(_) => 11,
                 OutputTy::Pred(_) => 12,
+                OutputTy::Map { .. } => 13,
+                OutputTy::StrLit(_) => 14,
+                OutputTy::KeyOp(_) => 15,
             }
         }
 
@@ -111,6 +131,7 @@ impl Ord for OutputTy {
                 Ordering::Equal
             }
             (OutputTy::Primitive(a), OutputTy::Primitive(b)) => a.cmp(b),
+            (OutputTy::StrLit(a), OutputTy::StrLit(b)) => a.cmp(b),
             (OutputTy::TyVar(a), OutputTy::TyVar(b)) => a.cmp(b),
             (OutputTy::List(a), OutputTy::List(b)) => a.cmp(b),
             (
@@ -131,7 +152,20 @@ impl Ord for OutputTy {
             }
             (OutputTy::Neg(a), OutputTy::Neg(b)) => a.cmp(b),
             (OutputTy::Pred(a), OutputTy::Pred(b)) => a.cmp(b),
+            (
+                OutputTy::Map {
+                    src: sa,
+                    mapper: ma,
+                    mods: da,
+                },
+                OutputTy::Map {
+                    src: sb,
+                    mapper: mb,
+                    mods: db,
+                },
+            ) => sa.cmp(sb).then_with(|| ma.cmp(mb)).then_with(|| da.cmp(db)),
             (OutputTy::Extern(a), OutputTy::Extern(b)) => a.cmp(b),
+            (OutputTy::KeyOp(a), OutputTy::KeyOp(b)) => a.cmp(b),
             _ => unreachable!(),
         }
     }
@@ -158,6 +192,20 @@ pub(crate) fn tyvar_name(idx: u32) -> String {
     } else {
         format!("{letter}{suffix}")
     }
+}
+
+/// `"a\"b"`: a literal string type as written in type syntax.
+pub fn quote_str_lit(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for c in text.chars() {
+        if matches!(c, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Lambda params need parens if they are themselves lambdas, unions, or intersections.
@@ -281,6 +329,7 @@ impl OutputTy {
         match self {
             OutputTy::TyVar(_)
             | OutputTy::Primitive(_)
+            | OutputTy::StrLit(_)
             | OutputTy::Bottom
             | OutputTy::Top
             | OutputTy::Extern(_) => self.clone(),
@@ -295,12 +344,13 @@ impl OutputTy {
                     .iter()
                     .map(|(k, &v)| (k.clone(), f(v)))
                     .collect();
-                let dyn_ty = attr.dyn_ty.map(f);
+                let dyn_ty = attr.dyn_ty.map(&mut *f);
+                let defaults = attr.defaults().map(|(k, &v)| (k.clone(), f(v))).collect();
                 OutputTy::AttrSet(AttrSetTy {
                     fields,
                     dyn_ty,
                     open: attr.open,
-                    optional_fields: attr.optional_fields.clone(),
+                    extras: crate::Extras::new(attr.optional_fields().clone(), defaults),
                 })
             }
             OutputTy::Union(members) => {
@@ -312,14 +362,21 @@ impl OutputTy {
             OutputTy::Named(name, inner) => OutputTy::Named(name.clone(), f(*inner)),
             OutputTy::Neg(inner) => OutputTy::Neg(f(*inner)),
             OutputTy::Pred(inner) => OutputTy::Pred(f(*inner)),
+            OutputTy::Map { src, mapper, mods } => OutputTy::Map {
+                src: f(*src),
+                mapper: f(*mapper),
+                mods: *mods,
+            },
+            OutputTy::KeyOp(op) => OutputTy::KeyOp(op.map(|&arg| f(arg))),
         }
     }
 
     /// Visit every direct child TyRef for read-only inspection.
-    pub(crate) fn for_each_child(&self, f: &mut impl FnMut(TyRef)) {
+    pub fn for_each_child(&self, f: &mut impl FnMut(TyRef)) {
         match self {
             OutputTy::TyVar(_)
             | OutputTy::Primitive(_)
+            | OutputTy::StrLit(_)
             | OutputTy::Bottom
             | OutputTy::Top
             | OutputTy::Extern(_) => {}
@@ -335,6 +392,9 @@ impl OutputTy {
                 if let Some(dyn_ty) = attr.dyn_ty {
                     f(dyn_ty);
                 }
+                for &v in attr.defaults().map(|(_, v)| v) {
+                    f(v);
+                }
             }
             OutputTy::Union(members) | OutputTy::Intersection(members) => {
                 for &m in members {
@@ -343,6 +403,11 @@ impl OutputTy {
             }
             OutputTy::Named(_, inner) => f(*inner),
             OutputTy::Neg(inner) | OutputTy::Pred(inner) => f(*inner),
+            OutputTy::Map { src, mapper, .. } => {
+                f(*src);
+                f(*mapper);
+            }
+            OutputTy::KeyOp(op) => op.args().for_each(|&arg| f(arg)),
         }
     }
 
@@ -354,6 +419,7 @@ impl OutputTy {
         match self {
             OutputTy::TyVar(_)
             | OutputTy::Primitive(_)
+            | OutputTy::StrLit(_)
             | OutputTy::Bottom
             | OutputTy::Top
             | OutputTy::Extern(_) => ControlFlow::Continue(()),
@@ -369,6 +435,9 @@ impl OutputTy {
                 if let Some(dyn_ty) = attr.dyn_ty {
                     f(dyn_ty)?;
                 }
+                for &v in attr.defaults().map(|(_, v)| v) {
+                    f(v)?;
+                }
                 ControlFlow::Continue(())
             }
             OutputTy::Union(members) | OutputTy::Intersection(members) => {
@@ -379,6 +448,11 @@ impl OutputTy {
             }
             OutputTy::Named(_, inner) => f(*inner),
             OutputTy::Neg(inner) | OutputTy::Pred(inner) => f(*inner),
+            OutputTy::Map { src, mapper, .. } => {
+                f(*src)?;
+                f(*mapper)
+            }
+            OutputTy::KeyOp(op) => op.args().try_for_each(|&arg| f(arg)),
         }
     }
 }

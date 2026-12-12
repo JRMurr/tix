@@ -7,12 +7,13 @@
 // pre-generalization or extrusion — the vars are at the current level, and if
 // the builtin is bound in a `let`, normal SCC generalization handles polymorphism.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use lang_ty::{AttrSetTy, PrimitiveTy, Ty};
+use lang_ty::{AttrSetTy, KeyOp, MapMods, PrimitiveTy, Ty};
 use smol_str::SmolStr;
 
 use super::{CheckCtx, InferenceError, TyId};
+use crate::type_table::LitOrigin;
 
 /// All builtin names that should appear as fields in the `builtins` attrset.
 const ALL_BUILTIN_NAMES: &[&str] = &[
@@ -129,7 +130,7 @@ macro_rules! synth_ty {
     (@ty $ctx:expr; { .. }) => {
         $ctx.alloc_concrete(Ty::AttrSet(AttrSetTy {
             fields: BTreeMap::new(), dyn_ty: None, open: true,
-            optional_fields: BTreeSet::new(),
+            extras: Default::default(),
         }))
     };
     // Open attrset with dynamic field type
@@ -137,7 +138,7 @@ macro_rules! synth_ty {
         let dyn_ty = synth_ty!(@ty $ctx; $($inner)+);
         $ctx.alloc_concrete(Ty::AttrSet(AttrSetTy {
             fields: BTreeMap::new(), dyn_ty: Some(dyn_ty), open: true,
-            optional_fields: BTreeSet::new(),
+            extras: Default::default(),
         }))
     }};
     // Primitives
@@ -167,7 +168,7 @@ impl CheckCtx<'_> {
                 let test = lang_ast::narrow::builtin_type_test(name)
                     .expect("every `is*` builtin has a narrowing test");
                 let param = self.new_var();
-                let asserted = self.test_ty(&test);
+                let asserted = self.test_ty(&test, LitOrigin::Declared);
                 let body = self.alloc_concrete(Ty::Pred(asserted));
 
                 Ok(self.alloc_concrete(Ty::Lambda { param, body }))
@@ -215,7 +216,7 @@ impl CheckCtx<'_> {
             // =================================================================
             // {..} builtins
             // =================================================================
-            "attrNames" => synth_ty!(self; => {..} -> [String]),
+            "attrNames" => Ok(self.synth_attr_names()),
             "hasAttr" => synth_ty!(self; => String -> {..} -> Bool),
             "getAttr" => synth_ty!(self; a => String -> { _ : a } -> a),
             "removeAttrs" => synth_ty!(self; => {..} -> [String] -> {..}),
@@ -234,7 +235,7 @@ impl CheckCtx<'_> {
 
             // {_ : ty} builtins
             "groupBy" => synth_ty!(self; a => (a -> String) -> [a] -> { _ : [a] }),
-            "mapAttrs" => synth_ty!(self; a, b => (String -> a -> b) -> { _ : a } -> { _ : b }),
+            "mapAttrs" => Ok(self.synth_map_attrs()),
             "functionArgs" => synth_ty!(self; a, b => (a -> b) -> { _ : Bool }),
 
             // Complex attrset return types — named fields need manual construction.
@@ -275,7 +276,7 @@ impl CheckCtx<'_> {
             fields,
             dyn_ty: Some(dyn_var),
             open: true,
-            optional_fields: BTreeSet::new(),
+            extras: Default::default(),
         })))
     }
 
@@ -293,7 +294,7 @@ impl CheckCtx<'_> {
             fields,
             dyn_ty: None,
             open: false,
-            optional_fields: BTreeSet::new(),
+            extras: Default::default(),
         }));
         Ok(self.alloc_concrete(Ty::Lambda {
             param: string_ty,
@@ -302,6 +303,60 @@ impl CheckCtx<'_> {
     }
 
     /// (a -> bool) -> [a] -> {"right": [a], "wrong": [a]}
+    /// `(string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b)`:
+    /// the result keeps the input's field names.
+    fn synth_map_attrs(&mut self) -> TyId {
+        let (a, b, src) = (self.new_var(), self.new_var(), self.new_var());
+        let string = self.alloc_prim(PrimitiveTy::String);
+
+        let value_fn = self.alloc_concrete(Ty::Lambda { param: a, body: b });
+        let func = self.alloc_concrete(Ty::Lambda {
+            param: string,
+            body: value_fn,
+        });
+
+        let dyn_a = self.alloc_concrete(Ty::AttrSet(AttrSetTy {
+            fields: BTreeMap::new(),
+            dyn_ty: Some(a),
+            open: true,
+            extras: Default::default(),
+        }));
+        let attrs = self.alloc_concrete(Ty::Inter(src, dyn_a));
+
+        let (key, value) = (self.new_mapper_local(), self.new_mapper_local());
+        let mapper_body = self.alloc_concrete(Ty::Lambda {
+            param: value,
+            body: b,
+        });
+        let mapper = self.alloc_concrete(Ty::Lambda {
+            param: key,
+            body: mapper_body,
+        });
+        let result = self.intern_map(src, mapper, MapMods::Keep);
+
+        let inner = self.alloc_concrete(Ty::Lambda {
+            param: attrs,
+            body: result,
+        });
+        self.alloc_concrete(Ty::Lambda {
+            param: func,
+            body: inner,
+        })
+    }
+
+    /// `(r & { ... }) -> [Keys(r)]`.
+    fn synth_attr_names(&mut self) -> TyId {
+        let src = self.new_var();
+        let any_attrs = self.alloc_concrete(Ty::AttrSet(AttrSetTy {
+            open: true,
+            ..AttrSetTy::new()
+        }));
+        let param = self.alloc_concrete(Ty::Inter(src, any_attrs));
+        let keys = self.intern_key_op(KeyOp::Keys(src));
+        let body = self.alloc_concrete(Ty::List(keys));
+        self.alloc_concrete(Ty::Lambda { param, body })
+    }
+
     fn synth_partition(&mut self) -> Result<TyId, InferenceError> {
         let a = self.new_var();
         let bool_ty = self.alloc_prim(PrimitiveTy::Bool);
@@ -317,7 +372,7 @@ impl CheckCtx<'_> {
             fields: result_fields,
             dyn_ty: None,
             open: false,
-            optional_fields: BTreeSet::new(),
+            extras: Default::default(),
         }));
         let inner = self.alloc_concrete(Ty::Lambda {
             param: list_a,
@@ -340,7 +395,7 @@ impl CheckCtx<'_> {
             fields,
             dyn_ty: None,
             open: false,
-            optional_fields: BTreeSet::new(),
+            extras: Default::default(),
         }));
         Ok(self.alloc_concrete(Ty::Lambda {
             param: a,
@@ -349,25 +404,21 @@ impl CheckCtx<'_> {
     }
 
     /// [{"name": string, "value": a}] -> {_ : a}
+    /// `[{ name: k, value: a }] -> Record(k, a)`.
     fn synth_list_to_attrs(&mut self) -> Result<TyId, InferenceError> {
         let a = self.new_var();
-        let string_ty = self.alloc_prim(PrimitiveTy::String);
+        let k = self.new_var();
         let mut elem_fields = BTreeMap::new();
-        elem_fields.insert(SmolStr::from("name"), string_ty);
+        elem_fields.insert(SmolStr::from("name"), k);
         elem_fields.insert(SmolStr::from("value"), a);
         let elem_attr = self.alloc_concrete(Ty::AttrSet(AttrSetTy {
             fields: elem_fields,
             dyn_ty: None,
             open: false,
-            optional_fields: BTreeSet::new(),
+            extras: Default::default(),
         }));
         let list_elems = self.alloc_concrete(Ty::List(elem_attr));
-        let result = self.alloc_concrete(Ty::AttrSet(AttrSetTy {
-            fields: BTreeMap::new(),
-            dyn_ty: Some(a),
-            open: true,
-            optional_fields: BTreeSet::new(),
-        }));
+        let result = self.intern_key_op(KeyOp::Record { keys: k, value: a });
         Ok(self.alloc_concrete(Ty::Lambda {
             param: list_elems,
             body: result,

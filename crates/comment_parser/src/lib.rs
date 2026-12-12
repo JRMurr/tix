@@ -1,9 +1,12 @@
+mod alias_app;
+pub use alias_app::{AppError, HeadLookup, MAPPER_ALIAS_PARAMS};
 mod collect;
 mod collect_shared;
 pub mod tix_collect;
 pub mod tix_parser;
 mod type_expr_collect;
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
@@ -14,7 +17,7 @@ pub const SKIP_STUB_DIRS: &[&str] = &["contexts", "generated"];
 
 use collect::collect_type_decls;
 use derive_more::Debug;
-use lang_ty::{AttrSetTy, PrimitiveTy};
+use lang_ty::{AttrSetTy, KeyOp, MapMods, PrimitiveTy};
 use pest::{iterators::Pairs, Parser};
 use pest_derive::Parser;
 use smol_str::SmolStr;
@@ -132,10 +135,22 @@ pub fn parse_comment_text(source: &str) -> Result<Pairs<'_, Rule>, ParseError> {
 // TODO: might be worth caching this
 pub fn parse_and_collect(source: &str) -> Result<Vec<TypeDecl>, ParseError> {
     let pairs = parse_comment_text(source)?;
+    collect_type_decls(pairs).map_err(|e| collect_error_to_parse_error(source, e))
+}
 
-    // Collection errors (malformed parse tree) are logged as empty results
-    // since the caller (lang_check) already discards failures silently.
-    Ok(collect_type_decls(pairs).unwrap_or_default())
+/// Report a collection error (e.g. `~{..}`) like a syntax error, at its span.
+fn collect_error_to_parse_error(source: &str, err: CollectError) -> ParseError {
+    let variant = pest::error::ErrorVariant::CustomError {
+        message: err.message,
+    };
+    let span = err
+        .span
+        .and_then(|(start, end)| pest::Span::new(source, start, end));
+    let error = match span {
+        Some(span) => pest::error::Error::new_from_span(variant, span),
+        None => pest::error::Error::new_from_pos(variant, pest::Position::from_start(source)),
+    };
+    Box::new(error)
 }
 
 // =============================================================================
@@ -290,6 +305,9 @@ pub enum ParsedTy {
     TyVar(TypeVarValue),
     #[debug("{_0:?}")]
     Primitive(PrimitiveTy),
+    /// Literal string type `"a"`: only the string `a`.
+    #[debug("StrLit({_0:?})")]
+    StrLit(SmolStr),
     #[debug("List({_0:?})")]
     List(ParsedTyRef),
     #[debug("Lambda({param:?} -> {body:?})")]
@@ -307,6 +325,9 @@ pub enum ParsedTy {
     /// enclosing lambda's argument is a `T`.
     #[debug("Pred({_0:?})")]
     Pred(ParsedTyRef),
+    /// Negation `~T`. Only on atoms: no `~{..}`, `~[..]` or `~(a -> b)`.
+    #[debug("Neg({_0:?})")]
+    Neg(ParsedTyRef),
     /// The top type (⊤) — supertype of all types. Written `any` in `.tix` files.
     Top,
     /// The bottom type (⊥) — subtype of all types. Written `never` in `.tix` files.
@@ -333,6 +354,32 @@ pub enum ParsedTy {
     /// `T.key` — extract the type of a field from an attrset type.
     #[debug("FieldAccess({_0:?}, {_1})")]
     FieldAccess(ParsedTyRef, SmolStr),
+    /// `Map(src, k -> a -> T)` — `src`'s fields, each mapped through `mapper`.
+    /// `Partial(src)`/`Required(src)` have an identity mapper and `mods`.
+    #[debug("Map({src:?}, {mapper:?}, {mods:?})")]
+    Map {
+        src: ParsedTyRef,
+        mapper: ParsedTyRef,
+        mods: MapMods,
+    },
+    /// Body of a parameterized alias `type Pair(a, b) = ...`. Only at the
+    /// top of an alias body; `params` are bound in `body`.
+    #[debug("Abs({params:?}, {body:?})")]
+    Abs {
+        params: Vec<SmolStr>,
+        body: ParsedTyRef,
+    },
+    /// `Pair(int, string)`: a parameterized alias applied to arguments.
+    /// `head` is a `Reference` or an `ImportType`.
+    #[debug("App({head:?}, {args:?})")]
+    App {
+        head: ParsedTyRef,
+        args: Vec<ParsedTyRef>,
+    },
+    /// `Keys(R)`, `Pick(R, K)`, `Omit(R, K)`, `Record(K, T)`. `K` of
+    /// `Pick`/`Omit` is a type here, a literal key set once interned.
+    #[debug("{_0:?}")]
+    KeyOp(KeyOp<ParsedTyRef, ParsedTyRef>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -360,7 +407,7 @@ impl ParsedTy {
             ParsedTy::TyVar(var) => {
                 set.insert(var.clone());
             }
-            ParsedTy::Primitive(_) | ParsedTy::Top | ParsedTy::Bottom => {}
+            ParsedTy::Primitive(_) | ParsedTy::StrLit(_) | ParsedTy::Top | ParsedTy::Bottom => {}
             ParsedTy::List(inner) => inner.0.collect_free_vars(set),
             ParsedTy::Lambda { param, body } => {
                 param.0.collect_free_vars(set);
@@ -383,11 +430,35 @@ impl ParsedTy {
             // inferred types at check time, not parsed type variables.
             // Param/Return/FieldAccess recurse into their inner types.
             ParsedTy::TypeOf(_) | ParsedTy::TypeOfImport(_) | ParsedTy::ImportType(_, _) => {}
-            ParsedTy::Param(inner) | ParsedTy::Return(inner) | ParsedTy::Pred(inner) => {
+            ParsedTy::Param(inner)
+            | ParsedTy::Return(inner)
+            | ParsedTy::Pred(inner)
+            | ParsedTy::Neg(inner) => {
                 inner.0.collect_free_vars(set);
             }
             ParsedTy::FieldAccess(inner, _) => {
                 inner.0.collect_free_vars(set);
+            }
+            ParsedTy::Map { src, mapper, .. } => {
+                src.0.collect_free_vars(set);
+                mapper.0.collect_free_vars(set);
+            }
+            ParsedTy::Abs { params, body } => {
+                let mut body_vars = body.0.free_vars();
+                for param in params {
+                    body_vars.remove(&TypeVarValue::Generic(param.clone()));
+                }
+                set.extend(body_vars);
+            }
+            ParsedTy::App { head, args } => {
+                head.0.collect_free_vars(set);
+                args.iter().for_each(|arg| arg.0.collect_free_vars(set));
+            }
+            ParsedTy::KeyOp(op) => {
+                op.args().for_each(|arg| arg.0.collect_free_vars(set));
+                if let Some(keys) = op.key_set() {
+                    keys.0.collect_free_vars(set);
+                }
             }
         }
     }
@@ -403,9 +474,11 @@ impl ParsedTy {
             ParsedTy::TyVar(TypeVarValue::Generic(name)) => ParsedTy::TyVar(TypeVarValue::Generic(
                 SmolStr::from(format!("{name}${suffix}")),
             )),
-            ParsedTy::TyVar(_) | ParsedTy::Primitive(_) | ParsedTy::Top | ParsedTy::Bottom => {
-                self.clone()
-            }
+            ParsedTy::TyVar(_)
+            | ParsedTy::Primitive(_)
+            | ParsedTy::StrLit(_)
+            | ParsedTy::Top
+            | ParsedTy::Bottom => self.clone(),
             ParsedTy::List(inner) => {
                 ParsedTy::List(ParsedTyRef::from(inner.0.rename_generics(suffix)))
             }
@@ -423,11 +496,15 @@ impl ParsedTy {
                     .dyn_ty
                     .as_ref()
                     .map(|d| ParsedTyRef::from(d.0.rename_generics(suffix)));
+                let defaults = attr
+                    .defaults()
+                    .map(|(k, v)| (k.clone(), ParsedTyRef::from(v.0.rename_generics(suffix))))
+                    .collect();
                 ParsedTy::AttrSet(AttrSetTy {
                     fields,
                     dyn_ty,
                     open: attr.open,
-                    optional_fields: attr.optional_fields.clone(),
+                    extras: lang_ty::Extras::new(attr.optional_fields().clone(), defaults),
                 })
             }
             ParsedTy::Union(members) => ParsedTy::Union(
@@ -455,10 +532,33 @@ impl ParsedTy {
             ParsedTy::Pred(inner) => {
                 ParsedTy::Pred(ParsedTyRef::from(inner.0.rename_generics(suffix)))
             }
+            ParsedTy::Neg(inner) => {
+                ParsedTy::Neg(ParsedTyRef::from(inner.0.rename_generics(suffix)))
+            }
             ParsedTy::FieldAccess(inner, key) => ParsedTy::FieldAccess(
                 ParsedTyRef::from(inner.0.rename_generics(suffix)),
                 key.clone(),
             ),
+            ParsedTy::Map { src, mapper, mods } => ParsedTy::Map {
+                src: ParsedTyRef::from(src.0.rename_generics(suffix)),
+                mapper: ParsedTyRef::from(mapper.0.rename_generics(suffix)),
+                mods: *mods,
+            },
+            // Renaming params with their occurrences keeps the binding.
+            ParsedTy::Abs { params, body } => ParsedTy::Abs {
+                params: params
+                    .iter()
+                    .map(|param| SmolStr::from(format!("{param}${suffix}")))
+                    .collect(),
+                body: ParsedTyRef::from(body.0.rename_generics(suffix)),
+            },
+            ParsedTy::App { .. } => {
+                self.map_children(&mut |child| child.0.rename_generics(suffix).into())
+            }
+            ParsedTy::KeyOp(op) => {
+                let rename = |arg: &ParsedTyRef| ParsedTyRef::from(arg.0.rename_generics(suffix));
+                ParsedTy::KeyOp(op.map_both(rename, rename))
+            }
         }
     }
 
@@ -469,7 +569,11 @@ impl ParsedTy {
     pub fn contains_union(&self) -> bool {
         match self {
             ParsedTy::Union(_) => true,
-            ParsedTy::TyVar(_) | ParsedTy::Primitive(_) | ParsedTy::Top | ParsedTy::Bottom => false,
+            ParsedTy::TyVar(_)
+            | ParsedTy::Primitive(_)
+            | ParsedTy::StrLit(_)
+            | ParsedTy::Top
+            | ParsedTy::Bottom => false,
             // A predicate is a bool for checking; its asserted type is never constrained.
             ParsedTy::Pred(_) => false,
             ParsedTy::List(inner) => inner.0.contains_union(),
@@ -480,26 +584,40 @@ impl ParsedTy {
             }
             ParsedTy::Intersection(members) => members.iter().any(|m| m.0.contains_union()),
             ParsedTy::TypeOf(_) | ParsedTy::TypeOfImport(_) | ParsedTy::ImportType(_, _) => false,
-            ParsedTy::Param(inner) | ParsedTy::Return(inner) => inner.0.contains_union(),
+            ParsedTy::Param(inner) | ParsedTy::Return(inner) | ParsedTy::Neg(inner) => {
+                inner.0.contains_union()
+            }
             ParsedTy::FieldAccess(inner, _) => inner.0.contains_union(),
+            ParsedTy::Map { src, mapper, .. } => {
+                src.0.contains_union() || mapper.0.contains_union()
+            }
+            ParsedTy::Abs { body, .. } => body.0.contains_union(),
+            ParsedTy::App { args, .. } => args.iter().any(|arg| arg.0.contains_union()),
+            // `Pick`/`Omit` keys are a set of names, not a value type.
+            ParsedTy::KeyOp(op) => op.args().any(|arg| arg.0.contains_union()),
         }
     }
 
-    /// Follow alias references until a non-alias type (or an unknown alias).
-    /// Depth-guarded against cyclic aliases.
-    pub fn resolve_alias<'s, 'a: 's, F>(&'s self, lookup: &F) -> &'s ParsedTy
+    /// Follow alias references and applications until a non-alias type (or
+    /// an unknown alias). Depth-guarded against cyclic aliases.
+    pub fn resolve_alias<'s, 'a: 's, F>(&'s self, lookup: &F) -> Cow<'s, ParsedTy>
     where
         F: Fn(&str) -> Option<&'a ParsedTy>,
     {
-        let mut ty = self;
+        let mut ty = Cow::Borrowed(self);
         for _ in 0..ALIAS_DEPTH_LIMIT {
-            let ParsedTy::TyVar(TypeVarValue::Reference(name)) = ty else {
+            if let Some(expanded) = ty.expand_app(lookup) {
+                ty = Cow::Owned(expanded);
+                continue;
+            }
+            let ParsedTy::TyVar(TypeVarValue::Reference(name)) = &*ty else {
                 return ty;
             };
-            let Some(body) = lookup(name) else {
-                return ty;
-            };
-            ty = body;
+            match lookup(name) {
+                // A parameterized alias needs arguments.
+                Some(body) if body.alias_params().is_empty() => ty = Cow::Borrowed(body),
+                _ => return ty,
+            }
         }
         ty
     }
@@ -512,13 +630,13 @@ impl ParsedTy {
         F: Fn(&str) -> Option<&'a ParsedTy>,
     {
         let mut arity = 0;
-        let mut ty = self.resolve_alias(lookup);
+        let mut ty = self.resolve_alias(lookup).into_owned();
         while let ParsedTy::Lambda { body, .. } = ty {
             arity += 1;
             if arity == ALIAS_DEPTH_LIMIT {
                 break;
             }
-            ty = body.0.resolve_alias(lookup);
+            ty = body.0.resolve_alias(lookup).into_owned();
         }
         arity
     }
@@ -532,15 +650,15 @@ impl ParsedTy {
     where
         F: Fn(&str) -> Option<&'a ParsedTy>,
     {
-        let mut ty = self;
+        let mut ty = self.clone();
         for _ in 0..ALIAS_DEPTH_LIMIT {
-            let ParsedTy::Lambda { param, body } = ty.resolve_alias(lookup) else {
+            let ParsedTy::Lambda { param, body } = ty.resolve_alias(lookup).into_owned() else {
                 return ty.contains_union_resolving(lookup);
             };
             if param_has_union(&param.0, lookup) {
                 return true;
             }
-            ty = &body.0;
+            ty = (*body.0).clone();
         }
 
         // Recursive function alias (`Stream = int -> Stream`): no union found
@@ -584,8 +702,14 @@ impl ParsedTy {
             ParsedTy::TyVar(TypeVarValue::Reference(name)) => {
                 lookup(name).is_some_and(|body| body.contains_resolving(lookup, target, depth + 1))
             }
+            ParsedTy::App { args, .. } => match self.expand_app(lookup) {
+                Some(expanded) => expanded.contains_resolving(lookup, target, depth + 1),
+                None => args.iter().any(search),
+            },
+            ParsedTy::Abs { body, .. } => search(body),
             ParsedTy::TyVar(TypeVarValue::Generic(_))
             | ParsedTy::Primitive(_)
+            | ParsedTy::StrLit(_)
             | ParsedTy::Top
             | ParsedTy::Bottom
             | ParsedTy::Pred(_)
@@ -595,8 +719,11 @@ impl ParsedTy {
             ParsedTy::List(inner)
             | ParsedTy::Param(inner)
             | ParsedTy::Return(inner)
+            | ParsedTy::Neg(inner)
             | ParsedTy::FieldAccess(inner, _) => search(inner),
             ParsedTy::Lambda { param, body } => search(param) || search(body),
+            ParsedTy::Map { src, mapper, .. } => search(src) || search(mapper),
+            ParsedTy::KeyOp(op) => op.args().any(search),
             ParsedTy::AttrSet(attr) => {
                 attr.fields.values().any(search) || attr.dyn_ty.as_ref().is_some_and(search)
             }
@@ -628,14 +755,14 @@ fn param_has_union<'a, F>(param: &ParsedTy, lookup: &F) -> bool
 where
     F: Fn(&str) -> Option<&'a ParsedTy>,
 {
-    let ParsedTy::AttrSet(attr) = param.resolve_alias(lookup) else {
+    let ParsedTy::AttrSet(attr) = &*param.resolve_alias(lookup) else {
         return param.contains_union_resolving(lookup);
     };
 
     attr.fields
         .values()
         .chain(attr.dyn_ty.as_ref())
-        .any(|field| match field.0.resolve_alias(lookup) {
+        .any(|field| match &*field.0.resolve_alias(lookup) {
             ParsedTy::AttrSet(_) => false,
             _ => field.0.contains_union_resolving(lookup),
         })
@@ -685,6 +812,11 @@ macro_rules! known_ty {
         ])
     }};
 
+    // -- Negation: neg!(ty) -------------------------------------------------
+    (neg!($inner:tt)) => {
+        $crate::ParsedTy::Neg($crate::ParsedTyRef::from($crate::known_ty!($inner)))
+    };
+
     // -- Intersection: isect!(ty1, ty2, ...) --------------------------------
     (isect!($($member:tt),+ $(,)?)) => {{
         $crate::ParsedTy::Intersection(vec![
@@ -700,7 +832,7 @@ macro_rules! known_ty {
             ].into_iter().collect(),
             dyn_ty: None,
             open: false,
-            optional_fields: std::collections::BTreeSet::new(),
+            extras: Default::default(),
         })
     }};
 
@@ -712,7 +844,7 @@ macro_rules! known_ty {
             ].into_iter().collect(),
             dyn_ty: None,
             open: true,
-            optional_fields: std::collections::BTreeSet::new(),
+            extras: Default::default(),
         })
     }};
 
@@ -722,7 +854,7 @@ macro_rules! known_ty {
             fields: std::collections::BTreeMap::new(),
             dyn_ty: Some($crate::ParsedTyRef::from($crate::known_ty!($dyn_ty))),
             open: false,
-            optional_fields: std::collections::BTreeSet::new(),
+            extras: Default::default(),
         })
     }};
 
@@ -1010,5 +1142,403 @@ mod conformance_tests {
         // "Parameter" should parse as a user_type reference, not Param
         assert_conformance("Parameter");
         assert_conformance("Returns");
+    }
+
+    // ---- Map ----
+
+    #[test]
+    fn map() {
+        for expr in [
+            "Map(f, k -> a -> [a])",
+            "Map({ a: int, b?: string }, k -> v -> bool)",
+            "Map(f, k -> a -> FlagValue)",
+            "Map(Foo, Mapper)",
+            "f -> Map(f, k -> x -> b)",
+            "{ flags: Map(f, k -> a -> int), ... }",
+            "Map(Map(f, k -> a -> [a]), k -> a -> a)",
+        ] {
+            assert_conformance(expr);
+        }
+    }
+
+    #[test]
+    fn map_structure() {
+        assert_eq!(
+            parse_via_tix("Map(f, k -> a -> [a])"),
+            ParsedTy::Map {
+                src: known_ty!(# "f").into(),
+                mapper: known_ty!((# "k") -> (# "a") -> [(# "a")]).into(),
+                mods: MapMods::Keep,
+            },
+        );
+    }
+
+    #[test]
+    fn map_keyword_prefix_is_user_type() {
+        assert_conformance("Mapping");
+        assert_eq!(
+            parse_via_tix("Mapping"),
+            ParsedTy::TyVar(TypeVarValue::Reference("Mapping".into())),
+        );
+    }
+
+    /// No shorthand for a constant mapper: it must be `k -> a -> T`.
+    #[test]
+    fn map_non_function_mapper_rejected() {
+        for expr in ["Map(f, int)", "Map(f, a -> int)", "Map(f, { a: int })"] {
+            assert!(
+                parse_tix_file(&format!("val x :: {expr};")).is_err(),
+                "tix accepted {expr}"
+            );
+            assert!(
+                parse_and_collect(&format!("type: x :: {expr}")).is_err(),
+                "doc comment accepted {expr}"
+            );
+        }
+    }
+
+    // ---- Partial / Required ----
+
+    #[test]
+    fn partial_required() {
+        for expr in [
+            "Partial(f)",
+            "Required(f)",
+            "Partial({ a: int, b?: string })",
+            "Required(Foo)",
+            "Partial(f) -> f -> f",
+            "Partial(Required(f))",
+            "Map(Partial(f), k -> a -> [a])",
+        ] {
+            assert_conformance(expr);
+        }
+    }
+
+    #[test]
+    fn partial_required_mods() {
+        for (expr, expected) in [
+            ("Partial(f)", MapMods::AllOptional),
+            ("Required(f)", MapMods::AllRequired),
+            ("Map(f, k -> a -> a)", MapMods::Keep),
+        ] {
+            let ParsedTy::Map { src, mods, .. } = parse_via_tix(expr) else {
+                panic!("{expr} is not a Map");
+            };
+            assert_eq!(src, known_ty!(# "f").into());
+            assert_eq!(mods, expected, "{expr}");
+        }
+    }
+
+    #[test]
+    fn partial_required_keyword_prefix_is_user_type() {
+        for name in ["Partials", "Required_", "RequiredFields"] {
+            assert_conformance(name);
+            assert_eq!(
+                parse_via_tix(name),
+                ParsedTy::TyVar(TypeVarValue::Reference(name.into())),
+            );
+        }
+    }
+
+    #[test]
+    fn partial_required_one_argument() {
+        for expr in ["Partial(f, g)", "Required()"] {
+            assert!(
+                parse_tix_file(&format!("val x :: {expr};")).is_err(),
+                "tix accepted {expr}"
+            );
+        }
+    }
+
+    // ---- Keys / Pick / Omit / Record ----
+
+    #[test]
+    fn key_ops() {
+        for expr in [
+            "Keys(r)",
+            "r -> [Keys(r)]",
+            r#"Pick(r, "a" | "b")"#,
+            r#"Omit({ a: int, ... }, "a")"#,
+            "Omit(r, Secret)",
+            r#"Pick(r, Keys({ a: int }))"#,
+            "Record(k, a)",
+            r#"Record("a" | "b", [int])"#,
+            "Record(string, a)",
+            "~Keys(r)",
+        ] {
+            assert_conformance(expr);
+        }
+    }
+
+    #[test]
+    fn key_ops_structure() {
+        let r = || ParsedTyRef::from(known_ty!(# "r"));
+        let lit = |text: &str| ParsedTyRef::from(ParsedTy::StrLit(text.into()));
+        assert_eq!(parse_via_tix("Keys(r)"), ParsedTy::KeyOp(KeyOp::Keys(r())));
+        assert_eq!(
+            parse_via_tix(r#"Omit(r, "a")"#),
+            ParsedTy::KeyOp(KeyOp::Omit(r(), lit("a")))
+        );
+        assert_eq!(
+            parse_via_tix(r#"Record("a", r)"#),
+            ParsedTy::KeyOp(KeyOp::Record {
+                keys: lit("a"),
+                value: r()
+            })
+        );
+    }
+
+    #[test]
+    fn key_ops_keyword_prefix_is_user_type() {
+        for name in ["Keyset", "Picker", "Omitted", "Records", "Record"] {
+            assert_conformance(name);
+            assert_eq!(
+                parse_via_tix(name),
+                ParsedTy::TyVar(TypeVarValue::Reference(name.into())),
+            );
+        }
+    }
+
+    #[test]
+    fn key_ops_arity() {
+        for expr in [
+            "Keys(r, s)",
+            "Pick(r)",
+            "Record(k)",
+            "Param(a, b)",
+            "Omit(r, \"a\", \"b\")",
+        ] {
+            assert!(
+                parse_tix_file(&format!("val x :: {expr};")).is_err(),
+                "tix accepted {expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_ops_bad_arguments_rejected() {
+        for expr in [
+            "Pick(r, string)",
+            "Omit(r, k)",
+            "Pick(r, { a: int })",
+            r#"Pick(r, "a" | int)"#,
+            "Record({ a: int }, int)",
+            "Record(int, int)",
+            "~Pick(r, \"a\")",
+        ] {
+            assert!(
+                parse_tix_file(&format!("val x :: {expr};")).is_err(),
+                "tix accepted {expr}"
+            );
+            assert!(
+                parse_and_collect(&format!("type: x :: {expr}")).is_err(),
+                "doc comment accepted {expr}"
+            );
+        }
+    }
+
+    // ---- Parameterized aliases ----
+
+    fn reference(name: &str) -> ParsedTyRef {
+        ParsedTy::TyVar(TypeVarValue::Reference(name.into())).into()
+    }
+
+    #[test]
+    fn alias_application() {
+        for expr in [
+            "Overridable(int)",
+            "Pair(int, [a])",
+            "Overridable(a -> b) -> Pair(Foo, { x: int })",
+            "Map(f, Wrap)",
+            "[Overridable(Overridable(int))]",
+            "import(\"./a.nix\").Endo(int)",
+        ] {
+            assert_conformance(expr);
+        }
+    }
+
+    #[test]
+    fn alias_application_structure() {
+        assert_eq!(
+            parse_via_tix("Pair(int, [a])"),
+            ParsedTy::App {
+                head: reference("Pair"),
+                args: vec![known_ty!(int).into(), known_ty!([(# "a")]).into()],
+            },
+        );
+        assert_eq!(
+            parse_via_tix("import(\"./a.nix\").Endo(int)"),
+            ParsedTy::App {
+                head: ParsedTy::ImportType("./a.nix".into(), "Endo".into()).into(),
+                args: vec![known_ty!(int).into()],
+            },
+        );
+    }
+
+    #[test]
+    fn parameterized_alias_declaration() {
+        let file = parse_tix_file("type Overridable(t) = t | (t -> t);").expect("parse");
+        let TixDeclaration::TypeAlias { name, body, .. } = &file.declarations[0] else {
+            panic!("not an alias: {:?}", file.declarations[0]);
+        };
+        assert_eq!(name, "Overridable");
+        assert_eq!(
+            *body,
+            ParsedTy::Abs {
+                params: vec!["t".into()],
+                body: known_ty!(union!((# "t"), ((# "t") -> (# "t")))).into(),
+            },
+        );
+    }
+
+    #[test]
+    fn inline_parameterized_alias() {
+        let (name, body) = parse_inline_type_alias("type Endo(t) = t -> t;").expect("alias");
+        assert_eq!(name, "Endo");
+        assert!(matches!(body, ParsedTy::Abs { .. }), "{body:?}");
+    }
+
+    #[test]
+    fn parameterized_alias_rejects_bad_params() {
+        for decl in [
+            "type Pair(a, a) = [a];",
+            "type Empty() = int;",
+            "type Upper(T) = T;",
+        ] {
+            assert!(parse_tix_file(decl).is_err(), "accepted {decl}");
+        }
+    }
+
+    // ---- Negation ----
+
+    #[test]
+    fn negation() {
+        for expr in [
+            "~int",
+            "~null",
+            "~a",
+            "~Foo",
+            "a & ~null",
+            "~(int | null)",
+            "~~a",
+            "~Config.name",
+            "(a & ~string) -> a",
+            "a -> a is ~null",
+        ] {
+            assert_conformance(expr);
+        }
+    }
+
+    #[test]
+    fn negation_binds_tighter_than_set_ops_and_arrows() {
+        assert_eq!(
+            parse_via_tix("a & ~null"),
+            known_ty!(isect!((# "a"), (neg!(null)))),
+        );
+        assert_eq!(
+            parse_via_tix("~int | string"),
+            known_ty!(union!((neg!(int)), string)),
+        );
+        assert_eq!(parse_via_tix("~int -> int"), known_ty!((neg!(int)) -> int),);
+    }
+
+    #[test]
+    fn negation_of_field_access() {
+        assert_eq!(
+            parse_via_tix("~Config.name"),
+            ParsedTy::Neg(
+                ParsedTy::FieldAccess(
+                    ParsedTy::TyVar(TypeVarValue::Reference("Config".into())).into(),
+                    "name".into(),
+                )
+                .into()
+            ),
+        );
+    }
+
+    #[test]
+    fn double_negation_cancels() {
+        assert_eq!(parse_via_tix("~~a"), known_ty!(# "a"));
+        assert_eq!(parse_via_tix("~(~int)"), known_ty!(int));
+    }
+
+    #[test]
+    fn negated_union_is_kept_for_de_morgan() {
+        assert_eq!(
+            parse_via_tix("~(int | null)"),
+            known_ty!(neg!((union!(int, null)))),
+        );
+    }
+
+    /// No `~{..}`, `~[..]` or `~(a -> b)`: negation is only on atoms.
+    #[test]
+    fn negated_constructor_rejected() {
+        for expr in [
+            "~{ name: string }",
+            "~[int]",
+            "~(int -> int)",
+            "~(int | [a])",
+        ] {
+            assert!(
+                parse_tix_file(&format!("val x :: {expr};")).is_err(),
+                "tix accepted {expr}"
+            );
+            assert!(
+                parse_and_collect(&format!("type: x :: {expr}")).is_err(),
+                "doc comment accepted {expr}"
+            );
+        }
+    }
+
+    // ---- Literal string types ----
+
+    #[test]
+    fn str_lit() {
+        for expr in [
+            r#""a""#,
+            r#""a" | "b""#,
+            r#""bool" | "string" -> int"#,
+            r#"{ kind: "x", "quoted.key": "v" }"#,
+            r#"a & ~"a""#,
+            r#"["a"]"#,
+            r#""a\"b""#,
+            r#""c\\d""#,
+            r#""""#,
+        ] {
+            assert_conformance(expr);
+        }
+    }
+
+    #[test]
+    fn str_lit_structure() {
+        assert_eq!(parse_via_tix(r#""a""#), ParsedTy::StrLit("a".into()));
+        assert_eq!(
+            parse_via_tix(r#""a\"b\\c""#),
+            ParsedTy::StrLit(r#"a"b\c"#.into())
+        );
+        assert_eq!(
+            parse_via_tix(r#"~"a""#),
+            ParsedTy::Neg(ParsedTy::StrLit("a".into()).into())
+        );
+        assert_eq!(
+            parse_via_tix(r#""a" | string"#),
+            ParsedTy::Union(vec![
+                ParsedTy::StrLit("a".into()).into(),
+                known_ty!(string).into(),
+            ])
+        );
+    }
+
+    /// Quoted field names and import paths still parse as before.
+    #[test]
+    fn str_lit_does_not_shadow_quoted_strings() {
+        let ParsedTy::AttrSet(attr) = parse_via_tix(r#"{ "a.b": int }"#) else {
+            panic!("expected attrset");
+        };
+        assert!(attr.fields.contains_key("a.b"));
+        assert_eq!(
+            parse_via_tix(r#"import("./a.nix").T"#),
+            ParsedTy::ImportType("./a.nix".into(), "T".into())
+        );
     }
 }

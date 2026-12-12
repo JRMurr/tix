@@ -31,6 +31,29 @@ pub fn collect_tix_file(pairs: Pairs<Rule>) -> Result<TixDeclFile, CollectError>
     })
 }
 
+/// Consume the `(a, b)` params of a parameterized alias, if present.
+fn take_type_params(
+    inner: &mut Pairs<Rule>,
+    alias: &SmolStr,
+) -> Result<Option<Vec<SmolStr>>, CollectError> {
+    if inner.peek().map(|p| p.as_rule()) != Some(Rule::type_params) {
+        return Ok(None);
+    }
+
+    let mut params: Vec<SmolStr> = Vec::new();
+    for param in inner.next().expect("peeked").into_inner() {
+        let name = SmolStr::from(param.as_str());
+        if params.contains(&name) {
+            return Err(err_at_pair(
+                format!("type alias '{alias}' repeats param `{name}`"),
+                &param,
+            ));
+        }
+        params.push(name);
+    }
+    Ok(Some(params))
+}
+
 fn collect_tix_file_inner(
     pairs: Pairs<Rule>,
     declarations: &mut Vec<TixDeclaration>,
@@ -54,13 +77,25 @@ fn collect_tix_file_inner(
                     .as_str()
                     .into();
 
+                let params = take_type_params(&mut inner, &name)?;
+
                 // Set path context so field-level doc comments in the body
                 // get the correct prefix (e.g. ["Config", "services", "enable"]).
                 ctx.set_path(vec![name.clone()]);
+                ctx.set_alias_params(params.clone().unwrap_or_default());
                 let body = collect_type_expr(inner, ctx)?.ok_or_else(|| {
                     CollectError::new(format!("type alias '{name}' has empty body"))
                 })?;
                 ctx.set_path(Vec::new());
+                ctx.set_alias_params(Vec::new());
+
+                let body = match params {
+                    Some(params) => crate::ParsedTy::Abs {
+                        params,
+                        body: body.into(),
+                    },
+                    None => body,
+                };
 
                 declarations.push(TixDeclaration::TypeAlias {
                     name,
@@ -685,10 +720,7 @@ mod tests {
         match body {
             crate::ParsedTy::AttrSet(attr) => {
                 assert!(attr.fields.contains_key("x"), "should have field 'x'");
-                assert!(
-                    attr.optional_fields.contains("x"),
-                    "field 'x' should be optional"
-                );
+                assert!(attr.is_optional("x"), "field 'x' should be optional");
             }
             other => panic!("expected AttrSet, got: {other:?}"),
         }
@@ -702,8 +734,8 @@ mod tests {
             crate::ParsedTy::AttrSet(attr) => {
                 assert!(attr.fields.contains_key("x"));
                 assert!(attr.fields.contains_key("y"));
-                assert!(attr.optional_fields.contains("x"), "x should be optional");
-                assert!(!attr.optional_fields.contains("y"), "y should be required");
+                assert!(attr.is_optional("x"), "x should be optional");
+                assert!(!attr.is_optional("y"), "y should be required");
             }
             other => panic!("expected AttrSet, got: {other:?}"),
         }
@@ -715,7 +747,7 @@ mod tests {
         let (_, body) = expect_type_alias(&file.declarations, 0);
         match body {
             crate::ParsedTy::AttrSet(attr) => {
-                assert!(attr.optional_fields.contains("x"));
+                assert!(attr.is_optional("x"));
                 assert_eq!(
                     *attr.fields["x"].0,
                     crate::ParsedTy::Top,

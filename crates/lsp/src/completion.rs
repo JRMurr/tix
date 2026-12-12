@@ -1575,6 +1575,54 @@ mod tests {
     }
 
     #[test]
+    fn dot_completion_map_lambda_param() {
+        // The param's type comes only from `map`'s element var, linked to
+        // the list's element type.
+        let src = indoc! {r#"
+            builtins.map (a: a.value) [ { name = "n"; value = 1; } ]
+            #                  ^1
+        "#};
+        let results = complete_at_markers(src);
+        let names = labels(&results[&1]);
+        assert!(names.contains(&"name"), "got: {names:?}");
+        assert!(names.contains(&"value"), "got: {names:?}");
+    }
+
+    /// The param's only bounds are vars: `map`'s element var, fed by a
+    /// stub's result element.
+    #[test]
+    fn dot_completion_map_lambda_param_var_bounds() {
+        let stubs = "val attrsToList :: { _: a, ... } -> [{ name: string, value: a }];";
+        let file = comment_parser::parse_tix_file(stubs).expect("parse stubs");
+        let mut registry = TypeAliasRegistry::new();
+        registry.load_tix_file(&file);
+
+        let src = indoc! {r#"
+            arg: map (a: a.value) (attrsToList arg)
+            #              ^1
+        "#};
+        let t = TestAnalysis::with_registry(src, registry);
+        let analysis = t.snapshot();
+        let markers = parse_markers(src);
+        let pos = analysis.syntax.line_index.position(markers[&1]);
+
+        let items = match completion(
+            &analysis,
+            pos,
+            &t.root,
+            &DocIndex::new(),
+            &analysis.syntax.line_index,
+            None,
+        ) {
+            Some(CompletionResponse::Array(items)) => items,
+            _ => Vec::new(),
+        };
+        let names = labels(&items);
+        assert!(names.contains(&"name"), "got: {names:?}");
+        assert!(names.contains(&"value"), "got: {names:?}");
+    }
+
+    #[test]
     fn dot_completion_pat_param() {
         // Pattern parameter: `{ pkgs, ... }: body`. The patfield's type is
         // extracted from the Lambda param type's matching field.

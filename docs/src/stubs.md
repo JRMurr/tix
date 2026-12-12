@@ -24,6 +24,8 @@ type Derivation = { name: string, system: string, ... };
 type Nullable = a | null;
 # Aliases may be recursive under a list/function/attrset constructor
 type Tree = { value: a, children: [Tree] };
+# Parameterized aliases, applied as Overridable(int)
+type Overridable(t) = t | (t -> t);
 
 # Value declarations
 val mkDerivation :: { name: string, src: path, ... } -> Derivation;
@@ -40,6 +42,8 @@ module lib {
 }
 # ^ creates type alias "Lib" = { id: a -> a, strings: { concatStringsSep: ... }, ... }
 ```
+
+A `type` declared inside a `module` is a top-level alias like any other: the module's vals (and everything else) refer to it by its bare name.
 
 ### Type expressions
 

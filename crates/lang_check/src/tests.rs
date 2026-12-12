@@ -409,7 +409,7 @@ macro_rules! test_case {
     };
 }
 
-fn registry_from_tix(tix_src: &str) -> TypeAliasRegistry {
+pub(crate) fn registry_from_tix(tix_src: &str) -> TypeAliasRegistry {
     let file = comment_parser::parse_tix_file(tix_src).expect("parse tix");
     let mut registry = TypeAliasRegistry::new();
     registry.load_tix_file(&file);
@@ -1103,8 +1103,8 @@ test_case!(builtin_filter, "builtins.filter (x: x == 1) [1 2]", [Int]);
 test_case!(builtin_tail, "builtins.tail [''a'' ''b'']", [String]);
 test_case!(
     builtin_attr_names,
-    "builtins.attrNames { a = 1; }",
-    [String]
+    "builtins.concatStringsSep \",\" (builtins.attrNames { a = 1; })",
+    String
 );
 
 // Polymorphism through let — each use of `h` gets independent type vars.
@@ -1140,7 +1140,12 @@ test_case!(
 );
 
 // Unary negation constrains the operand to Number immediately.
-test_case!(negate_lambda_number, "a: -a", (Number -> Number));
+/// The result keeps the operand's type: `int -> int`, `float -> float`.
+#[test]
+fn negate_lambda_number() {
+    let ty = get_inferred_root("a: -a");
+    assert_eq!(ty.to_string(), "(a & number) -> a");
+}
 
 // Eager resolution: literal binary ops with concrete operands resolve
 // immediately without going through the deferred overload path.
@@ -1373,6 +1378,27 @@ diagnostic_msg!(
       f = x: 42;
     in f 123"#,
     not contains "${...}"
+);
+
+// Nix never coerces an int implicitly (`"${1}"` fails), so the hint must not
+// claim it does.
+diagnostic_msg!(
+    string_coercion_hint_int_not_implicit,
+    r#"let
+      /** type: f :: string -> int */
+      f = x: 42;
+    in f 123"#,
+    not contains "implicitly"
+);
+
+// `toString` fails on functions, so no conversion hint.
+diagnostic_msg!(
+    string_coercion_no_hint_lambda,
+    r#"let
+      /** type: f :: string -> int */
+      f = x: 42;
+    in f (y: y)"#,
+    not contains "toString"
 );
 
 // Path passed as string: hint should suggest both toString and interpolation.
@@ -1760,11 +1786,8 @@ test_case!(
 fn dynamic_select_no_panic() {
     let ty = get_inferred_root("let s = { x = 1; }; k = \"x\"; in s.${k}");
     // Dynamic key can't resolve statically — the result comes from the
-    // attrset's dyn_ty, which is unconstrained (type variable).
-    assert!(
-        matches!(ty.output_ty(), OutputTy::TyVar(_)),
-        "dynamic select should produce type var, got: {ty}"
-    );
+    // attrset's dyn_ty, which every named field flows into.
+    assert_eq!(ty, expected_ty!(Int));
 }
 
 // Dynamic intermediate keys in nested attr paths should not panic.
@@ -1814,6 +1837,52 @@ fn dyn_ty_constrains_missing_named_field() {
     // After the fix, dyn_ty (int) should flow through to `name`, giving it
     // int type (instead of an unconstrained type variable).
     assert_eq!(ty, expected_ty!(Int));
+}
+
+// A closed attrset with a dyn field admits any key, so `α ∧ { _: int }`
+// is not disjoint from `{ a: β, ... }`.
+const TAG_DYN_STUB: &str =
+    "val tag :: { spec: f & { _: int } } -> ({ vals: f & { _: int } } -> r) -> r;";
+
+#[test]
+fn select_concrete_field_through_dyn_inter() {
+    let registry = registry_from_tix(TAG_DYN_STUB);
+    let src = "tag { spec = { a = 1; }; } ({ vals }: vals.a)";
+    let ty = get_inferred_root_with_aliases(src, &registry);
+    assert_eq!(ty, expected_ty!(Int));
+}
+
+// `f` is the closed `{ a: int }`, so the intersection has no `b`.
+#[test]
+fn select_dyn_only_field_through_dyn_inter() {
+    let registry = registry_from_tix(TAG_DYN_STUB);
+    let src = "tag { spec = { a = 1; }; } ({ vals }: vals.b)";
+    let (_module, result) = check_str_with_aliases(src, &registry);
+    assert!(result.is_err(), "closed `{{ a: int }}` has no `b`");
+}
+
+// Without the closed side, the dyn field supplies `b`.
+#[test]
+fn select_dyn_only_field_on_dyn_attrset() {
+    let registry = registry_from_tix("val dyn :: { _: int };");
+    let ty = get_inferred_root_with_aliases("dyn.b", &registry);
+    assert_eq!(ty, expected_ty!(Int));
+}
+
+// Fields the sup doesn't name must fit its dyn field.
+#[test]
+fn extra_field_checked_against_dyn_field() {
+    let registry = registry_from_tix("val g :: { _: int } -> int;");
+    let (_module, result) = check_str_with_aliases(r#"g { a = "x"; }"#, &registry);
+    assert!(result.is_err(), "`a: string` does not fit `_: int`");
+}
+
+#[test]
+fn select_conflicting_field_through_dyn_inter() {
+    let registry = registry_from_tix(TAG_DYN_STUB);
+    let src = r#"tag { spec = { a = "x"; }; } ({ vals }: vals.a)"#;
+    let (_module, result) = check_str_with_aliases(src, &registry);
+    assert!(result.is_err(), "`a: string` conflicts with `_: int`");
 }
 
 // ==============================================================================
@@ -2266,6 +2335,23 @@ mod import_tests {
             type_errors.is_empty(),
             "caller should not get type mismatch, got: {type_errors:?}"
         );
+    }
+
+    // An exported function whose let-bound body passes its param into an
+    // enclosing one (`evalTest` in nixos/lib/testing) used to export with
+    // that param fixed to the other branch's type (`int -> a`).
+    #[test]
+    fn import_function_passing_param_to_enclosing_param() {
+        let (ty, errors, diagnostics) = check_multifile_with_aliases(
+            &[
+                ("/main.nix", r#"(import /lib.nix (x: x)) "s""#),
+                ("/lib.nix", "g: let f = m: g (if true then 1 else m); in f"),
+            ],
+            &TypeAliasRegistry::default(),
+        );
+        assert!(errors.is_empty(), "import errors: {errors:?}");
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(ty.to_string(), "int | string");
     }
 
     // Transitive imports: A → B → C.
@@ -3115,6 +3201,44 @@ mod import_tests {
         assert!(
             has_missing_field,
             "should report missing field on frozen attrset, got diagnostics: {diagnostics:?}"
+        );
+    }
+
+    fn frozen_import_diagnostics(
+        main_src: &str,
+        lib_src: &str,
+    ) -> Vec<crate::diagnostic::TixDiagnosticKind> {
+        let (_, errors, diagnostics) = check_multifile_with_aliases(
+            &[("/main.nix", main_src), ("/lib.nix", lib_src)],
+            &TypeAliasRegistry::default(),
+        );
+        assert!(errors.is_empty());
+        diagnostics.into_iter().map(|d| d.kind).collect()
+    }
+
+    // An imported record with a field a closed pattern doesn't declare.
+    #[test]
+    fn frozen_import_extra_field_error() {
+        let kinds = frozen_import_diagnostics("({ x }: x) (import /lib.nix)", "{ x = 1; y = 2; }");
+        assert!(
+            kinds.iter().any(|k| matches!(
+                k,
+                crate::diagnostic::TixDiagnosticKind::UnexpectedField { field, .. } if field == "y"
+            )),
+            "should report unexpected field `y` on frozen attrset, got: {kinds:?}"
+        );
+    }
+
+    // An imported record's extra fields fall under the sup's dyn field.
+    #[test]
+    fn frozen_import_extra_field_checked_against_dyn() {
+        let kinds = frozen_import_diagnostics(
+            "let /** type: g :: { _: int } -> int */ g = s: 1; in g (import /lib.nix)",
+            r#"{ x = "s"; }"#,
+        );
+        assert!(
+            !kinds.is_empty(),
+            "`x: string` does not fit `_: int`, got no diagnostics"
         );
     }
 
@@ -4261,25 +4385,17 @@ fn optional_field_default_null() {
     assert_eq!(ty, expected_ty!(Null));
 }
 
-/// Inline call where a null-default field is provided with an attrset.
-/// The return type is the union of the default (null) and the provided value.
+/// Inline call where a null-default field is provided with an attrset: the
+/// default doesn't apply.
 #[test]
 fn null_default_field_provided_attrset_inline() {
     let nix_src = r#"({ config ? null }: config) { config = { foo = 1; }; }"#;
     let ty = get_inferred_root(nix_src);
-    let expected = {
-        let mut a = TypeArena::new();
-        let null = arc_ty!(&mut a, Null);
-        let foo_int = arc_ty!(&mut a, { "foo": Int });
-        let u = a.intern(OutputTy::Union(vec![null, foo_int]));
-        RootTy::new(u, Arc::new(a))
-    };
-    assert_eq!(ty, expected);
+    assert_eq!(ty, expected_ty!({ "foo": Int }));
 }
 
-/// Let-bound function with null-default field, called with an attrset.
-/// After generalization the call site instantiates the polymorphic type,
-/// so the result reflects the provided value without the null union.
+/// Let-bound function with null-default field, called with an attrset:
+/// the same type as the inline call.
 #[test]
 fn null_default_field_provided_attrset_let_bound() {
     let nix_src = indoc! {"
@@ -4288,13 +4404,11 @@ fn null_default_field_provided_attrset_let_bound() {
         in f { config = { foo = 1; }; }
     "};
     let ty = get_inferred_root(nix_src);
-    assert_eq!(ty, expected_ty!({ "foo": Int }));
+    assert_eq!(ty.to_string(), "{ foo: int }");
 }
 
-/// Let-bound function with null-default field, called without the field.
-/// After polymorphic generalization, the call instantiates a fresh type
-/// variable — the null default is baked into the function's bounds but
-/// doesn't surface at this call site.
+/// Let-bound function with null-default field, called without the field:
+/// the default is the result.
 #[test]
 fn null_default_field_omitted_let_bound() {
     let nix_src = indoc! {"
@@ -4303,10 +4417,7 @@ fn null_default_field_omitted_let_bound() {
         in f {}
     "};
     let ty = get_inferred_root(nix_src);
-    assert!(
-        matches!(ty.output_ty(), OutputTy::TyVar(_)),
-        "expected a free type variable, got: {ty:?}"
-    );
+    assert_eq!(ty, expected_ty!(Null));
 }
 
 /// Multiple call sites: one provides an attrset, the other omits the field.
@@ -4321,13 +4432,9 @@ fn null_default_field_multiple_call_sites() {
         in { inherit a b; }
     "};
     let ty = get_inferred_root(nix_src);
-    let display = format!("{ty}");
-    // `a` gets the provided attrset type, `b` gets a fresh type variable
-    // (the polymorphic instantiation doesn't constrain it beyond the default).
-    assert!(
-        display.contains("a: { foo: int }"),
-        "expected 'a: {{ foo: int }}' in display, got: {display}"
-    );
+    // Each call site gets its own copy: `b` does not see `a`'s attrset,
+    // and `a` provides the field, so the default doesn't apply.
+    assert_eq!(format!("{ty}"), "{ a: { foo: int }, b: null }");
 }
 
 /// Field access on a null-default parameter is a type error because
@@ -4352,6 +4459,68 @@ fn null_default_with_required_field_inline() {
     assert_eq!(ty, expected_ty!({ "config": Null, "name": String }));
 }
 
+/// A default and a passed argument are never the same value, so the
+/// argument's `g` never receives the default's `p`. Reduced from
+/// nixpkgs `lib/types.nix` (`functor ? defaultFunctor name` in
+/// `mkOptionType`, used via `defaultTypeMerge`).
+#[test]
+fn default_not_mixed_with_argument() {
+    let nix_src = indoc! {"
+        let
+          mk = { f ? { p = null; g = a: null; } }: f.g f.p;
+        in mk { f = { p = { x = 1; }; g = p: p.x; }; }
+    "};
+    let (_, inference) = check_str(nix_src);
+    assert!(inference.is_ok(), "{:?}", inference.err());
+}
+
+/// Same through an inline call, where nothing is instantiated.
+#[test]
+fn default_not_mixed_with_argument_inline() {
+    let nix_src =
+        "({ f ? { p = null; g = a: null; } }: f.g f.p) { f = { p = { x = 1; }; g = p: p.x; }; }";
+    let (_, inference) = check_str(nix_src);
+    assert!(inference.is_ok(), "{:?}", inference.err());
+}
+
+/// A default only applies where the call omits the field.
+#[test]
+fn default_applies_only_when_omitted() {
+    let nix_src = indoc! {r#"
+        let
+          f = { x ? 1 }: x;
+        in { given = f { x = "s"; }; omitted = f {}; }
+    "#};
+    assert_eq!(
+        get_inferred_root(nix_src).to_string(),
+        "{ given: string, omitted: int }"
+    );
+}
+
+/// The default is still checked against how the body uses the param.
+#[test]
+fn default_checked_against_body() {
+    let err = get_check_error(r#"{ x ? 1 }: x + "s""#);
+    assert!(
+        matches!(
+            err,
+            TixDiagnosticKind::TypeMismatch { .. } | TixDiagnosticKind::InvalidBinOp { .. }
+        ),
+        "got: {err:?}"
+    );
+}
+
+/// An omitted field's default reaches what the body passes it to.
+#[test]
+fn omitted_default_flows_to_callee() {
+    let nix_src = indoc! {"
+        let
+          f = { y, x ? null }: y x;
+        in f { y = s: s + 1; }
+    "};
+    get_check_error(nix_src);
+}
+
 /// Required fields still error when missing.
 #[test]
 fn required_field_still_errors() {
@@ -4360,6 +4529,54 @@ fn required_field_still_errors() {
     assert!(
         matches!(err, TixDiagnosticKind::MissingField { ref field, .. } if field == "y"),
         "expected MissingField error for 'y', got: {err:?}"
+    );
+}
+
+fn assert_unexpected_field(err: TixDiagnosticKind, expected_field: &str) {
+    assert!(
+        matches!(err, TixDiagnosticKind::UnexpectedField { ref field, .. } if field == expected_field),
+        "expected UnexpectedField `{expected_field}`, got: {err:?}"
+    );
+}
+
+// Closed patterns reject extra arguments, as Nix does at runtime
+// ("called with unexpected argument").
+#[test]
+fn closed_pattern_rejects_extra_field() {
+    assert_unexpected_field(get_check_error("({ a }: a) { a = 1; b = 2; }"), "b");
+}
+
+#[test]
+fn closed_default_pattern_rejects_extra_field() {
+    assert_unexpected_field(get_check_error("({ a ? 1 }: a) { b = 2; }"), "b");
+}
+
+test_case!(
+    open_pattern_accepts_extra_field,
+    "({ a, ... }: a) { a = 1; b = 2; }",
+    Int
+);
+
+/// An argument whose fields aren't all known can't be rejected.
+#[test]
+fn closed_pattern_accepts_open_argument() {
+    get_inferred_root("x: ({ a }: a) (x // { a = 1; })");
+}
+
+#[test]
+fn closed_stub_record_rejects_extra_field_with_suggestion() {
+    let registry = registry_from_tix("val f :: { short?: string } -> int;");
+    let (_module, result) = check_str_with_aliases(r#"f { shrt = "e"; }"#, &registry);
+    let err = result
+        .expect_err("`shrt` is not a field of the closed record")
+        .kind;
+    assert!(
+        matches!(
+            err,
+            TixDiagnosticKind::UnexpectedField { ref field, suggestion: Some(ref s), .. }
+                if field == "shrt" && s == "short"
+        ),
+        "expected UnexpectedField `shrt` suggesting `short`, got: {err:?}"
     );
 }
 
@@ -4386,7 +4603,7 @@ fn optional_field_display() {
 
 /// A let-bound function with a null default should preserve its polymorphism
 /// in the name-level canonical type. The type of `f` should be
-/// `{ config?: a } -> a | null`, NOT `{ config?: null } -> null`.
+/// `{ config?: a = null } -> a`, NOT `{ config?: null } -> null`.
 #[test]
 fn null_default_function_is_polymorphic() {
     let nix_src = indoc! {"
@@ -4396,15 +4613,14 @@ fn null_default_function_is_polymorphic() {
     "};
     let ty = get_name_type(nix_src, "f");
     let display = format!("{ty}");
-    // The return type should contain a type variable unioned with null,
-    // not just "null".
+    // The return type is the param's variable; the default is on the param.
     assert!(
         !display.ends_with("-> null"),
         "f should not collapse to -> null (should be polymorphic), got: {display}"
     );
     assert!(
-        display.contains("| null"),
-        "f's return type should include '| null' for the default, got: {display}"
+        display.contains("= null"),
+        "f's return type should include '= null' for the default, got: {display}"
     );
     // The parameter type should NOT have `& null` — the default only affects
     // the return type, not the parameter constraint.
@@ -4432,8 +4648,8 @@ fn null_default_polymorphic_through_let() {
         "let-wrapped body should not collapse to -> null, got: {display}"
     );
     assert!(
-        display.contains("| null"),
-        "let-wrapped body should retain '| null', got: {display}"
+        display.contains("= null"),
+        "let-wrapped body should retain '= null', got: {display}"
     );
     assert!(
         !display.contains("& null"),
@@ -4456,8 +4672,8 @@ fn null_default_polymorphic_through_nested_let() {
         "nested let should not collapse to -> null, got: {display}"
     );
     assert!(
-        display.contains("| null"),
-        "nested let should retain '| null', got: {display}"
+        display.contains("= null"),
+        "nested let should retain '= null', got: {display}"
     );
 }
 
@@ -4480,10 +4696,6 @@ fn null_default_polymorphic_through_narrowing_let() {
     assert!(
         !display.ends_with("-> [string]"),
         "body should retain param variable, got: {display}"
-    );
-    assert!(
-        !display.ends_with("-> ~null | [string]"),
-        "body should reference the param variable, got: {display}"
     );
     // Param position should not carry `null & <var>` — that would reject
     // valid caller arguments like `{ modules = ["x"]; }` at import sites.
@@ -4508,8 +4720,8 @@ fn int_default_function_is_polymorphic() {
         "f should not collapse to -> int (should be polymorphic), got: {display}"
     );
     assert!(
-        display.contains("| int"),
-        "f's return type should include '| int' for the default, got: {display}"
+        display.contains("= int"),
+        "f's return type should include '= int' for the default, got: {display}"
     );
 }
 
@@ -4526,8 +4738,8 @@ fn null_default_passthrough_polymorphic() {
     let display = format!("{ty}");
     // The result field type should include a variable | null
     assert!(
-        display.contains("| null"),
-        "f's result field should include '| null', got: {display}"
+        display.contains("= null"),
+        "f's result field should include '= null', got: {display}"
     );
 }
 
@@ -4661,6 +4873,72 @@ fn select_or_default_open_attrset() {
     }
 }
 
+/// `or` catches a select through a non-attrset: `null.a or 1` is `1`.
+#[test]
+fn select_or_default_on_null() {
+    assert_eq!(get_inferred_root("null.a or 1"), expected_ty!(Int));
+    assert_eq!(get_inferred_root("(1).a.b or 2"), expected_ty!(Int));
+}
+
+/// A dynamic `or` select on a maybe-null value is not an error.
+#[test]
+fn select_or_default_dynamic_on_nullable() {
+    let nix_src = "t: k: let u = if t == null then null else t; in u.${k} or u";
+    get_inferred_root(nix_src);
+}
+
+/// A lambda using its param only via `or` accepts non-attrsets.
+#[test]
+fn select_or_default_param_accepts_non_attrset() {
+    let ty = get_inferred_root(r#"v: v.type or null"#);
+    assert_eq!(ty.to_string(), "({ type?: a, ... } | ~{ ... }) -> a | null");
+
+    let nix_src = r#"(v: v.type or null) "s""#;
+    assert_eq!(get_inferred_root(nix_src), expected_ty!(Null));
+
+    let nix_src = r#"(v: v.type or null) null"#;
+    assert_eq!(get_inferred_root(nix_src), expected_ty!(Null));
+
+    let nix_src = r#"(v: v.type or null) { type = 1; }"#;
+    assert_eq!(get_inferred_root(nix_src).to_string(), "null | int");
+}
+
+/// A field var read from a param and returned keeps its link to the param,
+/// even with no lower bounds.
+#[test]
+fn field_var_links_param_and_result() {
+    let ty = get_inferred_root("v: [v.a 3]");
+    assert_eq!(ty.to_string(), "{ a: a, ... } -> [a | int]");
+}
+
+/// `or` keeps the field type through a let-bound function, default
+/// included, as for the inline call.
+#[test]
+fn select_or_default_param_keeps_field_type() {
+    let nix_src = r#"let f = v: v.type or null; in f { type = 1; }"#;
+    let ty = get_inferred_root(nix_src);
+    assert_eq!(ty.to_string(), "null | int");
+}
+
+/// A param also used as an attrset shows as one record; `null` is folded
+/// into `~{ ... }`. Field vars read into one list merge.
+#[test]
+fn select_or_default_param_display() {
+    let ty = get_inferred_root("v: [ v.x (v.type or null) ]");
+    let (param, _) = unwrap_lambda(&ty);
+    assert_eq!(param.to_string(), "{ type?: a, x: a, ... }");
+
+    let ty = get_inferred_root("v: if v == null then 1 else v.a or 2");
+    assert_eq!(ty.to_string(), "({ a?: a, ... } | ~{ ... }) -> a | int");
+}
+
+/// `null ? a` is `false`, not an error.
+#[test]
+fn has_attr_on_non_attrset() {
+    assert_eq!(get_inferred_root("null ? a"), expected_ty!(Bool));
+    assert_eq!(get_inferred_root(r#"(v: v ? a) "s""#), expected_ty!(Bool));
+}
+
 // ==============================================================================
 // Type narrowing — null guards
 // ==============================================================================
@@ -4674,17 +4952,13 @@ fn unwrap_lambda(ty: &RootTy) -> (RootTy, RootTy) {
 }
 
 /// `if x == null then null else x.name` — the else-branch narrows x to
-/// non-null (fresh var), so field access succeeds. The body should be
-/// null (the else-branch's field access produces an unconstrained var
-/// that collapses to bottom in positive position, leaving just null).
+/// non-null (fresh var), so field access succeeds. The field var links the
+/// param and the result.
 #[test]
 fn narrow_null_eq_else_field_access() {
     let nix = r#"x: if x == null then null else x.name"#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    // The unconstrained field var from x.name has no lower bounds, so
-    // in positive position it's bottom and `null | bottom = null`.
-    assert_eq!(body, expected_ty!(Null), "body should be null");
+    assert_eq!(ty.to_string(), "({ name: a, ... } | null) -> a | null");
 }
 
 /// `if x != null then x.name else "default"` — then-branch narrows x to
@@ -4694,18 +4968,16 @@ fn narrow_null_eq_else_field_access() {
 fn narrow_null_neq_then_field_access() {
     let nix = r#"x: if x != null then x.name else "default""#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(String), "body should be string");
+    assert_eq!(ty.to_string(), "({ name: a, ... } | null) -> a | string");
 }
 
 /// `if isNull x then 0 else x.y` — isNull builtin narrowing.
-/// Then-branch returns int, else-branch's unconstrained var collapses.
+/// Then-branch returns int, else-branch the field var.
 #[test]
 fn narrow_isnull_builtin() {
     let nix = "x: if isNull x then 0 else x.y";
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(Int), "body should be int");
+    assert_eq!(ty.to_string(), "({ y: a, ... } | null) -> a | int");
 }
 
 /// `if builtins.isNull x then 0 else x.y` — qualified builtin.
@@ -4714,8 +4986,7 @@ fn narrow_isnull_builtin() {
 fn narrow_builtins_isnull() {
     let nix = "x: if builtins.isNull x then 0 else x.y";
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(Int), "body should be int");
+    assert_eq!(ty.to_string(), "({ y: a, ... } | null) -> a | int");
 }
 
 /// `if !isNull x then x.y else 0` — negation flips narrowing.
@@ -4724,8 +4995,7 @@ fn narrow_builtins_isnull() {
 fn narrow_negated_isnull() {
     let nix = "x: if !(isNull x) then x.y else 0";
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(Int), "body should be int");
+    assert_eq!(ty.to_string(), "({ y: a, ... } | null) -> a | int");
 }
 
 /// `assert x != null; x.name` — assert narrows body so field access on
@@ -4779,6 +5049,71 @@ fn narrow_null_eq_then_is_null() {
     }
 }
 
+/// Comparing a narrowed `v & int` must not make `int` a lower bound of `v`
+/// itself, or `int` leaks into the param and every branch returning `v`.
+/// Nor may `v & int <: int` leave the tautology `v <: int | ~int`.
+#[test]
+fn narrow_compare_keeps_param_lower_bounds() {
+    let nix = indoc! {r#"
+        v: if builtins.isString v then v
+          else if builtins.isInt v then (if 1 <= v then throw "x" else throw "z")
+          else throw "y"
+    "#};
+    let ty = get_inferred_root(nix);
+    assert_eq!(ty.to_string(), "a -> string");
+}
+
+/// Regression: an int compare in a later branch must not flow `int` into
+/// the result of a branch that returns the narrowed param.
+#[test]
+fn narrow_compare_no_int_leak_into_result() {
+    let nix = indoc! {r#"
+        let
+          isG = v: v._type or "" == "g";
+          f = v: if builtins.isString v then { type = "s"; } else if isG v then v
+            else if builtins.isInt v then (if 1 <= v then throw "x" else throw "z") else throw "y";
+        in (f { _type = "g"; type = "b"; }).type
+    "#};
+    let (_module, result) = check_str(nix);
+    assert!(result.is_ok(), "unexpected error: {:?}", result.err());
+}
+
+/// Arithmetic and other operators on a narrowed param don't write the
+/// narrowed type into it either (only ordering comparisons ever did).
+#[test]
+fn narrow_operators_no_leak_into_result() {
+    let uses = [
+        ("isInt", "v + 1"),
+        ("isInt", "1 + v"),
+        ("isInt", "v - 1"),
+        ("isInt", "v * 2"),
+        ("isInt", "v / 2"),
+        ("isInt", "-v"),
+        ("isInt", "v == 1"),
+        ("isInt", "v + w"),
+        ("isInt", "v < w"),
+        ("isFloat", "v * 2"),
+        ("isString", r#"v + "x""#),
+        ("isString", r#""${v}""#),
+        ("isPath", r#"v + "/x""#),
+        ("isInt", "builtins.add v 1"),
+    ];
+    for (guard, use_) in uses {
+        let nix = format!(
+            r#"
+            let
+              isG = v: v._type or "" == "g";
+              f = w: v: if isG v then v
+                else if builtins.{guard} v then builtins.seq ({use_}) (throw "x")
+                else throw "y";
+            in (f 1 {{ _type = "g"; type = "b"; }}).type
+            "#
+        );
+        let (_module, result) = check_str(&nix);
+        assert!(result.is_ok(), "{guard} / {use_}: {:?}", result.err());
+    }
+}
+
 /// Regression: `if true then 1 else "hi"` should still produce a union
 /// (narrowing shouldn't interfere when condition isn't a type guard).
 #[test]
@@ -4823,8 +5158,7 @@ fn narrow_nested_same_var() {
 fn narrow_null_on_lhs() {
     let nix = "x: if null == x then 0 else x.y";
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(Int), "body should be int");
+    assert_eq!(ty.to_string(), "({ y: a, ... } | null) -> a | int");
 }
 
 /// Both branches produce concrete types: `if x == null then "was null" else 42`.
@@ -5323,10 +5657,10 @@ fn wrapper_foldl_like_nixpkgs() {
 fn narrow_hasattr_then_field_access() {
     let nix = r#"x: if x ? name then x.name else "default""#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    // Then-branch: x.name (unconstrained field var → bottom in positive pos).
-    // Else-branch: "default" (string). Union collapses to string.
-    assert_eq!(body, expected_ty!(String), "body should be string");
+    assert_eq!(
+        ty.to_string(),
+        "({ name: a, ... } | ~{ name: b, ... }) -> a | string"
+    );
 }
 
 /// Chained hasattr: `if x ? a then x.a else if x ? b then x.b else null`.
@@ -5335,14 +5669,8 @@ fn narrow_hasattr_then_field_access() {
 fn narrow_hasattr_chained() {
     let nix = r#"x: if x ? a then x.a else if x ? b then x.b else null"#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    // All field vars are unconstrained → bottom. The else-else is null.
-    // Union of bottom | bottom | null = null.
-    assert_eq!(
-        body,
-        expected_ty!(Null),
-        "chained hasattr body should be null"
-    );
+    // Both field vars read into the result, so they merge.
+    assert_eq!(ty.to_string(), "(({ a: a, ... } | ~{ a: b, ... }) & ({ b: a, ... } | { a: c, ... } | ~{ b: d, ... })) -> a | null");
 }
 
 /// `if !(x ? name) then "default" else x.name` — negation flips narrowing,
@@ -5351,11 +5679,9 @@ fn narrow_hasattr_chained() {
 fn narrow_hasattr_negated() {
     let nix = r#"x: if !(x ? name) then "default" else x.name"#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
     assert_eq!(
-        body,
-        expected_ty!(String),
-        "negated hasattr body should be string"
+        ty.to_string(),
+        "({ name: a, ... } | ~{ name: b, ... }) -> a | string"
     );
 }
 
@@ -5469,12 +5795,10 @@ fn narrow_not_hasfield_else_branch_typechecks() {
 fn narrow_not_hasfield_negated_flip() {
     let nix = r#"x: if !(x ? name) then "no-name" else x.name"#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
     // else-branch has HasField narrowing (flipped), so x.name succeeds.
     assert_eq!(
-        body,
-        expected_ty!(String),
-        "negated hasattr flip should work"
+        ty.to_string(),
+        "({ name: a, ... } | ~{ name: b, ... }) -> a | string"
     );
 }
 
@@ -5492,8 +5816,7 @@ fn narrow_not_hasfield_chained_on_param() {
           "default"
     "#};
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(String), "chained hasattr on param");
+    assert_eq!(ty.to_string(), "(({ escaped: a, ... } | ~{ escaped: b, ... }) & ({ unescaped: a, ... } | { escaped: c, ... } | ~{ unescaped: d, ... })) -> a | string");
 }
 
 /// `builtins.hasAttr "field" x` else-branch should also produce
@@ -5532,7 +5855,7 @@ fn narrow_isstring_then_is_string() {
 
 #[test]
 fn narrow_isstring_then_is_string_ret() {
-    let nix = r#"x: if isString x then x else "else case""#;
+    let nix = r#"x: if builtins.isString x then x else "else case""#;
     let ty = get_inferred_root(nix);
     let (_param, body) = unwrap_lambda(&ty);
     assert_eq!(body, expected_ty!(String), "body should be string");
@@ -5819,8 +6142,7 @@ fn narrow_nested_different_pred() {
 fn narrow_isattrs_then_field_access() {
     let nix = r#"x: if isAttrs x then x.name else "default""#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(String), "body should be string");
+    assert_eq!(ty.to_string(), "{ name: a, ... } -> a | string");
 }
 
 /// `builtins.isAttrs x` — qualified form.
@@ -5828,21 +6150,18 @@ fn narrow_isattrs_then_field_access() {
 fn narrow_builtins_isattrs() {
     let nix = r#"x: if builtins.isAttrs x then x.name else "default""#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(String), "body should be string");
+    assert_eq!(
+        ty.to_string(),
+        "({ name: a, ... } | ~{ ... }) -> a | string"
+    );
 }
 
 /// `isAttrs x` then-branch: returning x preserves the attrset constraint.
 #[test]
 fn narrow_isattrs_then_returns_attrset() {
-    let nix = r#"x: if isAttrs x then x else {}"#;
+    let nix = r#"x: if builtins.isAttrs x then x else {}"#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    // Both branches produce attrsets, so the result should be an attrset.
-    assert!(
-        matches!(body.output_ty(), OutputTy::AttrSet(_)),
-        "expected attrset, got: {body}"
-    );
+    assert_eq!(ty.to_string(), "a -> { ... } | {  }");
 }
 
 /// `isList x` narrows x to a list in the then-branch.
@@ -5918,8 +6237,7 @@ fn narrow_islist_inherit_alias() {
 fn narrow_negated_isattrs() {
     let nix = r#"x: if !(isAttrs x) then "not an attrset" else x.name"#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(String), "body should be string");
+    assert_eq!(ty.to_string(), "{ name: a, ... } -> a | string");
 }
 
 // ==============================================================================
@@ -6368,13 +6686,10 @@ fn narrow_optional_attrs_null_guard() {
         in x: lib.optionalAttrs (x != null) { y = x.name; }
     "#};
     // Should not error — x.name in the body is under null-guard narrowing.
-    // optionalAttrs returns {} or {y = ...}, so result is an attrset.
+    // optionalAttrs returns {} or {y = ...}.
     let ty = get_inferred_root(nix);
     let (_param, body) = unwrap_lambda(&ty);
-    assert!(
-        matches!(body.output_ty(), OutputTy::AttrSet(_)),
-        "optionalAttrs should return attrset, got: {body}"
-    );
+    assert_eq!(body.to_string(), "{  } | { y: a }");
 }
 
 /// `lib.optional (x != null) x.field` — body is narrowed, returns a list.
@@ -6627,11 +6942,9 @@ fn narrow_let_binding_under_null_guard() {
     "#};
     let ty = get_inferred_root(nix);
     // Should succeed without error — x is narrowed to non-null in the let.
-    let (_param, body) = unwrap_lambda(&ty);
     assert_eq!(
-        body,
-        expected_ty!(String),
-        "let binding under null guard should succeed, got: {body}"
+        ty.to_string(),
+        "{ x?: { name: a, ... } | null = null } -> a | string"
     );
 }
 
@@ -6660,12 +6973,10 @@ fn narrow_nested_let_bindings() {
         else "null"
     "#};
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
     // Should succeed: x is narrowed to non-null and has `name` field.
     assert_eq!(
-        body,
-        expected_ty!(String),
-        "nested narrowing with let binding should succeed, got: {body}"
+        ty.to_string(),
+        "({ name: a, ... } | null | ~{ name: b, ... }) -> a | string"
     );
 }
 
@@ -7555,6 +7866,36 @@ fn stub_polymorphic_fresh_instantiation() {
     // instantiation of `a`, so string and bool don't unify.
     let (_module, result) = check_str_with_aliases(nix_src, &registry);
     result.expect("stub polymorphic function should not produce type errors");
+}
+
+/// Calling a polymorphic stub on a param links the param to the result.
+#[test]
+fn stub_polymorphic_call_on_param_display() {
+    let cases = [
+        ("r -> r", "a -> a"),
+        ("r -> [r]", "a -> [a]"),
+        ("(r & { x: int, ... }) -> r", "(a & { x: int, ... }) -> a"),
+        ("r -> Partial(r)", "a -> Partial(a)"),
+        (
+            "(r & { _: a, ... }) -> Map(r, k -> v -> a)",
+            "(a & { _: b, ... }) -> Map(a, c -> d -> b)",
+        ),
+    ];
+    for (sig, expected) in cases {
+        let registry = registry_from_tix(&format!("val i :: {sig};"));
+        let ty = get_inferred_root_with_aliases("x: i x", &registry);
+        assert_eq!(ty.to_string(), expected, "stub {sig}");
+    }
+}
+
+/// `builtins.mapAttrs` over a param shows the param as the Map source.
+#[test]
+fn map_attrs_on_param_display() {
+    let ty = get_inferred_root(r#"x: builtins.mapAttrs (k: v: "s") x"#);
+    assert_eq!(
+        ty.to_string(),
+        "(a & { _: b, ... }) -> Map(a, c -> d -> string)"
+    );
 }
 
 /// Same as above but using `rec { ... }` to match the nixpkgs lib/strings.nix
@@ -9094,6 +9435,104 @@ fn field_access_on_alias() {
     assert_eq!(format!("{ty}"), "string");
 }
 
+// Type operators on generic vars extract by constraint instead of degrading.
+
+/// `f.name` on a stub generic: the result is linked to the argument's field.
+#[test]
+fn field_access_on_generic_covariant() {
+    let registry = registry_from_tix("val get :: f -> f.name;");
+    let ty = get_inferred_root_with_aliases("get { name = 1; }", &registry);
+    assert_eq!(format!("{ty}"), "int");
+}
+
+/// The operand is constrained to have the field, so a typo is a missing-field error.
+#[test]
+fn field_access_on_generic_missing_field() {
+    let registry = registry_from_tix("val get :: f -> f.name;");
+    let (_, result) = check_str_with_aliases("get { nmae = 1; }", &registry);
+    let err = result.expect_err("get on a record without `name` should error");
+    match &err.kind {
+        TixDiagnosticKind::MissingField {
+            field, suggestion, ..
+        } => {
+            assert_eq!(field.as_str(), "name");
+            assert_eq!(suggestion.as_deref(), Some("nmae"));
+        }
+        other => panic!("expected MissingField, got {other:?}"),
+    }
+}
+
+/// `f.name` in a contravariant position only gets the argument's field as a
+/// lower bound, so it never rejects a correct call (it is permissive).
+#[test]
+fn field_access_on_generic_contravariant() {
+    let registry = registry_from_tix("val put :: f -> f.name -> bool;");
+    let ty = get_inferred_root_with_aliases("put { name = 1; } 2", &registry);
+    assert_eq!(format!("{ty}"), "bool");
+}
+
+/// Generic type operators survive generalization of a module stub binding.
+#[test]
+fn field_access_on_generic_via_module() {
+    let registry = registry_from_tix("module lib { val get :: f -> f.name; }");
+    let nix = indoc! {"
+        let
+            /** type: lib :: Lib */
+            lib = import ./lib.nix;
+        in { a = lib.get { name = 1; }; b = lib.get { name = \"s\"; }; }
+    "};
+    let ty = get_inferred_root_with_aliases(nix, &registry);
+    assert_eq!(format!("{ty}"), "{ a: int, b: string }");
+}
+
+/// `Return(f)` on a stub generic is the argument's return type.
+#[test]
+fn return_of_generic_covariant() {
+    let registry = registry_from_tix("val ret :: f -> Return(f);");
+    let ty = get_inferred_root_with_aliases("ret (x: builtins.length x)", &registry);
+    assert_eq!(format!("{ty}"), "int");
+
+    // An unresolved overload's return is only displayed as `number` on the
+    // var itself; the result matches the explicit `(a -> b) -> b` signature.
+    let nix = "{ r = ret (x: x + 1); }";
+    let explicit = registry_from_tix("val ret :: (a -> b) -> b;");
+    let via_operator = get_inferred_root_with_aliases(nix, &registry);
+    let via_explicit = get_inferred_root_with_aliases(nix, &explicit);
+    assert_eq!(format!("{via_operator}"), format!("{via_explicit}"));
+}
+
+/// `Return(f)` in a contravariant position is permissive (lower bound only).
+#[test]
+fn return_of_generic_contravariant() {
+    let registry = registry_from_tix("val check :: f -> Return(f) -> bool;");
+    let ty = get_inferred_root_with_aliases("check (x: 1) 2", &registry);
+    assert_eq!(format!("{ty}"), "bool");
+}
+
+/// `Param(f)` in a contravariant position is checked against the argument's
+/// parameter type.
+#[test]
+fn param_of_generic_contravariant() {
+    let registry = registry_from_tix("val apply :: f -> Param(f) -> Return(f);");
+    let ty = get_inferred_root_with_aliases("apply (x: x.a) { a = 1; }", &registry);
+    assert_eq!(format!("{ty}"), "int");
+
+    let (_, result) = check_str_with_aliases("apply (x: x.a) 1", &registry);
+    assert!(result.is_err(), "int is not a valid Param of `x: x.a`");
+}
+
+/// `Param(f)` in a covariant position only gets the argument's parameter as an
+/// upper bound, like the explicit `(a -> b) -> a`: permissive, never an error.
+#[test]
+fn param_of_generic_covariant() {
+    let nix = "let p = par (x: x.a); in p.b";
+    let operator = registry_from_tix("val par :: f -> Param(f);");
+    let explicit = registry_from_tix("val par :: (a -> b) -> a;");
+    let via_operator = get_inferred_root_with_aliases(nix, &operator);
+    let via_explicit = get_inferred_root_with_aliases(nix, &explicit);
+    assert_eq!(format!("{via_operator}"), format!("{via_explicit}"));
+}
+
 // ==============================================================================
 // Cross-file type imports: import("./path.nix").TypeName
 // ==============================================================================
@@ -9117,7 +9556,7 @@ fn import_type_constrains() {
         .collect(),
         dyn_ty: None,
         open: false,
-        optional_fields: std::collections::BTreeSet::new(),
+        extras: Default::default(),
     });
     exports.insert(smol_str::SmolStr::from("Config"), config_ty);
 
@@ -9456,7 +9895,7 @@ fn owned_ty_to_parsed_ty_attrset() {
         fields,
         dyn_ty: None,
         open: false,
-        optional_fields: Default::default(),
+        extras: Default::default(),
     };
     let root = arena.intern(OutputTy::AttrSet(attrset));
     let owned = OwnedTy::new(Arc::new(arena), root);
@@ -9555,7 +9994,7 @@ fn resolve_export_typeof_nested() {
             fields,
             dyn_ty: None,
             open: false,
-            optional_fields: Default::default(),
+            extras: Default::default(),
         }),
     );
 
@@ -9897,6 +10336,77 @@ fn null_default_with_interp_body_stays_polymorphic() {
     );
 }
 
+/// A pattern default reached through a `let` must not become the exported
+/// param type: the let-bound use links the param to an extruded var that
+/// carries the default as its only lower bound.
+#[test]
+fn record_default_through_let_stays_polymorphic() {
+    let formatted =
+        formatted_file_sig("{ settings ? { } }: let c = builtins.toJSON settings; in c");
+    assert!(
+        !formatted.contains("settings?: {  }"),
+        "param should stay polymorphic, got: {formatted}"
+    );
+}
+
+/// Parts of a function-typed default (its return `{ }`) must not leak into
+/// the param type either.
+#[test]
+fn function_default_return_stays_polymorphic() {
+    let formatted = formatted_file_sig(
+        "{ overrides ? (x: y: { }) }: let o = overrides 1 2; in builtins.toJSON o",
+    );
+    assert!(
+        formatted.contains("overrides?: int -> int -> a ="),
+        "default's return type leaked into the param, got: {formatted}"
+    );
+}
+
+/// Defaults that only reference existing values (shared TyIds, cached
+/// primitives) must not leak either.
+#[test]
+fn referenced_default_stays_polymorphic() {
+    let formatted = formatted_file_sig(
+        "let empty = { }; n = null; in { s ? empty, t ? n }: builtins.toJSON [ s t ]",
+    );
+    assert!(
+        formatted.contains("s?: a =") && formatted.contains("t?: b ="),
+        "referenced default leaked into the param, got: {formatted}"
+    );
+}
+
+/// `args.meta or { }`: the `or` default is not the field's declared type.
+#[test]
+fn select_or_default_stays_polymorphic() {
+    let formatted = formatted_file_sig("args: let m = args.meta or { }; in builtins.toJSON m");
+    assert!(
+        !formatted.contains("meta?: {  }"),
+        "field should stay polymorphic, got: {formatted}"
+    );
+}
+
+/// Cross-file: callers may pass any value the body accepts, not only values
+/// shaped like the default.
+#[test]
+fn record_default_accepts_other_values_cross_file() {
+    let (ty, errors, diagnostics) = check_multifile_with_aliases(
+        &[
+            (
+                "/main.nix",
+                r#"let cfg = import /cfg.nix; in [ (cfg { settings = { a = "x"; }; }) (cfg { settings = [ "a" ]; }) ]"#,
+            ),
+            (
+                "/cfg.nix",
+                "{ settings ? { } }: let c = builtins.toJSON settings; in c",
+            ),
+        ],
+        &TypeAliasRegistry::default(),
+    );
+    assert!(errors.is_empty(), "import errors: {errors:?}");
+    assert!(diagnostics.is_empty(), "diagnostics: {diagnostics:?}");
+    assert_eq!(ty, expected_ty!([String]));
+}
+
 // ==============================================================================
 // Function annotations over records with deeply nested unions (nargs wrappers)
 // ==============================================================================
@@ -10235,21 +10745,21 @@ fn inferred_predicate(nix: &str) -> String {
 
 #[test]
 fn has_field_lambda_infers_predicate() {
-    // `v ? f` itself requires an attrset, hence the `{ ... }` param.
+    // `v ? f` accepts any value (`null ? f` is `false`).
     assert_eq!(
         inferred_predicate("v: v ? _nargs"),
-        "{ ... } -> _ is { _nargs: a, ... }"
+        "a -> a is { _nargs: b, ... }"
     );
 }
 
 #[test]
 fn conjunction_lambda_infers_intersection_predicate() {
     let ty = inferred_predicate("v: builtins.isAttrs v && v ? _nargs");
-    assert!(ty.ends_with("-> _ is { _nargs: a, ... }"), "{ty}");
+    assert!(ty.ends_with("-> a is { _nargs: b, ... }"), "{ty}");
 
     let ty = inferred_predicate("v: v ? a && v ? b");
     assert!(
-        ty.ends_with("-> _ is { a: b, ... } & { b: c, ... }"),
+        ty.ends_with("-> a is { a: b, ... } & { b: c, ... }"),
         "{ty}"
     );
 }
@@ -10495,7 +11005,7 @@ fn stub_predicate_types_field_reads() {
 
     let root =
         get_inferred_root_with_aliases("x: if isCommand x then x._nargs.name else 0", &registry);
-    assert!(root.to_string().ends_with("-> int | string"), "{root}");
+    assert!(root.to_string().ends_with("-> a | int | string"), "{root}");
 
     let (_, result) =
         check_str_with_aliases("x: if isCommand x then x._nargs.name + 1 else 0", &registry);
@@ -10689,4 +11199,1129 @@ fn declared_pred_beats_inline() {
         let (_, result) = check_str(&src);
         assert!(result.is_ok(), "{call}: {:?}", result.err().map(|d| d.kind));
     }
+}
+
+// ==============================================================================
+// Negation types in annotations: `~T`
+// ==============================================================================
+
+const NEGATION_STUBS: &str = indoc! {"
+    type Nullable = int | null;
+    type NotNull = ~null;
+    val nonNull :: (a & ~null) -> a;
+    val notNullable :: ~Nullable -> string;
+    val notNullAlias :: NotNull -> string;
+    type Rec = { name: string };
+    val notRec :: ~Rec -> string;
+    val notNull :: a -> a is ~null;
+"};
+
+#[track_caller]
+fn check_with_negation_stubs(nix: &str) -> Result<(), TixDiagnosticKind> {
+    let registry = registry_from_tix(NEGATION_STUBS);
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    result.map(|_| ()).map_err(|diag| diag.kind)
+}
+
+#[test]
+fn negated_stub_param_accepts_other_types() {
+    for call in [
+        "nonNull 1",
+        "nonNull ''s''",
+        "notNullable ''s''",
+        "notNullAlias 1",
+    ] {
+        let result = check_with_negation_stubs(call);
+        assert!(result.is_ok(), "{call}: {result:?}");
+    }
+}
+
+#[test]
+fn negated_stub_param_rejects_negated_type() {
+    for call in [
+        "nonNull null",
+        "notNullable null",
+        "notNullable 1",
+        "notNullAlias null",
+    ] {
+        assert!(
+            check_with_negation_stubs(call).is_err(),
+            "{call} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn negated_stub_param_keeps_generic_return() {
+    let registry = registry_from_tix(NEGATION_STUBS);
+    let root = get_inferred_root_with_aliases("nonNull 1", &registry);
+    assert_eq!(root.to_string(), "int");
+}
+
+/// The displayed type of a negation-annotated function parses back to itself.
+#[test]
+fn negated_annotation_display_round_trips() {
+    let registry = registry_from_tix(NEGATION_STUBS);
+    let shown = get_inferred_root_with_aliases("nonNull", &registry).to_string();
+    assert!(shown.contains('~'), "no negation in {shown}");
+
+    let reparsed = registry_from_tix(&format!("val g :: {shown};"));
+    let reshown = get_inferred_root_with_aliases("g", &reparsed).to_string();
+    assert_eq!(shown, reshown);
+}
+
+#[test]
+fn negated_doc_comment_param_rejects_null() {
+    let src = indoc! {"
+        let
+          /** type: f :: (a & ~null) -> a */
+          f = x: x;
+        in f null
+    "};
+    let (_, result) = check_str(src);
+    assert!(result.is_err(), "f null should be rejected");
+
+    let (_, result) = check_str(&src.replace("f null", "f 1"));
+    assert!(result.is_ok(), "f 1: {:?}", result.err().map(|d| d.kind));
+}
+
+/// No `~{..}`: a negated record is reported, not silently dropped.
+#[test]
+fn negated_record_annotation_warns() {
+    let src = indoc! {"
+        let
+          /** type: f :: ~{ name: string } -> int */
+          f = x: 1;
+        in f 1
+    "};
+    let diags = collect_diagnostics(src);
+    assert!(
+        diags.iter().any(|d| matches!(
+            &d.kind,
+            TixDiagnosticKind::AnnotationParseError { name, .. } if name == "f"
+        )),
+        "expected AnnotationParseError, got {:?}",
+        diags.iter().map(|d| &d.kind).collect::<Vec<_>>()
+    );
+}
+
+/// An alias that expands to a record can't be negated: it degrades to an
+/// unconstrained type rather than rejecting calls.
+#[test]
+fn negated_record_alias_degrades() {
+    for call in ["notRec 1", "notRec { name = ''n''; }"] {
+        let result = check_with_negation_stubs(call);
+        assert!(result.is_ok(), "{call}: {result:?}");
+    }
+}
+
+/// `a is ~null`: a true result rules null out.
+#[test]
+fn negated_stub_predicate_narrows_then_branch() {
+    let result = check_with_negation_stubs(indoc! {"
+        let f = x: if notNull x then x.count else 0;
+        in f null
+    "});
+    assert!(result.is_ok(), "{result:?}");
+}
+
+// ==============================================================================
+// Mapped types: `Map(R, k -> a -> T)`
+// ==============================================================================
+
+const NARGS_STUBS: &str = indoc! {"
+    type FlagSpec = { short?: string, description?: string, type?: string, default?: string | [string] };
+    type FlagValue = { var: string, __toString: FlagValue -> string, ... };
+    val command :: string
+      -> { description?: string, flags?: f & { _: FlagSpec } }
+      -> (string | ({ flags: Map(f, k -> a -> FlagValue), ... } -> string))
+      -> { name: string, ... };
+"};
+
+const NARGS_CALL: &str = indoc! {r#"
+    command "deploy" {
+      flags = {
+        env = { short = "e"; default = "staging"; };
+        dry-run = { type = "bool"; };
+      };
+    } ({ flags, ... }: "${flags.dry-run} ${flags.env.var}")
+"#};
+
+#[track_caller]
+fn check_nargs(nix: &str) -> Result<(), TixDiagnosticKind> {
+    let registry = registry_from_tix(NARGS_STUBS);
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    result.map(|_| ()).map_err(|diag| diag.kind)
+}
+
+#[test]
+fn map_nargs_command_checks() {
+    let result = check_nargs(NARGS_CALL);
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn map_nargs_flag_value_field() {
+    let registry = registry_from_tix(NARGS_STUBS);
+    let nix = NARGS_CALL.replace(
+        r#""${flags.dry-run} ${flags.env.var}""#,
+        "let v = flags.env.var; in v",
+    );
+    let nix = format!("let r = {nix}; in r");
+    let (module, result) = check_str_with_aliases(&nix, &registry);
+    let inference = result.expect("no type error");
+    let v = module
+        .names()
+        .find(|(_, n)| n.text == "v")
+        .map(|(id, _)| id)
+        .expect("v");
+    let ty = inference.name_ty_map.get(v).expect("type of v");
+    assert_eq!(inference.arena.display(*ty).to_string(), "string");
+}
+
+/// The callback's `flags` is the mapped record (the spec record is the
+/// other `flags` name).
+#[test]
+fn map_nargs_flags_type() {
+    let registry = registry_from_tix(NARGS_STUBS);
+    let (module, result) = check_str_with_aliases(NARGS_CALL, &registry);
+    let inference = result.expect("no type error");
+    let shown: Vec<String> = module
+        .names()
+        .filter(|(_, n)| n.text == "flags")
+        .filter_map(|(id, _)| inference.name_ty_map.get(id))
+        .map(|ty| inference.arena.display(*ty).to_string())
+        .collect();
+    assert!(
+        shown.contains(&"{ dry-run: FlagValue, env: FlagValue }".to_string()),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn map_nargs_typo_is_missing_field() {
+    let nix = NARGS_CALL.replace("flags.dry-run", "flags.dryrun");
+    match check_nargs(&nix) {
+        Err(TixDiagnosticKind::MissingField {
+            field, suggestion, ..
+        }) => {
+            assert_eq!(field.as_str(), "dryrun");
+            assert_eq!(suggestion.as_deref(), Some("dry-run"));
+        }
+        other => panic!("expected MissingField, got {other:?}"),
+    }
+}
+
+/// Specs are checked against `FlagSpec` through `{ _: FlagSpec }`.
+#[test]
+fn map_nargs_bad_spec_value() {
+    let nix = NARGS_CALL.replace("short = \"e\"", "short = 1");
+    assert!(check_nargs(&nix).is_err(), "`short` must be a string");
+}
+
+/// Mapper-local vars are fresh per field.
+#[test]
+fn map_per_field_precision() {
+    let registry = registry_from_tix("val wrap :: f -> Map(f, k -> a -> [a]);");
+    let ty = get_inferred_root_with_aliases("wrap { x = 1; y = \"s\"; }", &registry);
+    assert_eq!(ty.to_string(), "{ x: [int], y: [string] }");
+
+    // Through field access, not only the displayed record.
+    let nix = "(r: { a = r.x; b = r.y; }) (wrap { x = 1; y = \"s\"; })";
+    let ty = get_inferred_root_with_aliases(nix, &registry);
+    assert_eq!(ty.to_string(), "{ a: [int], b: [string] }");
+}
+
+/// Vars shared with the rest of the signature are not copied per field.
+#[test]
+fn map_shared_var() {
+    let registry = registry_from_tix("val mapV :: (a -> b) -> f -> Map(f, k -> x -> b);");
+    let ty = get_inferred_root_with_aliases("mapV (v: 1) { x = \"s\"; y = true; }", &registry);
+    assert_eq!(ty.to_string(), "{ x: int, y: int }");
+
+    let nix = "(r: { a = r.x; b = r.y; }) (mapV (v: [ 1 ]) { x = \"s\"; y = true; })";
+    let ty = get_inferred_root_with_aliases(nix, &registry);
+    assert_eq!(ty.to_string(), "{ a: [int], b: [int] }");
+}
+
+#[test]
+fn map_concrete_src() {
+    let registry = registry_from_tix("val m :: Map({ a: int, b?: string }, k -> v -> bool);");
+    let ty = get_inferred_root_with_aliases("m", &registry);
+    assert_eq!(ty.to_string(), "{ a: bool, b?: bool }");
+}
+
+#[test]
+fn map_concrete_src_alias() {
+    let registry = registry_from_tix(indoc! {"
+        type R = { a: int, ... };
+        val m :: Map(R, k -> v -> [v]);
+    "});
+    let ty = get_inferred_root_with_aliases("m", &registry);
+    assert_eq!(ty.to_string(), "{ a: [int], ... }");
+}
+
+#[test]
+fn map_dyn_src() {
+    let registry = registry_from_tix("val m :: Map({ _: int }, k -> v -> [v]);");
+    let ty = get_inferred_root_with_aliases("m", &registry);
+    assert_eq!(ty.to_string(), "{ _: [int] }");
+}
+
+/// The mapped record is closed like its source: a missing field is an error.
+#[test]
+fn map_concrete_src_missing_field() {
+    let registry = registry_from_tix("val m :: Map({ a: int }, k -> v -> bool);");
+    let (_, result) = check_str_with_aliases("m.b", &registry);
+    assert!(result.is_err(), "m has no field b");
+}
+
+/// A Map on a var displays as `Map(...)` and parses back to itself.
+#[test]
+fn map_display_round_trips() {
+    let registry = registry_from_tix("val wrap :: f -> Map(f, k -> a -> [a]);");
+    let shown = get_inferred_root_with_aliases("wrap", &registry).to_string();
+    assert!(shown.contains("Map("), "no Map in {shown}");
+
+    let reparsed = registry_from_tix(&format!("val g :: {shown};"));
+    let reshown = get_inferred_root_with_aliases("g", &reparsed).to_string();
+    assert_eq!(shown, reshown);
+}
+
+/// Map survives generalization of a module stub binding.
+#[test]
+fn map_via_module() {
+    let registry = registry_from_tix("module lib { val wrap :: f -> Map(f, k -> a -> [a]); }");
+    let nix = indoc! {"
+        let
+            /** type: lib :: Lib */
+            lib = import ./lib.nix;
+        in { a = lib.wrap { x = 1; }; b = lib.wrap { y = \"s\"; }; }
+    "};
+    let ty = get_inferred_root_with_aliases(nix, &registry);
+    assert_eq!(ty.to_string(), "{ a: { x: [int] }, b: { y: [string] } }");
+}
+
+/// Selecting through a Map on a var maps the field.
+#[test]
+fn map_select_through_var() {
+    let registry = registry_from_tix("val withMapped :: f -> (Map(f, k -> a -> [a]) -> r) -> r;");
+    let ty = get_inferred_root_with_aliases("withMapped { x = 1; } (m: m.x)", &registry);
+    assert_eq!(ty.to_string(), "[int]");
+
+    let (_, result) = check_str_with_aliases("withMapped { x = 1; } (m: m.y)", &registry);
+    assert!(result.is_err(), "m has no field y");
+}
+
+#[test]
+fn map_non_function_mapper_warns() {
+    let src = indoc! {"
+        let
+          /** type: f :: Map(a, int) -> int */
+          f = x: 1;
+        in f 1
+    "};
+    let diags = collect_diagnostics(src);
+    assert!(
+        diags.iter().any(|d| matches!(
+            &d.kind,
+            TixDiagnosticKind::AnnotationParseError { name, .. } if name == "f"
+        )),
+        "expected AnnotationParseError, got {:?}",
+        diags.iter().map(|d| &d.kind).collect::<Vec<_>>()
+    );
+}
+
+/// `Map(f, M) <: { _: γ }`: the mapped dyn field.
+#[test]
+fn map_into_dyn_record() {
+    let registry = registry_from_tix(indoc! {"
+        val withMapped :: f -> (Map(f, k -> a -> [a]) -> r) -> r;
+        val values :: { _: a } -> [a];
+    "});
+    let ty = get_inferred_root_with_aliases("withMapped { x = 1; y = 2; } values", &registry);
+    assert_eq!(ty.to_string(), "[[int]]");
+}
+
+/// A Map in an imported file's type round-trips through its export.
+#[test]
+fn map_cross_file() {
+    let registry = registry_from_tix("val wrap :: f -> Map(f, k -> a -> [a]);");
+    let (ty, errors, _) = check_multifile_with_aliases(
+        &[
+            (
+                "/main.nix",
+                "(r: { a = r.x; b = r.y; }) ((import /lib.nix) { x = 1; y = \"s\"; })",
+            ),
+            ("/lib.nix", "wrap"),
+        ],
+        &registry,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(ty.to_string(), "{ a: [int], b: [string] }");
+}
+
+/// `//` on a Map over a variable merges the mapped record.
+#[test]
+fn map_merge() {
+    let registry = registry_from_tix("val withMapped :: f -> (Map(f, k -> a -> [a]) -> r) -> r;");
+    let nix = "withMapped { x = 1; } (m: m // { y = true; })";
+    let ty = get_inferred_root_with_aliases(nix, &registry);
+    assert_eq!(ty.to_string(), "{ x: [int], y: bool }");
+}
+
+// ==============================================================================
+// `Partial(R)` / `Required(R)`
+// ==============================================================================
+
+#[test]
+fn partial_concrete() {
+    let registry = registry_from_tix("val m :: Partial({ a: int, b: string });");
+    let ty = get_inferred_root_with_aliases("m", &registry);
+    assert_eq!(ty.to_string(), "{ a?: int, b?: string }");
+}
+
+#[test]
+fn required_concrete() {
+    let registry = registry_from_tix("val m :: Required({ a?: int, b: string, ... });");
+    let ty = get_inferred_root_with_aliases("m", &registry);
+    assert_eq!(ty.to_string(), "{ a: int, b: string, ... }");
+}
+
+/// As a parameter: Partial fields may be omitted, Required ones may not.
+#[test]
+fn partial_required_params() {
+    let registry = registry_from_tix(indoc! {"
+        val opt :: Partial({ a: int, b: string }) -> int;
+        val req :: Required({ a?: int }) -> int;
+    "});
+    let (_, result) = check_str_with_aliases("opt { a = 1; }", &registry);
+    assert!(result.is_ok(), "{result:?}");
+
+    let (_, result) = check_str_with_aliases("req { }", &registry);
+    match result.map(|_| ()).map_err(|diag| diag.kind) {
+        Err(TixDiagnosticKind::MissingField { field, .. }) => assert_eq!(field.as_str(), "a"),
+        other => panic!("expected MissingField, got {other:?}"),
+    }
+}
+
+#[test]
+fn partial_on_var() {
+    let registry = registry_from_tix("val opt :: f -> Partial(f);");
+    let ty = get_inferred_root_with_aliases("opt { x = 1; y = \"s\"; }", &registry);
+    assert_eq!(ty.to_string(), "{ x?: int, y?: string }");
+}
+
+#[test]
+fn required_on_var() {
+    let registry = registry_from_tix(indoc! {"
+        val withRequired :: f -> (Required(f) -> r) -> r;
+        val m :: { a?: int, b: string };
+    "});
+    let ty = get_inferred_root_with_aliases("withRequired m (r: r.a)", &registry);
+    assert_eq!(ty.to_string(), "int");
+}
+
+const WITH_DEFAULTS: &str = "val withDefaults :: Partial(f) -> f -> f;";
+
+#[test]
+fn partial_with_defaults() {
+    let registry = registry_from_tix(WITH_DEFAULTS);
+    let nix = "withDefaults { a = 1; } { a = 2; b = \"x\"; }";
+    let ty = get_inferred_root_with_aliases(nix, &registry);
+    assert_eq!(ty.to_string(), "{ a: int, b: string }");
+}
+
+/// A default for a field `f` doesn't have is a typo.
+#[test]
+fn partial_with_defaults_typo() {
+    let registry = registry_from_tix(WITH_DEFAULTS);
+    let nix = "withDefaults { aa = 1; } { a = 2; b = \"x\"; }";
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    match result.map(|_| ()).map_err(|diag| diag.kind) {
+        Err(TixDiagnosticKind::MissingField { field, .. }) => assert_eq!(field.as_str(), "aa"),
+        other => panic!("expected MissingField, got {other:?}"),
+    }
+}
+
+/// Same check when `f` is already known.
+#[test]
+fn partial_with_defaults_typo_known_record() {
+    let registry = registry_from_tix("val withDefaults :: f -> Partial(f) -> f;");
+    let nix = "withDefaults { a = 2; b = \"x\"; } { aa = 1; }";
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    assert!(result.is_err(), "aa is not a field of f");
+
+    let nix = "withDefaults { a = 2; b = \"x\"; } { a = 1; }";
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    assert!(result.is_ok(), "{result:?}");
+}
+
+/// Partial/Required on a var display as such and parse back to themselves.
+#[test]
+fn partial_required_display_round_trips() {
+    for (stub, keyword) in [
+        ("val g :: f -> Partial(f);", "Partial("),
+        ("val g :: f -> Required(f);", "Required("),
+    ] {
+        let registry = registry_from_tix(stub);
+        let shown = get_inferred_root_with_aliases("g", &registry).to_string();
+        assert!(shown.contains(keyword), "no {keyword} in {shown}");
+        assert!(!shown.contains("Map("), "Map in {shown}");
+
+        let reparsed = registry_from_tix(&format!("val g :: {shown};"));
+        let reshown = get_inferred_root_with_aliases("g", &reparsed).to_string();
+        assert_eq!(shown, reshown);
+    }
+}
+
+/// Partial survives generalization of a module stub binding.
+#[test]
+fn partial_via_module() {
+    let registry = registry_from_tix("module lib { val opt :: f -> Partial(f); }");
+    let nix = indoc! {"
+        let
+            /** type: lib :: Lib */
+            lib = import ./lib.nix;
+        in { a = lib.opt { x = 1; }; b = lib.opt { y = \"s\"; }; }
+    "};
+    let ty = get_inferred_root_with_aliases(nix, &registry);
+    assert_eq!(ty.to_string(), "{ a: { x?: int }, b: { y?: string } }");
+}
+
+/// Partial in an imported file's type round-trips through its export.
+#[test]
+fn partial_cross_file() {
+    let registry = registry_from_tix("val opt :: f -> Partial(f);");
+    let (ty, errors, _) = check_multifile_with_aliases(
+        &[
+            ("/main.nix", "(import /lib.nix) { x = 1; y = \"s\"; }"),
+            ("/lib.nix", "opt"),
+        ],
+        &registry,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(ty.to_string(), "{ x?: int, y?: string }");
+}
+
+// ==============================================================================
+// Literal string types: `"a"`
+// ==============================================================================
+
+const LIT_AB: &str = "val f :: \"a\" | \"b\" -> int;";
+
+#[test]
+fn lit_param_accepts_member() {
+    let registry = registry_from_tix(LIT_AB);
+    let ty = get_inferred_root_with_aliases("f \"a\"", &registry);
+    assert_eq!(ty.to_string(), "int");
+
+    let ty = get_inferred_root_with_aliases("f ''b''", &registry);
+    assert_eq!(ty.to_string(), "int");
+}
+
+#[test]
+fn lit_param_rejects_other_literal() {
+    let registry = registry_from_tix(LIT_AB);
+    let (_, result) = check_str_with_aliases("f \"c\"", &registry);
+    let err = result.expect_err("\"c\" is not \"a\" | \"b\"");
+    assert!(
+        matches!(err.kind, TixDiagnosticKind::TypeMismatch { .. }),
+        "{err:?}"
+    );
+    let msg = err.kind.to_string();
+    assert!(msg.contains("\"a\" | \"b\""), "{msg}");
+}
+
+#[test]
+fn lit_param_rejects_string() {
+    let registry = registry_from_tix(LIT_AB);
+    let nix = indoc! {"
+        let
+            /** type: g :: string -> int */
+            g = s: f s;
+        in g
+    "};
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    assert!(result.is_err(), "string is not \"a\" | \"b\"");
+}
+
+#[test]
+fn lit_inferred_displays_as_string() {
+    assert_eq!(
+        get_inferred_root("let x = \"hi\"; in x").to_string(),
+        "string"
+    );
+    assert_eq!(
+        get_inferred_root("{ name = \"hi\"; }").to_string(),
+        "{ name: string }"
+    );
+    assert_eq!(get_inferred_root("[ \"a\" \"b\" ]").to_string(), "[string]");
+    assert_eq!(
+        get_inferred_root("x: if x then \"a\" else \"b\"").to_string(),
+        "bool -> string"
+    );
+}
+
+#[test]
+fn lit_declared_displays() {
+    let registry = registry_from_tix("val k :: \"x\" | \"y\";");
+    let ty = get_inferred_root_with_aliases("k", &registry);
+    assert_eq!(ty.to_string(), "\"x\" | \"y\"");
+}
+
+/// A union of a declared literal with `string` is `string`.
+#[test]
+fn lit_union_with_string_collapses() {
+    let registry = registry_from_tix("val k :: \"x\" | string;");
+    let ty = get_inferred_root_with_aliases("k", &registry);
+    assert_eq!(ty.to_string(), "string");
+}
+
+#[test]
+fn lit_string_ops() {
+    assert_eq!(get_inferred_root("\"a\" + \"b\"").to_string(), "string");
+    assert_eq!(
+        get_inferred_root("let x = \"a\"; in \"${x}\"").to_string(),
+        "string"
+    );
+    assert_eq!(
+        get_inferred_root("builtins.stringLength \"a\"").to_string(),
+        "int"
+    );
+    assert_eq!(get_inferred_root("\"a\" + ./p").to_string(), "string");
+    assert_eq!(get_inferred_root("./p + \"a\"").to_string(), "path");
+}
+
+#[test]
+fn lit_declared_string_ops() {
+    let registry = registry_from_tix("val k :: \"x\" | \"y\";");
+    let ty = get_inferred_root_with_aliases("k + \"z\"", &registry);
+    assert_eq!(ty.to_string(), "string");
+
+    let ty = get_inferred_root_with_aliases("\"${k}\"", &registry);
+    assert_eq!(ty.to_string(), "string");
+}
+
+#[test]
+fn lit_narrowing_eq() {
+    let registry = registry_from_tix(indoc! {r#"
+        val f1 :: "a" -> int;
+        val f2 :: string -> int;
+    "#});
+    let nix = "x: if x == \"a\" then f1 x else f2 x";
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    assert!(result.is_ok(), "{result:?}");
+
+    let nix = "x: if \"a\" == x then f1 x else f2 x";
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    assert!(result.is_ok(), "{result:?}");
+
+    let nix = "x: if x != \"a\" then f2 x else f1 x";
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn lit_narrowing_else_excludes() {
+    let registry = registry_from_tix(indoc! {r#"
+        val f1 :: "a" -> int;
+        val k :: "a" | "b";
+    "#});
+    let nix = "let x = k; in if x == \"a\" then 1 else f1 x";
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    assert!(result.is_err(), "x is \"b\" in the else branch");
+
+    let nix = "let x = k; in if x == \"a\" then f1 x else 1";
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn lit_map_key() {
+    let registry = registry_from_tix("val keys :: f -> Map(f, k -> a -> k);");
+    let ty = get_inferred_root_with_aliases("keys { x = 1; }", &registry);
+    assert_eq!(ty.to_string(), "{ x: \"x\" }");
+
+    let registry = registry_from_tix("val m :: Map({ a: int, b?: string }, k -> v -> k);");
+    let ty = get_inferred_root_with_aliases("m", &registry);
+    assert_eq!(ty.to_string(), "{ a: \"a\", b?: \"b\" }");
+}
+
+#[test]
+fn lit_display_round_trips() {
+    let registry = registry_from_tix(r#"val g :: "a\"b" | "c\\d" -> { x: "y" };"#);
+    let shown = get_inferred_root_with_aliases("g", &registry).to_string();
+    assert_eq!(shown, r#"("a\"b" | "c\\d") -> { x: "y" }"#);
+
+    let reparsed = registry_from_tix(&format!("val g :: {shown};"));
+    let reshown = get_inferred_root_with_aliases("g", &reparsed).to_string();
+    assert_eq!(shown, reshown);
+
+    let ty = get_inferred_root_with_aliases("g \"a\\\"b\"", &registry);
+    assert_eq!(ty.to_string(), "{ x: \"y\" }");
+}
+
+#[test]
+fn lit_negation() {
+    let registry = registry_from_tix("val notA :: (s & ~\"a\") -> s;");
+    let (_, result) = check_str_with_aliases("notA \"a\"", &registry);
+    assert!(result.is_err(), "\"a\" is excluded");
+
+    let (_, result) = check_str_with_aliases("notA \"b\"", &registry);
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn lit_type_alias() {
+    let registry = registry_from_tix(indoc! {r#"
+        type Kind = "bool" | "string" | "list";
+        val mk :: Kind -> int;
+    "#});
+    let (_, result) = check_str_with_aliases("mk \"list\"", &registry);
+    assert!(result.is_ok(), "{result:?}");
+
+    let (_, result) = check_str_with_aliases("mk \"lst\"", &registry);
+    assert!(result.is_err(), "\"lst\" is not a Kind");
+}
+
+/// Annotations in doc comments accept literal types.
+#[test]
+fn lit_doc_comment_annotation() {
+    let nix = indoc! {r#"
+        let
+            /** type: open :: "r" | "w" -> int */
+            open = mode: 1;
+        in open
+    "#};
+    assert_eq!(get_inferred_root(nix).to_string(), "(\"r\" | \"w\") -> int");
+
+    let nix = indoc! {r#"
+        let
+            /** type: open :: "r" | "w" -> int */
+            open = mode: 1;
+        in open "x"
+    "#};
+    let (_, result) = check_str(nix);
+    assert!(result.is_err(), "\"x\" is not \"r\" | \"w\"");
+}
+
+/// A declared literal type survives export to an importing file.
+#[test]
+fn lit_cross_file() {
+    let registry = registry_from_tix("val k :: \"x\" | \"y\";");
+    let (ty, errors, _) = check_multifile_with_aliases(
+        &[
+            ("/main.nix", "import /lib.nix"),
+            ("/lib.nix", "{ a = k; b = \"s\"; }"),
+        ],
+        &registry,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(ty.to_string(), "{ a: \"x\" | \"y\", b: string }");
+}
+
+/// `v: v == "a"` is an exact test, so it is a predicate on the literal.
+#[test]
+fn lit_predicate_inferred() {
+    let ty = get_inferred_root("v: v == \"a\"").normalize_vars();
+    assert_eq!(ty.to_string(), "a -> a is \"a\"");
+}
+
+// ==============================================================================
+// Discriminated unions of records
+// ==============================================================================
+
+const FLAG_SPEC_STUB: &str = r#"
+type S = { type?: "string", default?: string };
+type B = { type: "bool" };
+type L = { type: "list", default?: [string] };
+val f :: (S | B | L) -> int;
+val g :: { _: S | B | L } -> int;
+"#;
+
+fn union_check(src: &str) -> Result<InferenceResult, Box<TixDiagnostic>> {
+    let registry = registry_from_tix(FLAG_SPEC_STUB);
+    check_str_with_aliases(src, &registry).1
+}
+
+#[test]
+fn union_routes_record_by_missing_required_field() {
+    union_check("f { }").expect("`{ }` fits S");
+    union_check(r#"f { default = "x"; }"#).expect("fits S");
+}
+
+#[test]
+fn union_routes_record_by_literal_discriminant() {
+    union_check(r#"f { type = "bool"; }"#).expect("fits B");
+    union_check(r#"f { type = "list"; default = [ "a" ]; }"#).expect("fits L");
+    union_check(r#"f { type = "string"; default = "x"; }"#).expect("fits S");
+}
+
+#[test]
+fn union_routes_dyn_field_values() {
+    union_check(r#"g { a = { }; b = { type = "bool"; }; c = { type = "list"; }; }"#)
+        .expect("each value fits one member");
+}
+
+#[test]
+fn union_rejects_field_not_in_selected_member() {
+    let err = union_check(r#"f { type = "bool"; default = "x"; }"#)
+        .expect_err("bool specs take no default")
+        .kind;
+    assert!(
+        matches!(err, TixDiagnosticKind::UnexpectedField { ref field, .. } if field == "default"),
+        "expected UnexpectedField `default`, got: {err:?}"
+    );
+}
+
+#[test]
+fn union_rejects_unknown_discriminant() {
+    union_check(r#"f { type = "boool"; }"#).expect_err("no member has type \"boool\"");
+}
+
+#[test]
+fn union_rejects_wrong_default_for_member() {
+    union_check(r#"f { type = "list"; default = "a"; }"#).expect_err("list default is [string]");
+}
+
+#[test]
+fn union_reports_typo_against_intended_member() {
+    let err = union_check(r#"f { defualt = "x"; }"#)
+        .expect_err("typo in a string spec")
+        .kind;
+    assert!(
+        matches!(
+            err,
+            TixDiagnosticKind::UnexpectedField { ref field, suggestion: Some(ref s), .. }
+                if field == "defualt" && s == "default"
+        ),
+        "expected UnexpectedField `defualt` suggesting `default`, got: {err:?}"
+    );
+}
+
+#[test]
+fn union_reports_field_type_against_intended_member() {
+    let err = union_check("f { default = 1; }")
+        .expect_err("string spec default must be a string")
+        .kind;
+    assert!(
+        matches!(err, TixDiagnosticKind::TypeMismatch { ref expected, .. } if format!("{expected:?}") == "DiagTy(string)"),
+        "expected mismatch against `string`, got: {err:?}"
+    );
+}
+
+// The value's literal matters when the expected type is made of literals,
+// even when it sits inside a record field.
+#[test]
+fn union_mismatch_shows_value_literal_in_field() {
+    let err = union_check(r#"f { type = "boool"; }"#)
+        .expect_err("no member has type \"boool\"")
+        .kind;
+    let msg = err.to_string();
+    assert!(msg.contains(r#""boool""#), "expected `\"boool\"` in: {msg}");
+}
+
+/// A record flowing into an `or` select behind `isAttrs` routes to the
+/// record member, not `~{ ... }`.
+#[test]
+fn select_or_default_after_is_attrs() {
+    let nix_src = r#"(s: if builtins.isAttrs s then s.type or "" else s) { a = 1; }"#;
+    get_inferred_root(nix_src);
+}
+
+/// An `or` select on a `?`-narrowed pattern param routes the param's record
+/// to the select's record member, not to the else-side `~{ deps: _ }`.
+#[test]
+fn select_or_default_after_has_attr_on_pattern() {
+    get_inferred_root("{ revision, ... }@args: if args ? deps then args.deps or [ ] else 2");
+    get_inferred_root(
+        "let f = { revision, ... }@args: if args ? deps then args.deps or [ ] else [ ]; in f { revision = 1; }",
+    );
+}
+
+// ==============================================================================
+// Key-preserving attrset builtins and lib stubs
+// ==============================================================================
+
+fn with_lib(body: &str) -> String {
+    format!("let\n  /** type: lib :: Lib */\n  lib = throw \"stub\";\nin\n{body}")
+}
+
+fn lib_root(body: &str) -> String {
+    get_inferred_root_with_aliases(&with_lib(body), &TypeAliasRegistry::with_builtins())
+        .normalize_vars()
+        .to_string()
+}
+
+fn lib_check(body: &str) -> Result<InferenceResult, Box<TixDiagnostic>> {
+    check_str_with_aliases(&with_lib(body), &TypeAliasRegistry::with_builtins()).1
+}
+
+#[test]
+fn builtin_map_attrs_keeps_fields() {
+    let ty = get_inferred_root("builtins.mapAttrs (n: v: toString v) { a = 1; b = true; }");
+    assert_eq!(ty.normalize_vars().to_string(), "{ a: string, b: string }");
+}
+
+#[test]
+fn builtin_map_attrs_rejects_unknown_field() {
+    let (_, result) = check_str("(builtins.mapAttrs (n: v: v) { a = 1; }).b");
+    result.expect_err("mapAttrs keeps exactly the input's fields");
+}
+
+#[test]
+fn lib_map_attrs_keeps_fields() {
+    assert_eq!(
+        lib_root("lib.mapAttrs (n: v: v + 1) { a = 1; b = 2; }"),
+        "{ a: int, b: int }"
+    );
+    assert_eq!(
+        lib_root("lib.attrsets.mapAttrs (n: v: n) { a = 1; }"),
+        "{ a: string }"
+    );
+}
+
+#[test]
+fn lib_filter_attrs_makes_fields_optional() {
+    assert_eq!(
+        lib_root(r#"lib.filterAttrs (n: v: v != 1) { a = 1; b = "x"; }"#),
+        "{ a?: int, b?: string }"
+    );
+}
+
+#[test]
+fn lib_map_attrs_rejects_unknown_field() {
+    lib_check("(lib.mapAttrs (n: v: v) { a = 1; }).b").expect_err("no field b");
+}
+
+#[test]
+fn lib_attrs_to_list_gives_name_value_pairs() {
+    assert_eq!(
+        lib_root("map (p: p.name) (lib.attrsToList { a = 1; })"),
+        "[string]"
+    );
+}
+
+// ==============================================================================
+// Instantiating a let-bound function keeps its result's concrete lower bounds
+// ==============================================================================
+
+/// `f 1` through `let` must keep the `bool` that `f`'s body adds to the
+/// element type; it used to give `[int]`.
+#[test]
+fn let_instantiation_keeps_result_lower_bounds() {
+    let ty = get_inferred_root("let f = v: [v true]; g = f 1; in g");
+    let formatted = ty.to_string();
+    assert!(
+        formatted.contains("bool") && formatted.contains("int"),
+        "expected [int | bool], got: {formatted}"
+    );
+}
+
+/// Using the lost `bool` as an int must be an error.
+#[test]
+fn let_instantiation_lost_bound_is_unsound() {
+    let (_, inference) = check_str("let f = v: [v true]; in builtins.head (f 1) - 1");
+    assert!(inference.is_err(), "bool - int must not type-check");
+}
+
+#[test]
+fn let_instantiation_keeps_select_default() {
+    let ty = get_inferred_root("let f = v: v.type or 3; in f \"s\"");
+    let formatted = ty.to_string();
+    assert!(
+        formatted.contains("int"),
+        "expected int in result, got: {formatted}"
+    );
+}
+
+#[test]
+fn let_instantiation_keeps_if_branch() {
+    let ty = get_inferred_root("let f = v: if v.c then v.a else true; in f { c = false; a = 1; }");
+    let formatted = ty.to_string();
+    assert!(
+        formatted.contains("bool") && formatted.contains("int"),
+        "expected int | bool, got: {formatted}"
+    );
+}
+
+/// Each use of a let-bound function gets its own copy: `f "s"` must not
+/// see `f 1`'s `int`.
+#[test]
+fn let_instantiation_use_sites_independent() {
+    let ty = get_inferred_root(r#"let f = v: [v true]; in [(f 1) (f "s")]"#);
+    assert_eq!(ty.to_string(), "[[bool | int] | [bool | string]]");
+}
+
+/// A `let` nested in a function does not quantify the function's param:
+/// `r`'s uses constrain `x` itself.
+#[test]
+fn nested_let_keeps_enclosing_param_shared() {
+    let nix_src = "let f = x: let r = x; in builtins.stringLength r; in f 1";
+    let (_, inference) = check_str(nix_src);
+    assert!(inference.is_err(), "f 1 must fail: x is a string");
+}
+
+/// Types reaching a nested binding through the enclosing param after it
+/// was instantiated still reach its copies.
+#[test]
+fn nested_let_instance_sees_later_param_types() {
+    let nix_src = "let f0 = x: { a = x; }; f1 = x: let y = f0 x; in y.a; in f1 1";
+    assert_eq!(get_inferred_root(nix_src), expected_ty!(Int));
+
+    let nix_src = "let f0 = x: { a = x; }; f1 = x: let y = f0 x; in y.a; in (f1 true) + 1";
+    let (_, inference) = check_str(nix_src);
+    assert!(inference.is_err(), "bool + int must not type-check");
+}
+
+/// A let-bound function's types that flow into an enclosing param are part
+/// of that param's type, not copied per use: `f "s"` reaches `g`.
+#[test]
+fn let_instantiation_keeps_escaped_vars_shared() {
+    let nix_src = r#"let h = g: let f = m: g (if true then 1 else m); in f; in h (x: x) "s""#;
+    assert_eq!(get_inferred_root(nix_src).to_string(), "int | string");
+
+    let nix_src = r#"g: let f = m: g [ m ]; in [ (f 1) (f "s") ]"#;
+    assert_eq!(
+        get_inferred_root(nix_src).to_string(),
+        "([int | string] -> a) -> [a]"
+    );
+}
+
+/// Sharing escaped types with the enclosing param keeps the enclosing
+/// function polymorphic: each `h` call has its own `x`.
+#[test]
+fn escaped_vars_stay_polymorphic_in_enclosing_binding() {
+    let nix_src = r#"let h = x: let f = y: x y; in f; in [ (h (a: a + 1) 1) (h (a: a + "") "s") ]"#;
+    let (_, inference) = check_str(nix_src);
+    assert!(inference.is_ok(), "{inference:?}");
+    assert_eq!(get_inferred_root(nix_src).to_string(), "[int | string]");
+}
+
+// ==============================================================================
+// Failed constraints are reported every time
+// ==============================================================================
+
+fn error_count(src: &str) -> usize {
+    let r = lang_ast::run_syntax_pipeline(src);
+    let check = crate::CheckCtx::new(
+        &r.module,
+        &r.name_res,
+        &r.module_indices.binding_expr,
+        Arc::new(TypeAliasRegistry::default()),
+        HashMap::default(),
+        Arc::default(),
+    );
+    let (_, diagnostics, _) = check.infer_prog_partial(r.grouped_defs);
+    diagnostics.iter().filter(|d| !d.kind.is_warning()).count()
+}
+
+#[test]
+fn repeated_failed_constraint_reported_twice() {
+    let src = indoc::indoc! {"
+        let
+          a = builtins.stringLength null;
+          b = builtins.stringLength null;
+        in [ a b ]
+    "};
+    assert_eq!(error_count(src), 2);
+}
+
+#[test]
+fn repeated_failed_annotation_constraint_reported_twice() {
+    let src = indoc::indoc! {"
+        {
+          /** type: a :: (string -> string) -> string */
+          a = p: p 1;
+          /** type: b :: (string -> string) -> string */
+          b = p: p 2;
+        }
+    "};
+    assert_eq!(error_count(src), 2);
+}
+
+// A failed bound must not be re-reported in place of a later site's own
+// error when variables holding it are linked again. (Found through a `? null`
+// pattern default, whose var chain into the param no longer exists; each
+// select site must still report its own error.)
+#[test]
+fn failed_bound_does_not_mask_later_errors() {
+    let src = indoc::indoc! {r#"
+        c: python:
+        let s = if c then null else python; p = s;
+        in { v = "${p.version}"; a = p.pkgs; b = p.isPy3k; }
+    "#};
+    let messages: Vec<String> = {
+        let r = lang_ast::run_syntax_pipeline(src);
+        let check = crate::CheckCtx::new(
+            &r.module,
+            &r.name_res,
+            &r.module_indices.binding_expr,
+            Arc::new(TypeAliasRegistry::default()),
+            HashMap::default(),
+            Arc::default(),
+        );
+        let (_, diagnostics, _) = check.infer_prog_partial(r.grouped_defs);
+        diagnostics.iter().map(|d| d.kind.to_string()).collect()
+    };
+    for field in ["version", "pkgs", "isPy3k"] {
+        assert!(
+            messages.iter().any(|m| m.contains(&format!("{{ {field}:"))),
+            "expected an error about `{field}`, got: {messages:#?}"
+        );
+    }
+}
+
+#[path = "key_ops_tests.rs"]
+mod key_ops_tests;
+
+// A param with no lower bounds shows what its body requires of it.
+#[test]
+fn param_shows_body_requirement() {
+    let src = "let f = arg: arg.foo + arg.bar; in f";
+    let arg = get_name_type(src, "arg").to_string();
+    assert!(arg.contains("foo") && arg.contains("bar"), "{arg}");
+
+    let src = "let f = x: if x != null then builtins.stringLength x else 0; in f";
+    assert_eq!(get_name_type(src, "x").to_string(), "string | null");
+}
+
+// A function param's upper bounds carry use-site types: it keeps its vars.
+#[test]
+fn function_param_not_shown_from_use_sites() {
+    let src = indoc::indoc! {r#"
+        let
+          add = a: b: a + b;
+          apply = fn: args: fn args;
+          addTwo = apply add 2;
+          strApply = apply (x: x + "hi") "foo";
+        in { inherit addTwo strApply; }
+    "#};
+    let fun = get_name_type(src, "fn").to_string();
+    assert!(!fun.contains("never") && !fun.contains("int"), "{fun}");
+}
+
+/// A default that fails its definition-site check is reported once, not
+/// again at each call omitting the field.
+#[test]
+fn failed_default_reported_once() {
+    let nix_src = indoc! {"
+        let
+          mk =
+            {
+              functor ? { type = null; payload = null; },
+              typeMerge ? (if functor.payload == null then null else functor.type functor.payload),
+            }:
+            { inherit typeMerge; };
+        in { raw = mk { }; str = mk { }; }
+    "};
+    let result = crate::CheckBuilder::from_source(
+        nix_src,
+        Arc::new(TypeAliasRegistry::default()),
+        HashMap::default(),
+        Arc::default(),
+    )
+    .run();
+    assert_eq!(result.diagnostics.len(), 1, "{:#?}", result.diagnostics);
 }

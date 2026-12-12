@@ -12,6 +12,19 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::TyId;
 use crate::storage::{TypeEntry, TypeStorage, TypeVariable};
 use lang_ty::{PrimitiveTy, Ty};
+use smol_str::SmolStr;
+
+/// Where a literal string type comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum LitOrigin {
+    /// Written in a type (an annotation, a stub), a record key under `Map`,
+    /// or a test whose result is shown (`~"a"`, `a -> a is "a"`). Displayed
+    /// as written.
+    Declared,
+    /// The type of a string literal expression, or of `x` where `x == "a"`
+    /// holds. Displayed as `string`.
+    Value,
+}
 
 /// Coarse type-constructor tag used to distinguish genuine unions from
 /// compatible multi-bound variables. Two concrete types with the same head
@@ -21,6 +34,8 @@ use lang_ty::{PrimitiveTy, Ty};
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TypeHead {
     Primitive(PrimitiveTy),
+    /// Distinct literals are a genuine union, not compatible bounds.
+    StrLit(SmolStr),
     List,
     Lambda,
     AttrSet,
@@ -35,6 +50,7 @@ impl TypeHead {
         match ty {
             Ty::TyVar(_) => unreachable!("TyVar is not a concrete type"),
             Ty::Primitive(p) => TypeHead::Primitive(*p),
+            Ty::StrLit(text) => TypeHead::StrLit(text.clone()),
             Ty::List(_) => TypeHead::List,
             Ty::Lambda { .. } => TypeHead::Lambda,
             Ty::AttrSet(_) => TypeHead::AttrSet,
@@ -44,6 +60,7 @@ impl TypeHead {
             Ty::Union(_, _) => TypeHead::Union,
             Ty::Named(_, _) => TypeHead::Named,
             Ty::Frozen(_) => TypeHead::Named, // conservative — rare path
+            Ty::Map { .. } | Ty::KeyOp(_) => TypeHead::Named, // conservative, like Frozen
         }
     }
 }
@@ -61,7 +78,7 @@ impl TypeHead {
 ///
 /// | Cache               | Key                    | Invalidation          | Safety invariant                                          |
 /// |---------------------|------------------------|-----------------------|-----------------------------------------------------------|
-/// | `constrain_cache`   | `(TyId, TyId)`         | Never (per-file life) | Safe: all constraints already propagated through the pinned variable |
+/// | `constrain_cache`   | `(TyId, TyId)`         | On failure (pair)    | Safe: all constraints already propagated through the pinned variable |
 /// | `neg_cache`         | `TyId → TyId`          | Never (per-file life) | Unaffected: keys are inner TyIds, not compacted variables |
 /// | `prim_cache`        | `PrimitiveTy → TyId`   | Never (per-file life) | Unaffected: keys are primitives, not variables             |
 /// | `inter_var_cache`   | `TyId → bool`          | Never (per-file life) | Conservative: may treat concrete as variable (false positive), sound but over-constraining |
@@ -89,6 +106,14 @@ pub(crate) struct TypeTable {
     /// Primitive type cache for deduplication.
     pub(crate) prim_cache: FxHashMap<PrimitiveTy, TyId>,
 
+    /// Literal string type cache, per origin (see `LitOrigin`).
+    pub(crate) lit_cache: FxHashMap<(SmolStr, LitOrigin), TyId>,
+
+    /// Nesting depth of default-value inference. While non-zero, primitives
+    /// bypass `prim_cache` so each gets its own TyId that can be marked as a
+    /// default value without marking every use of that primitive.
+    pub(crate) default_depth: u32,
+
     /// Cache for `inter_contains_var`: maps TyId → whether it contains a
     /// variable (directly or through nested Inter). Valid for the lifetime
     /// of the inference run since type entries are append-only.
@@ -114,6 +139,8 @@ impl TypeTable {
             constrain_cache: FxHashSet::default(),
             neg_cache: FxHashMap::default(),
             prim_cache: FxHashMap::default(),
+            lit_cache: FxHashMap::default(),
+            default_depth: 0,
             inter_var_cache: FxHashMap::default(),
             union_member_cache: FxHashSet::default(),
             variable_free: FxHashSet::default(),
@@ -178,13 +205,39 @@ impl TypeTable {
         self.storage.new_concrete(ty)
     }
 
-    /// Allocate a primitive type, deduplicating via cache.
+    /// Allocate a primitive type, deduplicating via cache (except inside
+    /// defaults, see `default_depth`).
     pub fn alloc_prim(&mut self, prim: PrimitiveTy) -> TyId {
+        if self.default_depth > 0 {
+            return self.alloc_concrete(Ty::Primitive(prim));
+        }
         if let Some(&id) = self.prim_cache.get(&prim) {
             return id;
         }
         let id = self.alloc_concrete(Ty::Primitive(prim));
         self.prim_cache.insert(prim, id);
+        id
+    }
+
+    /// Allocate a literal string type, deduplicating per origin (except
+    /// inside defaults, see `default_depth`). A `Value` literal is marked so
+    /// canonicalization widens it to `string`.
+    pub fn alloc_str_lit(&mut self, text: SmolStr, origin: LitOrigin) -> TyId {
+        let key = (text, origin);
+        if self.default_depth == 0 {
+            if let Some(&id) = self.lit_cache.get(&key) {
+                return id;
+            }
+        }
+
+        let (text, origin) = key;
+        let id = self.alloc_concrete(Ty::StrLit(text.clone()));
+        if origin == LitOrigin::Value {
+            self.storage.mark_value_lit(id);
+        }
+        if self.default_depth == 0 {
+            self.lit_cache.insert((text, origin), id);
+        }
         id
     }
 
@@ -210,7 +263,7 @@ impl TypeTable {
         let children_vf = match self.storage.get(ty_id) {
             TypeEntry::Variable(_) => return,
             TypeEntry::Concrete(ty) => match ty {
-                Ty::Primitive(_) | Ty::TyVar(_) => true,
+                Ty::Primitive(_) | Ty::StrLit(_) | Ty::TyVar(_) => true,
                 Ty::List(e) => self.variable_free.contains(e),
                 Ty::Lambda { param, body } => {
                     self.variable_free.contains(param) && self.variable_free.contains(body)
@@ -218,10 +271,17 @@ impl TypeTable {
                 Ty::AttrSet(a) => {
                     a.fields.values().all(|v| self.variable_free.contains(v))
                         && a.dyn_ty.is_none_or(|d| self.variable_free.contains(&d))
+                        && a.defaults()
+                            .map(|(_, v)| v)
+                            .all(|v| self.variable_free.contains(v))
                 }
                 Ty::Union(a, b) | Ty::Inter(a, b) => {
                     self.variable_free.contains(a) && self.variable_free.contains(b)
                 }
+                Ty::Map { src, mapper, .. } => {
+                    self.variable_free.contains(src) && self.variable_free.contains(mapper)
+                }
+                Ty::KeyOp(op) => op.args().all(|arg| self.variable_free.contains(arg)),
                 Ty::Neg(i) | Ty::Named(_, i) | Ty::Pred(i) => self.variable_free.contains(i),
                 Ty::Frozen(_) => true, // always variable-free (no TyIds)
             },
@@ -282,6 +342,7 @@ impl TypeTable {
                     _ => unreachable!(),
                 };
                 self.storage.replace_var_with_concrete(id, ty);
+                self.storage.copy_value_lit_mark(concrete_id, id);
                 self.try_mark_variable_free(id);
                 pinned_count += 1;
                 continue;

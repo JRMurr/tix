@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::{CheckCtx, LocatedError, Polarity, TyId};
+use super::{CheckCtx, LocatedError, TyId};
 use crate::storage::TypeEntry;
 use lang_ast::{
     nameres::ResolveResult, BinOP, BindingValue, Bindings, BoolBinOp, Expr, ExprBinOp, ExprId,
@@ -17,6 +17,8 @@ use lang_ast::{
 };
 use lang_ty::{AttrSetTy, PrimitiveTy, Ty};
 use smol_str::SmolStr;
+
+use crate::type_table::LitOrigin;
 
 /// Primitive type of a literal expression. (Was a `From<Literal>` impl in
 /// lang_ty, removed when the lang_ty → lang_ast dependency was flipped.)
@@ -59,8 +61,20 @@ impl CheckCtx<'_> {
             fields: BTreeMap::new(),
             dyn_ty: None,
             open: true,
-            optional_fields: BTreeSet::new(),
+            extras: Default::default(),
         }))
+    }
+
+    /// What a select through `attr` demands of the set. With `or`, a
+    /// non-attrset set is fine too (`null.a or 1` is `1`): `attr | ~{ ... }`.
+    fn selectable(&mut self, attr: TyId, has_default: bool) -> TyId {
+        if !has_default {
+            return attr;
+        }
+
+        let any_attr = self.alloc_empty_open_attrset();
+        let non_attr = self.alloc_concrete(Ty::Neg(any_attr));
+        self.alloc_concrete(Ty::Union(attr, non_attr))
     }
 
     /// Allocate an open attrset type with a single field `{ field: field_ty, ... }`.
@@ -73,7 +87,7 @@ impl CheckCtx<'_> {
             fields: [(field, field_ty)].into_iter().collect(),
             dyn_ty: None,
             open: true,
-            optional_fields: BTreeSet::new(),
+            extras: Default::default(),
         }))
     }
 
@@ -124,6 +138,9 @@ impl CheckCtx<'_> {
         match expr.clone() {
             Expr::Missing => Ok(self.new_var()),
 
+            Expr::Literal(Literal::String(text)) => {
+                Ok(self.types.alloc_str_lit(text, LitOrigin::Value))
+            }
             Expr::Literal(lit) => {
                 let prim = literal_prim(&lit);
                 Ok(self.alloc_prim(prim))
@@ -177,9 +194,7 @@ impl CheckCtx<'_> {
                 // 3. Deferred overloads that reference the param TyId are found in the extrude cache
                 let param_ty = if let Some(name) = param {
                     let name_ty = self.ty_for_name_direct(name);
-                    self.types
-                        .storage
-                        .set_var_level(name_ty, self.types.storage.current_level);
+                    self.set_slot_level(name_ty, self.types.storage.current_level);
                     name_ty
                 } else {
                     self.new_var()
@@ -190,6 +205,7 @@ impl CheckCtx<'_> {
                 // Lambda type (with a fresh return type if the body failed) so
                 // that callers see a function type instead of `a`.
                 let mut lambda_error: Option<LocatedError> = None;
+                let defaults_start = self.pending_defaults.len();
 
                 if let Some(pat) = &pat {
                     // Determine context args for this lambda. Two sources:
@@ -204,36 +220,32 @@ impl CheckCtx<'_> {
 
                     let mut fields = BTreeMap::new();
                     let mut optional = BTreeSet::new();
+                    let mut defaults = BTreeMap::new();
 
                     for &(name, default_expr) in pat.fields.iter() {
-                        let default_ty = match default_expr.map(|e| self.infer_expr(e)).transpose()
-                        {
-                            Ok(ty) => ty,
-                            Err(err) => {
-                                lambda_error.get_or_insert(err);
-                                None
-                            }
-                        };
+                        let default_ty =
+                            match default_expr.map(|e| self.infer_default(e)).transpose() {
+                                Ok(ty) => ty,
+                                Err(err) => {
+                                    lambda_error.get_or_insert(err);
+                                    None
+                                }
+                            };
                         let Some(name) = name else { continue };
                         let name_ty = self.ty_for_name_direct(name);
                         // Lift pattern field names to current level for generalization.
-                        self.types
-                            .storage
-                            .set_var_level(name_ty, self.types.storage.current_level);
-                        if let Some(default_ty) = default_ty {
-                            // Mark this param slot so canonicalization's
-                            // Negative empty-fallback skips default-derived
-                            // lower bounds. Without this, a body like
-                            // `toString x` (which leaves no concrete upper
-                            // bound on `x`) would collapse the exported
-                            // param type to the default's type instead of
-                            // staying polymorphic. Mark before `constrain_at`
-                            // so deferred-error paths still preserve
-                            // polymorphism.
-                            self.types.storage.mark_default_param(name_ty);
-                            if let Err(err) = self.constrain_at(default_ty, name_ty) {
-                                lambda_error.get_or_insert(err);
-                            }
+                        self.set_slot_level(name_ty, self.types.storage.current_level);
+                        // The default is kept on the param record, not added
+                        // to the field: it applies only where a call omits
+                        // the field. Checked against the body once the group
+                        // is inferred.
+                        if let (Some(default_ty), Some(at)) = (default_ty, default_expr) {
+                            defaults.insert(self.module[name].text.clone(), default_ty);
+                            self.pending_defaults.push(crate::PendingDefault {
+                                field: name_ty,
+                                default: default_ty,
+                                at,
+                            });
                         }
                         // Apply doc comment type annotations and context args, unless
                         // this name was already pre-annotated before SCC groups
@@ -261,7 +273,7 @@ impl CheckCtx<'_> {
                         fields,
                         dyn_ty: None,
                         open: pat.ellipsis,
-                        optional_fields: optional,
+                        extras: lang_ty::Extras::new(optional, defaults),
                     }));
 
                     if let Err(err) = self.constrain_equal(param_ty, attr) {
@@ -278,6 +290,7 @@ impl CheckCtx<'_> {
                         self.new_var()
                     }
                 };
+                self.check_defaults(defaults_start);
 
                 // `v: isAttrs v && v ? f` — a body that is exactly a test on
                 // the param makes the lambda a predicate: `a -> a is T`.
@@ -389,8 +402,9 @@ impl CheckCtx<'_> {
                                 fields: BTreeMap::new(),
                                 dyn_ty: Some(dyn_ty),
                                 open: true,
-                                optional_fields: BTreeSet::new(),
+                                extras: Default::default(),
                             }));
+                            let dyn_attr = self.selectable(dyn_attr, has_default);
                             self.constrain_at(set_ty, dyn_attr)?;
                             return Ok(dyn_ty);
                         }
@@ -406,8 +420,9 @@ impl CheckCtx<'_> {
                         fields: [(opt_key.clone(), value_ty)].into_iter().collect(),
                         dyn_ty: None,
                         open: true, // there may be more fields
-                        optional_fields,
+                        extras: lang_ty::Extras::new(optional_fields, Default::default()),
                     }));
+                    let field_attr = self.selectable(field_attr, has_default);
                     self.constrain_at(set_ty, field_attr)?;
 
                     // Register a has-field obligation so that resolve_pending can
@@ -429,7 +444,7 @@ impl CheckCtx<'_> {
                 })?;
 
                 if let Some(default_expr) = default_expr {
-                    let default_ty = self.infer_expr(default_expr)?;
+                    let default_ty = self.infer_default(default_expr)?;
                     // The result is the union of the field type and the default type.
                     let union_var = self.new_var();
                     self.constrain_at(ret_ty, union_var)?;
@@ -471,7 +486,7 @@ impl CheckCtx<'_> {
             }
 
             Expr::HasAttr { set, attrpath } => {
-                let set_ty = self.infer_expr(set)?;
+                self.infer_expr(set)?;
 
                 // Infer attrpath elements so their expr→type slots are
                 // populated (needed for LSP hover/completions on the key).
@@ -481,10 +496,7 @@ impl CheckCtx<'_> {
                     self.constrain_at(attr_ty, str_ty)?;
                 }
 
-                // Constrain set_ty to be an (open) attrset.
-                let any_attr = self.alloc_empty_open_attrset();
-                self.constrain_at(set_ty, any_attr)?;
-
+                // No constraint on `set`: `null ? a` is `false`.
                 Ok(self.alloc_prim(PrimitiveTy::Bool))
             }
 
@@ -563,8 +575,7 @@ impl CheckCtx<'_> {
                     }
 
                     // If the name is in poly_type_env, instantiate via extrude.
-                    if let Some(&poly_ty) = self.poly_type_env.get(name) {
-                        let result = self.extrude(poly_ty, Polarity::Positive, Some(name));
+                    if let Some(result) = self.instantiate_name(name) {
                         Ok(result)
                     } else {
                         // Not yet generalized — return the pre-allocated TyId directly.
@@ -625,7 +636,7 @@ impl CheckCtx<'_> {
                             fields: [(var_name.clone(), value_ty)].into_iter().collect(),
                             dyn_ty: None,
                             open: true,
-                            optional_fields,
+                            extras: lang_ty::Extras::new(optional_fields, Default::default()),
                         }));
                         self.constrain_at(env_ty, field_attr)?;
 
@@ -703,7 +714,8 @@ impl CheckCtx<'_> {
             crate::narrow::NarrowPredicate::ByCallee { fun, outcome } => {
                 self.callee_narrowing(fun, outcome)
             }
-            ref test => vec![self.test_ty(test)],
+            // The literal of `x == "a"` is shown as `string`, like `"a"`.
+            ref test => vec![self.test_ty(test, LitOrigin::Value)],
         };
 
         // A predicate type can assert several facts (`isAttrs v && v ? f`).
@@ -778,12 +790,22 @@ impl CheckCtx<'_> {
     /// `isString x` → `string`, `x ? f` → `{ f: β, ... }`.
     ///
     /// Shared by branch narrowing and by predicate synthesis, where it is
-    /// the `T` of `a -> a is T`.
-    pub(crate) fn test_ty(&mut self, test: &crate::narrow::NarrowPredicate) -> TyId {
+    /// the `T` of `a -> a is T`. `lit` is the origin of `x == "a"`'s `"a"`;
+    /// its negation is always shown as written.
+    pub(crate) fn test_ty(
+        &mut self,
+        test: &crate::narrow::NarrowPredicate,
+        lit: LitOrigin,
+    ) -> TyId {
         use crate::narrow::NarrowPredicate;
 
         match test {
             NarrowPredicate::IsType(prim) => self.alloc_prim(*prim),
+            NarrowPredicate::IsStrLit(text) => self.types.alloc_str_lit(text.clone(), lit),
+            NarrowPredicate::IsNotStrLit(text) => {
+                let lit = self.types.alloc_str_lit(text.clone(), LitOrigin::Declared);
+                self.alloc_concrete(Ty::Neg(lit))
+            }
             NarrowPredicate::IsNotType(prim) => {
                 let prim_ty = self.alloc_prim(*prim);
                 self.alloc_concrete(Ty::Neg(prim_ty))
@@ -814,6 +836,34 @@ impl CheckCtx<'_> {
             NarrowPredicate::ByCallee { .. } => {
                 unreachable!("ByCallee is resolved from the callee's type, not the syntax")
             }
+        }
+    }
+
+    /// Constrain the operands of `<`, `<=`, `>`, `>=` to the same type.
+    ///
+    /// A narrowed operand `α ∧ T` only reads `α`: comparing it must not make
+    /// the other operand a lower bound of `α`, or that type leaks into every
+    /// use of the variable. So the other operand is checked against `T` alone.
+    fn constrain_ordered(&mut self, lhs: TyId, rhs: TyId) -> Result<(), LocatedError> {
+        let lhs_sink = self.narrowed_sink(lhs);
+        let rhs_sink = self.narrowed_sink(rhs);
+        if lhs_sink == lhs && rhs_sink == rhs {
+            return self.constrain_equal(lhs, rhs);
+        }
+
+        self.constrain_at(lhs, rhs_sink)?;
+        self.constrain_at(rhs, lhs_sink)
+    }
+
+    /// The narrowing `T` of a narrowed reference `α ∧ T`, else `ty` itself.
+    fn narrowed_sink(&self, ty: TyId) -> TyId {
+        if !self.narrow_overrides.values().any(|&o| o == ty) {
+            return ty;
+        }
+
+        match self.decompose_narrow_inter(ty) {
+            (_, Some(narrowing)) => narrowing,
+            (base, None) => base,
         }
     }
 
@@ -955,8 +1005,14 @@ impl CheckCtx<'_> {
                 // entries from accumulating and being carried across SCC
                 // groups — the main cause of exponential blowup in files
                 // like generators.nix and fileset/internal.nix.
-                let lhs_concrete = self.types.find_concrete_through_inter(lhs_ty);
-                let rhs_concrete = self.types.find_concrete_through_inter(rhs_ty);
+                let lhs_concrete = self
+                    .types
+                    .find_concrete_through_inter(lhs_ty)
+                    .map(Ty::demote_lit);
+                let rhs_concrete = self
+                    .types
+                    .find_concrete_through_inter(rhs_ty)
+                    .map(Ty::demote_lit);
 
                 if let (Some(Ty::Primitive(lhs_prim)), Some(Ty::Primitive(rhs_prim))) =
                     (&lhs_concrete, &rhs_concrete)
@@ -1016,7 +1072,7 @@ impl CheckCtx<'_> {
             // Ordering — runtime errors on cross-type comparisons, so
             // bidirectional constraints are correct.
             BinOP::Normal(NormalBinOp::Expr(_)) => {
-                self.constrain_equal(lhs_ty, rhs_ty)?;
+                self.constrain_ordered(lhs_ty, rhs_ty)?;
                 Ok(self.alloc_prim(PrimitiveTy::Bool))
             }
 
@@ -1108,13 +1164,13 @@ impl CheckCtx<'_> {
         for &(name, value) in bindings.statics.iter() {
             let name_text = self.module[name].text.clone();
 
-            if let Some(&poly_ty) = self.poly_type_env.get(name) {
+            if self.poly_type_env.contains_idx(name) {
                 // Attribute any constraint propagation errors to this binding's value.
                 let (BindingValue::Inherit(e)
                 | BindingValue::Expr(e)
                 | BindingValue::InheritFrom(e)) = value;
                 self.current_expr = e;
-                let instantiated = self.extrude(poly_ty, Polarity::Positive, Some(name));
+                let instantiated = self.instantiate_name(name).expect("checked generalized");
                 fields.insert(name_text, instantiated);
                 continue;
             }
@@ -1157,7 +1213,7 @@ impl CheckCtx<'_> {
             fields,
             dyn_ty,
             open: false,
-            optional_fields: BTreeSet::new(),
+            extras: Default::default(),
         })
     }
 

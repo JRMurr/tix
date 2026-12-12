@@ -10,19 +10,26 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use comment_parser::{parse_and_collect, parse_context_annotation, ParsedTy, TypeVarValue};
+use comment_parser::{
+    parse_and_collect, parse_context_annotation, ParsedTy, ParsedTyRef, TypeVarValue,
+};
 
 use lang_ast::{Expr, ExprId, NameId};
 use lang_ty::{OutputTy, OwnedTy, TyRef, TypeArena};
 use rustc_hash::FxHashMap as HashMap;
 use smol_str::SmolStr;
 
-use crate::{uppercase_primitive_alias, CheckCtx, LocatedError, Polarity, Ty, TyId, Warning};
+use crate::type_table::LitOrigin;
+use crate::{uppercase_primitive_alias, CheckCtx, LocatedError, Ty, TyId, Warning};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum AliasKey {
     Local(SmolStr),
     Imported(PathBuf, SmolStr),
+    /// A parameterized alias applied to arguments. Their generics are the
+    /// annotation's own or uniquely renamed alias-body ones, so equal
+    /// arguments mean the same types.
+    Applied(Box<AliasKey>, Vec<ParsedTyRef>),
 }
 
 pub(crate) struct InProgressAlias {
@@ -67,7 +74,13 @@ impl CheckCtx<'_> {
     /// source file's TypeStorage — constraints applied in this file cannot
     /// propagate back to the imported file.
     pub(crate) fn intern_output_ty(&mut self, owned: &OwnedTy) -> TyId {
-        let mut var_map: HashMap<u32, TyId> = HashMap::default();
+        // Mapper-local vars only occur in their mapper, so binding them here
+        // is the same as binding them at the Map.
+        let mut var_map: HashMap<u32, TyId> =
+            crate::mapped::output_mapper_locals(&owned.arena, owned.root)
+                .into_iter()
+                .map(|var| (var, self.new_mapper_local()))
+                .collect();
         let mut ref_cache: HashMap<TyRef, TyId> = HashMap::default();
         self.intern_output_ty_inner(&owned.arena, owned.root, &mut var_map, &mut ref_cache)
     }
@@ -99,6 +112,7 @@ impl CheckCtx<'_> {
         let result = match &arena[ty] {
             OutputTy::TyVar(n) => *var_map.entry(*n).or_insert_with(|| self.new_var()),
             OutputTy::Primitive(prim) => self.alloc_prim(*prim),
+            OutputTy::StrLit(text) => self.types.alloc_str_lit(text.clone(), LitOrigin::Declared),
             OutputTy::List(inner) => {
                 let inner = *inner;
                 let elem = self.intern_output_ty_inner(arena, inner, var_map, ref_cache);
@@ -114,7 +128,8 @@ impl CheckCtx<'_> {
                 let fields_vec: Vec<_> = attr.fields.iter().map(|(k, &v)| (k.clone(), v)).collect();
                 let dyn_ty = attr.dyn_ty;
                 let open = attr.open;
-                let optional_fields = attr.optional_fields.clone();
+                let optional_fields = attr.optional_fields().clone();
+                let defaults_vec: Vec<_> = attr.defaults().map(|(k, &v)| (k.clone(), v)).collect();
 
                 let mut fields = std::collections::BTreeMap::new();
                 for (k, v) in fields_vec {
@@ -123,11 +138,15 @@ impl CheckCtx<'_> {
                 }
                 let dyn_ty =
                     dyn_ty.map(|d| self.intern_output_ty_inner(arena, d, var_map, ref_cache));
+                let defaults = defaults_vec
+                    .into_iter()
+                    .map(|(k, v)| (k, self.intern_output_ty_inner(arena, v, var_map, ref_cache)))
+                    .collect();
                 self.alloc_concrete(Ty::AttrSet(lang_ty::AttrSetTy {
                     fields,
                     dyn_ty,
                     open,
-                    optional_fields,
+                    extras: lang_ty::Extras::new(optional_fields, defaults),
                 }))
             }
             // Union: create a fresh variable with each member as a lower bound.
@@ -180,6 +199,20 @@ impl CheckCtx<'_> {
                 let asserted = self.intern_output_ty_guarded(arena, *asserted, var_map, ref_cache);
                 self.alloc_concrete(Ty::Pred(asserted))
             }
+            OutputTy::Map { src, mapper, mods } => {
+                let (src, mapper, mods) = (*src, *mapper, *mods);
+                let src = self.intern_output_ty_inner(arena, src, var_map, ref_cache);
+                let mapper = self.intern_output_ty_inner(arena, mapper, var_map, ref_cache);
+                self.intern_map(src, mapper, mods)
+            }
+            OutputTy::KeyOp(op) => {
+                let op = op.clone();
+                let op = op.map(|&arg| self.intern_output_ty_inner(arena, arg, var_map, ref_cache));
+                match self.reduce_key_op(&op) {
+                    Some(reduced) => reduced,
+                    None => self.alloc_concrete(Ty::KeyOp(op)),
+                }
+            }
         };
 
         ref_cache.insert(ty, result);
@@ -224,6 +257,8 @@ impl CheckCtx<'_> {
         });
 
         if let Some(known_ty) = type_annotation {
+            self.report_alias_app_errors(&known_ty, &name_str);
+
             // Intersection-of-lambda annotations declare overloaded function types.
             // Verifying each component against the body separately requires
             // re-inference (not yet supported). Accept the annotation as the
@@ -333,6 +368,36 @@ impl CheckCtx<'_> {
         }
 
         Ok(None)
+    }
+
+    /// Report malformed alias applications in `binding`'s annotation `ty`.
+    /// They degrade to fresh variables when interned.
+    fn report_alias_app_errors(&mut self, ty: &ParsedTy, binding: &SmolStr) {
+        use comment_parser::HeadLookup;
+
+        let lookup = |head: &ParsedTy| match head {
+            ParsedTy::ImportType(path, name) => {
+                let exports = self
+                    .file_base_dir
+                    .as_ref()
+                    .and_then(|base| self.imported_type_exports.get(&base.join(path)));
+                match exports {
+                    Some(exports) => exports
+                        .get(name)
+                        .map_or(HeadLookup::Unknown, HeadLookup::Alias),
+                    None => HeadLookup::Unchecked,
+                }
+            }
+            _ => self.type_aliases.lookup_head(head),
+        };
+        let errors = ty.app_errors(&lookup);
+
+        for error in errors {
+            self.emit_warning(Warning::AnnotationParseError {
+                name: binding.clone(),
+                error: error.to_string().into(),
+            });
+        }
     }
 
     /// Walk an interned annotation type and the corresponding expression in
@@ -469,6 +534,17 @@ impl CheckCtx<'_> {
         ty: ParsedTy,
         st: &mut AliasInternState,
     ) -> TyId {
+        self.intern_fresh_ty_bound(ty, HashMap::default(), st)
+    }
+
+    /// Like `intern_fresh_ty_inner`, but the generics in `bound` (a
+    /// parameterized alias's params) stand for the given types.
+    fn intern_fresh_ty_bound(
+        &mut self,
+        ty: ParsedTy,
+        bound: HashMap<TypeVarValue, TyId>,
+        st: &mut AliasInternState,
+    ) -> TyId {
         // Pre-resolve type operators (Param, Return, FieldAccess) at the
         // ParsedTy level before interning. This expands aliases and
         // destructures types so the result is a plain ParsedTy.
@@ -477,12 +553,23 @@ impl CheckCtx<'_> {
         // Generic vars get one fresh variable per instance. Alias references
         // are resolved lazily during the walk (see `intern_alias_ref`) so that
         // recursive aliases can tie the knot instead of unfolding forever.
-        let subs: HashMap<TypeVarValue, TyId> = ty
+        // Mapper-local generics are quantifiers, fresh per mapped field.
+        let mapper_locals: Vec<_> = crate::mapped::parsed_mapper_locals(&ty)
+            .into_iter()
+            .filter(|var| !bound.contains_key(var))
+            .collect();
+        let mut subs: HashMap<TypeVarValue, TyId> = ty
             .free_vars()
             .into_iter()
             .filter(|var| matches!(var, TypeVarValue::Generic(_)))
+            .filter(|var| !mapper_locals.contains(var) && !bound.contains_key(var))
             .map(|var| (var, self.new_var()))
             .collect();
+        for var in mapper_locals {
+            let local = self.new_mapper_local();
+            subs.insert(var, local);
+        }
+        subs.extend(bound);
 
         let mut memo = HashMap::default();
         self.intern_parsed_ty(&ty, &subs, st, &mut memo)
@@ -498,6 +585,115 @@ impl CheckCtx<'_> {
         body: ParsedTy,
         st: &mut AliasInternState,
         memo: &mut HashMap<AliasKey, TyId>,
+    ) -> TyId {
+        let display = match &key {
+            AliasKey::Local(name) => Some(name.clone()),
+            _ => None,
+        };
+        self.intern_alias(key, display, st, memo, |this, st| {
+            this.intern_fresh_ty_inner(body, st)
+        })
+    }
+
+    /// Resolve `abs` (a parameterized alias body named by `base`) applied to
+    /// `args`: its body with the params replaced, interned with the
+    /// annotation's `substitutions` for the generics the arguments bring.
+    /// Each param occurrence is interned separately, exactly like the written
+    /// expansion (`Endo(any)` is `any -> any`, two unrelated tops).
+    ///
+    /// Recursion with the same arguments ties the knot like a plain alias;
+    /// recursion with other arguments has no finite unfolding and degrades to
+    /// a fresh variable (`validate` reports it for stubs).
+    #[allow(clippy::too_many_arguments)]
+    fn intern_alias_app(
+        &mut self,
+        base: AliasKey,
+        abs: &ParsedTy,
+        args: &[ParsedTyRef],
+        substitutions: &HashMap<TypeVarValue, TyId>,
+        display: Option<SmolStr>,
+        st: &mut AliasInternState,
+        memo: &mut HashMap<AliasKey, TyId>,
+    ) -> TyId {
+        let Some(body) = abs.instantiate_abs(args) else {
+            return self.new_var();
+        };
+
+        let non_regular = st.in_progress.keys().any(|key| {
+            matches!(key, AliasKey::Applied(other, other_args) if **other == base && other_args != args)
+        });
+        if non_regular {
+            return self.new_var();
+        }
+
+        let bound = body
+            .free_vars()
+            .into_iter()
+            .filter_map(|var| Some((var.clone(), *substitutions.get(&var)?)))
+            .collect();
+        let key = AliasKey::Applied(Box::new(base), args.to_vec());
+        self.intern_alias(key, display, st, memo, |this, st| {
+            this.intern_fresh_ty_bound(body, bound, st)
+        })
+    }
+
+    /// The alias named by an application head (`Reference` or `ImportType`).
+    fn alias_head(&self, head: &ParsedTy) -> Option<(AliasKey, ParsedTy)> {
+        match head {
+            ParsedTy::TyVar(TypeVarValue::Reference(name)) => {
+                let body = self.type_aliases.get(name)?.clone();
+                Some((AliasKey::Local(name.clone()), body))
+            }
+            ParsedTy::ImportType(path, name) => {
+                let resolved = self.file_base_dir.as_ref()?.join(path);
+                let body = self
+                    .imported_type_exports
+                    .get(&resolved)?
+                    .get(name)?
+                    .clone();
+                Some((AliasKey::Imported(resolved, name.clone()), body))
+            }
+            _ => None,
+        }
+    }
+
+    /// A mapper given as a two-param alias (`Map(r, Wrap)`) is
+    /// `k -> a -> Wrap(k, a)`, `k` and `a` local to the mapper.
+    fn intern_alias_mapper(
+        &mut self,
+        mapper: &ParsedTy,
+        st: &mut AliasInternState,
+        memo: &mut HashMap<AliasKey, TyId>,
+    ) -> Option<TyId> {
+        let (base, abs) = self.alias_head(mapper)?;
+        if abs.alias_params().len() != comment_parser::MAPPER_ALIAS_PARAMS {
+            return None;
+        }
+
+        let key = self.new_mapper_local();
+        let value = self.new_mapper_local();
+        // Names no annotation can spell, unique per mapper.
+        let var = |ty: TyId, role: &str| TypeVarValue::Generic(format!("%{role}{}", ty.0).into());
+        let (key_var, value_var) = (var(key, "key"), var(value, "value"));
+        let args = [key_var.clone(), value_var.clone()].map(|v| ParsedTy::TyVar(v).into());
+        let subs = [(key_var, key), (value_var, value)].into_iter().collect();
+        let body = self.intern_alias_app(base, &abs, &args, &subs, None, st, memo);
+        let rest = self.alloc_concrete(Ty::Lambda { param: value, body });
+        Some(self.alloc_concrete(Ty::Lambda {
+            param: key,
+            body: rest,
+        }))
+    }
+
+    /// Resolve one alias occurrence whose body `intern_body` interns, shown
+    /// as `display` (no `Named` wrapper when `None`).
+    fn intern_alias(
+        &mut self,
+        key: AliasKey,
+        display: Option<SmolStr>,
+        st: &mut AliasInternState,
+        memo: &mut HashMap<AliasKey, TyId>,
+        intern_body: impl FnOnce(&mut Self, &mut AliasInternState) -> TyId,
     ) -> TyId {
         if let Some(&id) = memo.get(&key) {
             return id;
@@ -525,15 +721,15 @@ impl CheckCtx<'_> {
                 guard_depth_at_entry: st.guard_depth,
             },
         );
-        let inner = self.intern_fresh_ty_inner(body, st);
+        let inner = intern_body(self, st);
         let entry = st
             .in_progress
             .remove(&key)
             .expect("in_progress entry inserted above");
 
-        let result = match &key {
-            AliasKey::Local(name) => self.alloc_concrete(Ty::Named(name.clone(), inner)),
-            AliasKey::Imported(..) => inner,
+        let result = match display {
+            Some(name) => self.alloc_concrete(Ty::Named(name, inner)),
+            None => inner,
         };
 
         // Tie the knot: the placeholder handed to back-references is pinned
@@ -565,6 +761,11 @@ impl CheckCtx<'_> {
                     return self.new_var();
                 }
                 if let Some(body) = self.type_aliases.get(name).cloned() {
+                    // A parameterized alias needs arguments (reported by
+                    // `report_alias_app_errors`).
+                    if !body.alias_params().is_empty() {
+                        return self.new_var();
+                    }
                     let key = AliasKey::Local(SmolStr::from(name.as_str()));
                     return self.intern_alias_ref(key, body, st, memo);
                 }
@@ -592,6 +793,7 @@ impl CheckCtx<'_> {
                 }
             }
             ParsedTy::Primitive(prim) => self.alloc_prim(*prim),
+            ParsedTy::StrLit(text) => self.types.alloc_str_lit(text.clone(), LitOrigin::Declared),
             // List/Lambda/AttrSet are the constructors that guard alias
             // recursion: a back-reference beneath one of them denotes a
             // finite, well-formed recursive type.
@@ -615,6 +817,46 @@ impl CheckCtx<'_> {
                 let asserted = self.intern_parsed_ty(&asserted.0, substitutions, st, memo);
                 self.alloc_concrete(Ty::Pred(asserted))
             }
+            ParsedTy::Neg(inner) => {
+                let inner = self.intern_parsed_ty(&inner.0, substitutions, st, memo);
+                self.negate_annotation(inner)
+            }
+            ParsedTy::Map { src, mapper, mods } => {
+                let src = self.intern_parsed_ty(&src.0, substitutions, st, memo);
+                let mapper = match self.intern_alias_mapper(&mapper.0, st, memo) {
+                    Some(mapper) => mapper,
+                    None => self.intern_parsed_ty(&mapper.0, substitutions, st, memo),
+                };
+                self.intern_map(src, mapper, *mods)
+            }
+            ParsedTy::KeyOp(op) => {
+                let mut go = |arg: &comment_parser::ParsedTyRef| {
+                    self.intern_parsed_ty(&arg.0, substitutions, st, memo)
+                };
+                let op = op.map_both(&mut go, |keys| keys.clone());
+                let op = match op.key_set() {
+                    Some(keys) => {
+                        let keys = self.intern_parsed_ty(&keys.0, substitutions, st, memo);
+                        op.map_both(|&arg| arg, |_| keys)
+                    }
+                    None => op.map_both(|&arg| arg, |_| unreachable!("no key argument")),
+                };
+                self.intern_key_op(op)
+            }
+            ParsedTy::App { head, args } => {
+                let Some((base, abs)) = self.alias_head(&head.0) else {
+                    return self.new_var();
+                };
+                let display = match &base {
+                    AliasKey::Local(name) => {
+                        crate::aliases::applied_alias_name(name, args, &self.type_aliases)
+                    }
+                    _ => None,
+                };
+                self.intern_alias_app(base, &abs, args, substitutions, display, st, memo)
+            }
+            // Only at the top of an alias body, which `intern_alias_app` unwraps.
+            ParsedTy::Abs { .. } => self.new_var(),
             ParsedTy::AttrSet(attr) => {
                 st.guard_depth += 1;
                 let mut fields = std::collections::BTreeMap::new();
@@ -627,11 +869,15 @@ impl CheckCtx<'_> {
                     .as_ref()
                     .map(|d| self.intern_parsed_ty(&d.0, substitutions, st, memo));
                 st.guard_depth -= 1;
+                // Annotations can't spell defaults.
                 self.alloc_concrete(Ty::AttrSet(lang_ty::AttrSetTy {
                     fields,
                     dyn_ty,
                     open: attr.open,
-                    optional_fields: attr.optional_fields.clone(),
+                    extras: lang_ty::Extras::new(
+                        attr.optional_fields().clone(),
+                        Default::default(),
+                    ),
                 }))
             }
             // Union annotations: build a concrete Ty::Union tree instead of a
@@ -681,9 +927,9 @@ impl CheckCtx<'_> {
                     .map(|(id, _)| id);
                 match name_id {
                     Some(name_id) => {
-                        if let Some(&poly_ty) = self.poly_type_env.get(name_id) {
-                            // Extrude a fresh instance, same as a normal reference.
-                            self.extrude(poly_ty, Polarity::Positive, Some(name_id))
+                        if let Some(instance) = self.instantiate_name(name_id) {
+                            // A fresh instance, same as a normal reference.
+                            instance
                         } else {
                             // Not yet generalized (same or later SCC). Degrade to
                             // fresh var — the annotation will have no constraining
@@ -748,30 +994,68 @@ impl CheckCtx<'_> {
         }
     }
 
+    /// `~ty` for an annotation. Negation is only on atoms (see CLAUDE.md
+    /// narrowing notes): unions and intersections distribute (De Morgan), and
+    /// an alias that expands to a record, list or function degrades to a
+    /// fresh variable. The parser rejects such negations when written inline.
+    fn negate_annotation(&mut self, ty: TyId) -> TyId {
+        if self.types.is_var(ty) {
+            return self.alloc_concrete(Ty::Neg(ty));
+        }
+
+        match *self.types.concrete_ref(ty) {
+            Ty::Named(_, inner) => self.negate_annotation(inner),
+            Ty::Primitive(_) | Ty::StrLit(_) | Ty::Neg(_) => self.alloc_concrete(Ty::Neg(ty)),
+            Ty::Union(a, b) => {
+                let (a, b) = (self.negate_annotation(a), self.negate_annotation(b));
+                self.alloc_concrete(Ty::Inter(a, b))
+            }
+            Ty::Inter(a, b) => {
+                let (a, b) = (self.negate_annotation(a), self.negate_annotation(b));
+                self.alloc_concrete(Ty::Union(a, b))
+            }
+            _ => self.new_var(),
+        }
+    }
+
     /// Extract the parameter type from a TyId that should be a Lambda.
-    /// Follows Named wrappers and single-lower-bound variables.
+    /// On a type variable `f`, returns β with `f <: β -> ⊤` (see `extract_by_constraint`).
     pub(crate) fn extract_param_ty(&mut self, ty: TyId) -> TyId {
         match self.types.storage.get(ty).clone() {
             crate::storage::TypeEntry::Concrete(Ty::Lambda { param, .. }) => param,
             crate::storage::TypeEntry::Concrete(Ty::Named(_, inner)) => {
                 self.extract_param_ty(inner)
             }
+            crate::storage::TypeEntry::Variable(_) => {
+                self.extract_by_constraint(ty, |this, param| {
+                    let body = this.new_var();
+                    Ty::Lambda { param, body }
+                })
+            }
             _ => self.new_var(), // Not a function — degrade
         }
     }
 
     /// Extract the return type from a TyId that should be a Lambda.
+    /// On a type variable `f`, returns β with `f <: ⊤ -> β`.
     pub(crate) fn extract_return_ty(&mut self, ty: TyId) -> TyId {
         match self.types.storage.get(ty).clone() {
             crate::storage::TypeEntry::Concrete(Ty::Lambda { body, .. }) => body,
             crate::storage::TypeEntry::Concrete(Ty::Named(_, inner)) => {
                 self.extract_return_ty(inner)
             }
+            crate::storage::TypeEntry::Variable(_) => {
+                self.extract_by_constraint(ty, |this, body| {
+                    let param = this.new_var();
+                    Ty::Lambda { param, body }
+                })
+            }
             _ => self.new_var(),
         }
     }
 
     /// Extract a field's type from a TyId that should be an AttrSet.
+    /// On a type variable `f`, returns β with `f <: { key: β, ... }`.
     pub(crate) fn extract_field_ty(&mut self, ty: TyId, key: &str) -> TyId {
         match self.types.storage.get(ty).clone() {
             crate::storage::TypeEntry::Concrete(Ty::AttrSet(ref attr)) => {
@@ -784,8 +1068,50 @@ impl CheckCtx<'_> {
             crate::storage::TypeEntry::Concrete(Ty::Named(_, inner)) => {
                 self.extract_field_ty(inner, key)
             }
+            crate::storage::TypeEntry::Variable(_)
+            | crate::storage::TypeEntry::Concrete(Ty::Map { .. } | Ty::KeyOp(_)) => self
+                .extract_by_constraint(ty, |_, field| {
+                    Ty::AttrSet(lang_ty::AttrSetTy {
+                        fields: [(SmolStr::from(key), field)].into_iter().collect(),
+                        dyn_ty: None,
+                        open: true,
+                        extras: Default::default(),
+                    })
+                }),
             _ => self.new_var(),
         }
+    }
+
+    /// Type operator on a type variable `operand`: return a fresh β and
+    /// constrain `operand <: shape(β)`, where `shape` places β at the
+    /// extracted position and ⊤ (an unbounded var) elsewhere.
+    ///
+    /// The operand's lower bounds (the actual argument) then flow into β
+    /// through `shape`. For `.key` and `Return` β receives lower bounds, so it
+    /// is exact in covariant positions; for `Param` β receives upper bounds,
+    /// so it is exact in contravariant positions. The reverse bound is not
+    /// expressible as a subtyping constraint on `operand`, so in the opposite
+    /// position β is permissive (never rejects a correct use).
+    ///
+    /// The constraint lives on this instance's vars, so each `intern_fresh_ty`
+    /// call (global vals) gets its own; generalized bindings (module stubs)
+    /// carry it through extrusion as an upper bound of the operand.
+    fn extract_by_constraint(
+        &mut self,
+        operand: TyId,
+        shape: impl FnOnce(&mut Self, TyId) -> Ty<TyId>,
+    ) -> TyId {
+        let extracted = self.new_var();
+        let shape = shape(self, extracted);
+        let shape = self.alloc_concrete(shape);
+
+        // Only fails if the operand already has incompatible lower bounds;
+        // the extracted var then stays unbounded, as before.
+        if let Err(err) = self.constrain(operand, shape) {
+            log::debug!("type operator on {operand:?} failed to constrain: {err:?}");
+        }
+
+        extracted
     }
 
     /// Check whether a lambda expression has a `/** context: <name> */` doc

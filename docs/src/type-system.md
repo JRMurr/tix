@@ -68,6 +68,22 @@ xs = [ 1 "two" null ];
 
 Unlike Rust enums or Haskell sum types, unions don't need to be declared upfront — they're inferred automatically from the code.
 
+## Literal types
+
+A literal string type such as `"circle"` holds only that string. It is a subtype of `string`, so it goes anywhere a `string` does. Declare one in an annotation or stub to restrict a value to a fixed set of strings:
+
+```nix
+# type Shape = "circle" | "rect";
+# val area :: Shape -> int;
+
+area "circle"   # ok
+area "square"   # error: type mismatch
+```
+
+Every string literal expression has its literal type, so the check above is exact. Inferred types still show it as `string` (`{ name = "hi"; }` is `{ name: string }`); literal types written in annotations and stubs show as written.
+
+A string with interpolation (`"${x}"`) is a `string`. Comparing against a literal [narrows](#type-narrowing): in `if x == "circle" then a else b`, `x` is `"circle"` in `a` and `~"circle"` in `b`.
+
 ## Type narrowing
 
 When a condition checks whether a variable is `null`, has a specific field, or is a particular type, tix narrows the variable's type in each branch. This prevents false errors from idiomatic guard patterns.
@@ -112,6 +128,7 @@ Structural predicates (`isAttrs`, `isList`, `isFunction`) narrow in the then-bra
 ### Supported narrowing conditions
 
 - `x == null` / `null == x` / `x != null` / `null != x`
+- `x == "lit"` / `"lit" == x` (and `!=`) — narrows x to `"lit"` in the then-branch, `~"lit"` in the else-branch
 - `isNull x` / `builtins.isNull x`
 - `isString x` / `builtins.isString x` / `lib.isString x` (and similarly for all `is*` builtins)
 - `x ? field` / `builtins.hasAttr "field" x` — narrows x to have the field in then-branch, not have it in else-branch
@@ -240,19 +257,45 @@ The `...` in the inferred type means "and maybe other fields." This is how Nix's
 greet = { name, ... }: "hello ${name}";
 ```
 
+## Select with default (`or`)
+
+`e.a or d` is `d` whenever `e.a` is missing, including when `e` (or any step of a longer path) is not an attrset: `null.a or 1` is `1`. So `or` accepts any value; the param shows the shape it reads, unioned with `~{ ... }` (any non-attrset):
+
+```nix
+# v :: { type?: a, ... } | ~{ ... }
+typeOf = v: v.type or null;
+
+typeOf { type = "x"; }   # "x"
+typeOf "str"             # null
+```
+
+Likewise `e ? a` accepts any value (`null ? a` is `false`).
+
 ## Optional fields (pattern defaults)
 
 When a lambda pattern has fields with defaults (`? value`), those fields are marked as optional in the inferred type. Callers can omit optional fields without triggering a missing-field error.
 
 ```nix
-# mkGreeting :: { name: string, greeting?: string } -> string
+# mkGreeting :: { greeting?: a = string, name: b } -> string
 mkGreeting = { name, greeting ? "hello" }: "${greeting} ${name}";
 
 mkGreeting { name = "alice"; }                    # "hello alice"
 mkGreeting { name = "bob"; greeting = "hey"; }    # "hey bob"
 ```
 
-Optional fields are shown with a `?` suffix in the inferred type. Required fields (no default) still produce an error if omitted:
+Optional fields are shown with a `?` suffix, followed by `= D` for the default's type. The default applies only where a call omits the field; a passed value never mixes with it:
+
+```nix
+# f :: { x?: a = null } -> a
+f = { x ? null }: x;
+
+f { }          # null
+f { x = 1; }   # int, not int | null
+```
+
+The default is checked once, where it is written, against how the body uses the field. An error there is not repeated at each call that omits the field.
+
+Required fields (no default) still produce an error if omitted:
 
 ```nix
 # This is fine — `y` is optional:
@@ -324,7 +367,7 @@ Tix knows the types of ~75 Nix builtins. Some examples:
 builtins.map       :: (a -> b) -> [a] -> [b]
 builtins.filter    :: (a -> bool) -> [a] -> [a]
 builtins.head      :: [a] -> a
-builtins.attrNames :: { ... } -> [string]
+builtins.attrNames :: (r & { ... }) -> [Keys(r)]
 builtins.length    :: [a] -> int
 builtins.typeOf    :: a -> string
 ```

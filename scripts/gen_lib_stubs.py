@@ -67,11 +67,21 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     # is a union of the element type and the default type.
     ("lists", "findFirst"): "(a -> bool) -> b -> [a] -> (a | b)",
     # attrsets builtins
-    ("attrsets", "attrNames"): "{ ... } -> [string]",
+    # Keep literal key names: `attrNames { a = 1; }` is `["a"]`.
+    ("attrsets", "attrNames"): "(r & { ... }) -> [Keys(r)]",
     ("attrsets", "hasAttr"): "string -> { ... } -> bool",
     ("attrsets", "getAttr"): "string -> { _: a, ... } -> a",
-    ("attrsets", "listToAttrs"): "[{ name: string, value: a }] -> { _: a, ... }",
+    ("attrsets", "listToAttrs"): "[{ name: k, value: a }] -> Record(k, a)",
+    ("attrsets", "genAttrs"): "[k] -> (k -> a) -> Record(k, a)",
+    # The doc signature's `{ [String] :: a }` doesn't translate.
+    ("attrsets", "attrsToList"): "{ _: a, ... } -> [{ name: string, value: a }]",
     ("attrsets", "isAttrs"): "a -> a is { ... }",
+    # Keep the input's field names: mapped fields share one value type,
+    # filtered fields become optional.
+    ("attrsets", "mapAttrs"): "(string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b)",
+    ("attrsets", "filterAttrs"): "(string -> a -> bool) -> (r & { _: a, ... }) -> Partial(r)",
+    (None, "mapAttrs"): "(string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b)",
+    (None, "filterAttrs"): "(string -> a -> bool) -> (r & { _: a, ... }) -> Partial(r)",
     # strings builtins
     ("strings", "replaceStrings"): "[string] -> [string] -> string -> string",
     # Top-level re-exports of the above
@@ -84,10 +94,12 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     (None, "flatten"): "[[a]] -> [a]",
     (None, "groupBy"): "(a -> string) -> [a] -> { _: [a], ... }",
     (None, "concatLists"): "[[a]] -> [a]",
-    (None, "attrNames"): "{ ... } -> [string]",
+    (None, "attrNames"): "(r & { ... }) -> [Keys(r)]",
     (None, "hasAttr"): "string -> { ... } -> bool",
     (None, "getAttr"): "string -> { _: a, ... } -> a",
-    (None, "listToAttrs"): "[{ name: string, value: a }] -> { _: a, ... }",
+    (None, "listToAttrs"): "[{ name: k, value: a }] -> Record(k, a)",
+    (None, "genAttrs"): "[k] -> (k -> a) -> Record(k, a)",
+    (None, "attrsToList"): "{ _: a, ... } -> [{ name: string, value: a }]",
     (None, "isAttrs"): "a -> a is { ... }",
     (None, "findFirst"): "(a -> bool) -> b -> [a] -> (a | b)",
     (None, "replaceStrings"): "[string] -> [string] -> string -> string",
@@ -269,6 +281,8 @@ PRIMITIVE_MAP = {
     "Path": "path",
     "Null": "null",
     "Number": "int | float",
+    # A store path is a string with context.
+    "StorePath": "string",
 }
 
 # Types that map to type variables (not expressible in the type system).

@@ -42,18 +42,20 @@ pub struct TypeStorage {
     /// slot and body slot as distinct free vars, severing caller-side
     /// polymorphism across file boundaries.
     pub(crate) equiv_pairs: Vec<(TyId, TyId)>,
-    /// Pattern-field name slots that received a `? default` lower bound (e.g.
-    /// `{ x ? null }: ...`). The Negative-polarity empty-fallback in
-    /// canonicalization skips these slots' lower bounds — defaults represent
-    /// the parameter accepting `null` *as input*, not a declared parameter
-    /// type. Without this filter, a body like `toString x` (no concrete upper
-    /// bound on `x`) would collapse the exported param type to the default's
-    /// type instead of staying polymorphic across file boundaries.
+    /// Concrete types allocated while inferring a default value (`{ x ? d }`
+    /// or `s.a or d`). A default is a value the code falls back to, not a
+    /// declared type, so canonicalization's Negative empty-fallback skips
+    /// these lower bounds. A bound's TyId flows unchanged through
+    /// `constrain`; extrusion marks the copies it makes.
     ///
-    /// Distinct from the stub-declared union case (`val f :: (int|string) -> bool`),
-    /// which adds lower bounds via `apply_type_annotation` and is *not* marked
-    /// here — the empty-fallback continues to expand those.
-    pub(crate) default_marked_params: FxHashSet<TyId>,
+    /// Stub-declared lower bounds (`val f :: (int|string) -> bool`) are not
+    /// marked, so the fallback still expands them.
+    pub(crate) default_values: FxHashSet<TyId>,
+    /// Literal string types of string literal expressions (`"hi"`). Sound
+    /// but noisy to display, so canonicalization widens them to `string`.
+    /// Like `default_values`, the mark survives `constrain` (bound TyIds
+    /// are unchanged); copies made by compaction and defaults inherit it.
+    pub(crate) value_lits: FxHashSet<TyId>,
 }
 
 impl TypeStorage {
@@ -62,7 +64,8 @@ impl TypeStorage {
             entries: Vec::new(),
             current_level: 0,
             equiv_pairs: Vec::new(),
-            default_marked_params: FxHashSet::default(),
+            default_values: FxHashSet::default(),
+            value_lits: FxHashSet::default(),
         }
     }
 
@@ -71,7 +74,8 @@ impl TypeStorage {
             entries: Vec::with_capacity(cap),
             current_level: 0,
             equiv_pairs: Vec::new(),
-            default_marked_params: FxHashSet::default(),
+            default_values: FxHashSet::default(),
+            value_lits: FxHashSet::default(),
         }
     }
 
@@ -83,16 +87,30 @@ impl TypeStorage {
         }
     }
 
-    /// Mark a pattern-field name slot as having received a `? default`
-    /// lower bound. Idempotent. Consulted by canonicalization's Negative
-    /// empty-fallback to skip default-derived bounds.
-    pub fn mark_default_param(&mut self, id: TyId) {
-        self.default_marked_params.insert(id);
+    /// Mark `id` as (part of) a default value. Idempotent.
+    pub fn mark_default_value(&mut self, id: TyId) {
+        self.default_values.insert(id);
     }
 
-    /// True iff `id` was marked by `mark_default_param`.
-    pub fn is_default_marked_param(&self, id: TyId) -> bool {
-        self.default_marked_params.contains(&id)
+    /// True iff `id` was marked by `mark_default_value`.
+    pub fn is_default_value(&self, id: TyId) -> bool {
+        self.default_values.contains(&id)
+    }
+
+    pub fn mark_value_lit(&mut self, id: TyId) {
+        self.value_lits.insert(id);
+    }
+
+    /// True iff `id` is the literal type of a string literal expression.
+    pub fn is_value_lit(&self, id: TyId) -> bool {
+        self.value_lits.contains(&id)
+    }
+
+    /// Give `to`, a copy of `from`, `from`'s value-literal mark.
+    pub fn copy_value_lit_mark(&mut self, from: TyId, to: TyId) {
+        if self.is_value_lit(from) {
+            self.mark_value_lit(to);
+        }
     }
 
     /// Allocate a fresh type variable at the current level.
@@ -184,13 +202,9 @@ impl TypeStorage {
         }
     }
 
-    pub fn enter_level(&mut self) {
-        self.current_level += 1;
-    }
-
-    pub fn exit_level(&mut self) {
-        assert!(self.current_level > 0, "exit_level called at level 0");
-        self.current_level -= 1;
+    /// Set the level new variables are created at; returns the previous one.
+    pub fn set_level(&mut self, level: u32) -> u32 {
+        std::mem::replace(&mut self.current_level, level)
     }
 
     /// Replace a Variable entry with a Concrete entry in-place.

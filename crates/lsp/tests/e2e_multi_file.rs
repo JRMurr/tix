@@ -404,7 +404,7 @@ async fn import_reanalysis_survives_rapid_edits() {
 async fn opening_import_keeps_polymorphic_signature() {
     /// How long to watch for a spurious re-analysis of a.nix.
     const REANALYSIS_WINDOW: Duration = Duration::from_secs(2);
-    const POLY_SIG: &str = "{ param?: a } -> a | null";
+    const POLY_SIG: &str = "{ param?: a = null } -> a";
 
     let mut h = LspTestHarness::new(&[
         ("b.nix", "{ param ? null }: param"),

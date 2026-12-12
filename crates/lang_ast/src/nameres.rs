@@ -335,6 +335,10 @@ struct NameDependencies {
     /// narrows by the callee's type, so the callee should be inferred first.
     /// Ordering hints only — see `add_guard_callee_edges`.
     guard_callee_edges: Vec<(NameId, NameId)>,
+    /// Number of static bindings whose value encloses each binding.
+    depths: HashMap<NameId, u32>,
+    /// Number of static binding values the traversal is inside.
+    depth: u32,
 }
 
 /// Upper bound on ordering hints checked per file; each costs a graph search.
@@ -363,6 +367,8 @@ impl NameDependencies {
             name_to_expr: HashMap::default(),
             narrow_scopes: HashMap::default(),
             guard_callee_edges: Vec::new(),
+            depths: HashMap::default(),
+            depth: 0,
         };
 
         name_deps.traverse_expr(
@@ -542,6 +548,7 @@ impl NameDependencies {
             };
 
             self.name_to_expr.insert(*name, expr);
+            self.depths.insert(*name, self.depth);
 
             // Record active narrowings for this binding (if any).
             if !active.is_empty() {
@@ -560,7 +567,9 @@ impl NameDependencies {
                     .extend(callees.map(|callee| (*name, callee)));
             }
 
+            self.depth += 1;
             self.traverse_expr(module, name_res, binding_exprs, expr, Some(*name), active);
+            self.depth -= 1;
         }
         for &(name_expr, value_expr) in bindings.dynamics.iter() {
             // Dynamic bindings have runtime-computed keys — no static NameId
@@ -580,6 +589,9 @@ pub struct TypeDef {
     /// if-then-else/assert/conditional-apply). Empty when the binding
     /// is not inside a narrowing scope.
     narrow_scope: Vec<crate::narrow::NarrowBinding>,
+    /// Number of bindings whose value encloses this one: 0 for a top-level
+    /// `let`, 1 for a `let` in a top-level binding's value.
+    depth: u32,
 }
 
 impl TypeDef {
@@ -593,6 +605,10 @@ impl TypeDef {
 
     pub fn narrow_scope(&self) -> &[crate::narrow::NarrowBinding] {
         &self.narrow_scope
+    }
+
+    pub fn depth(&self) -> u32 {
+        self.depth
     }
 }
 
@@ -694,6 +710,7 @@ pub fn compute_group_def(
                             .get(&name)
                             .cloned()
                             .unwrap_or_default(),
+                        depth: name_deps.depths.get(&name).copied().unwrap_or_default(),
                     })
                 })
                 .collect();

@@ -25,8 +25,11 @@ cargo clippy                         # Lint
 ./scripts/pbt.sh 100000              # PBT with custom case count
 HEGEL_TEST_CASES=1000 cargo nextest run -E 'test(hegel_tests)'  # hegel tests only, custom case count
 ./scripts/cov.sh                     # Coverage report (cargo-tarpaulin)
-cargo bench -p lang_check            # divan benches: annotations + pipeline stages/inference micro-cases
+cargo bench -p lang_check            # divan benches: annotations + pipeline stages/inference micro-cases + mapped-type programs (src/stress_programs.rs, also the scaling guard test)
 cargo build --features dhat-heap      # Build with heap profiler
+dev lsp-mem                          # tix lsp RSS opening nixpkgs files (scripts/lsp-mem.py)
+dev lsp-mem --base main              # same, plus main built in a worktree, for comparison
+dev lsp-stress                       # tix lsp latency/RSS: generated project using mapped-type helpers vs plain (scripts/lsp-stress.py)
 dev bombadil                         # Bombadil drives Helix + tix lsp with random edits (tools/bombadil)
 dev bombadil tools/bombadil/fixtures/chain --time-limit 10m --exit-on-violation
 nix build .#                         # Build with nix
@@ -84,6 +87,7 @@ TIX_BUILTIN_STUBS="$(readlink result)" target/debug/tix inspect test/basic.nix
 - Whenever you fix a bug add a regression test for it
 - When changing user-facing behavior (new features, changed semantics, new CLI flags, new LSP capabilities, etc.), update the relevant pages in `docs/src/`. The mdbook is the primary user-facing documentation. Check `docs/src/SUMMARY.md` for the page list.
 - If you update `stubs/lib.tix` make sure its through updating `scripts/gen_lib_stubs.py` so if re-run the fix always is applied
+- After big changes (inference, constrain, extrude, canonicalization, type representation), check memory and perf against the pre-change revision: `dev lsp-mem --base <rev>` (peak RSS on all-packages.nix varies ~5% between runs; repeat before trusting a delta), `dev lsp-stress` on both binaries, and the scaling guard test. Report the numbers
 
 ## Workspace Crates
 
@@ -118,7 +122,7 @@ Nix source → [lang_ast::lower] Parse with rnix → Tix AST
 ### Key design decisions
 
 - **Bounds-based variables, not union-find**: type variables store upper/lower bounds; `constrain(sub, sup)` propagates bounds inline (no separate solve phase).
-- **Extrude replaces instantiate/generalize**: deep-level variables are copied to fresh variables at the current level with bounds linked via subtyping constraints.
+- **Extrude replaces instantiate/generalize**: a reference copies the variables at or above the scheme's level (`PolyTy`) to fresh variables with both bound sets, and links original <: copy; copies skip those links. Nested groups get deeper levels so enclosing params stay shared.
 - **Two type representations**: `Ty<R, VarType>` during inference (includes `Neg`, `Inter`, `Union` for narrowing, `Named` for alias tracking); `OutputTy` after canonicalization (has Union/Intersection/Neg/Named).
 - **Named is fully transparent**: `Named(name, inner)` is semantically identical to `inner`. Constrain unwraps it, extrude re-wraps it, canonicalize converts it to `OutputTy::Named`. Alias names flow structurally through the type system — no side-channel needed.
 - **Polarity-aware canonicalization**: positive positions expand to union of lower bounds; negative positions expand to intersection of upper bounds.
@@ -156,6 +160,7 @@ Tix extends SimpleSub with BAS (Boolean-Algebraic Subtyping): negation types (`N
 - `builtins.isNull x`, `builtins.isString x`, `isInt`, `isFloat`, `isBool`, `isPath` → then: `α ∧ T`, else: `α ∧ ¬T`
 - `builtins.isAttrs x`, `isList x`, `isFunction x` → then-branch only (no `¬{..}` representation)
 - `x == null` / `null == x` → then: `α ∧ Null`, else: `α ∧ ¬Null`
+- `x == "lit"` / `"lit" == x` → then: `α ∧ "lit"`, else: `α ∧ ¬"lit"`
 - `x ? attr` / `builtins.hasAttr "attr" x` → then: `α ∧ {attr: β_fresh}`, else: `α ∧ ¬{attr: ⊤}`
 - `!cond` → flips then/else narrowings
 - `a && b` → combines then-branch narrowings; `a || b` → combines else-branch narrowings
@@ -239,17 +244,22 @@ mkDerivation { name = "my-package"; src = ./.; }
 | Syntax | Meaning |
 |--------|---------|
 | `int`, `string`, `bool`, `float`, `path`, `null` | Primitives |
+| `"a"` | Literal string type (`\"`, `\\` escapes); subtype of `string` |
 | `a`, `b` (lowercase) | Implicit generic type variables |
 | `Foo` (uppercase) | Reference to a type alias |
 | `[a]` | List type |
 | `a -> b` | Function type (right-associative) |
 | `a \| b` | Union type |
 | `a & b` | Intersection type |
+| `~T` | Negation (atoms only: primitives, type vars, aliases of those; binds tighter than `&`) |
 | `a -> a is T` | Predicate type (`_ is T` if the param is not a type variable) |
 | `{ name: string, age: int }` | Closed attrset |
 | `{}` | Empty closed attrset |
 | `{ name: string, ... }` | Open attrset |
 | `{ _: int }` | Dynamic field type |
+| `Map(R, k -> a -> T)` | `R`'s fields, each `T` (`k` = key, `a` = field type); locals of the mapper are fresh per field |
+| `Partial(R)` / `Required(R)` | `R` with every named field optional / required (a Map with identity mapper and `MapMods`) |
+| `type Foo(a, b) = T;` / `Foo(int, s)` | Parameterized alias (`ParsedTy::Abs`) / application (`ParsedTy::App`); interned with params bound to the interned args (`intern_alias_app`). Ground applications display as `Named("Foo(int, string)")`. Recursion must pass params unchanged |
 
 ## Testing
 

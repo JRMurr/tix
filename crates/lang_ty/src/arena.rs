@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::arc_ty::{
     needs_parens_in_intersection_member, needs_parens_in_lambda_param, needs_parens_in_neg,
-    needs_parens_in_pred, needs_parens_in_union_member, tyvar_name, DisplayConfig,
+    needs_parens_in_pred, needs_parens_in_union_member, quote_str_lit, tyvar_name, DisplayConfig,
     PRED_ANON_SUBJECT, UNKNOWN_TYVAR,
 };
 use crate::{AttrSetTy, OutputTy, PrimitiveTy, Substitutions};
@@ -277,6 +277,9 @@ impl TypeArena {
         if let Some(dyn_ty) = attr.dyn_ty {
             self.collect_free_type_vars(dyn_ty, &mut result, &mut seen, &mut visited);
         }
+        for &v in attr.defaults().map(|(_, v)| v) {
+            self.collect_free_type_vars(v, &mut result, &mut seen, &mut visited);
+        }
         result
     }
 
@@ -293,7 +296,10 @@ impl TypeArena {
     ) -> bool {
         let node = &self[ty];
         if let OutputTy::Lambda { param, .. } = node {
-            if !matches!(self[*param], OutputTy::Primitive(_) | OutputTy::TyVar(_)) {
+            if !matches!(
+                self[*param],
+                OutputTy::Primitive(_) | OutputTy::StrLit(_) | OutputTy::TyVar(_)
+            ) {
                 return true;
             }
         }
@@ -388,7 +394,11 @@ impl TypeArena {
                     || (visited.insert(*body)
                         && self.check_shared_lambda_param_tyvars(*body, seen, visited))
             }
-            OutputTy::TyVar(_) | OutputTy::Primitive(_) | OutputTy::Bottom | OutputTy::Top => false,
+            OutputTy::TyVar(_)
+            | OutputTy::Primitive(_)
+            | OutputTy::StrLit(_)
+            | OutputTy::Bottom
+            | OutputTy::Top => false,
             node => node
                 .try_for_each_child(&mut |child| {
                     if visited.insert(child)
@@ -401,6 +411,46 @@ impl TypeArena {
                 })
                 .is_break(),
         }
+    }
+
+    /// Returns true if this type contains a mapped type.
+    pub fn contains_map(&self, ty: TyRef) -> bool {
+        self.any_node_matches(ty, &|node| matches!(node, OutputTy::Map { .. }))
+    }
+
+    /// Replace `TyVar`s per `subst`. Subtrees without them are shared.
+    pub fn substitute_vars(&mut self, ty: TyRef, subst: &FxHashMap<u32, TyRef>) -> TyRef {
+        let mut cache = FxHashMap::default();
+        self.substitute_vars_cached(ty, subst, &mut cache)
+    }
+
+    fn substitute_vars_cached(
+        &mut self,
+        ty: TyRef,
+        subst: &FxHashMap<u32, TyRef>,
+        cache: &mut FxHashMap<TyRef, TyRef>,
+    ) -> TyRef {
+        if let Some(&done) = cache.get(&ty) {
+            return done;
+        }
+
+        let node = self[ty].clone();
+        let result = match node {
+            OutputTy::TyVar(var) => subst.get(&var).copied().unwrap_or(ty),
+            OutputTy::Extern(_) => ty,
+            node => {
+                let new_node = crate::stack::with_stack(|| {
+                    node.map_children(&mut |child| self.substitute_vars_cached(child, subst, cache))
+                });
+                if new_node == node {
+                    ty
+                } else {
+                    self.intern(new_node)
+                }
+            }
+        };
+        cache.insert(ty, result);
+        result
     }
 
     /// Returns true if this type contains a Named wrapper.
@@ -466,7 +516,11 @@ impl TypeArena {
                     self.intern(OutputTy::Intersection(flat))
                 }
             }
-            OutputTy::TyVar(_) | OutputTy::Primitive(_) | OutputTy::Top | OutputTy::Bottom => ty,
+            OutputTy::TyVar(_)
+            | OutputTy::Primitive(_)
+            | OutputTy::StrLit(_)
+            | OutputTy::Top
+            | OutputTy::Bottom => ty,
             _ => {
                 let node = self[ty].clone();
                 let new_node =
@@ -578,6 +632,9 @@ impl TypeArena {
             OutputTy::Primitive(p) => {
                 state.push(buf, &format!("{p}"));
             }
+            OutputTy::StrLit(text) => {
+                state.push(buf, &quote_str_lit(text));
+            }
             OutputTy::Bottom => {
                 state.push(buf, "never");
             }
@@ -643,6 +700,57 @@ impl TypeArena {
             OutputTy::Pred(_) => {
                 state.push(buf, &format!("{}", PrimitiveTy::Bool));
             }
+            OutputTy::Map { src, mapper, mods } => {
+                let keyword = mods.keyword().unwrap_or("Map");
+                if state.at_depth_limit(depth) {
+                    state.push(buf, &format!("{keyword}(...)"));
+                    return;
+                }
+                state.push(buf, &format!("{keyword}("));
+                if !state.budget_exceeded {
+                    self.write_truncated(*src, buf, state, depth + 1);
+                }
+                // `Partial`/`Required` have an implied identity mapper.
+                if mods.keyword().is_some() {
+                    if !state.budget_exceeded {
+                        state.push(buf, ")");
+                    }
+                    return;
+                }
+                if !state.budget_exceeded {
+                    state.push(buf, ", ");
+                }
+                if !state.budget_exceeded {
+                    self.write_truncated(*mapper, buf, state, depth + 1);
+                }
+                if !state.budget_exceeded {
+                    state.push(buf, ")");
+                }
+            }
+            OutputTy::KeyOp(op) => {
+                let keyword = op.keyword();
+                if state.at_depth_limit(depth) {
+                    state.push(buf, &format!("{keyword}(...)"));
+                    return;
+                }
+                state.push(buf, &format!("{keyword}("));
+                for (i, &arg) in op.args().enumerate() {
+                    if i > 0 && !state.budget_exceeded {
+                        state.push(buf, ", ");
+                    }
+                    if !state.budget_exceeded {
+                        self.write_truncated(arg, buf, state, depth + 1);
+                    }
+                }
+                if let Some(keys) = op.key_set() {
+                    if !state.budget_exceeded {
+                        state.push(buf, &format!(", {}", crate::display_key_set(keys)));
+                    }
+                }
+                if !state.budget_exceeded {
+                    state.push(buf, ")");
+                }
+            }
             OutputTy::AttrSet(attr) => {
                 if state.at_depth_limit(depth) {
                     let total =
@@ -668,14 +776,16 @@ impl TypeArena {
                         if count > 0 {
                             state.push(buf, ", ");
                         }
-                        let opt = if attr.optional_fields.contains(k) {
-                            "?"
-                        } else {
-                            ""
-                        };
+                        let opt = if attr.is_optional(k) { "?" } else { "" };
                         state.push(buf, &format!("{k}{opt}: "));
                         if !state.budget_exceeded {
                             self.write_truncated(v, buf, state, depth + 1);
+                        }
+                        if let Some(default) = attr.shown_default(k) {
+                            state.push(buf, " = ");
+                            if !state.budget_exceeded {
+                                self.write_truncated(default, buf, state, depth + 1);
+                            }
                         }
                         count += 1;
                     }
@@ -811,7 +921,9 @@ fn compact_inner(
         mapping.insert(ty, new_ref);
         return new_ref;
     }
-    let new_node = node.map_children(&mut |child| compact_inner(source, child, target, mapping));
+    let new_node = node.map_children(&mut |child| {
+        crate::stack::with_stack(|| compact_inner(source, child, target, mapping))
+    });
     let new_ref = target.intern(new_node);
     mapping.insert(ty, new_ref);
     new_ref
@@ -829,7 +941,9 @@ pub fn import_from_arena(
         return cached;
     }
     let node = source[ty].clone();
-    let new_node = node.map_children(&mut |child| import_from_arena(target, source, child, cache));
+    let new_node = node.map_children(&mut |child| {
+        crate::stack::with_stack(|| import_from_arena(target, source, child, cache))
+    });
     let result = target.intern(new_node);
     cache.insert(ty, result);
     result
@@ -1017,6 +1131,7 @@ fn structurally_eq_inner(
     match (a_node, b_node) {
         (OutputTy::TyVar(x), OutputTy::TyVar(y)) => x == y,
         (OutputTy::Primitive(x), OutputTy::Primitive(y)) => x == y,
+        (OutputTy::StrLit(x), OutputTy::StrLit(y)) => x == y,
         (OutputTy::Bottom, OutputTy::Bottom) | (OutputTy::Top, OutputTy::Top) => true,
         (OutputTy::List(a_inner), OutputTy::List(b_inner)) => {
             structurally_eq_inner(a_arena, *a_inner, b_arena, *b_inner, externs, visited)
@@ -1036,7 +1151,7 @@ fn structurally_eq_inner(
         }
         (OutputTy::AttrSet(a_attr), OutputTy::AttrSet(b_attr)) => {
             a_attr.open == b_attr.open
-                && a_attr.optional_fields == b_attr.optional_fields
+                && a_attr.optional_fields() == b_attr.optional_fields()
                 && a_attr.fields.len() == b_attr.fields.len()
                 && a_attr.fields.keys().eq(b_attr.fields.keys())
                 && a_attr
@@ -1053,6 +1168,17 @@ fn structurally_eq_inner(
                     (None, None) => true,
                     _ => false,
                 }
+                && a_attr
+                    .defaults()
+                    .map(|(k, _)| k)
+                    .eq(b_attr.defaults().map(|(k, _)| k))
+                && a_attr
+                    .defaults()
+                    .map(|(_, v)| v)
+                    .zip(b_attr.defaults().map(|(_, v)| v))
+                    .all(|(av, bv)| {
+                        structurally_eq_inner(a_arena, *av, b_arena, *bv, externs, visited)
+                    })
         }
         (OutputTy::Union(am), OutputTy::Union(bm))
         | (OutputTy::Intersection(am), OutputTy::Intersection(bm)) => {
@@ -1067,6 +1193,30 @@ fn structurally_eq_inner(
         }
         (OutputTy::Neg(ai), OutputTy::Neg(bi)) | (OutputTy::Pred(ai), OutputTy::Pred(bi)) => {
             structurally_eq_inner(a_arena, *ai, b_arena, *bi, externs, visited)
+        }
+        (
+            OutputTy::Map {
+                src: a_src,
+                mapper: a_mapper,
+                mods: a_mods,
+            },
+            OutputTy::Map {
+                src: b_src,
+                mapper: b_mapper,
+                mods: b_mods,
+            },
+        ) => {
+            a_mods == b_mods
+                && structurally_eq_inner(a_arena, *a_src, b_arena, *b_src, externs, visited)
+                && structurally_eq_inner(a_arena, *a_mapper, b_arena, *b_mapper, externs, visited)
+        }
+        (OutputTy::KeyOp(a_op), OutputTy::KeyOp(b_op)) => {
+            std::mem::discriminant(a_op) == std::mem::discriminant(b_op)
+                && a_op.key_set() == b_op.key_set()
+                && a_op
+                    .args()
+                    .zip(b_op.args())
+                    .all(|(a, b)| structurally_eq_inner(a_arena, *a, b_arena, *b, externs, visited))
         }
         (OutputTy::Extern(a_owned), _) if !externs.scopes(a_owned) => {
             structurally_eq_inner(&a_owned.arena, a_owned.root, b_arena, b, externs, visited)
@@ -1436,7 +1586,12 @@ fn collect_var_contexts(
     };
     let mut children: Vec<(TyRef, u64)> = Vec::new();
     match node {
-        OutputTy::Lambda { param, body } => {
+        OutputTy::Lambda { param, body }
+        | OutputTy::Map {
+            src: param,
+            mapper: body,
+            ..
+        } => {
             children.push((*param, edge(&|h| 0u8.hash(h))));
             children.push((*body, edge(&|h| 1u8.hash(h))));
         }
@@ -1447,8 +1602,16 @@ fn collect_var_contexts(
             if let Some(dyn_ty) = attr.dyn_ty {
                 children.push((dyn_ty, edge(&|h| None::<&smol_str::SmolStr>.hash(h))));
             }
+            for (name, &default) in attr.defaults() {
+                children.push((default, edge(&|h| (name, "default").hash(h))));
+            }
         }
         OutputTy::Named(name, inner) => children.push((*inner, edge(&|h| name.hash(h)))),
+        OutputTy::KeyOp(op) => {
+            for (i, &arg) in op.args().enumerate() {
+                children.push((arg, edge(&|h| i.hash(h))));
+            }
+        }
         _ => {
             let unlabeled = edge(&|_| {});
             node.for_each_child(&mut |child| children.push((child, unlabeled)));
@@ -1508,12 +1671,16 @@ fn structural_hash(
             VarHash::ByIndex => var.hash(&mut hasher),
         },
         OutputTy::Primitive(prim) => prim.hash(&mut hasher),
+        OutputTy::StrLit(text) => text.hash(&mut hasher),
         OutputTy::Named(name, _) => name.hash(&mut hasher),
         OutputTy::AttrSet(attr) => {
             attr.open.hash(&mut hasher);
-            attr.optional_fields.hash(&mut hasher);
+            attr.optional_fields().hash(&mut hasher);
             attr.fields.keys().for_each(|name| name.hash(&mut hasher));
             attr.dyn_ty.is_some().hash(&mut hasher);
+            attr.defaults()
+                .map(|(k, _)| k)
+                .for_each(|name| name.hash(&mut hasher));
         }
         OutputTy::Union(members) | OutputTy::Intersection(members) => {
             members.len().hash(&mut hasher);
@@ -1521,7 +1688,7 @@ fn structural_hash(
         _ => {}
     }
 
-    // Children in `for_each_child` order (attrset fields, then dyn_ty),
+    // Children in `for_each_child` order (attrset fields, dyn_ty, defaults),
     // matching the pairing `structurally_eq_inner` compares.
     let mut children = Vec::new();
     node.for_each_child(&mut |child| children.push(child));
@@ -1560,6 +1727,7 @@ fn write_ty(arena: &TypeArena, ty: TyRef, f: &mut fmt::Formatter<'_>) -> fmt::Re
         OutputTy::Extern(owned) => write!(f, "{}", owned.arena.display(owned.root)),
         OutputTy::TyVar(x) => write!(f, "{}", tyvar_name(*x)),
         OutputTy::Primitive(p) => write!(f, "{p}"),
+        OutputTy::StrLit(text) => write!(f, "{}", quote_str_lit(text)),
         OutputTy::List(inner) => {
             write!(f, "[{}]", arena.display(*inner))
         }
@@ -1619,6 +1787,28 @@ fn write_ty(arena: &TypeArena, ty: TyRef, f: &mut fmt::Formatter<'_>) -> fmt::Re
         }
         OutputTy::Bottom => write!(f, "never"),
         OutputTy::Top => write!(f, "any"),
+        OutputTy::Map { src, mapper, mods } => match mods.keyword() {
+            Some(keyword) => write!(f, "{keyword}({})", arena.display(*src)),
+            None => write!(
+                f,
+                "Map({}, {})",
+                arena.display(*src),
+                arena.display(*mapper)
+            ),
+        },
+        OutputTy::KeyOp(op) => {
+            write!(f, "{}(", op.keyword())?;
+            for (i, &arg) in op.args().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{}", arena.display(arg))?;
+            }
+            if let Some(keys) = op.key_set() {
+                write!(f, ", {}", crate::display_key_set(keys))?;
+            }
+            write!(f, ")")
+        }
     })
 }
 
@@ -1634,12 +1824,11 @@ fn write_attrset_display(
             write!(f, ", ")?;
         }
         first = false;
-        let opt = if attr.optional_fields.contains(k) {
-            "?"
-        } else {
-            ""
-        };
+        let opt = if attr.is_optional(k) { "?" } else { "" };
         write!(f, "{k}{opt}: {}", arena.display(v))?;
+        if let Some(default) = attr.shown_default(k) {
+            write!(f, " = {}", arena.display(default))?;
+        }
     }
     if let Some(dyn_ty) = attr.dyn_ty {
         if !first {
@@ -1712,6 +1901,30 @@ mod tests {
 
     fn prim(prim: PrimitiveTy) -> OwnedTy {
         make_owned(|a| a.intern(OutputTy::Primitive(prim)))
+    }
+
+    /// Imports follow type nesting, which machine-generated Nix makes deep
+    /// (hackage-packages.nix); they must not overflow a small stack.
+    #[test]
+    fn deep_import_does_not_overflow() {
+        const DEPTH: usize = 20_000;
+        const SMALL_STACK: usize = 256 * 1024;
+
+        let mut source = TypeArena::new();
+        let mut ty = source.intern(OutputTy::Primitive(PrimitiveTy::Int));
+        for _ in 0..DEPTH {
+            ty = source.intern(OutputTy::List(ty));
+        }
+
+        std::thread::Builder::new()
+            .stack_size(SMALL_STACK)
+            .spawn(move || {
+                let mut target = TypeArena::new();
+                import_from_arena(&mut target, &source, ty, &mut FxHashMap::default());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// `int -> Extern(ext)`: both `int` nodes land at index 0, as does `ext`'s
@@ -1902,7 +2115,7 @@ mod tests {
             .collect();
         let attrs = arena.intern(OutputTy::AttrSet(crate::AttrSetTy {
             fields,
-            optional_fields: Default::default(),
+            extras: Default::default(),
             dyn_ty: None,
             open: false,
         }));

@@ -187,8 +187,10 @@ pub fn run_check_project(
         }
     }
 
-    if let Err(cycles) = registry.validate() {
-        eprintln!("error: cyclic type aliases detected: {:?}", cycles);
+    if let Err(errors) = registry.validate() {
+        for error in errors {
+            eprintln!("error: invalid type alias: {error}");
+        }
         std::process::exit(1);
     }
     timer.mark("registry+stubs");

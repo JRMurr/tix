@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::arena::TyRef;
-use crate::{OutputTy, TypeArena};
+use crate::{KeyOp, OutputTy, TypeArena};
 
 // ==============================================================================
 // Polarity tracking
@@ -51,8 +51,12 @@ enum PathSegment {
     ListElem,
     AttrField(smol_str::SmolStr),
     AttrDyn,
+    AttrDefault(smol_str::SmolStr),
     UnionMember(usize),
     IntersectionMember(usize),
+    MapSrc,
+    MapMapper,
+    KeyOpArg(usize),
 }
 
 /// Where a variable occurs, for polar co-occurrence.
@@ -68,8 +72,9 @@ enum Site {
 /// Whether a node is a direct member of a union in positive position or an
 /// intersection in negative position.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Parent {
-    PolarSetOp,
+enum Parent<'a> {
+    /// Holds all members of the set op.
+    PolarSetOp(&'a [TyRef]),
     Other,
 }
 
@@ -79,21 +84,52 @@ struct VarInfo {
     occurrences: BTreeSet<TypePath>,
     positive_sites: BTreeSet<Site>,
     negative_sites: BTreeSet<Site>,
+    /// Non-var members sharing every positive site; `None` before the first.
+    positive_partners: Option<FxHashSet<TyRef>>,
+    /// Non-var members sharing every negative site; `None` before the first.
+    negative_partners: Option<FxHashSet<TyRef>>,
 }
 
 impl VarInfo {
-    fn record(&mut self, pol: Polarity, path: &[PathSegment], parent: Parent) {
+    fn record(
+        &mut self,
+        arena: &TypeArena,
+        pol: Polarity,
+        path: &[PathSegment],
+        parent: Parent<'_>,
+    ) {
         self.polarity = Some(self.polarity.map_or(pol, |p| p.merge(pol)));
         self.occurrences.insert(TypePath(path.to_vec()));
 
-        let site = match parent {
-            Parent::PolarSetOp => Site::Shared(TypePath(path[..path.len() - 1].to_vec())),
-            Parent::Other => Site::Alone(TypePath(path.to_vec())),
+        let (site, partners) = match parent {
+            Parent::PolarSetOp(members) => (
+                Site::Shared(TypePath(path[..path.len() - 1].to_vec())),
+                members
+                    .iter()
+                    .copied()
+                    .filter(|&m| !matches!(arena[m], OutputTy::TyVar(_)))
+                    .collect(),
+            ),
+            Parent::Other => (Site::Alone(TypePath(path.to_vec())), FxHashSet::default()),
         };
-        match pol {
-            Polarity::Positive => self.positive_sites.insert(site),
-            _ => self.negative_sites.insert(site),
+        let (sites, common) = match pol {
+            Polarity::Positive => (&mut self.positive_sites, &mut self.positive_partners),
+            _ => (&mut self.negative_sites, &mut self.negative_partners),
         };
+        sites.insert(site);
+        *common = Some(match common.take() {
+            Some(prev) => prev.intersection(&partners).copied().collect(),
+            None => partners,
+        });
+    }
+
+    /// Occurs in both polarities, always beside one same type `T` (`a | T`
+    /// and `a & T`): `a` adds nothing and can go (SimpleSub §4.2).
+    fn is_sandwiched(&self) -> bool {
+        let (Some(pos), Some(neg)) = (&self.positive_partners, &self.negative_partners) else {
+            return false;
+        };
+        pos.iter().any(|t| neg.contains(t))
     }
 
     fn is_both(&self) -> bool {
@@ -119,7 +155,7 @@ fn analyze_in(
     arena: &TypeArena,
     ty: TyRef,
     positive: bool,
-    parent: Parent,
+    parent: Parent<'_>,
     path: &mut Vec<PathSegment>,
     vars: &mut FxHashMap<u32, VarInfo>,
 ) {
@@ -132,9 +168,13 @@ fn analyze_in(
 
         match &arena[ty] {
             OutputTy::TyVar(v) => {
-                vars.entry(*v).or_default().record(pol, path, parent);
+                vars.entry(*v).or_default().record(arena, pol, path, parent);
             }
-            OutputTy::Primitive(_) | OutputTy::Bottom | OutputTy::Top | OutputTy::Extern(_) => {}
+            OutputTy::Primitive(_)
+            | OutputTy::StrLit(_)
+            | OutputTy::Bottom
+            | OutputTy::Top
+            | OutputTy::Extern(_) => {}
             OutputTy::List(inner) => {
                 let inner = *inner;
                 path.push(PathSegment::ListElem);
@@ -154,6 +194,7 @@ fn analyze_in(
             OutputTy::AttrSet(attr) => {
                 let fields: Vec<_> = attr.fields.iter().map(|(k, &v)| (k.clone(), v)).collect();
                 let dyn_ty = attr.dyn_ty;
+                let defaults: Vec<_> = attr.defaults().map(|(k, &v)| (k.clone(), v)).collect();
                 for (k, v) in fields {
                     path.push(PathSegment::AttrField(k));
                     analyze(arena, v, positive, path, vars);
@@ -164,11 +205,17 @@ fn analyze_in(
                     analyze(arena, dyn_ty, positive, path, vars);
                     path.pop();
                 }
+                // A default flows into its field: flipped like a lambda param.
+                for (k, v) in defaults {
+                    path.push(PathSegment::AttrDefault(k));
+                    analyze(arena, v, !positive, path, vars);
+                    path.pop();
+                }
             }
             OutputTy::Union(members) => {
                 let members: Vec<_> = members.clone();
                 let parent = match positive {
-                    true => Parent::PolarSetOp,
+                    true => Parent::PolarSetOp(&members),
                     false => Parent::Other,
                 };
                 for (i, m) in members.iter().enumerate() {
@@ -181,7 +228,7 @@ fn analyze_in(
                 let members: Vec<_> = members.clone();
                 let parent = match positive {
                     true => Parent::Other,
-                    false => Parent::PolarSetOp,
+                    false => Parent::PolarSetOp(&members),
                 };
                 for (i, m) in members.iter().enumerate() {
                     path.push(PathSegment::IntersectionMember(i));
@@ -189,13 +236,39 @@ fn analyze_in(
                     path.pop();
                 }
             }
-            OutputTy::Named(_, inner) | OutputTy::Pred(inner) => {
+            // An alias displays as its name: vars inside it are not seen, so
+            // they neither keep a var nor get rewritten.
+            OutputTy::Named(..) => {}
+            OutputTy::Pred(inner) => {
                 let inner = *inner;
                 analyze(arena, inner, positive, path, vars);
             }
             OutputTy::Neg(inner) => {
                 let inner = *inner;
                 analyze(arena, inner, !positive, path, vars);
+            }
+            // The mapper is applied like a function in the Map's position.
+            OutputTy::Map { src, mapper, .. } => {
+                let (src, mapper) = (*src, *mapper);
+                path.push(PathSegment::MapSrc);
+                analyze(arena, src, positive, path, vars);
+                path.pop();
+
+                path.push(PathSegment::MapMapper);
+                analyze(arena, mapper, positive, path, vars);
+                path.pop();
+            }
+            // `Record`'s keys are invariant: both polarities.
+            OutputTy::KeyOp(op) => {
+                let invariant_keys = matches!(op, KeyOp::Record { .. });
+                for (i, &arg) in op.args().enumerate() {
+                    path.push(PathSegment::KeyOpArg(i));
+                    analyze(arena, arg, positive, path, vars);
+                    if invariant_keys && i == 0 {
+                        analyze(arena, arg, !positive, path, vars);
+                    }
+                    path.pop();
+                }
             }
         }
     });
@@ -256,9 +329,17 @@ fn group_by<'a, K: Eq + std::hash::Hash + 'a>(
 // Apply substitution and collapse
 // ==============================================================================
 
-fn polar_only_vars(vars: &FxHashMap<u32, VarInfo>) -> FxHashSet<u32> {
+/// Polar-only vars, plus sandwiched vars not merged with others.
+fn removable_vars(
+    vars: &FxHashMap<u32, VarInfo>,
+    substitution: &FxHashMap<u32, u32>,
+) -> FxHashSet<u32> {
+    let merged: FxHashSet<u32> = substitution
+        .iter()
+        .flat_map(|(&var, &rep)| [var, rep])
+        .collect();
     vars.iter()
-        .filter(|(_, info)| !info.is_both())
+        .filter(|(var, info)| !info.is_both() || (info.is_sandwiched() && !merged.contains(var)))
         .map(|(&var, _)| var)
         .collect()
 }
@@ -329,7 +410,11 @@ fn apply_simplification_uncached(
             let resolved = substitution.get(v).copied().unwrap_or(*v);
             arena.intern(OutputTy::TyVar(resolved))
         }
-        OutputTy::Primitive(_) | OutputTy::Bottom | OutputTy::Top | OutputTy::Extern(_) => ty,
+        OutputTy::Primitive(_)
+        | OutputTy::StrLit(_)
+        | OutputTy::Bottom
+        | OutputTy::Top
+        | OutputTy::Extern(_) => ty,
         OutputTy::List(inner) => {
             let new_inner = apply_simplification(arena, *inner, substitution, removable, cache);
             arena.intern(OutputTy::List(new_inner))
@@ -345,7 +430,8 @@ fn apply_simplification_uncached(
         OutputTy::AttrSet(attr) => {
             let fields: Vec<_> = attr.fields.iter().map(|(k, &v)| (k.clone(), v)).collect();
             let dyn_ty = attr.dyn_ty;
-            let optional_fields = attr.optional_fields.clone();
+            let optional_fields = attr.optional_fields().clone();
+            let defaults: Vec<_> = attr.defaults().map(|(k, &v)| (k.clone(), v)).collect();
             let open = attr.open;
 
             let new_fields = fields
@@ -359,11 +445,20 @@ fn apply_simplification_uncached(
                 .collect();
             let new_dyn_ty =
                 dyn_ty.map(|d| apply_simplification(arena, d, substitution, removable, cache));
+            let new_defaults = defaults
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        k,
+                        apply_simplification(arena, v, substitution, removable, cache),
+                    )
+                })
+                .collect();
             arena.intern(OutputTy::AttrSet(crate::AttrSetTy {
                 fields: new_fields,
                 dyn_ty: new_dyn_ty,
                 open,
-                optional_fields,
+                extras: crate::Extras::new(optional_fields, new_defaults),
             }))
         }
         OutputTy::Union(members) => {
@@ -461,9 +556,18 @@ fn apply_simplification_uncached(
                 _ => arena.intern(OutputTy::Intersection(flat)),
             }
         }
+        // Vars inside an alias are not analyzed, so leave them alone; only
+        // normalize (dedup, flatten) the inner type.
         OutputTy::Named(name, inner) => {
             let name = name.clone();
-            let new_inner = apply_simplification(arena, *inner, substitution, removable, cache);
+            let none = FxHashMap::default();
+            let new_inner = apply_simplification(
+                arena,
+                *inner,
+                &none,
+                &FxHashSet::default(),
+                &mut SimplifyCache::default(),
+            );
             arena.intern(OutputTy::Named(name, new_inner))
         }
         OutputTy::Neg(inner) => {
@@ -473,6 +577,17 @@ fn apply_simplification_uncached(
         OutputTy::Pred(inner) => {
             let new_inner = apply_simplification(arena, *inner, substitution, removable, cache);
             arena.intern(OutputTy::Pred(new_inner))
+        }
+        OutputTy::Map { src, mapper, mods } => {
+            let mods = *mods;
+            let src = apply_simplification(arena, *src, substitution, removable, cache);
+            let mapper = apply_simplification(arena, *mapper, substitution, removable, cache);
+            arena.intern(OutputTy::Map { src, mapper, mods })
+        }
+        OutputTy::KeyOp(op) => {
+            let op =
+                op.map(|&arg| apply_simplification(arena, arg, substitution, removable, cache));
+            arena.intern(OutputTy::KeyOp(op))
         }
     })
 }
@@ -508,7 +623,7 @@ fn simplify_once(arena: &mut TypeArena, ty: TyRef) -> TyRef {
     let removable = if vars.is_empty() {
         FxHashSet::default()
     } else {
-        polar_only_vars(&vars)
+        removable_vars(&vars, &substitution)
     };
 
     let mut cache = SimplifyCache::default();
@@ -536,6 +651,35 @@ mod tests {
         let ty = arena.intern(OutputTy::Union(vec![int_ref, var_ref]));
         let result = simplify(&mut arena, ty);
         assert_eq!(result, int_ref);
+    }
+
+    /// `(a & bool) -> a | bool` is `bool -> bool`: `a` always sits beside
+    /// `bool`.
+    #[test]
+    fn simplify_removes_sandwiched_var() {
+        let mut arena = TypeArena::new();
+        let bool_ref = arc_ty!(&mut arena, Bool);
+        let var_ref = arena.intern(OutputTy::TyVar(0));
+        let param = arena.intern(OutputTy::Intersection(vec![var_ref, bool_ref]));
+        let body = arena.intern(OutputTy::Union(vec![var_ref, bool_ref]));
+        let ty = arena.intern(OutputTy::Lambda { param, body });
+        let result = simplify(&mut arena, ty);
+        assert_eq!(result, arc_ty!(&mut arena, Bool -> Bool));
+    }
+
+    /// A var alone in one polarity is not sandwiched: `(a & number) -> a`.
+    #[test]
+    fn simplify_keeps_var_alone_in_one_polarity() {
+        let mut arena = TypeArena::new();
+        let number_ref = arc_ty!(&mut arena, Number);
+        let var_ref = arena.intern(OutputTy::TyVar(0));
+        let param = arena.intern(OutputTy::Intersection(vec![var_ref, number_ref]));
+        let ty = arena.intern(OutputTy::Lambda {
+            param,
+            body: var_ref,
+        });
+        let result = simplify(&mut arena, ty);
+        assert_eq!(result, ty);
     }
 
     #[test]
@@ -651,7 +795,7 @@ mod tests {
             fields: fields.iter().map(|&(k, v)| (k.into(), v)).collect(),
             dyn_ty: None,
             open: false,
-            optional_fields: Default::default(),
+            extras: Default::default(),
         }))
     }
 

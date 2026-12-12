@@ -91,16 +91,21 @@ macro_rules! impl_type_expr_collection {
 
                 Rule::union_type => collect_union(curr.into_inner(), ctx)?,
                 Rule::isect_type => collect_intersection(curr.into_inner(), ctx)?,
+                Rule::neg_type => collect_neg(curr, ctx)?,
                 Rule::postfix_type => collect_postfix(curr.into_inner(), ctx)?,
                 Rule::typeof_expr => collect_typeof(curr.into_inner())?,
                 Rule::import_type => collect_import_type(curr.into_inner())?,
                 Rule::applied_type => collect_applied_type(curr.into_inner(), ctx)?,
+                Rule::alias_app | Rule::import_app => collect_alias_app(curr, ctx)?,
 
                 Rule::attrset_type => collect_attrset(curr.into_inner(), ctx)?,
                 Rule::list_type => {
                     let inner = collect_type_expr(curr.into_inner(), ctx)?
                         .ok_or_else(|| CollectError::new("list type has empty element type"))?;
                     ParsedTy::List(inner.into())
+                }
+                Rule::str_lit_type => {
+                    ParsedTy::StrLit($crate::collect_shared::unescape_str_lit(curr.as_str()))
                 }
                 Rule::string_ref => ParsedTy::Primitive(PrimitiveTy::String),
                 Rule::number_ref => ParsedTy::Primitive(PrimitiveTy::Number),
@@ -197,10 +202,12 @@ macro_rules! impl_type_expr_collection {
         ) -> Result<ParsedTy, CollectError> {
             match pair.as_rule() {
                 Rule::isect_type => collect_intersection(pair.into_inner(), ctx),
+                Rule::neg_type => collect_neg(pair, ctx),
                 Rule::postfix_type => collect_postfix(pair.into_inner(), ctx),
                 Rule::typeof_expr => collect_typeof(pair.into_inner()),
                 Rule::import_type => collect_import_type(pair.into_inner()),
                 Rule::applied_type => collect_applied_type(pair.into_inner(), ctx),
+                Rule::alias_app | Rule::import_app => collect_alias_app(pair, ctx),
                 Rule::atom_type
                 | Rule::paren_type
                 | Rule::type_ref
@@ -215,6 +222,9 @@ macro_rules! impl_type_expr_collection {
                         .ok_or_else(|| CollectError::new("list type has empty element type"))?;
                     Ok(ParsedTy::List(inner.into()))
                 }
+                Rule::str_lit_type => Ok(ParsedTy::StrLit(
+                    $crate::collect_shared::unescape_str_lit(pair.as_str()),
+                )),
                 Rule::string_ref => Ok(ParsedTy::Primitive(PrimitiveTy::String)),
                 Rule::number_ref => Ok(ParsedTy::Primitive(PrimitiveTy::Number)),
                 Rule::int_ref => Ok(ParsedTy::Primitive(PrimitiveTy::Int)),
@@ -235,6 +245,30 @@ macro_rules! impl_type_expr_collection {
                     &pair,
                 )),
             }
+        }
+
+        /// Collect a negation: `neg_op* postfix_type`.
+        fn collect_neg(
+            pair: pest::iterators::Pair<Rule>,
+            ctx: &mut $crate::collect_shared::CollectCtx,
+        ) -> Result<ParsedTy, CollectError> {
+            let span = pair.clone();
+            let mut inner = pair.into_inner();
+            let mut negations = 0;
+            while inner.peek().is_some_and(|p| p.as_rule() == Rule::neg_op) {
+                inner.next();
+                negations += 1;
+            }
+
+            let operand = inner
+                .next()
+                .ok_or_else(|| err_at_pair("negation missing operand", &span))?;
+            let mut ty = collect_one(operand, ctx)?;
+            for _ in 0..negations {
+                ty = $crate::collect_shared::negate(ty)
+                    .map_err(|e| err_at_pair(e.message, &span))?;
+            }
+            Ok(ty)
         }
 
         /// Collect a postfix field access chain: `atom_type ("." field_access_key)*`.
@@ -311,16 +345,111 @@ macro_rules! impl_type_expr_collection {
             let func = iter
                 .next()
                 .ok_or_else(|| CollectError::new("applied_type missing function"))?;
+            if func.as_rule() == Rule::map_kw {
+                return collect_map(iter, ctx);
+            }
             let func_name = func.as_str();
-            let inner = collect_type_expr(iter, ctx)?
+            if matches!(func_name, "Pick" | "Omit" | "Record") {
+                return collect_key_op(func_name, iter, ctx);
+            }
+            let mut args: Vec<_> = iter.collect();
+            if args.len() != 1 {
+                return Err(CollectError::new(format!("{func_name} takes one argument")));
+            }
+            let inner = collect_type_expr(args.remove(0).into_inner(), ctx)?
                 .ok_or_else(|| CollectError::new("applied_type missing inner type"))?;
             match func_name {
                 "Param" => Ok(ParsedTy::Param(ParsedTyRef::from(inner))),
                 "Return" => Ok(ParsedTy::Return(ParsedTyRef::from(inner))),
+                "Partial" => Ok($crate::collect_shared::modify_fields(
+                    inner,
+                    lang_ty::MapMods::AllOptional,
+                )),
+                "Required" => Ok($crate::collect_shared::modify_fields(
+                    inner,
+                    lang_ty::MapMods::AllRequired,
+                )),
+                "Keys" => Ok(ParsedTy::KeyOp(lang_ty::KeyOp::Keys(ParsedTyRef::from(
+                    inner,
+                )))),
                 _ => Err(CollectError::new(format!(
                     "unknown type function: {func_name}"
                 ))),
             }
+        }
+
+        /// Collect `Foo(args)` or `import("./a.nix").Foo(args)`.
+        fn collect_alias_app(
+            pair: pest::iterators::Pair<Rule>,
+            ctx: &mut $crate::collect_shared::CollectCtx,
+        ) -> Result<ParsedTy, CollectError> {
+            let rule = pair.as_rule();
+            let mut inner: Vec<_> = pair.into_inner().collect();
+            let type_args = inner
+                .pop()
+                .ok_or_else(|| CollectError::new("alias application missing arguments"))?;
+            // `inner` is `[user_type]`, or `[import_kw, string_literal, user_type]`.
+            let name = inner
+                .pop()
+                .ok_or_else(|| CollectError::new("alias application missing name"))?;
+            let name = SmolStr::from(name.as_str());
+            let head = match (rule, inner.last()) {
+                (Rule::import_app, Some(path)) => ParsedTy::ImportType(
+                    $crate::collect_shared::unquote_string_literal(path.as_str()),
+                    name,
+                ),
+                _ => ParsedTy::TyVar(TypeVarValue::Reference(name)),
+            };
+            let args = type_args
+                .into_inner()
+                .map(|arg| {
+                    collect_type_expr(arg.into_inner(), ctx)?
+                        .map(ParsedTyRef::from)
+                        .ok_or_else(|| CollectError::new("empty type argument"))
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(ParsedTy::App {
+                head: head.into(),
+                args,
+            })
+        }
+
+        /// Collect the arguments of `Map(R, k -> a -> T)`.
+        fn collect_map(
+            mut args: Pairs<Rule>,
+            ctx: &mut $crate::collect_shared::CollectCtx,
+        ) -> Result<ParsedTy, CollectError> {
+            let mut next_arg = |what: &str| -> Result<ParsedTy, CollectError> {
+                let arg = args
+                    .next()
+                    .ok_or_else(|| CollectError::new(format!("Map missing {what}")))?;
+                collect_type_expr(arg.into_inner(), ctx)?
+                    .ok_or_else(|| CollectError::new(format!("Map has an empty {what}")))
+            };
+            let src = next_arg("source type")?;
+            let mapper = next_arg("mapper")?;
+            $crate::collect_shared::map_type(src, mapper)
+        }
+
+        /// Collect the arguments of `Pick(R, K)`, `Omit(R, K)` or `Record(K, T)`.
+        fn collect_key_op(
+            keyword: &str,
+            mut args: Pairs<Rule>,
+            ctx: &mut $crate::collect_shared::CollectCtx,
+        ) -> Result<ParsedTy, CollectError> {
+            let mut next_arg = || -> Result<ParsedTy, CollectError> {
+                let arg = args
+                    .next()
+                    .ok_or_else(|| CollectError::new(format!("{keyword} missing an argument")))?;
+                collect_type_expr(arg.into_inner(), ctx)?
+                    .ok_or_else(|| CollectError::new(format!("{keyword} has an empty argument")))
+            };
+            let first = next_arg()?;
+            let second = next_arg()?;
+            if args.next().is_some() {
+                return Err(CollectError::new(format!("{keyword} takes two arguments")));
+            }
+            $crate::collect_shared::key_op(keyword, first, second, ctx.alias_params())
         }
 
         /// Extract the path string from an import_path rule.
@@ -350,7 +479,7 @@ macro_rules! impl_type_expr_collection {
             $crate::collect_shared::normalize_set_type(members?, "union", ParsedTy::Union)
         }
 
-        /// Collect an intersection type: `postfix_type ("&" postfix_type)*`.
+        /// Collect an intersection type: `neg_type ("&" neg_type)*`.
         fn collect_intersection(
             pairs: Pairs<Rule>,
             ctx: &mut $crate::collect_shared::CollectCtx,
@@ -454,7 +583,7 @@ macro_rules! impl_type_expr_collection {
                 fields,
                 dyn_ty,
                 open,
-                optional_fields,
+                extras: lang_ty::Extras::new(optional_fields, Default::default()),
             }))
         }
     };

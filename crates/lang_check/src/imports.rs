@@ -11,7 +11,7 @@
 // derivation). Since callPackage applies the dependency-injection argument, we
 // peel one Lambda layer to get the return type.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -352,7 +352,7 @@ fn resolve_angle_bracket_type(path: &str, registry: &TypeAliasRegistry) -> Optio
                     fields: BTreeMap::new(),
                     dyn_ty: None,
                     open: true,
-                    optional_fields: BTreeSet::new(),
+                    extras: Default::default(),
                 })),
                 body: ParsedTyRef::from(ParsedTy::TyVar(TypeVarValue::Reference(SmolStr::from(
                     "Pkgs",
@@ -721,15 +721,26 @@ fn collect_paths(ty: &ParsedTy, visit: &mut impl FnMut(&ParsedTy)) {
         ParsedTy::Param(inner)
         | ParsedTy::Return(inner)
         | ParsedTy::Pred(inner)
+        | ParsedTy::Neg(inner)
         | ParsedTy::FieldAccess(inner, _) => {
             collect_paths(&inner.0, visit);
         }
-        ParsedTy::Lambda { param, body } => {
+        ParsedTy::Lambda { param, body }
+        | ParsedTy::Map {
+            src: param,
+            mapper: body,
+            ..
+        } => {
             collect_paths(&param.0, visit);
             collect_paths(&body.0, visit);
         }
         ParsedTy::List(inner) => {
             collect_paths(&inner.0, visit);
+        }
+        ParsedTy::KeyOp(op) => {
+            for arg in op.args().chain(op.key_set()) {
+                collect_paths(&arg.0, visit);
+            }
         }
         ParsedTy::AttrSet(attr) => {
             for val in attr.fields.values() {
@@ -743,6 +754,9 @@ fn collect_paths(ty: &ParsedTy, visit: &mut impl FnMut(&ParsedTy)) {
             for m in members {
                 collect_paths(&m.0, visit);
             }
+        }
+        ParsedTy::Abs { .. } | ParsedTy::App { .. } => {
+            ty.for_each_child(&mut |child| collect_paths(child, visit));
         }
         // Leaves (TypeOf(name) references a local binding, not a file path).
         _ => {}
