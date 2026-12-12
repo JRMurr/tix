@@ -549,13 +549,15 @@ impl ProjectMatcher {
 
 /// Directory components of `pattern` before the first glob metacharacter,
 /// and whether matches can lie below them. The last component is a file
-/// pattern; with `literal_separator`, it never crosses a `/`.
+/// pattern; with `literal_separator`, it never crosses a `/`, except a
+/// trailing `**`, which matches at any depth.
 fn literal_base(pattern: &str) -> (PathBuf, Reach) {
     const GLOB_META: &[char] = &['*', '?', '[', '{'];
+    const GLOBSTAR: &str = "**";
     let parts: Vec<&str> = pattern.split('/').collect();
     let dirs = &parts[..parts.len().saturating_sub(1)];
     let literal = dirs.iter().take_while(|c| !c.contains(GLOB_META)).count();
-    let reach = if literal == dirs.len() {
+    let reach = if literal == dirs.len() && parts.last() != Some(&GLOBSTAR) {
         Reach::Base
     } else {
         Reach::Below
@@ -648,6 +650,22 @@ mod tests {
         let anywhere = config_with_includes(vec!["**/*.nix"]);
         let m = ProjectMatcher::new(&anywhere, Path::new("/proj")).unwrap();
         assert!(m.may_contain(Path::new("deep/dir")));
+    }
+
+    /// Regression: a trailing `**` matches files at any depth, so the walk
+    /// must descend below the base.
+    #[test]
+    fn walk_follows_trailing_globstar() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("lib/a");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("b.nix"), "1").unwrap();
+
+        for pattern in ["lib/**", "**"] {
+            let config = config_with_includes(vec![pattern]);
+            let paths = resolve_include_globs(&config, dir.path());
+            assert_eq!(paths.len(), 1, "{pattern}: {paths:?}");
+        }
     }
 
     /// Regression: circular directory symlinks made the walk loop (two
