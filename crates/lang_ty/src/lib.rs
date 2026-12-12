@@ -88,6 +88,14 @@ where
     /// Frozen type.
     #[debug("Frozen({_0:?})")]
     Frozen(crate::arena::OwnedTy),
+
+    /// Mapped type — `Map(src, k -> a -> T)`: `src`'s fields, each of type
+    /// `T` with `k` the key (`string`) and `a` the field's type. Optionality
+    /// and openness come from `src`. Only kept while `src` is not a concrete
+    /// record. In `mapper`, `TyVar`s are its own variables (fresh per field);
+    /// type variables are shared with the enclosing signature.
+    #[debug("Map({src:?}, {mapper:?})")]
+    Map { src: R, mapper: R },
 }
 
 /// Macro for constructing types in a TypeArena. Returns TyRef (arena index).

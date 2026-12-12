@@ -44,6 +44,7 @@ impl TypeHead {
             Ty::Union(_, _) => TypeHead::Union,
             Ty::Named(_, _) => TypeHead::Named,
             Ty::Frozen(_) => TypeHead::Named, // conservative — rare path
+            Ty::Map { .. } => TypeHead::Named, // conservative, like Frozen
         }
     }
 }
@@ -221,6 +222,9 @@ impl TypeTable {
                 }
                 Ty::Union(a, b) | Ty::Inter(a, b) => {
                     self.variable_free.contains(a) && self.variable_free.contains(b)
+                }
+                Ty::Map { src, mapper } => {
+                    self.variable_free.contains(src) && self.variable_free.contains(mapper)
                 }
                 Ty::Neg(i) | Ty::Named(_, i) | Ty::Pred(i) => self.variable_free.contains(i),
                 Ty::Frozen(_) => true, // always variable-free (no TyIds)

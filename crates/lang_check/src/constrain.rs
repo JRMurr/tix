@@ -354,6 +354,22 @@ impl CheckCtx<'_> {
                 self.constrain(b, sup_id)
             }
 
+            // ── Mapped types ────────────────────────────────────────────────
+            //
+            // After set-op decomposition: a Map sub meets a record, Map, union
+            // or constructor; a Map sup meets anything but an intersection
+            // (variable isolation below handles that).
+            (Ty::Map { src, mapper }, sup) => {
+                let (src, mapper) = (*src, *mapper);
+                let sup = sup.clone();
+                self.constrain_map_sub(sub_id, src, mapper, sup_id, &sup)
+            }
+            (sub, Ty::Map { src, mapper }) if !matches!(sub, Ty::Inter(..)) => {
+                let (src, mapper) = (*src, *mapper);
+                let sub = sub.clone();
+                self.constrain_map_sup(&sub, sub_id, src, mapper)
+            }
+
             // Intersection on LHS — the "annoying" case (MLstruct-style).
             // Variable isolation: when one member is a variable, move the
             // other across the <: boundary with negation flipped.
@@ -570,7 +586,7 @@ impl CheckCtx<'_> {
     /// Uses a two-phase approach: try concrete match first, fall to variable.
     /// This avoids speculative constraint tries which would cause spurious
     /// bounds (the constrain_cache is non-rollbackable).
-    fn constrain_rhs_union(
+    pub(crate) fn constrain_rhs_union(
         &mut self,
         sub: &Ty<TyId>,
         a: TyId,
@@ -926,8 +942,10 @@ fn is_concrete_compatible(sub: &Ty<TyId>, target: &TypeEntry) -> bool {
 }
 
 /// Check if two types have the same top-level constructor (discriminant).
+/// A Map is a record.
 fn discriminant_matches(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
-    std::mem::discriminant(a) == std::mem::discriminant(b)
+    let record_or_map = |ty: &Ty<TyId>| matches!(ty, Ty::AttrSet(_) | Ty::Map { .. });
+    std::mem::discriminant(a) == std::mem::discriminant(b) || (record_or_map(a) && record_or_map(b))
 }
 
 /// Check whether two concrete types are provably disjoint (their intersection
@@ -945,8 +963,17 @@ fn are_types_disjoint(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
     let a_keys: SmallVec<[SmolStr; 8]>;
     let b_keys: SmallVec<[SmolStr; 8]>;
 
+    // A Map is a record whose keys are not known here.
+    let no_optional = std::collections::BTreeSet::new();
+    let map_shape = || ConstructorShape::AttrSet {
+        field_keys: &[],
+        open: true,
+        optional: &no_optional,
+    };
+
     let a_shape = match a {
         Ty::Primitive(p) => ConstructorShape::Primitive(*p),
+        Ty::Map { .. } => map_shape(),
         Ty::AttrSet(attr) => {
             a_keys = attr.fields.keys().cloned().collect();
             ConstructorShape::AttrSet {
@@ -963,6 +990,7 @@ fn are_types_disjoint(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
 
     let b_shape = match b {
         Ty::Primitive(p) => ConstructorShape::Primitive(*p),
+        Ty::Map { .. } => map_shape(),
         Ty::AttrSet(attr) => {
             b_keys = attr.fields.keys().cloned().collect();
             ConstructorShape::AttrSet {

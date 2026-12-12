@@ -10955,3 +10955,248 @@ fn negated_stub_predicate_narrows_then_branch() {
     "});
     assert!(result.is_ok(), "{result:?}");
 }
+
+// ==============================================================================
+// Mapped types: `Map(R, k -> a -> T)`
+// ==============================================================================
+
+const NARGS_STUBS: &str = indoc! {"
+    type FlagSpec = { short?: string, description?: string, type?: string, default?: string | [string] };
+    type FlagValue = { var: string, __toString: FlagValue -> string, ... };
+    val command :: string
+      -> { description?: string, flags?: f & { _: FlagSpec } }
+      -> (string | ({ flags: Map(f, k -> a -> FlagValue), ... } -> string))
+      -> { name: string, ... };
+"};
+
+const NARGS_CALL: &str = indoc! {r#"
+    command "deploy" {
+      flags = {
+        env = { short = "e"; default = "staging"; };
+        dry-run = { type = "bool"; };
+      };
+    } ({ flags, ... }: "${flags.dry-run} ${flags.env.var}")
+"#};
+
+#[track_caller]
+fn check_nargs(nix: &str) -> Result<(), TixDiagnosticKind> {
+    let registry = registry_from_tix(NARGS_STUBS);
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    result.map(|_| ()).map_err(|diag| diag.kind)
+}
+
+#[test]
+fn map_nargs_command_checks() {
+    let result = check_nargs(NARGS_CALL);
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn map_nargs_flag_value_field() {
+    let registry = registry_from_tix(NARGS_STUBS);
+    let nix = NARGS_CALL.replace(
+        r#""${flags.dry-run} ${flags.env.var}""#,
+        "let v = flags.env.var; in v",
+    );
+    let nix = format!("let r = {nix}; in r");
+    let (module, result) = check_str_with_aliases(&nix, &registry);
+    let inference = result.expect("no type error");
+    let v = module
+        .names()
+        .find(|(_, n)| n.text == "v")
+        .map(|(id, _)| id)
+        .expect("v");
+    let ty = inference.name_ty_map.get(v).expect("type of v");
+    assert_eq!(inference.arena.display(*ty).to_string(), "string");
+}
+
+/// The callback's `flags` is the mapped record (the spec record is the
+/// other `flags` name).
+#[test]
+fn map_nargs_flags_type() {
+    let registry = registry_from_tix(NARGS_STUBS);
+    let (module, result) = check_str_with_aliases(NARGS_CALL, &registry);
+    let inference = result.expect("no type error");
+    let shown: Vec<String> = module
+        .names()
+        .filter(|(_, n)| n.text == "flags")
+        .filter_map(|(id, _)| inference.name_ty_map.get(id))
+        .map(|ty| inference.arena.display(*ty).to_string())
+        .collect();
+    assert!(
+        shown.contains(&"{ dry-run: FlagValue, env: FlagValue }".to_string()),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn map_nargs_typo_is_missing_field() {
+    let nix = NARGS_CALL.replace("flags.dry-run", "flags.dryrun");
+    match check_nargs(&nix) {
+        Err(TixDiagnosticKind::MissingField {
+            field, suggestion, ..
+        }) => {
+            assert_eq!(field.as_str(), "dryrun");
+            assert_eq!(suggestion.as_deref(), Some("dry-run"));
+        }
+        other => panic!("expected MissingField, got {other:?}"),
+    }
+}
+
+/// Specs are checked against `FlagSpec` through `{ _: FlagSpec }`.
+#[test]
+fn map_nargs_bad_spec_value() {
+    let nix = NARGS_CALL.replace("short = \"e\"", "short = 1");
+    assert!(check_nargs(&nix).is_err(), "`short` must be a string");
+}
+
+/// Mapper-local vars are fresh per field.
+#[test]
+fn map_per_field_precision() {
+    let registry = registry_from_tix("val wrap :: f -> Map(f, k -> a -> [a]);");
+    let ty = get_inferred_root_with_aliases("wrap { x = 1; y = \"s\"; }", &registry);
+    assert_eq!(ty.to_string(), "{ x: [int], y: [string] }");
+
+    // Through field access, not only the displayed record.
+    let nix = "(r: { a = r.x; b = r.y; }) (wrap { x = 1; y = \"s\"; })";
+    let ty = get_inferred_root_with_aliases(nix, &registry);
+    assert_eq!(ty.to_string(), "{ a: [int], b: [string] }");
+}
+
+/// Vars shared with the rest of the signature are not copied per field.
+#[test]
+fn map_shared_var() {
+    let registry = registry_from_tix("val mapV :: (a -> b) -> f -> Map(f, k -> x -> b);");
+    let ty = get_inferred_root_with_aliases("mapV (v: 1) { x = \"s\"; y = true; }", &registry);
+    assert_eq!(ty.to_string(), "{ x: int, y: int }");
+
+    let nix = "(r: { a = r.x; b = r.y; }) (mapV (v: [ 1 ]) { x = \"s\"; y = true; })";
+    let ty = get_inferred_root_with_aliases(nix, &registry);
+    assert_eq!(ty.to_string(), "{ a: [int], b: [int] }");
+}
+
+#[test]
+fn map_concrete_src() {
+    let registry = registry_from_tix("val m :: Map({ a: int, b?: string }, k -> v -> bool);");
+    let ty = get_inferred_root_with_aliases("m", &registry);
+    assert_eq!(ty.to_string(), "{ a: bool, b?: bool }");
+}
+
+#[test]
+fn map_concrete_src_alias() {
+    let registry = registry_from_tix(indoc! {"
+        type R = { a: int, ... };
+        val m :: Map(R, k -> v -> [v]);
+    "});
+    let ty = get_inferred_root_with_aliases("m", &registry);
+    assert_eq!(ty.to_string(), "{ a: [int], ... }");
+}
+
+#[test]
+fn map_dyn_src() {
+    let registry = registry_from_tix("val m :: Map({ _: int }, k -> v -> [v]);");
+    let ty = get_inferred_root_with_aliases("m", &registry);
+    assert_eq!(ty.to_string(), "{ _: [int] }");
+}
+
+/// The mapped record is closed like its source: a missing field is an error.
+#[test]
+fn map_concrete_src_missing_field() {
+    let registry = registry_from_tix("val m :: Map({ a: int }, k -> v -> bool);");
+    let (_, result) = check_str_with_aliases("m.b", &registry);
+    assert!(result.is_err(), "m has no field b");
+}
+
+/// A Map on a var displays as `Map(...)` and parses back to itself.
+#[test]
+fn map_display_round_trips() {
+    let registry = registry_from_tix("val wrap :: f -> Map(f, k -> a -> [a]);");
+    let shown = get_inferred_root_with_aliases("wrap", &registry).to_string();
+    assert!(shown.contains("Map("), "no Map in {shown}");
+
+    let reparsed = registry_from_tix(&format!("val g :: {shown};"));
+    let reshown = get_inferred_root_with_aliases("g", &reparsed).to_string();
+    assert_eq!(shown, reshown);
+}
+
+/// Map survives generalization of a module stub binding.
+#[test]
+fn map_via_module() {
+    let registry = registry_from_tix("module lib { val wrap :: f -> Map(f, k -> a -> [a]); }");
+    let nix = indoc! {"
+        let
+            /** type: lib :: Lib */
+            lib = import ./lib.nix;
+        in { a = lib.wrap { x = 1; }; b = lib.wrap { y = \"s\"; }; }
+    "};
+    let ty = get_inferred_root_with_aliases(nix, &registry);
+    assert_eq!(ty.to_string(), "{ a: { x: [int] }, b: { y: [string] } }");
+}
+
+/// Selecting through a Map on a var maps the field.
+#[test]
+fn map_select_through_var() {
+    let registry = registry_from_tix("val withMapped :: f -> (Map(f, k -> a -> [a]) -> r) -> r;");
+    let ty = get_inferred_root_with_aliases("withMapped { x = 1; } (m: m.x)", &registry);
+    assert_eq!(ty.to_string(), "[int]");
+
+    let (_, result) = check_str_with_aliases("withMapped { x = 1; } (m: m.y)", &registry);
+    assert!(result.is_err(), "m has no field y");
+}
+
+#[test]
+fn map_non_function_mapper_warns() {
+    let src = indoc! {"
+        let
+          /** type: f :: Map(a, int) -> int */
+          f = x: 1;
+        in f 1
+    "};
+    let diags = collect_diagnostics(src);
+    assert!(
+        diags.iter().any(|d| matches!(
+            &d.kind,
+            TixDiagnosticKind::AnnotationParseError { name, .. } if name == "f"
+        )),
+        "expected AnnotationParseError, got {:?}",
+        diags.iter().map(|d| &d.kind).collect::<Vec<_>>()
+    );
+}
+
+/// `Map(f, M) <: { _: γ }`: the mapped dyn field.
+#[test]
+fn map_into_dyn_record() {
+    let registry = registry_from_tix(indoc! {"
+        val withMapped :: f -> (Map(f, k -> a -> [a]) -> r) -> r;
+        val values :: { _: a } -> [a];
+    "});
+    let ty = get_inferred_root_with_aliases("withMapped { x = 1; y = 2; } values", &registry);
+    assert_eq!(ty.to_string(), "[[int]]");
+}
+
+/// A Map in an imported file's type round-trips through its export.
+#[test]
+fn map_cross_file() {
+    let registry = registry_from_tix("val wrap :: f -> Map(f, k -> a -> [a]);");
+    let (ty, errors, _) = check_multifile_with_aliases(
+        &[
+            (
+                "/main.nix",
+                "(r: { a = r.x; b = r.y; }) ((import /lib.nix) { x = 1; y = \"s\"; })",
+            ),
+            ("/lib.nix", "wrap"),
+        ],
+        &registry,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(ty.to_string(), "{ a: [int], b: [string] }");
+}
+
+/// `//` on a Map over a variable merges the mapped record.
+#[test]
+fn map_merge() {
+    let registry = registry_from_tix("val withMapped :: f -> (Map(f, k -> a -> [a]) -> r) -> r;");
+    let nix = "withMapped { x = 1; } (m: m // { y = true; })";
+    let ty = get_inferred_root_with_aliases(nix, &registry);
+    assert_eq!(ty.to_string(), "{ x: [int], y: bool }");
+}

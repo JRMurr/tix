@@ -251,6 +251,7 @@ mkDerivation { name = "my-package"; src = ./.; }
 | `{}` | Empty closed attrset |
 | `{ name: string, ... }` | Open attrset |
 | `{ _: int }` | Dynamic field type |
+| `Map(R, k -> a -> T)` | `R`'s fields, each `T` (`k` = key, `a` = field type); locals of the mapper are fresh per field |
 
 ## Testing
 

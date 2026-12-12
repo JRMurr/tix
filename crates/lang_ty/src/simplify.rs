@@ -53,6 +53,8 @@ enum PathSegment {
     AttrDyn,
     UnionMember(usize),
     IntersectionMember(usize),
+    MapSrc,
+    MapMapper,
 }
 
 /// Where a variable occurs, for polar co-occurrence.
@@ -196,6 +198,17 @@ fn analyze_in(
             OutputTy::Neg(inner) => {
                 let inner = *inner;
                 analyze(arena, inner, !positive, path, vars);
+            }
+            // The mapper is applied like a function in the Map's position.
+            OutputTy::Map { src, mapper } => {
+                let (src, mapper) = (*src, *mapper);
+                path.push(PathSegment::MapSrc);
+                analyze(arena, src, positive, path, vars);
+                path.pop();
+
+                path.push(PathSegment::MapMapper);
+                analyze(arena, mapper, positive, path, vars);
+                path.pop();
             }
         }
     });
@@ -473,6 +486,11 @@ fn apply_simplification_uncached(
         OutputTy::Pred(inner) => {
             let new_inner = apply_simplification(arena, *inner, substitution, removable, cache);
             arena.intern(OutputTy::Pred(new_inner))
+        }
+        OutputTy::Map { src, mapper } => {
+            let src = apply_simplification(arena, *src, substitution, removable, cache);
+            let mapper = apply_simplification(arena, *mapper, substitution, removable, cache);
+            arena.intern(OutputTy::Map { src, mapper })
         }
     })
 }

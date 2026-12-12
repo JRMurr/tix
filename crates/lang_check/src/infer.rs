@@ -1022,6 +1022,14 @@ impl CheckCtx<'_> {
                         Ty::Union(a, b) => {
                             extrude_binary!(a, b, |ea, eb| Ty::Union(ea, eb))
                         }
+                        // `src` is covariant; the mapper is applied like a
+                        // function at the Map's own polarity.
+                        Ty::Map { src, mapper } => {
+                            extrude_binary!(src, mapper, |es, em| Ty::Map {
+                                src: es,
+                                mapper: em
+                            })
+                        }
                         Ty::Named(name, inner) => {
                             // Every recursive-alias cycle passes through a
                             // Named node (see `intern_alias_ref`). Once
@@ -1431,6 +1439,13 @@ impl CheckCtx<'_> {
             let interned = self.intern_output_ty(&owned);
             return self.types.find_concrete(interned);
         }
+        if let Ty::Map { src, mapper } = current {
+            // The mapped record once `src` has a concrete record.
+            let src = self.types.resolve_to_concrete_id(src)?;
+            let record = self.map_src_record(src)?;
+            let mapped = self.map_record(&record, mapper).ok()?;
+            return self.types.find_concrete(mapped);
+        }
         Some(current)
     }
 
@@ -1597,7 +1612,7 @@ impl CheckCtx<'_> {
                         self.lift_reachable_vars_inner(dyn_ty, visited);
                     }
                 }
-                Ty::Union(a, b) | Ty::Inter(a, b) => {
+                Ty::Union(a, b) | Ty::Inter(a, b) | Ty::Map { src: a, mapper: b } => {
                     self.lift_reachable_vars_inner(a, visited);
                     self.lift_reachable_vars_inner(b, visited);
                 }
@@ -1711,6 +1726,8 @@ fn is_type_interpolable(types: &crate::type_table::TypeTable, ty: &lang_ty::Ty<T
         // Frozen types come from imports/stubs — can't inspect cheaply,
         // assume interpolable (derivations are common).
         Ty::Frozen(_) => true,
+        // A mapped record, like an attrset.
+        Ty::Map { .. } => true,
         // Union/Inter: could be partially interpolable, skip to avoid
         // false positives.
         Ty::Union(..) | Ty::Inter(..) => true,

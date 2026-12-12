@@ -106,6 +106,7 @@ Casing matters: lowercase names like `a` and `b` are generic type variables (imp
 | `Param(T)` | Parameter type of a function type (also on type variables) |
 | `Return(T)` | Return type of a function type (also on type variables) |
 | `T.key` | Field type from an attrset type (also on type variables) |
+| `Map(R, k -> a -> T)` | `R`'s fields, each of type `T`: `k` is the key (`string`), `a` the field's type. Optionality and openness come from `R` |
 
 Precedence (low to high): `->` then `|` then `&` then `~` then atoms. Use parens to override.
 
@@ -113,6 +114,7 @@ Precedence (low to high): `->` then `|` then `&` then `~` then atoms. Use parens
 (int | string) -> bool        # function from union to bool
 (int -> int) & (string -> string)  # intersection of two function types
 Param(typeof f)               # parameter type of f
+Map(f, k -> a -> [a])         # each field of f wrapped in a list
 (a & ~null) -> a              # any non-null argument
 ~(int | null)                 # same as ~int & ~null
 ```

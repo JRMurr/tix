@@ -403,6 +403,46 @@ impl TypeArena {
         }
     }
 
+    /// Returns true if this type contains a mapped type.
+    pub fn contains_map(&self, ty: TyRef) -> bool {
+        self.any_node_matches(ty, &|node| matches!(node, OutputTy::Map { .. }))
+    }
+
+    /// Replace `TyVar`s per `subst`. Subtrees without them are shared.
+    pub fn substitute_vars(&mut self, ty: TyRef, subst: &FxHashMap<u32, TyRef>) -> TyRef {
+        let mut cache = FxHashMap::default();
+        self.substitute_vars_cached(ty, subst, &mut cache)
+    }
+
+    fn substitute_vars_cached(
+        &mut self,
+        ty: TyRef,
+        subst: &FxHashMap<u32, TyRef>,
+        cache: &mut FxHashMap<TyRef, TyRef>,
+    ) -> TyRef {
+        if let Some(&done) = cache.get(&ty) {
+            return done;
+        }
+
+        let node = self[ty].clone();
+        let result = match node {
+            OutputTy::TyVar(var) => subst.get(&var).copied().unwrap_or(ty),
+            OutputTy::Extern(_) => ty,
+            node => {
+                let new_node = crate::stack::with_stack(|| {
+                    node.map_children(&mut |child| self.substitute_vars_cached(child, subst, cache))
+                });
+                if new_node == node {
+                    ty
+                } else {
+                    self.intern(new_node)
+                }
+            }
+        };
+        cache.insert(ty, result);
+        result
+    }
+
     /// Returns true if this type contains a Named wrapper.
     pub fn contains_named(&self, ty: TyRef) -> bool {
         self.any_node_matches(ty, &|node| matches!(node, OutputTy::Named(..)))
@@ -642,6 +682,25 @@ impl TypeArena {
             // Outside a lambda body a predicate is just a bool.
             OutputTy::Pred(_) => {
                 state.push(buf, &format!("{}", PrimitiveTy::Bool));
+            }
+            OutputTy::Map { src, mapper } => {
+                if state.at_depth_limit(depth) {
+                    state.push(buf, "Map(...)");
+                    return;
+                }
+                state.push(buf, "Map(");
+                if !state.budget_exceeded {
+                    self.write_truncated(*src, buf, state, depth + 1);
+                }
+                if !state.budget_exceeded {
+                    state.push(buf, ", ");
+                }
+                if !state.budget_exceeded {
+                    self.write_truncated(*mapper, buf, state, depth + 1);
+                }
+                if !state.budget_exceeded {
+                    state.push(buf, ")");
+                }
             }
             OutputTy::AttrSet(attr) => {
                 if state.at_depth_limit(depth) {
@@ -1068,6 +1127,19 @@ fn structurally_eq_inner(
         (OutputTy::Neg(ai), OutputTy::Neg(bi)) | (OutputTy::Pred(ai), OutputTy::Pred(bi)) => {
             structurally_eq_inner(a_arena, *ai, b_arena, *bi, externs, visited)
         }
+        (
+            OutputTy::Map {
+                src: a_src,
+                mapper: a_mapper,
+            },
+            OutputTy::Map {
+                src: b_src,
+                mapper: b_mapper,
+            },
+        ) => {
+            structurally_eq_inner(a_arena, *a_src, b_arena, *b_src, externs, visited)
+                && structurally_eq_inner(a_arena, *a_mapper, b_arena, *b_mapper, externs, visited)
+        }
         (OutputTy::Extern(a_owned), _) if !externs.scopes(a_owned) => {
             structurally_eq_inner(&a_owned.arena, a_owned.root, b_arena, b, externs, visited)
         }
@@ -1436,7 +1508,11 @@ fn collect_var_contexts(
     };
     let mut children: Vec<(TyRef, u64)> = Vec::new();
     match node {
-        OutputTy::Lambda { param, body } => {
+        OutputTy::Lambda { param, body }
+        | OutputTy::Map {
+            src: param,
+            mapper: body,
+        } => {
             children.push((*param, edge(&|h| 0u8.hash(h))));
             children.push((*body, edge(&|h| 1u8.hash(h))));
         }
@@ -1619,6 +1695,14 @@ fn write_ty(arena: &TypeArena, ty: TyRef, f: &mut fmt::Formatter<'_>) -> fmt::Re
         }
         OutputTy::Bottom => write!(f, "never"),
         OutputTy::Top => write!(f, "any"),
+        OutputTy::Map { src, mapper } => {
+            write!(
+                f,
+                "Map({}, {})",
+                arena.display(*src),
+                arena.display(*mapper)
+            )
+        }
     })
 }
 

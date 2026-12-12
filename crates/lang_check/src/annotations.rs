@@ -67,7 +67,13 @@ impl CheckCtx<'_> {
     /// source file's TypeStorage — constraints applied in this file cannot
     /// propagate back to the imported file.
     pub(crate) fn intern_output_ty(&mut self, owned: &OwnedTy) -> TyId {
-        let mut var_map: HashMap<u32, TyId> = HashMap::default();
+        // Mapper-local vars only occur in their mapper, so binding them here
+        // is the same as binding them at the Map.
+        let mut var_map: HashMap<u32, TyId> =
+            crate::mapped::output_mapper_locals(&owned.arena, owned.root)
+                .into_iter()
+                .map(|var| (var, self.new_mapper_local()))
+                .collect();
         let mut ref_cache: HashMap<TyRef, TyId> = HashMap::default();
         self.intern_output_ty_inner(&owned.arena, owned.root, &mut var_map, &mut ref_cache)
     }
@@ -179,6 +185,12 @@ impl CheckCtx<'_> {
             OutputTy::Pred(asserted) => {
                 let asserted = self.intern_output_ty_guarded(arena, *asserted, var_map, ref_cache);
                 self.alloc_concrete(Ty::Pred(asserted))
+            }
+            OutputTy::Map { src, mapper } => {
+                let (src, mapper) = (*src, *mapper);
+                let src = self.intern_output_ty_inner(arena, src, var_map, ref_cache);
+                let mapper = self.intern_output_ty_inner(arena, mapper, var_map, ref_cache);
+                self.intern_map(src, mapper)
             }
         };
 
@@ -477,12 +489,19 @@ impl CheckCtx<'_> {
         // Generic vars get one fresh variable per instance. Alias references
         // are resolved lazily during the walk (see `intern_alias_ref`) so that
         // recursive aliases can tie the knot instead of unfolding forever.
-        let subs: HashMap<TypeVarValue, TyId> = ty
+        // Mapper-local generics are quantifiers, fresh per mapped field.
+        let mapper_locals = crate::mapped::parsed_mapper_locals(&ty);
+        let mut subs: HashMap<TypeVarValue, TyId> = ty
             .free_vars()
             .into_iter()
             .filter(|var| matches!(var, TypeVarValue::Generic(_)))
+            .filter(|var| !mapper_locals.contains(var))
             .map(|var| (var, self.new_var()))
             .collect();
+        for var in mapper_locals {
+            let local = self.new_mapper_local();
+            subs.insert(var, local);
+        }
 
         let mut memo = HashMap::default();
         self.intern_parsed_ty(&ty, &subs, st, &mut memo)
@@ -618,6 +637,11 @@ impl CheckCtx<'_> {
             ParsedTy::Neg(inner) => {
                 let inner = self.intern_parsed_ty(&inner.0, substitutions, st, memo);
                 self.negate_annotation(inner)
+            }
+            ParsedTy::Map { src, mapper } => {
+                let src = self.intern_parsed_ty(&src.0, substitutions, st, memo);
+                let mapper = self.intern_parsed_ty(&mapper.0, substitutions, st, memo);
+                self.intern_map(src, mapper)
             }
             ParsedTy::AttrSet(attr) => {
                 st.guard_depth += 1;
@@ -826,14 +850,17 @@ impl CheckCtx<'_> {
             crate::storage::TypeEntry::Concrete(Ty::Named(_, inner)) => {
                 self.extract_field_ty(inner, key)
             }
-            crate::storage::TypeEntry::Variable(_) => self.extract_by_constraint(ty, |_, field| {
-                Ty::AttrSet(lang_ty::AttrSetTy {
-                    fields: [(SmolStr::from(key), field)].into_iter().collect(),
-                    dyn_ty: None,
-                    open: true,
-                    optional_fields: Default::default(),
+            crate::storage::TypeEntry::Variable(_)
+            | crate::storage::TypeEntry::Concrete(Ty::Map { .. }) => {
+                self.extract_by_constraint(ty, |_, field| {
+                    Ty::AttrSet(lang_ty::AttrSetTy {
+                        fields: [(SmolStr::from(key), field)].into_iter().collect(),
+                        dyn_ty: None,
+                        open: true,
+                        optional_fields: Default::default(),
+                    })
                 })
-            }),
+            }
             _ => self.new_var(),
         }
     }

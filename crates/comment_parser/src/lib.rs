@@ -348,6 +348,12 @@ pub enum ParsedTy {
     /// `T.key` — extract the type of a field from an attrset type.
     #[debug("FieldAccess({_0:?}, {_1})")]
     FieldAccess(ParsedTyRef, SmolStr),
+    /// `Map(src, k -> a -> T)` — `src`'s fields, each mapped through `mapper`.
+    #[debug("Map({src:?}, {mapper:?})")]
+    Map {
+        src: ParsedTyRef,
+        mapper: ParsedTyRef,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -406,6 +412,10 @@ impl ParsedTy {
             }
             ParsedTy::FieldAccess(inner, _) => {
                 inner.0.collect_free_vars(set);
+            }
+            ParsedTy::Map { src, mapper } => {
+                src.0.collect_free_vars(set);
+                mapper.0.collect_free_vars(set);
             }
         }
     }
@@ -480,6 +490,10 @@ impl ParsedTy {
                 ParsedTyRef::from(inner.0.rename_generics(suffix)),
                 key.clone(),
             ),
+            ParsedTy::Map { src, mapper } => ParsedTy::Map {
+                src: ParsedTyRef::from(src.0.rename_generics(suffix)),
+                mapper: ParsedTyRef::from(mapper.0.rename_generics(suffix)),
+            },
         }
     }
 
@@ -505,6 +519,7 @@ impl ParsedTy {
                 inner.0.contains_union()
             }
             ParsedTy::FieldAccess(inner, _) => inner.0.contains_union(),
+            ParsedTy::Map { src, mapper } => src.0.contains_union() || mapper.0.contains_union(),
         }
     }
 
@@ -621,6 +636,7 @@ impl ParsedTy {
             | ParsedTy::Neg(inner)
             | ParsedTy::FieldAccess(inner, _) => search(inner),
             ParsedTy::Lambda { param, body } => search(param) || search(body),
+            ParsedTy::Map { src, mapper } => search(src) || search(mapper),
             ParsedTy::AttrSet(attr) => {
                 attr.fields.values().any(search) || attr.dyn_ty.as_ref().is_some_and(search)
             }
@@ -1039,6 +1055,58 @@ mod conformance_tests {
         // "Parameter" should parse as a user_type reference, not Param
         assert_conformance("Parameter");
         assert_conformance("Returns");
+    }
+
+    // ---- Map ----
+
+    #[test]
+    fn map() {
+        for expr in [
+            "Map(f, k -> a -> [a])",
+            "Map({ a: int, b?: string }, k -> v -> bool)",
+            "Map(f, k -> a -> FlagValue)",
+            "Map(Foo, Mapper)",
+            "f -> Map(f, k -> x -> b)",
+            "{ flags: Map(f, k -> a -> int), ... }",
+            "Map(Map(f, k -> a -> [a]), k -> a -> a)",
+        ] {
+            assert_conformance(expr);
+        }
+    }
+
+    #[test]
+    fn map_structure() {
+        assert_eq!(
+            parse_via_tix("Map(f, k -> a -> [a])"),
+            ParsedTy::Map {
+                src: known_ty!(# "f").into(),
+                mapper: known_ty!((# "k") -> (# "a") -> [(# "a")]).into(),
+            },
+        );
+    }
+
+    #[test]
+    fn map_keyword_prefix_is_user_type() {
+        assert_conformance("Mapping");
+        assert_eq!(
+            parse_via_tix("Mapping"),
+            ParsedTy::TyVar(TypeVarValue::Reference("Mapping".into())),
+        );
+    }
+
+    /// No shorthand for a constant mapper: it must be `k -> a -> T`.
+    #[test]
+    fn map_non_function_mapper_rejected() {
+        for expr in ["Map(f, int)", "Map(f, a -> int)", "Map(f, { a: int })"] {
+            assert!(
+                parse_tix_file(&format!("val x :: {expr};")).is_err(),
+                "tix accepted {expr}"
+            );
+            assert!(
+                parse_and_collect(&format!("type: x :: {expr}")).is_err(),
+                "doc comment accepted {expr}"
+            );
+        }
     }
 
     // ---- Negation ----

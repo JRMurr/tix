@@ -337,6 +337,9 @@ macro_rules! impl_type_expr_collection {
             let func = iter
                 .next()
                 .ok_or_else(|| CollectError::new("applied_type missing function"))?;
+            if func.as_rule() == Rule::map_kw {
+                return collect_map(iter, ctx);
+            }
             let func_name = func.as_str();
             let inner = collect_type_expr(iter, ctx)?
                 .ok_or_else(|| CollectError::new("applied_type missing inner type"))?;
@@ -347,6 +350,23 @@ macro_rules! impl_type_expr_collection {
                     "unknown type function: {func_name}"
                 ))),
             }
+        }
+
+        /// Collect the arguments of `Map(R, k -> a -> T)`.
+        fn collect_map(
+            mut args: Pairs<Rule>,
+            ctx: &mut $crate::collect_shared::CollectCtx,
+        ) -> Result<ParsedTy, CollectError> {
+            let mut next_arg = |what: &str| -> Result<ParsedTy, CollectError> {
+                let arg = args
+                    .next()
+                    .ok_or_else(|| CollectError::new(format!("Map missing {what}")))?;
+                collect_type_expr(arg.into_inner(), ctx)?
+                    .ok_or_else(|| CollectError::new(format!("Map has an empty {what}")))
+            };
+            let src = next_arg("source type")?;
+            let mapper = next_arg("mapper")?;
+            $crate::collect_shared::map_type(src, mapper)
         }
 
         /// Extract the path string from an import_path rule.

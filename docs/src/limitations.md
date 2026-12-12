@@ -52,6 +52,12 @@ Narrowing works well for most common patterns (see [Type System](./type-system.m
 - **Imports without stubs** are inferred as `any` (the top type). For precise cross-file types, use `[project] analyze` in `tix.toml` or write `.tix` stubs.
 - **Overloaded operators** (like `+` with polymorphic arguments) don't survive file boundaries. If a generic function using `+` is imported from another file, the overload may not resolve correctly.
 
+## Mapped types
+
+- A record checked against a `Map` over a type variable (`{ x = 1; }` passed where `Map(f, k -> a -> [a])` is expected) is accepted without checking its fields: the mapper can't be run backwards to constrain `f`. Two `Map`s over type variables are likewise not compared.
+- The key `k` is always `string`; there are no literal key types yet.
+- A mapper parameter that rejects a field type (`Map({ a: string }, k -> int -> T)`) makes the mapped type `any` instead of reporting an error.
+
 ## Recursive attrsets
 
 `rec { ... }` works but types that refer to themselves can produce verbose output in some cases.

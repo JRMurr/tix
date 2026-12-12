@@ -70,6 +70,11 @@ pub enum OutputTy {
     /// Treated as a leaf: no TyRef children in the owning arena.
     #[debug("Extern({_0:?})")]
     Extern(crate::arena::OwnedTy),
+
+    /// Mapped type `Map(src, k -> a -> T)` whose `src` is not a record.
+    /// Type variables only in `mapper` are its own (fresh per field).
+    #[debug("Map({src:?}, {mapper:?})")]
+    Map { src: TyRef, mapper: TyRef },
 }
 
 impl PartialOrd for OutputTy {
@@ -98,6 +103,7 @@ impl Ord for OutputTy {
                 OutputTy::Neg(_) => 10,
                 OutputTy::Extern(_) => 11,
                 OutputTy::Pred(_) => 12,
+                OutputTy::Map { .. } => 13,
             }
         }
 
@@ -131,6 +137,16 @@ impl Ord for OutputTy {
             }
             (OutputTy::Neg(a), OutputTy::Neg(b)) => a.cmp(b),
             (OutputTy::Pred(a), OutputTy::Pred(b)) => a.cmp(b),
+            (
+                OutputTy::Map {
+                    src: sa,
+                    mapper: ma,
+                },
+                OutputTy::Map {
+                    src: sb,
+                    mapper: mb,
+                },
+            ) => sa.cmp(sb).then_with(|| ma.cmp(mb)),
             (OutputTy::Extern(a), OutputTy::Extern(b)) => a.cmp(b),
             _ => unreachable!(),
         }
@@ -312,11 +328,15 @@ impl OutputTy {
             OutputTy::Named(name, inner) => OutputTy::Named(name.clone(), f(*inner)),
             OutputTy::Neg(inner) => OutputTy::Neg(f(*inner)),
             OutputTy::Pred(inner) => OutputTy::Pred(f(*inner)),
+            OutputTy::Map { src, mapper } => OutputTy::Map {
+                src: f(*src),
+                mapper: f(*mapper),
+            },
         }
     }
 
     /// Visit every direct child TyRef for read-only inspection.
-    pub(crate) fn for_each_child(&self, f: &mut impl FnMut(TyRef)) {
+    pub fn for_each_child(&self, f: &mut impl FnMut(TyRef)) {
         match self {
             OutputTy::TyVar(_)
             | OutputTy::Primitive(_)
@@ -343,6 +363,10 @@ impl OutputTy {
             }
             OutputTy::Named(_, inner) => f(*inner),
             OutputTy::Neg(inner) | OutputTy::Pred(inner) => f(*inner),
+            OutputTy::Map { src, mapper } => {
+                f(*src);
+                f(*mapper);
+            }
         }
     }
 
@@ -379,6 +403,10 @@ impl OutputTy {
             }
             OutputTy::Named(_, inner) => f(*inner),
             OutputTy::Neg(inner) | OutputTy::Pred(inner) => f(*inner),
+            OutputTy::Map { src, mapper } => {
+                f(*src)?;
+                f(*mapper)
+            }
         }
     }
 }

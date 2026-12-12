@@ -619,6 +619,21 @@ impl<'a> Canonicalizer<'a> {
 
             Ty::Pred(asserted) => OutputTy::Pred(self.canonicalize_child(*asserted, polarity)),
 
+            // In positive position a Map over a record is shown as the mapped
+            // record.
+            Ty::Map { src, mapper } => {
+                let src = self.canonicalize_child(*src, polarity);
+                let mapper = self.canonicalize_child(*mapper, polarity);
+                let mapped = match polarity {
+                    Positive => crate::mapped::map_output_record(&mut self.arena, src, mapper),
+                    Negative => None,
+                };
+                match mapped {
+                    Some(record) => self.arena[record].clone(),
+                    None => OutputTy::Map { src, mapper },
+                }
+            }
+
             // Named: canonicalize the inner type and wrap in OutputTy::Named.
             Ty::Named(name, inner) => {
                 OutputTy::Named(name.clone(), self.canonicalize_child(*inner, polarity))
@@ -1202,8 +1217,17 @@ fn are_output_types_disjoint(a: &OutputTy, b: &OutputTy) -> bool {
     let a_keys: SmallVec<[SmolStr; 8]>;
     let b_keys: SmallVec<[SmolStr; 8]>;
 
+    // A Map is a record whose keys are not known here.
+    let no_optional = std::collections::BTreeSet::new();
+    let map_shape = || ConstructorShape::AttrSet {
+        field_keys: &[],
+        open: true,
+        optional: &no_optional,
+    };
+
     let a_shape = match a {
         OutputTy::Primitive(p) => ConstructorShape::Primitive(*p),
+        OutputTy::Map { .. } => map_shape(),
         OutputTy::AttrSet(attr) => {
             a_keys = attr.fields.keys().cloned().collect();
             ConstructorShape::AttrSet {
@@ -1219,6 +1243,7 @@ fn are_output_types_disjoint(a: &OutputTy, b: &OutputTy) -> bool {
 
     let b_shape = match b {
         OutputTy::Primitive(p) => ConstructorShape::Primitive(*p),
+        OutputTy::Map { .. } => map_shape(),
         OutputTy::AttrSet(attr) => {
             b_keys = attr.fields.keys().cloned().collect();
             ConstructorShape::AttrSet {

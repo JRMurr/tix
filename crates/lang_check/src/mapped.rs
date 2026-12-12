@@ -1,0 +1,525 @@
+// ==============================================================================
+// Mapped types — `Map(src, k -> a -> T)`
+// ==============================================================================
+//
+// `Map(R, M)` is `R`'s fields, each of type `T[k := string, a := field]`.
+// Optionality and openness come from `R`.
+//
+// The mapper `M` is a template: variables local to it (occurring nowhere else
+// in the annotation) are interned as `Ty::TyVar` quantifiers and replaced per
+// field (`instantiate`). Variables shared with the enclosing signature are
+// ordinary inference variables, so they are not copied. Polymorphism of the
+// whole signature still goes through extrusion, which treats quantifiers as
+// leaves.
+//
+// When `R` is a concrete record the Map is rewritten to a plain record. A Map
+// node only survives while `R` is (or contains) a type variable; `constrain`
+// then relates it to record supertypes through `R`'s upper bound.
+
+use std::collections::BTreeMap;
+
+use comment_parser::{ParsedTy, TypeVarValue};
+use lang_ty::{AttrSetTy, OutputTy, PrimitiveTy, Ty, TyRef, TypeArena};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::storage::TypeEntry;
+use crate::{CheckCtx, InferenceError, TyId};
+
+/// Quantifier substitution for one mapper instance.
+type Instance = FxHashMap<TyId, TyId>;
+
+impl CheckCtx<'_> {
+    /// A mapper-local type variable. Its reserved slot gives it an id of its
+    /// own in canonicalized output.
+    pub(crate) fn new_mapper_local(&mut self) -> TyId {
+        let slot = self.new_var();
+        self.alloc_concrete(Ty::TyVar(slot.0))
+    }
+
+    /// `Map(src, mapper)`: a plain record when `src` is a concrete one. A
+    /// mapper that is not `k -> a -> T` (an alias to something else) degrades
+    /// to ⊤.
+    pub(crate) fn intern_map(&mut self, src: TyId, mapper: TyId) -> TyId {
+        if self.mapper_parts(mapper).is_none() {
+            log::debug!("Map mapper {mapper:?} is not a function type");
+            return self.new_var();
+        }
+
+        let Some(record) = self.map_src_record(src) else {
+            return self.alloc_concrete(Ty::Map { src, mapper });
+        };
+
+        // A mapper param that rejects a field type (`k -> int -> T` over a
+        // string field) degrades to ⊤ as well.
+        self.map_record(&record, mapper).unwrap_or_else(|err| {
+            log::debug!("Map over a concrete record failed: {err:?}");
+            self.new_var()
+        })
+    }
+
+    /// `src` as a concrete record, following aliases and materializing
+    /// frozen imports. `None` while it is a variable or a set operation.
+    pub(crate) fn map_src_record(&mut self, src: TyId) -> Option<AttrSetTy<TyId>> {
+        match self.types.storage.get(src) {
+            TypeEntry::Variable(_) => None,
+            TypeEntry::Concrete(Ty::AttrSet(attr)) => Some(attr.clone()),
+            TypeEntry::Concrete(Ty::Named(_, inner)) => {
+                let inner = *inner;
+                self.map_src_record(inner)
+            }
+            TypeEntry::Concrete(Ty::Frozen(owned)) => {
+                let owned = owned.clone();
+                let root = owned.arena.unwrap_named(owned.root);
+                if !matches!(owned.arena.get(root), OutputTy::AttrSet(_)) {
+                    return None;
+                }
+                let interned = self.intern_output_ty(&owned);
+                self.map_src_record(interned)
+            }
+            TypeEntry::Concrete(_) => None,
+        }
+    }
+
+    /// The record `Map(record, mapper)`.
+    pub(crate) fn map_record(
+        &mut self,
+        record: &AttrSetTy<TyId>,
+        mapper: TyId,
+    ) -> Result<TyId, InferenceError> {
+        let mut fields = BTreeMap::new();
+        for (key, &field) in &record.fields {
+            fields.insert(key.clone(), self.apply_mapper(mapper, field)?);
+        }
+        let dyn_ty = match record.dyn_ty {
+            Some(field) => Some(self.apply_mapper(mapper, field)?),
+            None => None,
+        };
+
+        Ok(self.alloc_concrete(Ty::AttrSet(AttrSetTy {
+            fields,
+            dyn_ty,
+            open: record.open,
+            optional_fields: record.optional_fields.clone(),
+        })))
+    }
+
+    /// `Map(src, mapper) <: sup` for a variable `src`: `src` gets `sup`'s
+    /// field set as an upper bound, with a fresh β per field, and each mapped
+    /// β flows into `sup`'s field.
+    pub(crate) fn constrain_map_attrset(
+        &mut self,
+        src: TyId,
+        mapper: TyId,
+        sup: &AttrSetTy<TyId>,
+    ) -> Result<(), InferenceError> {
+        let src_fields: BTreeMap<_, _> = sup
+            .fields
+            .keys()
+            .map(|key| (key.clone(), self.new_var()))
+            .collect();
+        let src_dyn = sup.dyn_ty.map(|_| self.new_var());
+        let src_shape = self.alloc_concrete(Ty::AttrSet(AttrSetTy {
+            fields: src_fields.clone(),
+            dyn_ty: src_dyn,
+            open: sup.open,
+            optional_fields: sup.optional_fields.clone(),
+        }));
+        self.constrain(src, src_shape)?;
+
+        for (key, &src_field) in &src_fields {
+            let mapped = self.apply_mapper(mapper, src_field)?;
+            self.constrain(mapped, sup.fields[key])?;
+        }
+        if let (Some(src_dyn), Some(sup_dyn)) = (src_dyn, sup.dyn_ty) {
+            let mapped = self.apply_mapper(mapper, src_dyn)?;
+            self.constrain(mapped, sup_dyn)?;
+        }
+
+        Ok(())
+    }
+
+    /// The mapper's result for one field: `T[k := string, a := field]`, with
+    /// the mapper's other local variables fresh. A param that is not a bare
+    /// local (`string -> { .. } -> T`) is checked against its argument.
+    fn apply_mapper(&mut self, mapper: TyId, field: TyId) -> Result<TyId, InferenceError> {
+        let Some((key, value, body)) = self.mapper_parts(mapper) else {
+            return Ok(self.new_var());
+        };
+
+        let mut instance = Instance::default();
+        let string = self.alloc_prim(PrimitiveTy::String);
+        self.bind_mapper_param(key, string, &mut instance)?;
+        self.bind_mapper_param(value, field, &mut instance)?;
+
+        Ok(self.instantiate(body, &mut instance))
+    }
+
+    fn bind_mapper_param(
+        &mut self,
+        param: TyId,
+        arg: TyId,
+        instance: &mut Instance,
+    ) -> Result<(), InferenceError> {
+        if self.is_mapper_local(param) && !instance.contains_key(&param) {
+            instance.insert(param, arg);
+            return Ok(());
+        }
+
+        let param = self.instantiate(param, instance);
+        self.constrain(arg, param)
+    }
+
+    /// `(k, a, T)` of a mapper `k -> a -> T`, through aliases.
+    fn mapper_parts(&self, mapper: TyId) -> Option<(TyId, TyId, TyId)> {
+        let (key, rest) = self.lambda_parts(mapper)?;
+        let (value, body) = self.lambda_parts(rest)?;
+        Some((key, value, body))
+    }
+
+    fn lambda_parts(&self, ty: TyId) -> Option<(TyId, TyId)> {
+        match self.types.storage.get(ty) {
+            TypeEntry::Concrete(Ty::Lambda { param, body }) => Some((*param, *body)),
+            TypeEntry::Concrete(Ty::Named(_, inner)) => self.lambda_parts(*inner),
+            _ => None,
+        }
+    }
+
+    fn is_mapper_local(&self, ty: TyId) -> bool {
+        matches!(
+            self.types.storage.get(ty),
+            TypeEntry::Concrete(Ty::TyVar(_))
+        )
+    }
+
+    /// Copy `ty`, replacing mapper locals per `instance` (fresh variables for
+    /// those not yet bound). Subtrees without locals are shared. A nested
+    /// Map's mapper is left alone: its locals are its own.
+    fn instantiate(&mut self, ty: TyId, instance: &mut Instance) -> TyId {
+        if let Some(&done) = instance.get(&ty) {
+            return done;
+        }
+
+        let concrete = match self.types.storage.get(ty) {
+            TypeEntry::Variable(_) => return ty,
+            TypeEntry::Concrete(Ty::TyVar(_)) => {
+                let fresh = self.new_var();
+                instance.insert(ty, fresh);
+                return fresh;
+            }
+            TypeEntry::Concrete(Ty::Primitive(_) | Ty::Frozen(_)) => return ty,
+            TypeEntry::Concrete(concrete) => concrete.clone(),
+        };
+
+        // Guards against cycles (compaction can pin a recursive alias's
+        // placeholder). Locals are never on a cycle.
+        instance.insert(ty, ty);
+
+        let mut go = |this: &mut Self, child: TyId| this.instantiate(child, instance);
+        let copy = match concrete.clone() {
+            Ty::List(elem) => Ty::List(go(self, elem)),
+            Ty::Lambda { param, body } => Ty::Lambda {
+                param: go(self, param),
+                body: go(self, body),
+            },
+            Ty::AttrSet(attr) => Ty::AttrSet(AttrSetTy {
+                fields: attr
+                    .fields
+                    .iter()
+                    .map(|(key, &field)| (key.clone(), go(self, field)))
+                    .collect(),
+                dyn_ty: attr.dyn_ty.map(|d| go(self, d)),
+                open: attr.open,
+                optional_fields: attr.optional_fields.clone(),
+            }),
+            Ty::Neg(inner) => Ty::Neg(go(self, inner)),
+            Ty::Pred(inner) => Ty::Pred(go(self, inner)),
+            Ty::Inter(a, b) => Ty::Inter(go(self, a), go(self, b)),
+            Ty::Union(a, b) => Ty::Union(go(self, a), go(self, b)),
+            Ty::Named(name, inner) => Ty::Named(name, go(self, inner)),
+            Ty::Map { src, mapper } => Ty::Map {
+                src: go(self, src),
+                mapper,
+            },
+            Ty::TyVar(_) | Ty::Primitive(_) | Ty::Frozen(_) => unreachable!("handled above"),
+        };
+
+        let copy = if copy == concrete {
+            ty
+        } else {
+            self.alloc_concrete(copy)
+        };
+        instance.insert(ty, copy);
+        copy
+    }
+}
+
+// ==============================================================================
+// Mapper-local variables
+// ==============================================================================
+//
+// A variable is local to a mapper when every occurrence is inside that mapper
+// and not inside a nested Map's mapper (it is then local to the nested one).
+// A variable whose occurrences span two mappers, or a mapper and the rest of
+// the type, is shared.
+
+/// Innermost mapper owning a variable's occurrences.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Owner<Id> {
+    Outside,
+    Mapper(Id),
+}
+
+/// Owners seen for one variable: one, or several (shared).
+#[derive(Clone, Copy)]
+enum Ownership<Id> {
+    Single(Owner<Id>),
+    Shared,
+}
+
+fn record_owner<V: std::hash::Hash + Eq, Id: Copy + Eq>(
+    owners: &mut FxHashMap<V, Ownership<Id>>,
+    var: V,
+    owner: Owner<Id>,
+) {
+    owners
+        .entry(var)
+        .and_modify(|seen| {
+            if let Ownership::Single(prev) = seen {
+                if *prev != owner {
+                    *seen = Ownership::Shared;
+                }
+            }
+        })
+        .or_insert(Ownership::Single(owner));
+}
+
+fn locals<V: Clone, Id>(owners: FxHashMap<V, Ownership<Id>>) -> Vec<V> {
+    owners
+        .into_iter()
+        .filter(|(_, ownership)| matches!(ownership, Ownership::Single(Owner::Mapper(_))))
+        .map(|(var, _)| var)
+        .collect()
+}
+
+/// Generics of `ty` local to one of its mappers.
+pub(crate) fn parsed_mapper_locals(ty: &ParsedTy) -> Vec<TypeVarValue> {
+    let mut owners = FxHashMap::default();
+    walk_parsed(ty, Owner::Outside, &mut owners);
+    locals(owners)
+}
+
+fn walk_parsed(
+    ty: &ParsedTy,
+    owner: Owner<*const ParsedTy>,
+    owners: &mut FxHashMap<TypeVarValue, Ownership<*const ParsedTy>>,
+) {
+    let mut go = |child: &ParsedTy| walk_parsed(child, owner, owners);
+    match ty {
+        ParsedTy::TyVar(var @ TypeVarValue::Generic(_)) => record_owner(owners, var.clone(), owner),
+        ParsedTy::Map { src, mapper } => {
+            go(&src.0);
+            walk_parsed(&mapper.0, Owner::Mapper(ty as *const _), owners);
+        }
+        ParsedTy::List(inner)
+        | ParsedTy::Pred(inner)
+        | ParsedTy::Neg(inner)
+        | ParsedTy::Param(inner)
+        | ParsedTy::Return(inner)
+        | ParsedTy::FieldAccess(inner, _) => go(&inner.0),
+        ParsedTy::Lambda { param, body } => {
+            go(&param.0);
+            go(&body.0);
+        }
+        ParsedTy::AttrSet(attr) => {
+            attr.fields.values().for_each(|field| go(&field.0));
+            if let Some(dyn_ty) = &attr.dyn_ty {
+                go(&dyn_ty.0);
+            }
+        }
+        ParsedTy::Union(members) | ParsedTy::Intersection(members) => {
+            members.iter().for_each(|member| go(&member.0));
+        }
+        ParsedTy::TyVar(TypeVarValue::Reference(_))
+        | ParsedTy::Primitive(_)
+        | ParsedTy::Top
+        | ParsedTy::Bottom
+        | ParsedTy::TypeOf(_)
+        | ParsedTy::TypeOfImport(_)
+        | ParsedTy::ImportType(..) => {}
+    }
+}
+
+/// `TyVar`s of `ty` local to one of its mappers.
+pub(crate) fn output_mapper_locals(arena: &TypeArena, ty: TyRef) -> Vec<u32> {
+    if !arena.contains_map(ty) {
+        return Vec::new();
+    }
+
+    let mut owners = FxHashMap::default();
+    let mut visited = FxHashSet::default();
+    walk_output(arena, ty, Owner::Outside, &mut owners, &mut visited);
+    locals(owners)
+}
+
+fn walk_output(
+    arena: &TypeArena,
+    ty: TyRef,
+    owner: Owner<TyRef>,
+    owners: &mut FxHashMap<u32, Ownership<TyRef>>,
+    visited: &mut FxHashSet<(TyRef, Owner<TyRef>)>,
+) {
+    if !visited.insert((ty, owner)) {
+        return;
+    }
+
+    match &arena[ty] {
+        OutputTy::TyVar(var) => record_owner(owners, *var, owner),
+        OutputTy::Map { src, mapper } => {
+            let (src, mapper) = (*src, *mapper);
+            walk_output(arena, src, owner, owners, visited);
+            walk_output(arena, mapper, Owner::Mapper(ty), owners, visited);
+        }
+        node => {
+            let mut children = Vec::new();
+            node.for_each_child(&mut |child| children.push(child));
+            for child in children {
+                lang_ast::stack::with_stack(|| walk_output(arena, child, owner, owners, visited));
+            }
+        }
+    }
+}
+
+// ==============================================================================
+// Output-level mapping (canonicalization)
+// ==============================================================================
+
+/// `Map(src, mapper)` as a record when `src` is a record or a union of
+/// records: each field `T[k := string, a := field]`. `None` otherwise.
+pub(crate) fn map_output_record(arena: &mut TypeArena, src: TyRef, mapper: TyRef) -> Option<TyRef> {
+    let (key, value, body) = output_mapper_parts(arena, mapper)?;
+    map_output_src(arena, src, key, value, body)
+}
+
+fn map_output_src(
+    arena: &mut TypeArena,
+    src: TyRef,
+    key: TyRef,
+    value: TyRef,
+    body: TyRef,
+) -> Option<TyRef> {
+    let src = arena.unwrap_named(src);
+    match arena.get(src).clone() {
+        OutputTy::AttrSet(attr) => {
+            let apply = |arena: &mut TypeArena, field: TyRef| {
+                let mut subst = FxHashMap::default();
+                if let OutputTy::TyVar(k) = arena[key] {
+                    subst.insert(k, arena.intern(OutputTy::Primitive(PrimitiveTy::String)));
+                }
+                if let OutputTy::TyVar(a) = arena[value] {
+                    subst.insert(a, field);
+                }
+                arena.substitute_vars(body, &subst)
+            };
+            let fields = attr
+                .fields
+                .iter()
+                .map(|(name, &field)| (name.clone(), apply(arena, field)))
+                .collect();
+            let dyn_ty = attr.dyn_ty.map(|field| apply(arena, field));
+            Some(arena.intern(OutputTy::AttrSet(AttrSetTy {
+                fields,
+                dyn_ty,
+                open: attr.open,
+                optional_fields: attr.optional_fields.clone(),
+            })))
+        }
+        OutputTy::Union(members) => {
+            let mapped = members
+                .iter()
+                .map(|&member| map_output_src(arena, member, key, value, body))
+                .collect::<Option<Vec<_>>>()?;
+            Some(arena.intern(OutputTy::Union(mapped)))
+        }
+        _ => None,
+    }
+}
+
+fn output_mapper_parts(arena: &TypeArena, mapper: TyRef) -> Option<(TyRef, TyRef, TyRef)> {
+    let OutputTy::Lambda { param: key, body } = arena[arena.unwrap_named(mapper)] else {
+        return None;
+    };
+    let OutputTy::Lambda { param: value, body } = arena[arena.unwrap_named(body)] else {
+        return None;
+    };
+    Some((key, value, body))
+}
+
+// ==============================================================================
+// Constrain rules
+// ==============================================================================
+
+impl CheckCtx<'_> {
+    /// `Map(src, mapper) <: sup`, `sup` not an intersection.
+    pub(crate) fn constrain_map_sub(
+        &mut self,
+        sub_id: TyId,
+        src: TyId,
+        mapper: TyId,
+        sup_id: TyId,
+        sup: &Ty<TyId>,
+    ) -> Result<(), InferenceError> {
+        if let Some(record) = self.map_src_record(src) {
+            let record = self.map_record(&record, mapper)?;
+            return self.constrain(record, sup_id);
+        }
+
+        match sup {
+            Ty::AttrSet(attr) => self.constrain_map_attrset(src, mapper, attr),
+            Ty::Map {
+                src: sup_src,
+                mapper: sup_mapper,
+            } => {
+                if let Some(record) = self.map_src_record(*sup_src) {
+                    let record = self.map_record(&record, *sup_mapper)?;
+                    return self.constrain(sub_id, record);
+                }
+                // Approximation: Maps over two variables are not related (the
+                // mappers can't be compared), so this never rejects.
+                Ok(())
+            }
+            Ty::Union(a, b) => {
+                let sub = Ty::Map { src, mapper };
+                self.constrain_rhs_union(&sub, *a, *b, sub_id)
+            }
+            // A Map is a record: not a function, list or primitive.
+            _ => Err(InferenceError::TypeMismatch(Box::new((
+                Ty::Map { src, mapper },
+                sup.clone(),
+            )))),
+        }
+    }
+
+    /// `sub <: Map(src, mapper)`, `sub` not a Map or an intersection.
+    pub(crate) fn constrain_map_sup(
+        &mut self,
+        sub: &Ty<TyId>,
+        sub_id: TyId,
+        src: TyId,
+        mapper: TyId,
+    ) -> Result<(), InferenceError> {
+        if let Some(record) = self.map_src_record(src) {
+            let record = self.map_record(&record, mapper)?;
+            return self.constrain(sub_id, record);
+        }
+
+        match sub {
+            // Approximation: a mapper can't be inverted to bound `src` by
+            // `sub`'s fields, so a record (or a set op over one) is accepted.
+            Ty::AttrSet(_) | Ty::Union(..) | Ty::Neg(_) => Ok(()),
+            _ => Err(InferenceError::TypeMismatch(Box::new((
+                sub.clone(),
+                Ty::Map { src, mapper },
+            )))),
+        }
+    }
+}

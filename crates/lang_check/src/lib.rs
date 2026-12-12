@@ -12,6 +12,7 @@ pub mod imports;
 mod infer;
 pub use infer::rss_mb;
 pub(crate) mod infer_expr;
+mod mapped;
 mod narrow;
 mod operators;
 mod predicate;
@@ -81,7 +82,11 @@ fn collect_typeof_names(ty: &ParsedTy, out: &mut HashSet<smol_str::SmolStr>) {
         | ParsedTy::FieldAccess(inner, _) => {
             collect_typeof_names(&inner.0, out);
         }
-        ParsedTy::Lambda { param, body } => {
+        ParsedTy::Lambda { param, body }
+        | ParsedTy::Map {
+            src: param,
+            mapper: body,
+        } => {
             collect_typeof_names(&param.0, out);
             collect_typeof_names(&body.0, out);
         }
@@ -191,6 +196,10 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
         OutputTy::Pred(asserted) => {
             ParsedTy::Pred(ParsedTyRef::from(output_ty_to_parsed_ty(arena, *asserted)))
         }
+        OutputTy::Map { src, mapper } => ParsedTy::Map {
+            src: ParsedTyRef::from(output_ty_to_parsed_ty(arena, *src)),
+            mapper: ParsedTyRef::from(output_ty_to_parsed_ty(arena, *mapper)),
+        },
         OutputTy::Top => ParsedTy::Top,
         OutputTy::Bottom => ParsedTy::Bottom,
         OutputTy::Extern(ext) => owned_ty_to_parsed_ty(ext),
@@ -251,6 +260,10 @@ fn resolve_typeof_in_parsed_ty(
         ParsedTy::Lambda { param, body } => ParsedTy::Lambda {
             param: ParsedTyRef::from(resolve_typeof_in_parsed_ty(&param.0, binding_types)),
             body: ParsedTyRef::from(resolve_typeof_in_parsed_ty(&body.0, binding_types)),
+        },
+        ParsedTy::Map { src, mapper } => ParsedTy::Map {
+            src: ParsedTyRef::from(resolve_typeof_in_parsed_ty(&src.0, binding_types)),
+            mapper: ParsedTyRef::from(resolve_typeof_in_parsed_ty(&mapper.0, binding_types)),
         },
         ParsedTy::List(inner) => ParsedTy::List(ParsedTyRef::from(resolve_typeof_in_parsed_ty(
             &inner.0,

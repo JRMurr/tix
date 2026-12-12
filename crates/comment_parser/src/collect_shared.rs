@@ -8,7 +8,9 @@
 
 use smol_str::SmolStr;
 
-use crate::{CollectError, FieldDoc, FieldSource, ParsedTy, ParsedTyRef, SourceLocation};
+use crate::{
+    CollectError, FieldDoc, FieldSource, ParsedTy, ParsedTyRef, SourceLocation, TypeVarValue,
+};
 
 /// Strip surrounding double quotes from a string literal.
 pub fn unquote_string_literal(s: &str) -> String {
@@ -126,9 +128,11 @@ pub fn negate(ty: ParsedTy) -> Result<ParsedTy, CollectError> {
 
 fn is_negatable(ty: &ParsedTy) -> bool {
     match ty {
-        ParsedTy::List(_) | ParsedTy::Lambda { .. } | ParsedTy::AttrSet(_) | ParsedTy::Pred(_) => {
-            false
-        }
+        ParsedTy::List(_)
+        | ParsedTy::Lambda { .. }
+        | ParsedTy::AttrSet(_)
+        | ParsedTy::Pred(_)
+        | ParsedTy::Map { .. } => false,
         ParsedTy::Union(members) | ParsedTy::Intersection(members) => {
             members.iter().all(|m| is_negatable(&m.0))
         }
@@ -143,5 +147,44 @@ fn is_negatable(ty: &ParsedTy) -> bool {
         | ParsedTy::Param(_)
         | ParsedTy::Return(_)
         | ParsedTy::FieldAccess(..) => true,
+    }
+}
+
+/// `Map(src, mapper)`. The mapper must be a function type `k -> a -> T`
+/// (`k` receives the key, `a` the field's type); there is no shorthand for a
+/// constant. Aliases and type operators are checked when interned.
+pub fn map_type(src: ParsedTy, mapper: ParsedTy) -> Result<ParsedTy, CollectError> {
+    if !is_mapper(&mapper, MAPPER_ARITY) {
+        return Err(CollectError::new(
+            "the second argument of Map must be a function type `k -> a -> T`",
+        ));
+    }
+
+    Ok(ParsedTy::Map {
+        src: src.into(),
+        mapper: mapper.into(),
+    })
+}
+
+/// Arrows in a mapper: key, then field type.
+const MAPPER_ARITY: usize = 2;
+
+/// Whether `ty` can be a function with `arity` more arrows. Aliases and type
+/// operators are unknown here, so they pass.
+fn is_mapper(ty: &ParsedTy, arity: usize) -> bool {
+    if arity == 0 {
+        return true;
+    }
+
+    match ty {
+        ParsedTy::Lambda { body, .. } => is_mapper(&body.0, arity - 1),
+        ParsedTy::TyVar(TypeVarValue::Reference(_))
+        | ParsedTy::TypeOf(_)
+        | ParsedTy::TypeOfImport(_)
+        | ParsedTy::ImportType(..)
+        | ParsedTy::Param(_)
+        | ParsedTy::Return(_)
+        | ParsedTy::FieldAccess(..) => true,
+        _ => false,
     }
 }

@@ -63,6 +63,34 @@ val apply :: f -> Param(f) -> Return(f);  # apply (x: x.a) 1 → error
 
 `f.key` and `Return(f)` are exact where the result is produced (e.g. a return type); `Param(f)` is exact where it is consumed (e.g. a parameter type). In the opposite position the result is not checked against the argument.
 
+### Mapped Types (`Map(R, k -> a -> T)`)
+
+An attrset with the same keys as `R`, each value of type `T`. The mapper is always a function type: `k` receives the key (`string`), `a` the field's type. Optional fields and openness are kept. A constant mapper is written `k -> a -> T` with `T` not mentioning `a`; `Map(R, int)` is an annotation error.
+
+```tix
+type R = { a: int, b?: string };
+# Map(R, k -> v -> bool)  → { a: bool, b?: bool }
+# Map(R, k -> v -> [v])   → { a: [int], b?: [string] }
+# Map({ _: int }, k -> v -> [v]) → { _: [int] }
+```
+
+On a type variable it maps whatever record the variable stands for:
+
+```tix
+type FlagValue = { var: string, ... };
+val command :: { flags: f }
+  -> ({ flags: Map(f, k -> a -> FlagValue), ... } -> string)
+  -> string;
+```
+
+```nix
+command { flags = { env = { }; dry-run = { }; }; }
+  ({ flags, ... }: flags.env.var)   # flags :: { dry-run: FlagValue, env: FlagValue }
+                                    # flags.dryrun → missing field, did you mean `dry-run`?
+```
+
+Type variables used only in the mapper (`a` above) are fresh for each field, so `Map(f, k -> a -> [a])` keeps each field's own type. Variables shared with the rest of the signature are not: in `(a -> b) -> f -> Map(f, k -> x -> b)` every field is the function's `b`.
+
 ## Cross-File Type Imports
 
 ### `import("./path.nix").TypeName`
