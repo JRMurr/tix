@@ -50,8 +50,8 @@ pub use project::{
     import_graph, importers, project_files, workspace_files, ImportGraph, Workspace,
 };
 pub use source::{
-    context_args, file_exists, imports, line_index, module_data, parse, syntax, ContextArgs,
-    FileImports, ModuleData, Parsed, Syntax,
+    context_args, file_exists, file_imports, imports, line_index, module_data, parse, syntax,
+    syntax_untracked, ContextArgs, FileImports, ModuleData, Parsed, Syntax,
 };
 pub use symbols::{
     file_symbols, outline, workspace_symbols, FileSymbol, OutlineSource, MAX_WORKSPACE_SYMBOLS,

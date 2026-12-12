@@ -101,16 +101,16 @@ fn lower(db: &dyn Db, root: rnix::Root) -> lang_ast::SyntaxResult {
 
 /// Syntax built outside salsa, so nothing stays memoized.
 pub struct UntrackedSyntax {
-    pub root: rnix::Root,
+    pub parsed: rnix::Parse<rnix::Root>,
     pub module: ModuleData,
     pub source_map: ModuleSourceMap,
 }
 
 pub fn syntax_untracked(db: &dyn Db, text: &str) -> UntrackedSyntax {
-    let root = rnix::Root::parse(text).tree();
-    let (module, source_map) = split(lower(db, root.clone()));
+    let parsed = rnix::Root::parse(text);
+    let (module, source_map) = split(lower(db, parsed.tree()));
     UntrackedSyntax {
-        root,
+        parsed,
         module,
         source_map,
     }
@@ -184,7 +184,7 @@ pub fn imports(db: &dyn Db, file: SourceFile) -> Arc<FileImports> {
     with_module(db, file, |data| file_imports(db, file, data))
 }
 
-fn file_imports(db: &dyn Db, file: SourceFile, data: &ModuleData) -> Arc<FileImports> {
+pub fn file_imports(db: &dyn Db, file: SourceFile, data: &ModuleData) -> Arc<FileImports> {
     let dir = base_dir(db, file);
     let registry = Config::get(db).registry(db);
 

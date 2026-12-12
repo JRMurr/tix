@@ -17,6 +17,7 @@ use lang_ty::OwnedTy;
 use rustc_hash::FxHashMap as HashMap;
 use smol_str::SmolStr;
 
+use crate::convert::LineIndex;
 use crate::db::{self, Config, Db, SourceFile, TixDatabase};
 use crate::import_nav::SyntaxSource;
 use crate::state::{FileSnapshot, InferenceData, SyntaxData};
@@ -63,9 +64,30 @@ pub(crate) fn syntax_data(db: &dyn Db, file: SourceFile) -> Arc<SyntaxData> {
 
 /// Syntax of another file, for cross-file navigation. Context arg types are
 /// left empty: converting them per importer is costly and navigation never
-/// reads them.
+/// reads them. Closed files are lowered outside salsa: references and rename
+/// visit every importer, and memoized syntax would stay resident.
 fn cross_file_syntax(db: &dyn Db, file: SourceFile) -> Arc<SyntaxData> {
-    Arc::new(build_syntax(db, file, HashMap::default()))
+    if file.open(db) {
+        return Arc::new(build_syntax(db, file, HashMap::default()));
+    }
+
+    let text = file.text(db).unwrap_or_default();
+    let syntax = db::syntax_untracked(db, &text);
+    let imports = db::file_imports(db, file, &syntax.module);
+    let module = syntax.module;
+
+    Arc::new(SyntaxData {
+        parsed: syntax.parsed,
+        line_index: LineIndex::new(text),
+        module: module.module,
+        module_indices: module.indices,
+        source_map: Arc::new(syntax.source_map),
+        name_res: module.name_res,
+        scopes: module.scopes,
+        import_targets: imports.targets.clone(),
+        name_to_import: imports.name_to_import.clone(),
+        context_arg_types: HashMap::default(),
+    })
 }
 
 fn build_syntax(
@@ -238,5 +260,24 @@ mod tests {
         let snap = completion_snapshot(&db, &path, &drop);
 
         assert!(root_type(&snap).contains('a'), "{}", root_type(&snap));
+    }
+
+    /// Regression: navigation memoized every closed file it visited, and
+    /// nothing evicted it.
+    #[test]
+    fn closed_cross_file_syntax_not_memoized() {
+        let project = TempProject::new(&[("lib.nix", "{ a = 1; }")]);
+        let path = project.root_dir().join("lib.nix");
+        let mut db = TixDatabase::new(TypeAliasRegistry::default());
+
+        let syntax = DbSources(&db).syntax(&path).expect("lib.nix exists");
+        assert_eq!(syntax.module.names().count(), 1);
+
+        let stats = db.query_stats();
+        let memoized: Vec<_> = stats
+            .iter()
+            .filter(|s| ["parse", "syntax", "line_index"].contains(&s.name) && s.count > 0)
+            .collect();
+        assert!(memoized.is_empty(), "{memoized:?}");
     }
 }

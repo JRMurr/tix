@@ -62,7 +62,7 @@ pub fn file_symbols(db: &dyn Db, file: SourceFile) -> Arc<[FileSymbol]> {
         module: &syntax.module.module,
         source_map: &syntax.source_map,
         line_index: &LineIndex::new(text),
-        root: &syntax.root,
+        root: &syntax.parsed.tree(),
     })
 }
 
