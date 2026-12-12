@@ -91,6 +91,7 @@ macro_rules! impl_type_expr_collection {
 
                 Rule::union_type => collect_union(curr.into_inner(), ctx)?,
                 Rule::isect_type => collect_intersection(curr.into_inner(), ctx)?,
+                Rule::neg_type => collect_neg(curr, ctx)?,
                 Rule::postfix_type => collect_postfix(curr.into_inner(), ctx)?,
                 Rule::typeof_expr => collect_typeof(curr.into_inner())?,
                 Rule::import_type => collect_import_type(curr.into_inner())?,
@@ -197,6 +198,7 @@ macro_rules! impl_type_expr_collection {
         ) -> Result<ParsedTy, CollectError> {
             match pair.as_rule() {
                 Rule::isect_type => collect_intersection(pair.into_inner(), ctx),
+                Rule::neg_type => collect_neg(pair, ctx),
                 Rule::postfix_type => collect_postfix(pair.into_inner(), ctx),
                 Rule::typeof_expr => collect_typeof(pair.into_inner()),
                 Rule::import_type => collect_import_type(pair.into_inner()),
@@ -235,6 +237,30 @@ macro_rules! impl_type_expr_collection {
                     &pair,
                 )),
             }
+        }
+
+        /// Collect a negation: `neg_op* postfix_type`.
+        fn collect_neg(
+            pair: pest::iterators::Pair<Rule>,
+            ctx: &mut $crate::collect_shared::CollectCtx,
+        ) -> Result<ParsedTy, CollectError> {
+            let span = pair.clone();
+            let mut inner = pair.into_inner();
+            let mut negations = 0;
+            while inner.peek().is_some_and(|p| p.as_rule() == Rule::neg_op) {
+                inner.next();
+                negations += 1;
+            }
+
+            let operand = inner
+                .next()
+                .ok_or_else(|| err_at_pair("negation missing operand", &span))?;
+            let mut ty = collect_one(operand, ctx)?;
+            for _ in 0..negations {
+                ty = $crate::collect_shared::negate(ty)
+                    .map_err(|e| err_at_pair(e.message, &span))?;
+            }
+            Ok(ty)
         }
 
         /// Collect a postfix field access chain: `atom_type ("." field_access_key)*`.
@@ -350,7 +376,7 @@ macro_rules! impl_type_expr_collection {
             $crate::collect_shared::normalize_set_type(members?, "union", ParsedTy::Union)
         }
 
-        /// Collect an intersection type: `postfix_type ("&" postfix_type)*`.
+        /// Collect an intersection type: `neg_type ("&" neg_type)*`.
         fn collect_intersection(
             pairs: Pairs<Rule>,
             ctx: &mut $crate::collect_shared::CollectCtx,

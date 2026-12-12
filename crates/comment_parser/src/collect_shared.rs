@@ -106,3 +106,42 @@ pub fn normalize_set_type(
         _ => Ok(wrap(members)),
     }
 }
+
+/// Negate `ty` (`~ty`), cancelling a double negation.
+///
+/// Negation is only on atoms: there is no `~{..}`, `~[..]` or `~(a -> b)`.
+/// Aliases and type operators are checked when interned.
+pub fn negate(ty: ParsedTy) -> Result<ParsedTy, CollectError> {
+    if let ParsedTy::Neg(inner) = ty {
+        return Ok((*inner.0).clone());
+    }
+    if !is_negatable(&ty) {
+        return Err(CollectError::new(
+            "only primitives, type variables and aliases can be negated",
+        ));
+    }
+
+    Ok(ParsedTy::Neg(ty.into()))
+}
+
+fn is_negatable(ty: &ParsedTy) -> bool {
+    match ty {
+        ParsedTy::List(_) | ParsedTy::Lambda { .. } | ParsedTy::AttrSet(_) | ParsedTy::Pred(_) => {
+            false
+        }
+        ParsedTy::Union(members) | ParsedTy::Intersection(members) => {
+            members.iter().all(|m| is_negatable(&m.0))
+        }
+        ParsedTy::TyVar(_)
+        | ParsedTy::Primitive(_)
+        | ParsedTy::Neg(_)
+        | ParsedTy::Top
+        | ParsedTy::Bottom
+        | ParsedTy::TypeOf(_)
+        | ParsedTy::TypeOfImport(_)
+        | ParsedTy::ImportType(..)
+        | ParsedTy::Param(_)
+        | ParsedTy::Return(_)
+        | ParsedTy::FieldAccess(..) => true,
+    }
+}

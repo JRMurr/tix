@@ -245,6 +245,7 @@ mkDerivation { name = "my-package"; src = ./.; }
 | `a -> b` | Function type (right-associative) |
 | `a \| b` | Union type |
 | `a & b` | Intersection type |
+| `~T` | Negation (atoms only: primitives, type vars, aliases of those; binds tighter than `&`) |
 | `a -> a is T` | Predicate type (`_ is T` if the param is not a type variable) |
 | `{ name: string, age: int }` | Closed attrset |
 | `{}` | Empty closed attrset |

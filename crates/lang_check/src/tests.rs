@@ -10831,3 +10831,127 @@ fn declared_pred_beats_inline() {
         assert!(result.is_ok(), "{call}: {:?}", result.err().map(|d| d.kind));
     }
 }
+
+// ==============================================================================
+// Negation types in annotations: `~T`
+// ==============================================================================
+
+const NEGATION_STUBS: &str = indoc! {"
+    type Nullable = int | null;
+    type NotNull = ~null;
+    val nonNull :: (a & ~null) -> a;
+    val notNullable :: ~Nullable -> string;
+    val notNullAlias :: NotNull -> string;
+    type Rec = { name: string };
+    val notRec :: ~Rec -> string;
+    val notNull :: a -> a is ~null;
+"};
+
+#[track_caller]
+fn check_with_negation_stubs(nix: &str) -> Result<(), TixDiagnosticKind> {
+    let registry = registry_from_tix(NEGATION_STUBS);
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    result.map(|_| ()).map_err(|diag| diag.kind)
+}
+
+#[test]
+fn negated_stub_param_accepts_other_types() {
+    for call in [
+        "nonNull 1",
+        "nonNull ''s''",
+        "notNullable ''s''",
+        "notNullAlias 1",
+    ] {
+        let result = check_with_negation_stubs(call);
+        assert!(result.is_ok(), "{call}: {result:?}");
+    }
+}
+
+#[test]
+fn negated_stub_param_rejects_negated_type() {
+    for call in [
+        "nonNull null",
+        "notNullable null",
+        "notNullable 1",
+        "notNullAlias null",
+    ] {
+        assert!(
+            check_with_negation_stubs(call).is_err(),
+            "{call} should be rejected"
+        );
+    }
+}
+
+#[test]
+fn negated_stub_param_keeps_generic_return() {
+    let registry = registry_from_tix(NEGATION_STUBS);
+    let root = get_inferred_root_with_aliases("nonNull 1", &registry);
+    assert_eq!(root.to_string(), "int");
+}
+
+/// The displayed type of a negation-annotated function parses back to itself.
+#[test]
+fn negated_annotation_display_round_trips() {
+    let registry = registry_from_tix(NEGATION_STUBS);
+    let shown = get_inferred_root_with_aliases("nonNull", &registry).to_string();
+    assert!(shown.contains('~'), "no negation in {shown}");
+
+    let reparsed = registry_from_tix(&format!("val g :: {shown};"));
+    let reshown = get_inferred_root_with_aliases("g", &reparsed).to_string();
+    assert_eq!(shown, reshown);
+}
+
+#[test]
+fn negated_doc_comment_param_rejects_null() {
+    let src = indoc! {"
+        let
+          /** type: f :: (a & ~null) -> a */
+          f = x: x;
+        in f null
+    "};
+    let (_, result) = check_str(src);
+    assert!(result.is_err(), "f null should be rejected");
+
+    let (_, result) = check_str(&src.replace("f null", "f 1"));
+    assert!(result.is_ok(), "f 1: {:?}", result.err().map(|d| d.kind));
+}
+
+/// No `~{..}`: a negated record is reported, not silently dropped.
+#[test]
+fn negated_record_annotation_warns() {
+    let src = indoc! {"
+        let
+          /** type: f :: ~{ name: string } -> int */
+          f = x: 1;
+        in f 1
+    "};
+    let diags = collect_diagnostics(src);
+    assert!(
+        diags.iter().any(|d| matches!(
+            &d.kind,
+            TixDiagnosticKind::AnnotationParseError { name, .. } if name == "f"
+        )),
+        "expected AnnotationParseError, got {:?}",
+        diags.iter().map(|d| &d.kind).collect::<Vec<_>>()
+    );
+}
+
+/// An alias that expands to a record can't be negated: it degrades to an
+/// unconstrained type rather than rejecting calls.
+#[test]
+fn negated_record_alias_degrades() {
+    for call in ["notRec 1", "notRec { name = ''n''; }"] {
+        let result = check_with_negation_stubs(call);
+        assert!(result.is_ok(), "{call}: {result:?}");
+    }
+}
+
+/// `a is ~null`: a true result rules null out.
+#[test]
+fn negated_stub_predicate_narrows_then_branch() {
+    let result = check_with_negation_stubs(indoc! {"
+        let f = x: if notNull x then x.count else 0;
+        in f null
+    "});
+    assert!(result.is_ok(), "{result:?}");
+}

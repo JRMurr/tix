@@ -1003,7 +1003,10 @@ fn collect_references_inner(ty: &ParsedTy, depth: usize, refs: &mut Vec<(SmolStr
         // Type-level operators: opaque references have no type alias refs,
         // but Param/Return/FieldAccess may contain them in their inner types.
         ParsedTy::TypeOf(_) | ParsedTy::TypeOfImport(_) | ParsedTy::ImportType(_, _) => {}
-        ParsedTy::Param(inner) | ParsedTy::Return(inner) | ParsedTy::Pred(inner) => {
+        ParsedTy::Param(inner)
+        | ParsedTy::Return(inner)
+        | ParsedTy::Pred(inner)
+        | ParsedTy::Neg(inner) => {
             collect_references_inner(&inner.0, depth, refs);
         }
         ParsedTy::FieldAccess(inner, _) => {
@@ -1129,6 +1132,10 @@ fn parsed_ty_to_output_ty_inner(
         ParsedTy::Pred(asserted) => {
             let asserted = recurse!(&asserted.0);
             OutputTy::Pred(arena.intern(asserted))
+        }
+        ParsedTy::Neg(inner) => {
+            let inner = recurse!(&inner.0);
+            OutputTy::Neg(arena.intern(inner))
         }
         ParsedTy::Top => OutputTy::Top,
         ParsedTy::Bottom => OutputTy::Bottom,

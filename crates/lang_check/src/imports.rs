@@ -721,6 +721,7 @@ fn collect_paths(ty: &ParsedTy, visit: &mut impl FnMut(&ParsedTy)) {
         ParsedTy::Param(inner)
         | ParsedTy::Return(inner)
         | ParsedTy::Pred(inner)
+        | ParsedTy::Neg(inner)
         | ParsedTy::FieldAccess(inner, _) => {
             collect_paths(&inner.0, visit);
         }

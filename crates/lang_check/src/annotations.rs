@@ -615,6 +615,10 @@ impl CheckCtx<'_> {
                 let asserted = self.intern_parsed_ty(&asserted.0, substitutions, st, memo);
                 self.alloc_concrete(Ty::Pred(asserted))
             }
+            ParsedTy::Neg(inner) => {
+                let inner = self.intern_parsed_ty(&inner.0, substitutions, st, memo);
+                self.negate_annotation(inner)
+            }
             ParsedTy::AttrSet(attr) => {
                 st.guard_depth += 1;
                 let mut fields = std::collections::BTreeMap::new();
@@ -745,6 +749,30 @@ impl CheckCtx<'_> {
                 // TODO: emit diagnostic
                 self.new_var()
             }
+        }
+    }
+
+    /// `~ty` for an annotation. Negation is only on atoms (see CLAUDE.md
+    /// narrowing notes): unions and intersections distribute (De Morgan), and
+    /// an alias that expands to a record, list or function degrades to a
+    /// fresh variable. The parser rejects such negations when written inline.
+    fn negate_annotation(&mut self, ty: TyId) -> TyId {
+        if self.types.is_var(ty) {
+            return self.alloc_concrete(Ty::Neg(ty));
+        }
+
+        match *self.types.concrete_ref(ty) {
+            Ty::Named(_, inner) => self.negate_annotation(inner),
+            Ty::Primitive(_) | Ty::Neg(_) => self.alloc_concrete(Ty::Neg(ty)),
+            Ty::Union(a, b) => {
+                let (a, b) = (self.negate_annotation(a), self.negate_annotation(b));
+                self.alloc_concrete(Ty::Inter(a, b))
+            }
+            Ty::Inter(a, b) => {
+                let (a, b) = (self.negate_annotation(a), self.negate_annotation(b));
+                self.alloc_concrete(Ty::Union(a, b))
+            }
+            _ => self.new_var(),
         }
     }
 

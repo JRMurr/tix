@@ -77,6 +77,7 @@ fn collect_typeof_names(ty: &ParsedTy, out: &mut HashSet<smol_str::SmolStr>) {
         ParsedTy::Param(inner)
         | ParsedTy::Return(inner)
         | ParsedTy::Pred(inner)
+        | ParsedTy::Neg(inner)
         | ParsedTy::FieldAccess(inner, _) => {
             collect_typeof_names(&inner.0, out);
         }
@@ -184,7 +185,9 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
                 .collect(),
         ),
         OutputTy::Named(_, inner) => output_ty_to_parsed_ty(arena, *inner),
-        OutputTy::Neg(_) => ParsedTy::Top, // approximation
+        OutputTy::Neg(inner) => {
+            ParsedTy::Neg(ParsedTyRef::from(output_ty_to_parsed_ty(arena, *inner)))
+        }
         OutputTy::Pred(asserted) => {
             ParsedTy::Pred(ParsedTyRef::from(output_ty_to_parsed_ty(arena, *asserted)))
         }
@@ -234,6 +237,10 @@ fn resolve_typeof_in_parsed_ty(
             resolve_typeof_in_parsed_ty(&inner.0, binding_types),
         )),
         ParsedTy::Pred(inner) => ParsedTy::Pred(ParsedTyRef::from(resolve_typeof_in_parsed_ty(
+            &inner.0,
+            binding_types,
+        ))),
+        ParsedTy::Neg(inner) => ParsedTy::Neg(ParsedTyRef::from(resolve_typeof_in_parsed_ty(
             &inner.0,
             binding_types,
         ))),

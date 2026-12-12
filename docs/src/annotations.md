@@ -93,6 +93,7 @@ Casing matters: lowercase names like `a` and `b` are generic type variables (imp
 | `a -> b` | Function (right-associative) |
 | `a \| b` | Union |
 | `a & b` | Intersection |
+| `~T` | Negation: any type except `T`. `T` must be a primitive, type variable, or alias of one (or a union/intersection of those); `~~T` is `T` |
 | `a -> a is T` | [Predicate](./type-system.md#predicate-types): returns `true` exactly when the argument is a `T`. Write `_ is T` when the parameter isn't a type variable |
 | `{ name: string, age: int }` | Closed attrset |
 | `{}` | Empty closed attrset |
@@ -106,12 +107,14 @@ Casing matters: lowercase names like `a` and `b` are generic type variables (imp
 | `Return(T)` | Return type of a function type (also on type variables) |
 | `T.key` | Field type from an attrset type (also on type variables) |
 
-Precedence (low to high): `->` then `|` then `&` then atoms. Use parens to override.
+Precedence (low to high): `->` then `|` then `&` then `~` then atoms. Use parens to override.
 
 ```
 (int | string) -> bool        # function from union to bool
 (int -> int) & (string -> string)  # intersection of two function types
 Param(typeof f)               # parameter type of f
+(a & ~null) -> a              # any non-null argument
+~(int | null)                 # same as ~int & ~null
 ```
 
 See [Cross-File Types](./cross-file-types.md) for details on `typeof`, type operators, and cross-file type imports.

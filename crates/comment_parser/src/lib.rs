@@ -132,10 +132,22 @@ pub fn parse_comment_text(source: &str) -> Result<Pairs<'_, Rule>, ParseError> {
 // TODO: might be worth caching this
 pub fn parse_and_collect(source: &str) -> Result<Vec<TypeDecl>, ParseError> {
     let pairs = parse_comment_text(source)?;
+    collect_type_decls(pairs).map_err(|e| collect_error_to_parse_error(source, e))
+}
 
-    // Collection errors (malformed parse tree) are logged as empty results
-    // since the caller (lang_check) already discards failures silently.
-    Ok(collect_type_decls(pairs).unwrap_or_default())
+/// Report a collection error (e.g. `~{..}`) like a syntax error, at its span.
+fn collect_error_to_parse_error(source: &str, err: CollectError) -> ParseError {
+    let variant = pest::error::ErrorVariant::CustomError {
+        message: err.message,
+    };
+    let span = err
+        .span
+        .and_then(|(start, end)| pest::Span::new(source, start, end));
+    let error = match span {
+        Some(span) => pest::error::Error::new_from_span(variant, span),
+        None => pest::error::Error::new_from_pos(variant, pest::Position::from_start(source)),
+    };
+    Box::new(error)
 }
 
 // =============================================================================
@@ -307,6 +319,9 @@ pub enum ParsedTy {
     /// enclosing lambda's argument is a `T`.
     #[debug("Pred({_0:?})")]
     Pred(ParsedTyRef),
+    /// Negation `~T`. Only on atoms: no `~{..}`, `~[..]` or `~(a -> b)`.
+    #[debug("Neg({_0:?})")]
+    Neg(ParsedTyRef),
     /// The top type (⊤) — supertype of all types. Written `any` in `.tix` files.
     Top,
     /// The bottom type (⊥) — subtype of all types. Written `never` in `.tix` files.
@@ -383,7 +398,10 @@ impl ParsedTy {
             // inferred types at check time, not parsed type variables.
             // Param/Return/FieldAccess recurse into their inner types.
             ParsedTy::TypeOf(_) | ParsedTy::TypeOfImport(_) | ParsedTy::ImportType(_, _) => {}
-            ParsedTy::Param(inner) | ParsedTy::Return(inner) | ParsedTy::Pred(inner) => {
+            ParsedTy::Param(inner)
+            | ParsedTy::Return(inner)
+            | ParsedTy::Pred(inner)
+            | ParsedTy::Neg(inner) => {
                 inner.0.collect_free_vars(set);
             }
             ParsedTy::FieldAccess(inner, _) => {
@@ -455,6 +473,9 @@ impl ParsedTy {
             ParsedTy::Pred(inner) => {
                 ParsedTy::Pred(ParsedTyRef::from(inner.0.rename_generics(suffix)))
             }
+            ParsedTy::Neg(inner) => {
+                ParsedTy::Neg(ParsedTyRef::from(inner.0.rename_generics(suffix)))
+            }
             ParsedTy::FieldAccess(inner, key) => ParsedTy::FieldAccess(
                 ParsedTyRef::from(inner.0.rename_generics(suffix)),
                 key.clone(),
@@ -480,7 +501,9 @@ impl ParsedTy {
             }
             ParsedTy::Intersection(members) => members.iter().any(|m| m.0.contains_union()),
             ParsedTy::TypeOf(_) | ParsedTy::TypeOfImport(_) | ParsedTy::ImportType(_, _) => false,
-            ParsedTy::Param(inner) | ParsedTy::Return(inner) => inner.0.contains_union(),
+            ParsedTy::Param(inner) | ParsedTy::Return(inner) | ParsedTy::Neg(inner) => {
+                inner.0.contains_union()
+            }
             ParsedTy::FieldAccess(inner, _) => inner.0.contains_union(),
         }
     }
@@ -595,6 +618,7 @@ impl ParsedTy {
             ParsedTy::List(inner)
             | ParsedTy::Param(inner)
             | ParsedTy::Return(inner)
+            | ParsedTy::Neg(inner)
             | ParsedTy::FieldAccess(inner, _) => search(inner),
             ParsedTy::Lambda { param, body } => search(param) || search(body),
             ParsedTy::AttrSet(attr) => {
@@ -684,6 +708,11 @@ macro_rules! known_ty {
             $($crate::ParsedTyRef::from($crate::known_ty!($member)),)+
         ])
     }};
+
+    // -- Negation: neg!(ty) -------------------------------------------------
+    (neg!($inner:tt)) => {
+        $crate::ParsedTy::Neg($crate::ParsedTyRef::from($crate::known_ty!($inner)))
+    };
 
     // -- Intersection: isect!(ty1, ty2, ...) --------------------------------
     (isect!($($member:tt),+ $(,)?)) => {{
@@ -1010,5 +1039,86 @@ mod conformance_tests {
         // "Parameter" should parse as a user_type reference, not Param
         assert_conformance("Parameter");
         assert_conformance("Returns");
+    }
+
+    // ---- Negation ----
+
+    #[test]
+    fn negation() {
+        for expr in [
+            "~int",
+            "~null",
+            "~a",
+            "~Foo",
+            "a & ~null",
+            "~(int | null)",
+            "~~a",
+            "~Config.name",
+            "(a & ~string) -> a",
+            "a -> a is ~null",
+        ] {
+            assert_conformance(expr);
+        }
+    }
+
+    #[test]
+    fn negation_binds_tighter_than_set_ops_and_arrows() {
+        assert_eq!(
+            parse_via_tix("a & ~null"),
+            known_ty!(isect!((# "a"), (neg!(null)))),
+        );
+        assert_eq!(
+            parse_via_tix("~int | string"),
+            known_ty!(union!((neg!(int)), string)),
+        );
+        assert_eq!(parse_via_tix("~int -> int"), known_ty!((neg!(int)) -> int),);
+    }
+
+    #[test]
+    fn negation_of_field_access() {
+        assert_eq!(
+            parse_via_tix("~Config.name"),
+            ParsedTy::Neg(
+                ParsedTy::FieldAccess(
+                    ParsedTy::TyVar(TypeVarValue::Reference("Config".into())).into(),
+                    "name".into(),
+                )
+                .into()
+            ),
+        );
+    }
+
+    #[test]
+    fn double_negation_cancels() {
+        assert_eq!(parse_via_tix("~~a"), known_ty!(# "a"));
+        assert_eq!(parse_via_tix("~(~int)"), known_ty!(int));
+    }
+
+    #[test]
+    fn negated_union_is_kept_for_de_morgan() {
+        assert_eq!(
+            parse_via_tix("~(int | null)"),
+            known_ty!(neg!((union!(int, null)))),
+        );
+    }
+
+    /// No `~{..}`, `~[..]` or `~(a -> b)`: negation is only on atoms.
+    #[test]
+    fn negated_constructor_rejected() {
+        for expr in [
+            "~{ name: string }",
+            "~[int]",
+            "~(int -> int)",
+            "~(int | [a])",
+        ] {
+            assert!(
+                parse_tix_file(&format!("val x :: {expr};")).is_err(),
+                "tix accepted {expr}"
+            );
+            assert!(
+                parse_and_collect(&format!("type: x :: {expr}")).is_err(),
+                "doc comment accepted {expr}"
+            );
+        }
     }
 }

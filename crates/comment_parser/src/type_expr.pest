@@ -14,7 +14,7 @@
 // out of this file.
 
 // A minimal arrow-based type expression, e.g. `Int -> String`, `[a] -> (a -> b) -> [b]`.
-// Precedence (lowest to highest): `->` > `|` > `&` > atoms.
+// Precedence (lowest to highest): `->` > `|` > `&` > `~` > atoms.
 //
 // A predicate `P -> S is T` may end the chain: the function returns `true`
 // iff its argument is a `T`. The subject `S` names the argument: `P`'s type
@@ -33,7 +33,13 @@ arrow_segment = { union_type }
 union_type    = { isect_type ~ ("|" ~ isect_type)* }
 
 // Intersection type: `{ foo: int } & { bar: string }`
-isect_type    = { postfix_type ~ ("&" ~ postfix_type)* }
+isect_type    = { neg_type ~ ("&" ~ neg_type)* }
+
+// Negation: `~null`, `~(int | null)`. Binds tighter than `&`, looser than
+// field access (`~Config.name` is `~(Config.name)`). The collector rejects
+// negated records, lists and functions.
+neg_type      = { neg_op* ~ postfix_type }
+neg_op        = { "~" }
 
 // Postfix field access: `Config.name`, `(typeof foo).key`
 postfix_type = { atom_type ~ ("." ~ field_access_key)* }
