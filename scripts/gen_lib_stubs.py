@@ -72,6 +72,12 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     ("attrsets", "getAttr"): "string -> { _: a, ... } -> a",
     ("attrsets", "listToAttrs"): "[{ name: string, value: a }] -> { _: a, ... }",
     ("attrsets", "isAttrs"): "a -> a is { ... }",
+    # Keep the input's field names: mapped fields share one value type,
+    # filtered fields become optional.
+    ("attrsets", "mapAttrs"): "(string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b)",
+    ("attrsets", "filterAttrs"): "(string -> a -> bool) -> (r & { _: a, ... }) -> Partial(r)",
+    (None, "mapAttrs"): "(string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b)",
+    (None, "filterAttrs"): "(string -> a -> bool) -> (r & { _: a, ... }) -> Partial(r)",
     # strings builtins
     ("strings", "replaceStrings"): "[string] -> [string] -> string -> string",
     # Top-level re-exports of the above

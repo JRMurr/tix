@@ -11905,3 +11905,58 @@ fn select_or_default_after_has_attr_on_pattern() {
         "let f = { revision, ... }@args: if args ? deps then args.deps or [ ] else [ ]; in f { revision = 1; }",
     );
 }
+
+// ==============================================================================
+// Key-preserving attrset builtins and lib stubs
+// ==============================================================================
+
+fn with_lib(body: &str) -> String {
+    format!("let\n  /** type: lib :: Lib */\n  lib = throw \"stub\";\nin\n{body}")
+}
+
+fn lib_root(body: &str) -> String {
+    get_inferred_root_with_aliases(&with_lib(body), &TypeAliasRegistry::with_builtins())
+        .normalize_vars()
+        .to_string()
+}
+
+fn lib_check(body: &str) -> Result<InferenceResult, Box<TixDiagnostic>> {
+    check_str_with_aliases(&with_lib(body), &TypeAliasRegistry::with_builtins()).1
+}
+
+#[test]
+fn builtin_map_attrs_keeps_fields() {
+    let ty = get_inferred_root("builtins.mapAttrs (n: v: toString v) { a = 1; b = true; }");
+    assert_eq!(ty.normalize_vars().to_string(), "{ a: string, b: string }");
+}
+
+#[test]
+fn builtin_map_attrs_rejects_unknown_field() {
+    let (_, result) = check_str("(builtins.mapAttrs (n: v: v) { a = 1; }).b");
+    result.expect_err("mapAttrs keeps exactly the input's fields");
+}
+
+#[test]
+fn lib_map_attrs_keeps_fields() {
+    assert_eq!(
+        lib_root("lib.mapAttrs (n: v: v + 1) { a = 1; b = 2; }"),
+        "{ a: int, b: int }"
+    );
+    assert_eq!(
+        lib_root("lib.attrsets.mapAttrs (n: v: n) { a = 1; }"),
+        "{ a: string }"
+    );
+}
+
+#[test]
+fn lib_filter_attrs_makes_fields_optional() {
+    assert_eq!(
+        lib_root(r#"lib.filterAttrs (n: v: v != 1) { a = 1; b = "x"; }"#),
+        "{ a?: int, b?: string }"
+    );
+}
+
+#[test]
+fn lib_map_attrs_rejects_unknown_field() {
+    lib_check("(lib.mapAttrs (n: v: v) { a = 1; }).b").expect_err("no field b");
+}

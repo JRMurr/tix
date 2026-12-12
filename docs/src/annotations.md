@@ -123,6 +123,8 @@ Partial(f) -> f -> f          # defaults for some of f's fields
 ~(int | null)                 # same as ~int & ~null
 ```
 
+`builtins.mapAttrs` and the shipped `lib.mapAttrs` / `lib.filterAttrs` stubs use these, so their results keep the input's field names: `builtins.mapAttrs (n: v: toString v) { a = 1; }` is `{ a: string }`, and `lib.filterAttrs` makes each field optional.
+
 See [Cross-File Types](./cross-file-types.md) for details on `typeof`, type operators, and cross-file type imports.
 
 ### Uppercase primitives

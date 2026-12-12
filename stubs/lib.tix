@@ -255,7 +255,7 @@ module lib {
     ## Filter an attribute set by removing all attributes for which the given
     ## predicate return false.
     @source nixpkgs:lib/attrsets.nix:662:17
-    val filterAttrs :: (string -> a -> bool) -> { _: a, ... } -> { _: a, ... };
+    val filterAttrs :: (string -> a -> bool) -> (r & { _: a, ... }) -> Partial(r);
     ## Filter an attribute set recursively by removing all attributes for
     ## which the given predicate return false.
     @source nixpkgs:lib/attrsets.nix:696:5
@@ -341,7 +341,7 @@ module lib {
     ## Apply a function to each element in an attribute set, creating a new
     ## attribute set.
     @source nixpkgs:lib/attrsets.nix:1015:3
-    val mapAttrs :: (string -> a -> b) -> { _: a, ... } -> { _: b, ... };
+    val mapAttrs :: (string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b);
     ## Like mapAttrs, except that it recursively applies itself to the leaf
     ## attributes of a potentially-nested attribute set: the second argument
     ## of the function will never be an attrset. Also, the first ...
@@ -1648,7 +1648,7 @@ module lib {
   val extendDerivation :: bool -> Any -> Derivation -> Derivation;
   val fileContents :: path -> string;
   val filter :: (a -> bool) -> [a] -> [a];
-  val filterAttrs :: (string -> a -> bool) -> { _: a, ... } -> { _: a, ... };
+  val filterAttrs :: (string -> a -> bool) -> (r & { _: a, ... }) -> Partial(r);
   val filterAttrsRecursive :: (string -> Any -> bool) -> { ... } -> { ... };
   val findFirst :: (a -> bool) -> b -> [a] -> (a | b);
   val findSingle :: (a -> bool) -> a -> a -> [a] -> a;
@@ -1723,7 +1723,7 @@ module lib {
   val makeSearchPath :: string -> [string] -> string;
   val makeSearchPathOutput :: string -> string -> [Derivation] -> string;
   val map :: (a -> b) -> [a] -> [b];
-  val mapAttrs :: (string -> a -> b) -> { _: a, ... } -> { _: b, ... };
+  val mapAttrs :: (string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b);
   val mapAttrsRecursive :: ([string] -> a -> b) -> { ... } -> { ... };
   val mapAttrsRecursiveCond :: ({ ... } -> bool) -> ([string] -> a -> b) -> { ... } -> { ... };
   val mapAttrsToList :: (string -> a -> b) -> { _: a, ... } -> [b];

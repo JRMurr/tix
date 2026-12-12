@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lang_ty::{AttrSetTy, PrimitiveTy, Ty};
+use lang_ty::{AttrSetTy, MapMods, PrimitiveTy, Ty};
 use smol_str::SmolStr;
 
 use super::{CheckCtx, InferenceError, TyId};
@@ -235,7 +235,7 @@ impl CheckCtx<'_> {
 
             // {_ : ty} builtins
             "groupBy" => synth_ty!(self; a => (a -> String) -> [a] -> { _ : [a] }),
-            "mapAttrs" => synth_ty!(self; a, b => (String -> a -> b) -> { _ : a } -> { _ : b }),
+            "mapAttrs" => Ok(self.synth_map_attrs()),
             "functionArgs" => synth_ty!(self; a, b => (a -> b) -> { _ : Bool }),
 
             // Complex attrset return types — named fields need manual construction.
@@ -303,6 +303,47 @@ impl CheckCtx<'_> {
     }
 
     /// (a -> bool) -> [a] -> {"right": [a], "wrong": [a]}
+    /// `(string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b)`:
+    /// the result keeps the input's field names.
+    fn synth_map_attrs(&mut self) -> TyId {
+        let (a, b, src) = (self.new_var(), self.new_var(), self.new_var());
+        let string = self.alloc_prim(PrimitiveTy::String);
+
+        let value_fn = self.alloc_concrete(Ty::Lambda { param: a, body: b });
+        let func = self.alloc_concrete(Ty::Lambda {
+            param: string,
+            body: value_fn,
+        });
+
+        let dyn_a = self.alloc_concrete(Ty::AttrSet(AttrSetTy {
+            fields: BTreeMap::new(),
+            dyn_ty: Some(a),
+            open: true,
+            optional_fields: BTreeSet::new(),
+        }));
+        let attrs = self.alloc_concrete(Ty::Inter(src, dyn_a));
+
+        let (key, value) = (self.new_mapper_local(), self.new_mapper_local());
+        let mapper_body = self.alloc_concrete(Ty::Lambda {
+            param: value,
+            body: b,
+        });
+        let mapper = self.alloc_concrete(Ty::Lambda {
+            param: key,
+            body: mapper_body,
+        });
+        let result = self.intern_map(src, mapper, MapMods::Keep);
+
+        let inner = self.alloc_concrete(Ty::Lambda {
+            param: attrs,
+            body: result,
+        });
+        self.alloc_concrete(Ty::Lambda {
+            param: func,
+            body: inner,
+        })
+    }
+
     fn synth_partition(&mut self) -> Result<TyId, InferenceError> {
         let a = self.new_var();
         let bool_ty = self.alloc_prim(PrimitiveTy::Bool);
