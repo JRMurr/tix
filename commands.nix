@@ -72,6 +72,23 @@ in
   # Generated stubs at ./.stubs, used by the LSP e2e test on real stubs.
   stubs = command "stubs" { } ''nix build .#stubs -o .stubs "$@"'';
 
+  # Diff the LSP golden responses of the working tree against a revision's
+  # (default HEAD). The revision's come from `checks.golden`, which cachix has
+  # for anything CI built.
+  # usage: dev golden-diff [rev]
+  golden-diff = command "golden-diff" { } ''
+    rev=$(git rev-parse "''${1:-HEAD}")
+    system=$(nix eval --raw --impure --expr builtins.currentSystem)
+    old=$(nix build --no-link --print-out-paths "git+file://$PWD?rev=$rev#checks.$system.golden")
+
+    new=$PWD/target/golden-new
+    GOLDEN_OUT="$new" cargo nextest run -p tix-lsp --test e2e_golden -E 'test(golden_fixtures)' \
+      --success-output never --failure-output never >/dev/null 2>&1 || true
+
+    git diff --no-index --stat "$old/fixtures" "$new/fixtures" || true
+    git diff --no-index "$old/fixtures" "$new/fixtures" || true
+  '';
+
   docs = command "docs" { } ''
     cd docs
     ${pkgs.mdbook-mermaid}/bin/mdbook-mermaid install .

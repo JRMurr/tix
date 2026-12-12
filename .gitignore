@@ -10,6 +10,9 @@ stubs/generated/
 # Generated VS Code settings for test fixtures
 test/nixos_fixture/.vscode/
 
+# LSP golden manifest over pinned nixpkgs: a local baseline, churns with the pin
+crates/lsp/tests/golden/nixpkgs-lib.hashes
+
 # mdbook build output
 docs/book/
 

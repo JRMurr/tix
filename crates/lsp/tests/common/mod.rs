@@ -357,11 +357,16 @@ impl LspTestHarness {
     /// Loads built-in stubs so lib type annotations are available. The
     /// directory is NOT deleted on drop — we don't own it.
     pub async fn with_root(root: PathBuf) -> Self {
+        Self::with_root_diagnostics(root, ClientDiagnostics::Push).await
+    }
+
+    /// Like [`Self::with_root`], with the given client diagnostics model.
+    pub async fn with_root_diagnostics(root: PathBuf, mode: ClientDiagnostics) -> Self {
         Self::start(
             TempProject::from_existing(root),
             TypeAliasRegistry::with_builtins(),
             None,
-            ClientDiagnostics::Push,
+            mode,
         )
         .await
     }

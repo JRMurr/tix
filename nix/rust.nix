@@ -105,6 +105,20 @@ let
     cargoNextestExtraArgs = "-E 'not kind(test)' --failure-output immediate --success-output never";
     HEGEL_TEST_CASES = "10000";
   });
+
+  # Full LSP golden responses over the `test/` fixtures. CI builds this for
+  # every commit and cachix keeps it, so `dev golden-diff <rev>` fetches a
+  # revision's responses instead of building it. Records only: the manifest
+  # comparison runs in the integration-test job.
+  rustGolden = craneLib.cargoNextest (checkArgs // {
+    pname = "tix-golden";
+    cargoArtifacts = checkArtifacts;
+    nativeBuildInputs = [ pkgs.cargo-nextest pkgs.nixfmt ];
+    cargoNextestExtraArgs = "-p tix-lsp --test e2e_golden -E 'test(golden_fixtures)' --success-output never";
+    UPDATE_GOLDEN = "1";
+    GOLDEN_OUT = placeholder "out";
+    doInstallCargoArtifacts = false;
+  });
 in
 {
   inherit rustPlatform;
@@ -121,5 +135,6 @@ in
     fmt = rustFmt;
     clippy = rustClippy;
     tests = rustTests;
+    golden = rustGolden;
   };
 }
