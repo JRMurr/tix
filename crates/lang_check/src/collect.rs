@@ -474,10 +474,12 @@ impl<'a> Canonicalizer<'a> {
             Positive => {
                 // Tautology detection: A ∨ ¬A = ⊤, drop both.
                 let concrete = remove_tautological_pairs(&self.arena, concrete);
+                let concrete = absorb_non_attrsets(&self.arena, concrete);
                 // Absorb open attrsets subsumed by more general open attrsets.
                 absorb_subsumed_union_members(concrete)
             }
             Negative => {
+                let concrete = narrow_non_attrsets(&mut self.arena, concrete);
                 // Merge multiple attrsets into one (intersection of records =
                 // record with all fields).
                 let concrete = merge_attrset_intersection(&mut self.arena, concrete);
@@ -733,7 +735,8 @@ impl<'a> Canonicalizer<'a> {
                         remove_tautological_pairs(&self.arena, c)
                     }
                     Negative => {
-                        let c = merge_attrset_intersection(&mut self.arena, concrete);
+                        let c = narrow_non_attrsets(&mut self.arena, concrete);
+                        let c = merge_attrset_intersection(&mut self.arena, c);
                         remove_redundant_negations(&self.arena, c)
                     }
                 };
@@ -771,6 +774,7 @@ impl<'a> Canonicalizer<'a> {
                     .filter(|m| !should_drop_filler(m, &self.cooccurring, self.table.len()))
                     .collect();
                 let had_concrete = !concrete.is_empty();
+                let concrete = absorb_non_attrsets(&self.arena, concrete);
                 let concrete = match polarity {
                     Positive => {
                         let c = remove_tautological_pairs(&self.arena, concrete);
@@ -1149,6 +1153,9 @@ fn factor_shared_from_intersection(arena: &mut TypeArena, members: Vec<OutputTy>
     // Build the intersection of remainders + non_unions.
     let mut intersection_parts: SmallVec<[OutputTy; 8]> = remainders;
     intersection_parts.extend(non_unions);
+    // `~{ ... } | { a?: b, ... } & { c?: d, ... }` reads better merged.
+    let intersection_parts: SmallVec<[OutputTy; 8]> =
+        merge_attrset_intersection(arena, intersection_parts.into_vec()).into();
 
     if intersection_parts.is_empty() {
         // All union members were shared — result is just the shared union.
@@ -1479,6 +1486,98 @@ fn simplify_union_neg_intersection(arena: &mut TypeArena, members: Vec<OutputTy>
     } else {
         result
     }
+}
+
+/// Drop union members covered by `~{ ... }` in the same union: in
+/// `~{ ... } | null`, `null` is already a non-attrset. Other negations keep
+/// their covered members (`int | ~null` says more than `~null`).
+fn absorb_non_attrsets(arena: &TypeArena, members: Vec<OutputTy>) -> Vec<OutputTy> {
+    let any_attrset = members.iter().find_map(|m| match m {
+        OutputTy::Neg(inner) if is_any_attrset(&arena[*inner]) => Some(&arena[*inner]),
+        _ => None,
+    });
+    let Some(any_attrset) = any_attrset else {
+        return members;
+    };
+
+    let covered: SmallVec<[bool; 8]> = members
+        .iter()
+        .map(|m| are_output_types_disjoint(m, any_attrset))
+        .collect();
+
+    members
+        .into_iter()
+        .zip(covered)
+        .filter_map(|(m, c)| (!c).then_some(m))
+        .collect()
+}
+
+/// In an intersection, narrow `~{ ... }` inside unions by a member `W` of
+/// known constructors: `(X | ~{ ... }) & W` is `(X | N) & W`, where `N` is
+/// the non-attrset part of `W`. So
+/// `{ x: a, ... } & ({ y?: b, ... } | ~{ ... })` is `{ x: a, ... } & { y?: b, ... }`
+/// and `({ a?: b, ... } | ~{ ... }) & ({ c: d, ... } | null)` factors to
+/// `null | { a?: b, ... } & { c: d, ... }`.
+fn narrow_non_attrsets(arena: &mut TypeArena, members: Vec<OutputTy>) -> Vec<OutputTy> {
+    let Some(non_attrsets) = members.iter().find_map(|m| known_non_attrsets(arena, m)) else {
+        return members;
+    };
+
+    members
+        .into_iter()
+        .map(|m| {
+            let OutputTy::Union(union_members) = &m else {
+                return m;
+            };
+            let is_non_attrset = |r: &TyRef| matches!(&arena[*r], OutputTy::Neg(inner) if is_any_attrset(&arena[*inner]));
+            if !union_members.iter().any(is_non_attrset) {
+                return m;
+            }
+
+            let mut narrowed: Vec<TyRef> = union_members
+                .iter()
+                .copied()
+                .filter(|r| !is_non_attrset(r))
+                .collect();
+            for ty in &non_attrsets {
+                let r = arena.intern(ty.clone());
+                if !narrowed.contains(&r) {
+                    narrowed.push(r);
+                }
+            }
+            match narrowed.len() {
+                1 => arena[narrowed[0]].clone(),
+                _ => OutputTy::Union(narrowed),
+            }
+        })
+        .collect()
+}
+
+/// The non-attrset members of `ty` if every member's constructor is known:
+/// `[]` for a record, `[null]` for `{ c: d, ... } | null`.
+fn known_non_attrsets(arena: &TypeArena, ty: &OutputTy) -> Option<Vec<OutputTy>> {
+    let members: Vec<&OutputTy> = match ty {
+        OutputTy::Union(refs) => refs.iter().map(|r| &arena[*r]).collect(),
+        other => vec![other],
+    };
+
+    let mut non_attrsets = Vec::new();
+    for m in members {
+        match m {
+            OutputTy::AttrSet(_) | OutputTy::Map { .. } => {}
+            OutputTy::Primitive(_)
+            | OutputTy::StrLit(_)
+            | OutputTy::List(_)
+            | OutputTy::Lambda { .. } => non_attrsets.push(m.clone()),
+            _ => return None,
+        }
+    }
+    Some(non_attrsets)
+}
+
+/// `{ ... }`: every attrset.
+fn is_any_attrset(ty: &OutputTy) -> bool {
+    matches!(ty, OutputTy::AttrSet(attr) if attr.open && attr.fields.is_empty() && attr.dyn_ty.is_none())
 }
 
 /// Flatten a nested composite type (union or intersection) and deduplicate

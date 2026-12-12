@@ -651,6 +651,8 @@ impl CheckCtx<'_> {
                 );
                 let disc_a = discriminant_matches(sub, a_ty);
                 let disc_b = discriminant_matches(sub, b_ty);
+                let neg_a = matches!(a_ty, Ty::Neg(_));
+                let neg_b = matches!(b_ty, Ty::Neg(_));
 
                 match (disjoint_a, disjoint_b) {
                     (true, false) => self.constrain(sub_id, b),
@@ -676,6 +678,16 @@ impl CheckCtx<'_> {
                             self.constrain(sub_id, a)
                         } else if disc_b && !disc_a {
                             self.constrain(sub_id, b)
+                        } else if !disc_a && !disc_b && neg_a != neg_b {
+                            // Prefer the positive side: in
+                            // `({ d?: e, ... } | ~{ ... }) | ~{ d: f, ... }`
+                            // (an `or` select under `? d`), a record fits the
+                            // left. One member is never stricter than both.
+                            if neg_b {
+                                self.constrain(sub_id, a)
+                            } else {
+                                self.constrain(sub_id, b)
+                            }
                         } else {
                             // Can't route deterministically — constrain to both.
                             // Sound but over-constraining.
@@ -728,6 +740,10 @@ impl CheckCtx<'_> {
                 self.is_disjoint_from_member(sub, *x, mode, depth + 1)
                     && self.is_disjoint_from_member(sub, *y, mode, depth + 1)
             }
+            // A record is never a `~{ ... }` (the `or` select's non-attrset side).
+            Ty::Neg(inner) => {
+                matches!(sub, Ty::AttrSet(_) | Ty::Map { .. }) && self.is_any_attrset(*inner)
+            }
             Ty::AttrSet(sup_attr) => {
                 if mode == Disjointness::Full && are_types_disjoint(sub, member_ty) {
                     return true;
@@ -758,6 +774,15 @@ impl CheckCtx<'_> {
             }
             _ => are_types_disjoint(sub, member_ty),
         }
+    }
+
+    /// `{ ... }`: every attrset.
+    fn is_any_attrset(&self, ty: TyId) -> bool {
+        matches!(
+            self.types.storage.get(self.unwrap_named(ty)),
+            TypeEntry::Concrete(Ty::AttrSet(attr))
+                if attr.open && attr.fields.is_empty() && attr.dyn_ty.is_none()
+        )
     }
 
     /// Whether a record field's type is a tag: literal strings only.

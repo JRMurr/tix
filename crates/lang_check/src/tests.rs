@@ -4811,6 +4811,63 @@ fn select_or_default_open_attrset() {
     }
 }
 
+/// `or` catches a select through a non-attrset: `null.a or 1` is `1`.
+#[test]
+fn select_or_default_on_null() {
+    assert_eq!(get_inferred_root("null.a or 1"), expected_ty!(Int));
+    assert_eq!(get_inferred_root("(1).a.b or 2"), expected_ty!(Int));
+}
+
+/// A dynamic `or` select on a maybe-null value is not an error.
+#[test]
+fn select_or_default_dynamic_on_nullable() {
+    let nix_src = "t: k: let u = if t == null then null else t; in u.${k} or u";
+    get_inferred_root(nix_src);
+}
+
+/// A lambda using its param only via `or` accepts non-attrsets.
+#[test]
+fn select_or_default_param_accepts_non_attrset() {
+    let ty = get_inferred_root(r#"v: v.type or null"#);
+    assert_eq!(ty.to_string(), "({ type?: a, ... } | ~{ ... }) -> null");
+
+    let nix_src = r#"(v: v.type or null) "s""#;
+    assert_eq!(get_inferred_root(nix_src), expected_ty!(Null));
+
+    let nix_src = r#"(v: v.type or null) null"#;
+    assert_eq!(get_inferred_root(nix_src), expected_ty!(Null));
+
+    let nix_src = r#"(v: v.type or null) { type = 1; }"#;
+    assert_eq!(get_inferred_root(nix_src).to_string(), "null | int");
+}
+
+/// `or` keeps the field type when the set is known to be an attrset.
+#[test]
+fn select_or_default_param_keeps_field_type() {
+    let nix_src = r#"let f = v: v.type or null; in f { type = 1; }"#;
+    let ty = get_inferred_root(nix_src);
+    assert_eq!(ty.to_string(), "int");
+}
+
+/// A param also used as an attrset shows as one record; `null` is folded
+/// into `~{ ... }`.
+#[test]
+fn select_or_default_param_display() {
+    let ty = get_inferred_root("v: [ v.x (v.type or null) ]");
+    let (param, _) = unwrap_lambda(&ty);
+    assert_eq!(param.to_string(), "{ type?: a, x: b, ... }");
+
+    let ty = get_inferred_root("v: if v == null then 1 else v.a or 2");
+    assert_eq!(ty.to_string(), "({ a?: int, ... } | ~{ ... }) -> int");
+}
+
+/// `null ? a` is `false`, not an error.
+#[test]
+fn has_attr_on_non_attrset() {
+    assert_eq!(get_inferred_root("null ? a"), expected_ty!(Bool));
+    assert_eq!(get_inferred_root(r#"(v: v ? a) "s""#), expected_ty!(Bool));
+}
+
 // ==============================================================================
 // Type narrowing — null guards
 // ==============================================================================
@@ -10554,21 +10611,21 @@ fn inferred_predicate(nix: &str) -> String {
 
 #[test]
 fn has_field_lambda_infers_predicate() {
-    // `v ? f` itself requires an attrset, hence the `{ ... }` param.
+    // `v ? f` accepts any value (`null ? f` is `false`).
     assert_eq!(
         inferred_predicate("v: v ? _nargs"),
-        "{ ... } -> _ is { _nargs: a, ... }"
+        "a -> a is { _nargs: b, ... }"
     );
 }
 
 #[test]
 fn conjunction_lambda_infers_intersection_predicate() {
     let ty = inferred_predicate("v: builtins.isAttrs v && v ? _nargs");
-    assert!(ty.ends_with("-> _ is { _nargs: a, ... }"), "{ty}");
+    assert!(ty.ends_with("-> a is { _nargs: b, ... }"), "{ty}");
 
     let ty = inferred_predicate("v: v ? a && v ? b");
     assert!(
-        ty.ends_with("-> _ is { a: b, ... } & { b: c, ... }"),
+        ty.ends_with("-> a is { a: b, ... } & { b: c, ... }"),
         "{ty}"
     );
 }
@@ -11829,4 +11886,22 @@ fn union_mismatch_shows_value_literal_in_field() {
         .kind;
     let msg = err.to_string();
     assert!(msg.contains(r#""boool""#), "expected `\"boool\"` in: {msg}");
+}
+
+/// A record flowing into an `or` select behind `isAttrs` routes to the
+/// record member, not `~{ ... }`.
+#[test]
+fn select_or_default_after_is_attrs() {
+    let nix_src = r#"(s: if builtins.isAttrs s then s.type or "" else s) { a = 1; }"#;
+    get_inferred_root(nix_src);
+}
+
+/// An `or` select on a `?`-narrowed pattern param routes the param's record
+/// to the select's record member, not to the else-side `~{ deps: _ }`.
+#[test]
+fn select_or_default_after_has_attr_on_pattern() {
+    get_inferred_root("{ revision, ... }@args: if args ? deps then args.deps or [ ] else 2");
+    get_inferred_root(
+        "let f = { revision, ... }@args: if args ? deps then args.deps or [ ] else [ ]; in f { revision = 1; }",
+    );
 }

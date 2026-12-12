@@ -257,6 +257,20 @@ The `...` in the inferred type means "and maybe other fields." This is how Nix's
 greet = { name, ... }: "hello ${name}";
 ```
 
+## Select with default (`or`)
+
+`e.a or d` is `d` whenever `e.a` is missing, including when `e` (or any step of a longer path) is not an attrset: `null.a or 1` is `1`. So `or` accepts any value; the param shows the shape it reads, unioned with `~{ ... }` (any non-attrset):
+
+```nix
+# v :: { type?: a, ... } | ~{ ... }
+typeOf = v: v.type or null;
+
+typeOf { type = "x"; }   # "x"
+typeOf "str"             # null
+```
+
+Likewise `e ? a` accepts any value (`null ? a` is `false`).
+
 ## Optional fields (pattern defaults)
 
 When a lambda pattern has fields with defaults (`? value`), those fields are marked as optional in the inferred type. Callers can omit optional fields without triggering a missing-field error.

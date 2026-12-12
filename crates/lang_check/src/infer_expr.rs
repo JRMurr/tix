@@ -65,6 +65,18 @@ impl CheckCtx<'_> {
         }))
     }
 
+    /// What a select through `attr` demands of the set. With `or`, a
+    /// non-attrset set is fine too (`null.a or 1` is `1`): `attr | ~{ ... }`.
+    fn selectable(&mut self, attr: TyId, has_default: bool) -> TyId {
+        if !has_default {
+            return attr;
+        }
+
+        let any_attr = self.alloc_empty_open_attrset();
+        let non_attr = self.alloc_concrete(Ty::Neg(any_attr));
+        self.alloc_concrete(Ty::Union(attr, non_attr))
+    }
+
     /// Allocate an open attrset type with a single field `{ field: field_ty, ... }`.
     pub(crate) fn alloc_single_field_open_attrset(
         &mut self,
@@ -386,6 +398,7 @@ impl CheckCtx<'_> {
                                 open: true,
                                 optional_fields: BTreeSet::new(),
                             }));
+                            let dyn_attr = self.selectable(dyn_attr, has_default);
                             self.constrain_at(set_ty, dyn_attr)?;
                             return Ok(dyn_ty);
                         }
@@ -403,6 +416,7 @@ impl CheckCtx<'_> {
                         open: true, // there may be more fields
                         optional_fields,
                     }));
+                    let field_attr = self.selectable(field_attr, has_default);
                     self.constrain_at(set_ty, field_attr)?;
 
                     // Register a has-field obligation so that resolve_pending can
@@ -466,7 +480,7 @@ impl CheckCtx<'_> {
             }
 
             Expr::HasAttr { set, attrpath } => {
-                let set_ty = self.infer_expr(set)?;
+                self.infer_expr(set)?;
 
                 // Infer attrpath elements so their expr→type slots are
                 // populated (needed for LSP hover/completions on the key).
@@ -476,10 +490,7 @@ impl CheckCtx<'_> {
                     self.constrain_at(attr_ty, str_ty)?;
                 }
 
-                // Constrain set_ty to be an (open) attrset.
-                let any_attr = self.alloc_empty_open_attrset();
-                self.constrain_at(set_ty, any_attr)?;
-
+                // No constraint on `set`: `null ? a` is `false`.
                 Ok(self.alloc_prim(PrimitiveTy::Bool))
             }
 

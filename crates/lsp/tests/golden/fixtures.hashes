@@ -1,7 +1,7 @@
 7c2b90eee2706910  ascii-table.nix.json
 1880d5bbd39625ea  basic.nix.json
 e40f35e13f55e49a  basic_let.nix.json
-6e6f097689f7115b  hasattr_narrowing.nix.json
+f54658e27dbd1a27  hasattr_narrowing.nix.json
 ee5274a02ad2a494  ignore.nix.json
 7394060a903a9a82  import/barrel.nix.json
 9649744e1a4ee0c4  import/default.nix.json
@@ -22,11 +22,11 @@ a9ed7b67a25e9bbb  nixos_fixture/common/homemanager/default.nix.json
 301e802e1cd0fc65  nixos_module.nix.json
 0ebd06c83cec0106  nocheck.nix.json
 f221af8f00544cbc  null.nix.json
-8b6618c962d9c8ec  null_default.nix.json
+66925a61d116e6ba  null_default.nix.json
 eb90e92e6494564c  overload.nix.json
 50c60d52c673c01e  rec.nix.json
 19571ff39841e885  rec_fun.nix.json
-357bd616f89e71b7  regress/bwrap_false_positive/bwrap.nix.json
+3c01068b8b95ce40  regress/bwrap_false_positive/bwrap.nix.json
 4038f346f6c7d489  regress/bwrap_false_positive/network.nix.json
 683b8e681117f9c9  regress/narrow_null_guard.nix.json
 e98900ba78b5f7cd  regress/null_default_call.nix.json
