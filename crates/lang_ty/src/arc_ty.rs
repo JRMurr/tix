@@ -27,6 +27,10 @@ pub enum OutputTy {
     #[debug("{_0:?}")]
     Primitive(PrimitiveTy),
 
+    /// Literal string type `"a"`. Displayed quoted, with `"` and `\\` escaped.
+    #[debug("StrLit({_0:?})")]
+    StrLit(smol_str::SmolStr),
+
     #[debug("List({_0:?})")]
     List(TyRef),
 
@@ -108,6 +112,7 @@ impl Ord for OutputTy {
                 OutputTy::Extern(_) => 11,
                 OutputTy::Pred(_) => 12,
                 OutputTy::Map { .. } => 13,
+                OutputTy::StrLit(_) => 14,
             }
         }
 
@@ -121,6 +126,7 @@ impl Ord for OutputTy {
                 Ordering::Equal
             }
             (OutputTy::Primitive(a), OutputTy::Primitive(b)) => a.cmp(b),
+            (OutputTy::StrLit(a), OutputTy::StrLit(b)) => a.cmp(b),
             (OutputTy::TyVar(a), OutputTy::TyVar(b)) => a.cmp(b),
             (OutputTy::List(a), OutputTy::List(b)) => a.cmp(b),
             (
@@ -180,6 +186,20 @@ pub(crate) fn tyvar_name(idx: u32) -> String {
     } else {
         format!("{letter}{suffix}")
     }
+}
+
+/// `"a\"b"`: a literal string type as written in type syntax.
+pub fn quote_str_lit(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for c in text.chars() {
+        if matches!(c, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Lambda params need parens if they are themselves lambdas, unions, or intersections.
@@ -303,6 +323,7 @@ impl OutputTy {
         match self {
             OutputTy::TyVar(_)
             | OutputTy::Primitive(_)
+            | OutputTy::StrLit(_)
             | OutputTy::Bottom
             | OutputTy::Top
             | OutputTy::Extern(_) => self.clone(),
@@ -347,6 +368,7 @@ impl OutputTy {
         match self {
             OutputTy::TyVar(_)
             | OutputTy::Primitive(_)
+            | OutputTy::StrLit(_)
             | OutputTy::Bottom
             | OutputTy::Top
             | OutputTy::Extern(_) => {}
@@ -385,6 +407,7 @@ impl OutputTy {
         match self {
             OutputTy::TyVar(_)
             | OutputTy::Primitive(_)
+            | OutputTy::StrLit(_)
             | OutputTy::Bottom
             | OutputTy::Top
             | OutputTy::Extern(_) => ControlFlow::Continue(()),

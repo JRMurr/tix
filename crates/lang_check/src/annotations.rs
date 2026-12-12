@@ -17,6 +17,7 @@ use lang_ty::{OutputTy, OwnedTy, TyRef, TypeArena};
 use rustc_hash::FxHashMap as HashMap;
 use smol_str::SmolStr;
 
+use crate::type_table::LitOrigin;
 use crate::{uppercase_primitive_alias, CheckCtx, LocatedError, Polarity, Ty, TyId, Warning};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -105,6 +106,7 @@ impl CheckCtx<'_> {
         let result = match &arena[ty] {
             OutputTy::TyVar(n) => *var_map.entry(*n).or_insert_with(|| self.new_var()),
             OutputTy::Primitive(prim) => self.alloc_prim(*prim),
+            OutputTy::StrLit(text) => self.types.alloc_str_lit(text.clone(), LitOrigin::Declared),
             OutputTy::List(inner) => {
                 let inner = *inner;
                 let elem = self.intern_output_ty_inner(arena, inner, var_map, ref_cache);
@@ -611,6 +613,7 @@ impl CheckCtx<'_> {
                 }
             }
             ParsedTy::Primitive(prim) => self.alloc_prim(*prim),
+            ParsedTy::StrLit(text) => self.types.alloc_str_lit(text.clone(), LitOrigin::Declared),
             // List/Lambda/AttrSet are the constructors that guard alias
             // recursion: a back-reference beneath one of them denotes a
             // finite, well-formed recursive type.
@@ -787,7 +790,7 @@ impl CheckCtx<'_> {
 
         match *self.types.concrete_ref(ty) {
             Ty::Named(_, inner) => self.negate_annotation(inner),
-            Ty::Primitive(_) | Ty::Neg(_) => self.alloc_concrete(Ty::Neg(ty)),
+            Ty::Primitive(_) | Ty::StrLit(_) | Ty::Neg(_) => self.alloc_concrete(Ty::Neg(ty)),
             Ty::Union(a, b) => {
                 let (a, b) = (self.negate_annotation(a), self.negate_annotation(b));
                 self.alloc_concrete(Ty::Inter(a, b))

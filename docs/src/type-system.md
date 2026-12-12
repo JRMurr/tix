@@ -68,6 +68,22 @@ xs = [ 1 "two" null ];
 
 Unlike Rust enums or Haskell sum types, unions don't need to be declared upfront — they're inferred automatically from the code.
 
+## Literal types
+
+A literal string type such as `"circle"` holds only that string. It is a subtype of `string`, so it goes anywhere a `string` does. Declare one in an annotation or stub to restrict a value to a fixed set of strings:
+
+```nix
+# type Shape = "circle" | "rect";
+# val area :: Shape -> int;
+
+area "circle"   # ok
+area "square"   # error: type mismatch
+```
+
+Every string literal expression has its literal type, so the check above is exact. Inferred types still show it as `string` (`{ name = "hi"; }` is `{ name: string }`); literal types written in annotations and stubs show as written.
+
+A string with interpolation (`"${x}"`) is a `string`. Comparing against a literal [narrows](#type-narrowing): in `if x == "circle" then a else b`, `x` is `"circle"` in `a` and `~"circle"` in `b`.
+
 ## Type narrowing
 
 When a condition checks whether a variable is `null`, has a specific field, or is a particular type, tix narrows the variable's type in each branch. This prevents false errors from idiomatic guard patterns.
@@ -112,6 +128,7 @@ Structural predicates (`isAttrs`, `isList`, `isFunction`) narrow in the then-bra
 ### Supported narrowing conditions
 
 - `x == null` / `null == x` / `x != null` / `null != x`
+- `x == "lit"` / `"lit" == x` (and `!=`) — narrows x to `"lit"` in the then-branch, `~"lit"` in the else-branch
 - `isNull x` / `builtins.isNull x`
 - `isString x` / `builtins.isString x` / `lib.isString x` (and similarly for all `is*` builtins)
 - `x ? field` / `builtins.hasAttr "field" x` — narrows x to have the field in then-branch, not have it in else-branch

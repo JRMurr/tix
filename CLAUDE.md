@@ -156,6 +156,7 @@ Tix extends SimpleSub with BAS (Boolean-Algebraic Subtyping): negation types (`N
 - `builtins.isNull x`, `builtins.isString x`, `isInt`, `isFloat`, `isBool`, `isPath` → then: `α ∧ T`, else: `α ∧ ¬T`
 - `builtins.isAttrs x`, `isList x`, `isFunction x` → then-branch only (no `¬{..}` representation)
 - `x == null` / `null == x` → then: `α ∧ Null`, else: `α ∧ ¬Null`
+- `x == "lit"` / `"lit" == x` → then: `α ∧ "lit"`, else: `α ∧ ¬"lit"`
 - `x ? attr` / `builtins.hasAttr "attr" x` → then: `α ∧ {attr: β_fresh}`, else: `α ∧ ¬{attr: ⊤}`
 - `!cond` → flips then/else narrowings
 - `a && b` → combines then-branch narrowings; `a || b` → combines else-branch narrowings
@@ -239,6 +240,7 @@ mkDerivation { name = "my-package"; src = ./.; }
 | Syntax | Meaning |
 |--------|---------|
 | `int`, `string`, `bool`, `float`, `path`, `null` | Primitives |
+| `"a"` | Literal string type (`\"`, `\\` escapes); subtype of `string` |
 | `a`, `b` (lowercase) | Implicit generic type variables |
 | `Foo` (uppercase) | Reference to a type alias |
 | `[a]` | List type |

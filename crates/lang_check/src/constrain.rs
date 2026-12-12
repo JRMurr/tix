@@ -36,7 +36,7 @@ use crate::storage::TypeEntry;
 use lang_ty::{
     arc_ty::OutputTy,
     disjoint::{are_shapes_disjoint, ConstructorShape},
-    AttrSetTy, OwnedTy, Ty, TyRef, TypeArena,
+    AttrSetTy, OwnedTy, PrimitiveTy, Ty, TyRef, TypeArena,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -92,6 +92,12 @@ impl CheckCtx<'_> {
         // lambda whose argument it does not describe (`x: isCommand y`).
         let sub = self.demote_pred(sub);
         let sup = self.demote_pred(sup);
+
+        // A string literal expression's type bounds others from below only.
+        // Where `constrain_equal` (or an annotation check) makes it an upper
+        // bound, it stands for `string`: `"a" < "b"` must not require
+        // `"b" <: "a"`.
+        let sup = self.demote_value_lit(sup);
 
         // Reflexivity: identical ids are trivially subtypes.
         if sub == sup {
@@ -170,6 +176,15 @@ impl CheckCtx<'_> {
         }
 
         self.alloc_prim(lang_ty::PrimitiveTy::Bool)
+    }
+
+    /// `string` if `ty` is the literal type of a string literal expression.
+    fn demote_value_lit(&mut self, ty: TyId) -> TyId {
+        if !self.types.storage.is_value_lit(ty) {
+            return ty;
+        }
+
+        self.alloc_prim(PrimitiveTy::String)
     }
 
     /// Structural subtyping between two concrete types.
@@ -297,6 +312,10 @@ impl CheckCtx<'_> {
             (Ty::Primitive(p1), Ty::Primitive(p2)) if p1 == p2 => Ok(()),
             // Primitive subtyping: Int <: Number, Float <: Number.
             (Ty::Primitive(p1), Ty::Primitive(p2)) if p1.is_subtype_of(p2) => Ok(()),
+
+            // Literal strings: `"a" <: "a"` and `"a" <: string`.
+            (Ty::StrLit(a), Ty::StrLit(b)) if a == b => Ok(()),
+            (Ty::StrLit(_), Ty::Primitive(PrimitiveTy::String)) => Ok(()),
 
             // ── Negation rules (BAS) ────────────────────────────────────────
             //
@@ -979,10 +998,13 @@ fn is_concrete_compatible(sub: &Ty<TyId>, target: &TypeEntry) -> bool {
 }
 
 /// Check if two types have the same top-level constructor (discriminant).
-/// A Map is a record.
+/// A Map is a record; a literal string is a primitive.
 fn discriminant_matches(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
     let record_or_map = |ty: &Ty<TyId>| matches!(ty, Ty::AttrSet(_) | Ty::Map { .. });
-    std::mem::discriminant(a) == std::mem::discriminant(b) || (record_or_map(a) && record_or_map(b))
+    let prim_or_lit = |ty: &Ty<TyId>| matches!(ty, Ty::Primitive(_) | Ty::StrLit(_));
+    std::mem::discriminant(a) == std::mem::discriminant(b)
+        || (record_or_map(a) && record_or_map(b))
+        || (prim_or_lit(a) && prim_or_lit(b))
 }
 
 /// Check whether two concrete types are provably disjoint (their intersection
@@ -1010,6 +1032,7 @@ fn are_types_disjoint(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
 
     let a_shape = match a {
         Ty::Primitive(p) => ConstructorShape::Primitive(*p),
+        Ty::StrLit(text) => ConstructorShape::StrLit(text),
         Ty::Map { .. } => map_shape(),
         Ty::AttrSet(attr) => {
             a_keys = attr.fields.keys().cloned().collect();
@@ -1027,6 +1050,7 @@ fn are_types_disjoint(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
 
     let b_shape = match b {
         Ty::Primitive(p) => ConstructorShape::Primitive(*p),
+        Ty::StrLit(text) => ConstructorShape::StrLit(text),
         Ty::Map { .. } => map_shape(),
         Ty::AttrSet(attr) => {
             b_keys = attr.fields.keys().cloned().collect();

@@ -86,6 +86,7 @@ Casing matters: lowercase names like `a` and `b` are generic type variables (imp
 | Syntax | Meaning |
 |--------|---------|
 | `int`, `string`, `bool`, `float`, `path`, `null` | Primitives |
+| `"circle"` | [Literal string](./type-system.md#literal-types): only that string. Escape `"` and `\` with `\` |
 | `Int`, `String`, `Bool`, `Float`, `Path`, `Null` | Uppercase aliases (same as lowercase) |
 | `a`, `b` (lowercase) | Generic type variables |
 | `Foo` (uppercase) | Type alias reference |
@@ -93,7 +94,7 @@ Casing matters: lowercase names like `a` and `b` are generic type variables (imp
 | `a -> b` | Function (right-associative) |
 | `a \| b` | Union |
 | `a & b` | Intersection |
-| `~T` | Negation: any type except `T`. `T` must be a primitive, type variable, or alias of one (or a union/intersection of those); `~~T` is `T` |
+| `~T` | Negation: any type except `T`. `T` must be a primitive, literal string, type variable, or alias of one (or a union/intersection of those); `~~T` is `T` |
 | `a -> a is T` | [Predicate](./type-system.md#predicate-types): returns `true` exactly when the argument is a `T`. Write `_ is T` when the parameter isn't a type variable |
 | `{ name: string, age: int }` | Closed attrset |
 | `{}` | Empty closed attrset |
@@ -106,7 +107,7 @@ Casing matters: lowercase names like `a` and `b` are generic type variables (imp
 | `Param(T)` | Parameter type of a function type (also on type variables) |
 | `Return(T)` | Return type of a function type (also on type variables) |
 | `T.key` | Field type from an attrset type (also on type variables) |
-| `Map(R, k -> a -> T)` | `R`'s fields, each of type `T`: `k` is the key (`string`), `a` the field's type. Optionality and openness come from `R` |
+| `Map(R, k -> a -> T)` | `R`'s fields, each of type `T`: `k` is the key (the literal `"name"`; `string` for a dynamic field), `a` the field's type. Optionality and openness come from `R` |
 | `Partial(R)` | `R` with every named field optional |
 | `Required(R)` | `R` with every named field required |
 

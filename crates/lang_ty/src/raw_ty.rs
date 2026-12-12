@@ -30,6 +30,7 @@ pub struct RecursiveParams {
 pub enum RawTy {
     TyVar(u32),
     Primitive(PrimitiveTy),
+    StrLit(SmolStr),
     List(Box<RawTy>),
     Lambda { param: Box<RawTy>, body: Box<RawTy> },
     AttrSet(BTreeMap<SmolStr, RawTy>),
@@ -102,7 +103,10 @@ impl RawTy {
     pub fn has_non_primitive_lambda_param(&self) -> bool {
         match self {
             RawTy::Lambda { param, body } => {
-                let bad_param = !matches!(param.as_ref(), RawTy::Primitive(_) | RawTy::TyVar(_));
+                let bad_param = !matches!(
+                    param.as_ref(),
+                    RawTy::Primitive(_) | RawTy::StrLit(_) | RawTy::TyVar(_)
+                );
                 bad_param || body.has_non_primitive_lambda_param()
             }
             RawTy::List(inner) | RawTy::Neg(inner) | RawTy::Named(_, inner) => {
@@ -172,7 +176,7 @@ impl RawTy {
                         vars.push(*v);
                     }
                 }
-                RawTy::Primitive(_) | RawTy::Bottom | RawTy::Top => {}
+                RawTy::Primitive(_) | RawTy::StrLit(_) | RawTy::Bottom | RawTy::Top => {}
                 RawTy::List(inner) | RawTy::Neg(inner) | RawTy::Named(_, inner) => {
                     collect(inner, vars, seen)
                 }
@@ -231,6 +235,7 @@ impl RawTy {
         match self {
             RawTy::TyVar(v) => RawTy::TyVar(*subs.get(v).unwrap_or(v)),
             RawTy::Primitive(p) => RawTy::Primitive(*p),
+            RawTy::StrLit(text) => RawTy::StrLit(text.clone()),
             RawTy::List(inner) => RawTy::List(Box::new(inner.apply_subs(subs))),
             RawTy::Lambda { param, body } => RawTy::Lambda {
                 param: Box::new(param.apply_subs(subs)),
@@ -276,6 +281,7 @@ pub fn intern_raw(arena: &mut TypeArena, raw: &RawTy) -> TyRef {
     match raw {
         RawTy::TyVar(v) => arena.intern(OutputTy::TyVar(*v)),
         RawTy::Primitive(p) => arena.intern(OutputTy::Primitive(*p)),
+        RawTy::StrLit(text) => arena.intern(OutputTy::StrLit(text.clone())),
         RawTy::List(inner) => {
             let inner = intern_raw(arena, inner);
             arena.intern(OutputTy::List(inner))

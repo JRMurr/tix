@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::arc_ty::{
     needs_parens_in_intersection_member, needs_parens_in_lambda_param, needs_parens_in_neg,
-    needs_parens_in_pred, needs_parens_in_union_member, tyvar_name, DisplayConfig,
+    needs_parens_in_pred, needs_parens_in_union_member, quote_str_lit, tyvar_name, DisplayConfig,
     PRED_ANON_SUBJECT, UNKNOWN_TYVAR,
 };
 use crate::{AttrSetTy, OutputTy, PrimitiveTy, Substitutions};
@@ -293,7 +293,10 @@ impl TypeArena {
     ) -> bool {
         let node = &self[ty];
         if let OutputTy::Lambda { param, .. } = node {
-            if !matches!(self[*param], OutputTy::Primitive(_) | OutputTy::TyVar(_)) {
+            if !matches!(
+                self[*param],
+                OutputTy::Primitive(_) | OutputTy::StrLit(_) | OutputTy::TyVar(_)
+            ) {
                 return true;
             }
         }
@@ -388,7 +391,11 @@ impl TypeArena {
                     || (visited.insert(*body)
                         && self.check_shared_lambda_param_tyvars(*body, seen, visited))
             }
-            OutputTy::TyVar(_) | OutputTy::Primitive(_) | OutputTy::Bottom | OutputTy::Top => false,
+            OutputTy::TyVar(_)
+            | OutputTy::Primitive(_)
+            | OutputTy::StrLit(_)
+            | OutputTy::Bottom
+            | OutputTy::Top => false,
             node => node
                 .try_for_each_child(&mut |child| {
                     if visited.insert(child)
@@ -506,7 +513,11 @@ impl TypeArena {
                     self.intern(OutputTy::Intersection(flat))
                 }
             }
-            OutputTy::TyVar(_) | OutputTy::Primitive(_) | OutputTy::Top | OutputTy::Bottom => ty,
+            OutputTy::TyVar(_)
+            | OutputTy::Primitive(_)
+            | OutputTy::StrLit(_)
+            | OutputTy::Top
+            | OutputTy::Bottom => ty,
             _ => {
                 let node = self[ty].clone();
                 let new_node =
@@ -617,6 +628,9 @@ impl TypeArena {
             }
             OutputTy::Primitive(p) => {
                 state.push(buf, &format!("{p}"));
+            }
+            OutputTy::StrLit(text) => {
+                state.push(buf, &quote_str_lit(text));
             }
             OutputTy::Bottom => {
                 state.push(buf, "never");
@@ -1084,6 +1098,7 @@ fn structurally_eq_inner(
     match (a_node, b_node) {
         (OutputTy::TyVar(x), OutputTy::TyVar(y)) => x == y,
         (OutputTy::Primitive(x), OutputTy::Primitive(y)) => x == y,
+        (OutputTy::StrLit(x), OutputTy::StrLit(y)) => x == y,
         (OutputTy::Bottom, OutputTy::Bottom) | (OutputTy::Top, OutputTy::Top) => true,
         (OutputTy::List(a_inner), OutputTy::List(b_inner)) => {
             structurally_eq_inner(a_arena, *a_inner, b_arena, *b_inner, externs, visited)
@@ -1596,6 +1611,7 @@ fn structural_hash(
             VarHash::ByIndex => var.hash(&mut hasher),
         },
         OutputTy::Primitive(prim) => prim.hash(&mut hasher),
+        OutputTy::StrLit(text) => text.hash(&mut hasher),
         OutputTy::Named(name, _) => name.hash(&mut hasher),
         OutputTy::AttrSet(attr) => {
             attr.open.hash(&mut hasher);
@@ -1648,6 +1664,7 @@ fn write_ty(arena: &TypeArena, ty: TyRef, f: &mut fmt::Formatter<'_>) -> fmt::Re
         OutputTy::Extern(owned) => write!(f, "{}", owned.arena.display(owned.root)),
         OutputTy::TyVar(x) => write!(f, "{}", tyvar_name(*x)),
         OutputTy::Primitive(p) => write!(f, "{p}"),
+        OutputTy::StrLit(text) => write!(f, "{}", quote_str_lit(text)),
         OutputTy::List(inner) => {
             write!(f, "[{}]", arena.display(*inner))
         }

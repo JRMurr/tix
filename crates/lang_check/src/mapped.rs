@@ -2,7 +2,8 @@
 // Mapped types — `Map(src, k -> a -> T)`, `Partial(src)`, `Required(src)`
 // ==============================================================================
 //
-// `Map(R, M)` is `R`'s fields, each of type `T[k := string, a := field]`.
+// `Map(R, M)` is `R`'s fields, each of type `T[k := "key", a := field]`
+// (`k := string` for the dyn field).
 // Optionality and openness come from `R`. `Partial(R)`/`Required(R)` are a Map
 // with the identity mapper whose `MapMods` make every named field
 // optional/required.
@@ -23,8 +24,10 @@ use std::collections::BTreeMap;
 use comment_parser::{ParsedTy, TypeVarValue};
 use lang_ty::{AttrSetTy, MapMods, OutputTy, PrimitiveTy, Ty, TyRef, TypeArena};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smol_str::SmolStr;
 
 use crate::storage::TypeEntry;
+use crate::type_table::LitOrigin;
 use crate::{CheckCtx, InferenceError, TyId};
 
 /// Quantifier substitution for one mapper instance.
@@ -114,10 +117,10 @@ impl CheckCtx<'_> {
     ) -> Result<TyId, InferenceError> {
         let mut fields = BTreeMap::new();
         for (key, &field) in &record.fields {
-            fields.insert(key.clone(), self.apply_mapper(mapper, field)?);
+            fields.insert(key.clone(), self.apply_mapper(mapper, Some(key), field)?);
         }
         let dyn_ty = match record.dyn_ty {
-            Some(field) => Some(self.apply_mapper(mapper, field)?),
+            Some(field) => Some(self.apply_mapper(mapper, None, field)?),
             None => None,
         };
 
@@ -153,28 +156,37 @@ impl CheckCtx<'_> {
         self.constrain(src, src_shape)?;
 
         for (key, &src_field) in &src_fields {
-            let mapped = self.apply_mapper(mapper, src_field)?;
+            let mapped = self.apply_mapper(mapper, Some(key), src_field)?;
             self.constrain(mapped, sup.fields[key])?;
         }
         if let (Some(src_dyn), Some(sup_dyn)) = (src_dyn, sup.dyn_ty) {
-            let mapped = self.apply_mapper(mapper, src_dyn)?;
+            let mapped = self.apply_mapper(mapper, None, src_dyn)?;
             self.constrain(mapped, sup_dyn)?;
         }
 
         Ok(())
     }
 
-    /// The mapper's result for one field: `T[k := string, a := field]`, with
-    /// the mapper's other local variables fresh. A param that is not a bare
-    /// local (`string -> { .. } -> T`) is checked against its argument.
-    fn apply_mapper(&mut self, mapper: TyId, field: TyId) -> Result<TyId, InferenceError> {
+    /// The mapper's result for one field: `T[k := "name", a := field]`, with
+    /// the mapper's other local variables fresh. The dyn field (`name` is
+    /// `None`) has `k := string`. A param that is not a bare local
+    /// (`string -> { .. } -> T`) is checked against its argument.
+    fn apply_mapper(
+        &mut self,
+        mapper: TyId,
+        name: Option<&SmolStr>,
+        field: TyId,
+    ) -> Result<TyId, InferenceError> {
         let Some((key, value, body)) = self.mapper_parts(mapper) else {
             return Ok(self.new_var());
         };
 
         let mut instance = Instance::default();
-        let string = self.alloc_prim(PrimitiveTy::String);
-        self.bind_mapper_param(key, string, &mut instance)?;
+        let key_ty = match name {
+            Some(name) => self.types.alloc_str_lit(name.clone(), LitOrigin::Declared),
+            None => self.alloc_prim(PrimitiveTy::String),
+        };
+        self.bind_mapper_param(key, key_ty, &mut instance)?;
         self.bind_mapper_param(value, field, &mut instance)?;
 
         Ok(self.instantiate(body, &mut instance))
@@ -232,7 +244,7 @@ impl CheckCtx<'_> {
                 instance.insert(ty, fresh);
                 return fresh;
             }
-            TypeEntry::Concrete(Ty::Primitive(_) | Ty::Frozen(_)) => return ty,
+            TypeEntry::Concrete(Ty::Primitive(_) | Ty::StrLit(_) | Ty::Frozen(_)) => return ty,
             TypeEntry::Concrete(concrete) => concrete.clone(),
         };
 
@@ -267,7 +279,9 @@ impl CheckCtx<'_> {
                 mapper,
                 mods,
             },
-            Ty::TyVar(_) | Ty::Primitive(_) | Ty::Frozen(_) => unreachable!("handled above"),
+            Ty::TyVar(_) | Ty::Primitive(_) | Ty::StrLit(_) | Ty::Frozen(_) => {
+                unreachable!("handled above")
+            }
         };
 
         let copy = if copy == concrete {
@@ -368,6 +382,7 @@ fn walk_parsed(
         }
         ParsedTy::TyVar(TypeVarValue::Reference(_))
         | ParsedTy::Primitive(_)
+        | ParsedTy::StrLit(_)
         | ParsedTy::Top
         | ParsedTy::Bottom
         | ParsedTy::TypeOf(_)
@@ -421,7 +436,7 @@ fn walk_output(
 // ==============================================================================
 
 /// `Map(src, mapper)` as a record when `src` is a record or a union of
-/// records: each field `T[k := string, a := field]`, optionality per `mods`.
+/// records: each field `T[k := "name", a := field]`, optionality per `mods`.
 /// `None` otherwise.
 pub(crate) fn map_output_record(
     arena: &mut TypeArena,
@@ -458,10 +473,15 @@ fn map_output_src(arena: &mut TypeArena, src: TyRef, mapper: OutputMapper) -> Op
     let src = arena.unwrap_named(src);
     match arena.get(src).clone() {
         OutputTy::AttrSet(attr) => {
-            let apply = |arena: &mut TypeArena, field: TyRef| {
+            // `name` is `None` for the dyn field: `k := string`.
+            let apply = |arena: &mut TypeArena, name: Option<&SmolStr>, field: TyRef| {
                 let mut subst = FxHashMap::default();
                 if let OutputTy::TyVar(k) = arena[key] {
-                    subst.insert(k, arena.intern(OutputTy::Primitive(PrimitiveTy::String)));
+                    let key_ty = match name {
+                        Some(name) => OutputTy::StrLit(name.clone()),
+                        None => OutputTy::Primitive(PrimitiveTy::String),
+                    };
+                    subst.insert(k, arena.intern(key_ty));
                 }
                 if let OutputTy::TyVar(a) = arena[value] {
                     subst.insert(a, field);
@@ -471,9 +491,9 @@ fn map_output_src(arena: &mut TypeArena, src: TyRef, mapper: OutputMapper) -> Op
             let fields = attr
                 .fields
                 .iter()
-                .map(|(name, &field)| (name.clone(), apply(arena, field)))
+                .map(|(name, &field)| (name.clone(), apply(arena, Some(name), field)))
                 .collect();
-            let dyn_ty = attr.dyn_ty.map(|field| apply(arena, field));
+            let dyn_ty = attr.dyn_ty.map(|field| apply(arena, None, field));
             Some(arena.intern(OutputTy::AttrSet(AttrSetTy {
                 fields,
                 dyn_ty,

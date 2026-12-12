@@ -468,6 +468,7 @@ fn canonicalize_ty_structural(
     ty: &lang_ty::Ty<TyId>,
     table: &TypeStorage,
     arena: &mut TypeArena,
+    lit: LitDisplay,
 ) -> lang_ty::TyRef {
     // Inline helper: canonicalize a child TyId and intern the resulting OutputTy.
     // Defined as a macro rather than a closure to avoid borrow-checker complaints
@@ -485,6 +486,10 @@ fn canonicalize_ty_structural(
 
     match ty {
         lang_ty::Ty::Primitive(p) => arena.intern(OutputTy::Primitive(*p)),
+        lang_ty::Ty::StrLit(text) => match lit {
+            LitDisplay::Exact => arena.intern(OutputTy::StrLit(text.clone())),
+            LitDisplay::Widened => arena.intern(OutputTy::Primitive(lang_ty::PrimitiveTy::String)),
+        },
         lang_ty::Ty::TyVar(x) => arena.intern(OutputTy::TyVar(*x)),
         lang_ty::Ty::List(elem) => {
             let c_elem = child!(*elem, Polarity::Positive);
@@ -546,6 +551,27 @@ fn canonicalize_ty_structural(
             arena.intern(OutputTy::Map { src, mapper, mods })
         }
     }
+}
+
+/// How a diagnostic shows a literal string type at the top of a mismatch.
+#[derive(Clone, Copy)]
+enum LitDisplay {
+    Exact,
+    /// As `string`: the literal is not what the mismatch is about.
+    Widened,
+}
+
+/// Whether a literal string type occurs in `ty`.
+fn mentions_str_lit(arena: &TypeArena, ty: lang_ty::TyRef) -> bool {
+    if matches!(arena.get(ty), OutputTy::StrLit(_)) {
+        return true;
+    }
+
+    let mut found = false;
+    arena
+        .get(ty)
+        .for_each_child(&mut |child| found = found || mentions_str_lit(arena, child));
+    found
 }
 
 /// Wrap a `TyRef` and the arena it lives in as a self-contained `DiagTy`.
@@ -629,6 +655,7 @@ fn supports_string_interpolation(arena: &TypeArena, ty: lang_ty::TyRef) -> bool 
     match arena.get(ty) {
         OutputTy::Primitive(lang_ty::PrimitiveTy::String)
         | OutputTy::Primitive(lang_ty::PrimitiveTy::Path)
+        | OutputTy::StrLit(_)
         | OutputTy::AttrSet(_) => true,
         OutputTy::Named(_, inner) => supports_string_interpolation(arena, *inner),
         OutputTy::Union(members) => members
@@ -650,8 +677,15 @@ fn error_to_diagnostic(
     let kind = match &error.payload {
         InferenceError::TypeMismatch(pair) => {
             let mut arena = TypeArena::new();
-            let actual = canonicalize_ty_structural(&pair.0, table, &mut arena);
-            let expected = canonicalize_ty_structural(&pair.1, table, &mut arena);
+            let expected =
+                canonicalize_ty_structural(&pair.1, table, &mut arena, LitDisplay::Exact);
+            // `"c"` against `"a" | "b"`, but `string` against `int`.
+            let actual_lit = if mentions_str_lit(&arena, expected) {
+                LitDisplay::Exact
+            } else {
+                LitDisplay::Widened
+            };
+            let actual = canonicalize_ty_structural(&pair.0, table, &mut arena, actual_lit);
             let arena = Arc::new(arena);
 
             // When expected=path and actual=string, check if the expression is
@@ -682,8 +716,10 @@ fn error_to_diagnostic(
         }
         InferenceError::InvalidBinOp(triple) => {
             let mut arena = TypeArena::new();
-            let lhs_ty = canonicalize_ty_structural(&triple.1, table, &mut arena);
-            let rhs_ty = canonicalize_ty_structural(&triple.2, table, &mut arena);
+            let lhs_ty =
+                canonicalize_ty_structural(&triple.1, table, &mut arena, LitDisplay::Widened);
+            let rhs_ty =
+                canonicalize_ty_structural(&triple.2, table, &mut arena, LitDisplay::Widened);
             let arena = Arc::new(arena);
             TixDiagnosticKind::InvalidBinOp {
                 op: triple.0,
@@ -693,8 +729,10 @@ fn error_to_diagnostic(
         }
         InferenceError::InvalidAttrMerge(pair) => {
             let mut arena = TypeArena::new();
-            let lhs_ty = canonicalize_ty_structural(&pair.0, table, &mut arena);
-            let rhs_ty = canonicalize_ty_structural(&pair.1, table, &mut arena);
+            let lhs_ty =
+                canonicalize_ty_structural(&pair.0, table, &mut arena, LitDisplay::Widened);
+            let rhs_ty =
+                canonicalize_ty_structural(&pair.1, table, &mut arena, LitDisplay::Widened);
             let arena = Arc::new(arena);
             TixDiagnosticKind::InvalidAttrMerge {
                 lhs_ty: make_diag_ty(Arc::clone(&arena), lhs_ty),

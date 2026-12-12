@@ -18,6 +18,23 @@ pub fn unquote_string_literal(s: &str) -> String {
     s.trim_matches('"').to_string()
 }
 
+/// The text of a quoted literal type (`"a\"b"` → `a"b`). The grammar only
+/// admits `\"` and `\\` escapes.
+pub fn unescape_str_lit(quoted: &str) -> SmolStr {
+    let body = &quoted[1..quoted.len() - 1];
+    let mut text = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        let c = if c == '\\' {
+            chars.next().unwrap_or(c)
+        } else {
+            c
+        };
+        text.push(c);
+    }
+    text.into()
+}
+
 /// Parse a source location string like `nixpkgs:lib/trivial.nix:61:8`.
 /// Splits from the right on `:` to extract line/column, then splits the
 /// remaining prefix on the first `:` to separate source_id from relative_path.
@@ -139,6 +156,7 @@ fn is_negatable(ty: &ParsedTy) -> bool {
         }
         ParsedTy::TyVar(_)
         | ParsedTy::Primitive(_)
+        | ParsedTy::StrLit(_)
         | ParsedTy::Neg(_)
         | ParsedTy::Top
         | ParsedTy::Bottom

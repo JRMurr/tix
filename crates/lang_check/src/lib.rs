@@ -143,6 +143,7 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
 
     match arena.get(ty_ref) {
         OutputTy::Primitive(p) => ParsedTy::Primitive(*p),
+        OutputTy::StrLit(text) => ParsedTy::StrLit(text.clone()),
         OutputTy::TyVar(n) => {
             // Map variable index to a letter name: 0→"a", 1→"b", ...
             let letter = (b'a' + (*n as u8 % 26)) as char;
@@ -1228,6 +1229,7 @@ impl<'db> CheckCtx<'db> {
                 let copy = self.types.concrete_ref(lower).clone();
                 let copy = self.types.storage.new_concrete(copy);
                 self.types.storage.mark_default_value(copy);
+                self.types.storage.copy_value_lit_mark(lower, copy);
                 copy
             };
             self.constrain_at(marked, source)?;

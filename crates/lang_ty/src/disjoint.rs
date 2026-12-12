@@ -27,6 +27,8 @@ use crate::PrimitiveTy;
 /// to check key membership.
 pub enum ConstructorShape<'a> {
     Primitive(PrimitiveTy),
+    /// Literal string type `"a"`.
+    StrLit(&'a str),
     AttrSet {
         field_keys: &'a [SmolStr],
         /// Admits keys beyond `field_keys`: `...` or a dyn field `{ _: t }`.
@@ -60,6 +62,12 @@ pub fn are_shapes_disjoint(a: &ConstructorShape, b: &ConstructorShape) -> bool {
         (Primitive(p1), Primitive(p2)) => {
             p1 != p2 && !p1.is_subtype_of(p2) && !p2.is_subtype_of(p1)
         }
+
+        // Literals: only the same literal, or `string`, overlaps one.
+        (StrLit(a), StrLit(b)) => a != b,
+        (StrLit(_), Primitive(p)) | (Primitive(p), StrLit(_)) => *p != PrimitiveTy::String,
+        (StrLit(_), AttrSet { .. } | List | Lambda)
+        | (AttrSet { .. } | List | Lambda, StrLit(_)) => true,
 
         // Different constructor kinds — always disjoint, except AttrSet
         // with `__functor` vs Lambda (Nix's callable attrset convention).
@@ -126,6 +134,24 @@ mod tests {
 
     fn prim(p: PrimitiveTy) -> ConstructorShape<'static> {
         ConstructorShape::Primitive(p)
+    }
+
+    #[test]
+    fn str_lit_disjointness() {
+        use ConstructorShape::{List, StrLit};
+        assert!(are_shapes_disjoint(&StrLit("a"), &StrLit("b")));
+        assert!(!are_shapes_disjoint(&StrLit("a"), &StrLit("a")));
+        assert!(!are_shapes_disjoint(
+            &StrLit("a"),
+            &prim(PrimitiveTy::String)
+        ));
+        assert!(!are_shapes_disjoint(
+            &prim(PrimitiveTy::String),
+            &StrLit("a")
+        ));
+        assert!(are_shapes_disjoint(&StrLit("a"), &prim(PrimitiveTy::Int)));
+        assert!(are_shapes_disjoint(&StrLit("a"), &prim(PrimitiveTy::Path)));
+        assert!(are_shapes_disjoint(&List, &StrLit("a")));
     }
 
     #[test]

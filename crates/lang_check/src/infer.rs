@@ -813,7 +813,9 @@ impl CheckCtx<'_> {
             TypeEntry::Variable(v) if v.level < self.types.storage.current_level => {
                 return ty_id;
             }
-            TypeEntry::Concrete(Ty::Primitive(_) | Ty::TyVar(_) | Ty::Frozen(_)) => {
+            TypeEntry::Concrete(
+                Ty::Primitive(_) | Ty::StrLit(_) | Ty::TyVar(_) | Ty::Frozen(_),
+            ) => {
                 // Leaf concrete types (and frozen imports) are trivially variable-free.
                 self.types.variable_free.insert(ty_id);
                 return ty_id;
@@ -993,7 +995,7 @@ impl CheckCtx<'_> {
                             result
                         }
                         // Primitives and TyVar are handled by the fast path above.
-                        Ty::Primitive(_) | Ty::TyVar(_) => unreachable!(),
+                        Ty::Primitive(_) | Ty::StrLit(_) | Ty::TyVar(_) => unreachable!(),
                         // Negation flips polarity, same as Lambda param.
                         Ty::Neg(inner) => {
                             extrude_single!(inner, polarity.flip(), |e| Ty::Neg(e))
@@ -1443,7 +1445,29 @@ impl CheckCtx<'_> {
             let mapped = self.map_record(&record, mapper, mods).ok()?;
             return self.types.find_concrete(mapped);
         }
-        Some(current)
+        if matches!(current, Ty::Union(..)) && self.is_literal_union(&current) {
+            return Some(Ty::Primitive(PrimitiveTy::String));
+        }
+        Some(current.demote_lit())
+    }
+
+    /// Whether `ty` is a union of literal strings (`"a" | "b"`): a `string`
+    /// for operators.
+    fn is_literal_union(&self, ty: &Ty<TyId>) -> bool {
+        lang_ast::stack::with_stack(|| match ty {
+            Ty::StrLit(_) => true,
+            Ty::Union(a, b) => {
+                [*a, *b]
+                    .iter()
+                    .all(|&member| match self.types.storage.get(member) {
+                        crate::storage::TypeEntry::Concrete(member) => {
+                            self.is_literal_union(member)
+                        }
+                        crate::storage::TypeEntry::Variable(_) => false,
+                    })
+            }
+            _ => false,
+        })
     }
 
     fn try_resolve_merge(&mut self, mg: &PendingMerge) -> Result<bool, InferenceError> {
@@ -1623,7 +1647,7 @@ impl CheckCtx<'_> {
                 Ty::Named(_, inner) => {
                     self.lift_reachable_vars_inner(inner, visited);
                 }
-                Ty::Primitive(_) | Ty::TyVar(_) | Ty::Frozen(_) => {}
+                Ty::Primitive(_) | Ty::StrLit(_) | Ty::TyVar(_) | Ty::Frozen(_) => {}
             }
         }
     }
@@ -1717,9 +1741,10 @@ fn is_type_interpolable(types: &crate::type_table::TypeTable, ty: &lang_ty::Ty<T
     use lang_ty::{PrimitiveTy, Ty};
 
     match ty {
-        Ty::Primitive(PrimitiveTy::String) | Ty::Primitive(PrimitiveTy::Path) | Ty::AttrSet(_) => {
-            true
-        }
+        Ty::Primitive(PrimitiveTy::String)
+        | Ty::Primitive(PrimitiveTy::Path)
+        | Ty::StrLit(_)
+        | Ty::AttrSet(_) => true,
         Ty::Named(_, inner) => match types.find_concrete_through_inter(*inner) {
             Some(ref inner_ty) => is_type_interpolable(types, inner_ty),
             None => true, // Unresolved inner type — give benefit of the doubt.

@@ -18,6 +18,8 @@ use lang_ast::{
 use lang_ty::{AttrSetTy, PrimitiveTy, Ty};
 use smol_str::SmolStr;
 
+use crate::type_table::LitOrigin;
+
 /// Primitive type of a literal expression. (Was a `From<Literal>` impl in
 /// lang_ty, removed when the lang_ty → lang_ast dependency was flipped.)
 fn literal_prim(lit: &Literal) -> PrimitiveTy {
@@ -124,6 +126,9 @@ impl CheckCtx<'_> {
         match expr.clone() {
             Expr::Missing => Ok(self.new_var()),
 
+            Expr::Literal(Literal::String(text)) => {
+                Ok(self.types.alloc_str_lit(text, LitOrigin::Value))
+            }
             Expr::Literal(lit) => {
                 let prim = literal_prim(&lit);
                 Ok(self.alloc_prim(prim))
@@ -693,7 +698,8 @@ impl CheckCtx<'_> {
             crate::narrow::NarrowPredicate::ByCallee { fun, outcome } => {
                 self.callee_narrowing(fun, outcome)
             }
-            ref test => vec![self.test_ty(test)],
+            // The literal of `x == "a"` is shown as `string`, like `"a"`.
+            ref test => vec![self.test_ty(test, LitOrigin::Value)],
         };
 
         // A predicate type can assert several facts (`isAttrs v && v ? f`).
@@ -768,12 +774,22 @@ impl CheckCtx<'_> {
     /// `isString x` → `string`, `x ? f` → `{ f: β, ... }`.
     ///
     /// Shared by branch narrowing and by predicate synthesis, where it is
-    /// the `T` of `a -> a is T`.
-    pub(crate) fn test_ty(&mut self, test: &crate::narrow::NarrowPredicate) -> TyId {
+    /// the `T` of `a -> a is T`. `lit` is the origin of `x == "a"`'s `"a"`;
+    /// its negation is always shown as written.
+    pub(crate) fn test_ty(
+        &mut self,
+        test: &crate::narrow::NarrowPredicate,
+        lit: LitOrigin,
+    ) -> TyId {
         use crate::narrow::NarrowPredicate;
 
         match test {
             NarrowPredicate::IsType(prim) => self.alloc_prim(*prim),
+            NarrowPredicate::IsStrLit(text) => self.types.alloc_str_lit(text.clone(), lit),
+            NarrowPredicate::IsNotStrLit(text) => {
+                let lit = self.types.alloc_str_lit(text.clone(), LitOrigin::Declared);
+                self.alloc_concrete(Ty::Neg(lit))
+            }
             NarrowPredicate::IsNotType(prim) => {
                 let prim_ty = self.alloc_prim(*prim);
                 self.alloc_concrete(Ty::Neg(prim_ty))
@@ -945,8 +961,14 @@ impl CheckCtx<'_> {
                 // entries from accumulating and being carried across SCC
                 // groups — the main cause of exponential blowup in files
                 // like generators.nix and fileset/internal.nix.
-                let lhs_concrete = self.types.find_concrete_through_inter(lhs_ty);
-                let rhs_concrete = self.types.find_concrete_through_inter(rhs_ty);
+                let lhs_concrete = self
+                    .types
+                    .find_concrete_through_inter(lhs_ty)
+                    .map(Ty::demote_lit);
+                let rhs_concrete = self
+                    .types
+                    .find_concrete_through_inter(rhs_ty)
+                    .map(Ty::demote_lit);
 
                 if let (Some(Ty::Primitive(lhs_prim)), Some(Ty::Primitive(rhs_prim))) =
                     (&lhs_concrete, &rhs_concrete)

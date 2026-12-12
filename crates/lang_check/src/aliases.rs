@@ -981,7 +981,7 @@ fn collect_references_inner(ty: &ParsedTy, depth: usize, refs: &mut Vec<(SmolStr
             refs.push((name.clone(), depth));
         }
         ParsedTy::TyVar(comment_parser::TypeVarValue::Generic(_)) => {}
-        ParsedTy::Primitive(_) | ParsedTy::Top | ParsedTy::Bottom => {}
+        ParsedTy::Primitive(_) | ParsedTy::StrLit(_) | ParsedTy::Top | ParsedTy::Bottom => {}
         ParsedTy::List(inner) => collect_references_inner(&inner.0, depth + 1, refs),
         ParsedTy::Lambda { param, body } => {
             collect_references_inner(&param.0, depth + 1, refs);
@@ -1066,6 +1066,7 @@ fn parsed_ty_to_output_ty_inner(
 
     match ty {
         ParsedTy::Primitive(p) => OutputTy::Primitive(*p),
+        ParsedTy::StrLit(text) => OutputTy::StrLit(text.clone()),
         ParsedTy::TyVar(TypeVarValue::Reference(name)) => {
             if in_progress.contains(name) {
                 let hole = arena.intern(OutputTy::TyVar(0));

@@ -48,6 +48,17 @@ impl PrimitiveTy {
     }
 }
 
+impl<R: RefType, V> Ty<R, V> {
+    /// `string` for a literal string type, `self` otherwise. For code that
+    /// needs a primitive: operator overloads, interpolation, builtins.
+    pub fn demote_lit(self) -> Self {
+        match self {
+            Ty::StrLit(_) => Ty::Primitive(PrimitiveTy::String),
+            other => other,
+        }
+    }
+}
+
 impl<T: RefType> From<PrimitiveTy> for Ty<T> {
     fn from(value: PrimitiveTy) -> Self {
         Ty::Primitive(value)

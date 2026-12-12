@@ -21,7 +21,7 @@ use crate::storage::{TypeEntry, TypeStorage};
 use lang_ty::{
     arena::import_from_arena,
     disjoint::{are_shapes_disjoint, ConstructorShape},
-    AttrSetTy, OutputTy, Ty, TyRef, TypeArena,
+    AttrSetTy, OutputTy, PrimitiveTy, Ty, TyRef, TypeArena,
 };
 
 use Polarity::{Negative, Positive};
@@ -401,7 +401,7 @@ impl<'a> Canonicalizer<'a> {
                 TypeEntry::Concrete(ty) => ty.clone(),
                 _ => unreachable!(),
             };
-            self.canonicalize_concrete(&ty, polarity)
+            self.canonicalize_concrete(ty_id, &ty, polarity)
         }
     }
 
@@ -562,11 +562,11 @@ impl<'a> Canonicalizer<'a> {
                 .iter()
                 .copied()
                 .filter(|&ub| match self.table.get(ub) {
-                    TypeEntry::Concrete(Ty::Primitive(_)) => true,
+                    TypeEntry::Concrete(Ty::Primitive(_) | Ty::StrLit(_)) => true,
                     TypeEntry::Concrete(Ty::Neg(inner)) => {
                         matches!(
                             self.table.get(*inner),
-                            TypeEntry::Concrete(Ty::Primitive(_))
+                            TypeEntry::Concrete(Ty::Primitive(_) | Ty::StrLit(_))
                         )
                     }
                     _ => false,
@@ -579,9 +579,19 @@ impl<'a> Canonicalizer<'a> {
         OutputTy::TyVar(self.rep(var_id).0)
     }
 
-    fn canonicalize_concrete(&mut self, ty: &Ty<TyId>, polarity: Polarity) -> OutputTy {
+    fn canonicalize_concrete(
+        &mut self,
+        ty_id: TyId,
+        ty: &Ty<TyId>,
+        polarity: Polarity,
+    ) -> OutputTy {
         match ty {
             Ty::Primitive(p) => OutputTy::Primitive(*p),
+            // A string literal expression's type is shown as `string`.
+            Ty::StrLit(_) if self.table.is_value_lit(ty_id) => {
+                OutputTy::Primitive(PrimitiveTy::String)
+            }
+            Ty::StrLit(text) => OutputTy::StrLit(text.clone()),
             Ty::TyVar(x) => OutputTy::TyVar(self.rep(TyId(*x)).0),
             // Structural children use canonicalize_child to get shared TyRefs.
             Ty::List(elem) => OutputTy::List(self.canonicalize_child(*elem, polarity)),
@@ -955,6 +965,8 @@ fn remove_tautological_pairs(arena: &TypeArena, members: Vec<OutputTy>) -> Vec<O
 /// This is exact: `A | B = A` when `B <: A` structurally. The common case is
 /// `{ ... }` (open, no fields) absorbing any open attrset. Closed attrsets
 /// are never absorbed because they assert "exactly these fields".
+///
+/// `string` likewise absorbs literal strings: `"a" | string` is `string`.
 fn absorb_subsumed_union_members(members: Vec<OutputTy>) -> Vec<OutputTy> {
     let subsumed = mark_subsumed(&members);
     if !subsumed.contains(&true) {
@@ -968,9 +980,16 @@ fn absorb_subsumed_union_members(members: Vec<OutputTy>) -> Vec<OutputTy> {
         .collect()
 }
 
-/// Flags members subsumed by another open attrset in the union.
+/// Flags members subsumed by another open attrset in the union, and literal
+/// strings subsumed by `string`.
 fn mark_subsumed(members: &[OutputTy]) -> Vec<bool> {
-    let mut subsumed = vec![false; members.len()];
+    let has_string = members
+        .iter()
+        .any(|m| matches!(m, OutputTy::Primitive(PrimitiveTy::String)));
+    let mut subsumed: Vec<bool> = members
+        .iter()
+        .map(|m| has_string && matches!(m, OutputTy::StrLit(_)))
+        .collect();
 
     // Only open attrsets take part (closed ones assert exact fields), so a
     // union of many closed records skips the pairwise scan.
@@ -1171,7 +1190,7 @@ fn has_type_contradiction(arena: &TypeArena, members: &[OutputTy]) -> bool {
         let all_same_non_primitive = positives
             .windows(2)
             .all(|w| std::mem::discriminant(w[0]) == std::mem::discriminant(w[1]))
-            && !matches!(positives[0], OutputTy::Primitive(_));
+            && !matches!(positives[0], OutputTy::Primitive(_) | OutputTy::StrLit(_));
 
         if !all_same_non_primitive {
             for i in 0..positives.len() {
@@ -1200,6 +1219,7 @@ fn has_type_contradiction(arena: &TypeArena, members: &[OutputTy]) -> bool {
 fn is_output_subtype_or_equal(sub: &OutputTy, sup: &OutputTy) -> bool {
     match (sub, sup) {
         (OutputTy::Primitive(p1), OutputTy::Primitive(p2)) => p1 == p2 || p1.is_subtype_of(p2),
+        (OutputTy::StrLit(_), OutputTy::Primitive(PrimitiveTy::String)) => true,
         // Same structural compound types → equal (conservative).
         (a, b) if a == b => true,
         // Different constructors or non-trivially-comparable → not a subtype.
@@ -1228,6 +1248,7 @@ fn are_output_types_disjoint(a: &OutputTy, b: &OutputTy) -> bool {
 
     let a_shape = match a {
         OutputTy::Primitive(p) => ConstructorShape::Primitive(*p),
+        OutputTy::StrLit(text) => ConstructorShape::StrLit(text),
         OutputTy::Map { .. } => map_shape(),
         OutputTy::AttrSet(attr) => {
             a_keys = attr.fields.keys().cloned().collect();
@@ -1244,6 +1265,7 @@ fn are_output_types_disjoint(a: &OutputTy, b: &OutputTy) -> bool {
 
     let b_shape = match b {
         OutputTy::Primitive(p) => ConstructorShape::Primitive(*p),
+        OutputTy::StrLit(text) => ConstructorShape::StrLit(text),
         OutputTy::Map { .. } => map_shape(),
         OutputTy::AttrSet(attr) => {
             b_keys = attr.fields.keys().cloned().collect();
@@ -1280,6 +1302,7 @@ fn remove_redundant_negations(arena: &TypeArena, members: Vec<OutputTy>) -> Vec<
         matches!(
             m,
             OutputTy::Primitive(_)
+                | OutputTy::StrLit(_)
                 | OutputTy::AttrSet(_)
                 | OutputTy::List(_)
                 | OutputTy::Lambda { .. }
@@ -1298,6 +1321,7 @@ fn remove_redundant_negations(arena: &TypeArena, members: Vec<OutputTy>) -> Vec<
             matches!(
                 m,
                 OutputTy::Primitive(_)
+                    | OutputTy::StrLit(_)
                     | OutputTy::AttrSet(_)
                     | OutputTy::List(_)
                     | OutputTy::Lambda { .. }

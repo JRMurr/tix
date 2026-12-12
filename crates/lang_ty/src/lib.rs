@@ -10,7 +10,7 @@ pub mod hegel_gen;
 #[cfg(any(test, feature = "hegel_support"))]
 pub mod raw_ty;
 
-pub use arc_ty::{DisplayConfig, OutputTy, Substitutions, TyRef, PRED_ANON_SUBJECT};
+pub use arc_ty::{quote_str_lit, DisplayConfig, OutputTy, Substitutions, TyRef, PRED_ANON_SUBJECT};
 pub use arena::{
     import_from_arena, import_node_from_arena, OwnedTy, Signature, TypeArena, TypeDisplay,
 };
@@ -38,9 +38,12 @@ where
     #[debug("TyVar({_0:?})")]
     TyVar(VarType),
 
-    // TODO: could we track literals in the type system like typescript does?
     #[debug("{_0:?}")]
     Primitive(PrimitiveTy),
+
+    /// Literal string type `"a"`: a subtype of `string` holding only `a`.
+    #[debug("StrLit({_0:?})")]
+    StrLit(smol_str::SmolStr),
 
     #[debug("List({_0:?})")]
     List(R),

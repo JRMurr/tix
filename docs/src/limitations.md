@@ -18,14 +18,9 @@ If no `with` scope has the field, a `MissingField` error is reported.
 
 ### Literal / singleton types
 
-Tix doesn't have literal types. `"circle"` is typed as `string`, not as the literal `"circle"`. This means you can't do TypeScript-style discriminated unions:
+Only string literals have [literal types](./type-system.md#literal-types); `1` and `true` are `int` and `bool`. Inferred types display literals as `string`, and discriminated unions don't narrow by field (`if shape.type == "circle"` narrows nothing, since narrowing only applies to local names).
 
-```nix
-# tix sees this as { type: string, radius: int } | { type: string, width: int }
-# not { type: "circle", ... } | { type: "rect", ... }
-```
-
-Enum option types in generated NixOS stubs also become `string` for this reason.
+Enum option types in generated NixOS stubs are still `string`.
 
 ### Dynamic field access
 
@@ -42,8 +37,8 @@ Narrowing works well for most common patterns (see [Type System](./type-system.m
   - Declared predicates are trusted, not checked against the body.
   - A union predicate (`a is int | string`) narrows the else-branch only.
   - Curried predicates (`isType "option" v`) don't narrow.
-  - Negated records, lists and functions (e.g. the inferred `~{ x: a, ... }` from `!(v ? x)`) can't be written in an annotation; `~T` works only on primitives and type variables.
-- **Value equality**: `if x == "foo"` doesn't narrow `x` to the literal `"foo"` (no literal types).
+  - Negated records, lists and functions (e.g. the inferred `~{ x: a, ... }` from `!(v ? x)`) can't be written in an annotation; `~T` works only on primitives, literal strings and type variables.
+- **Value equality**: only string literals narrow both branches; `x == 1` narrows `x` to `int` in the then-branch only.
 - **Overloaded function annotations**: intersection-type annotations (e.g. `(int -> int) & (string -> string)`) are trusted, not verified per-branch.
 - **Recursive narrowing**: using `isFunction x` in one branch and recursing from another can cause false positives because both branches share the same type variable.
 
@@ -56,7 +51,6 @@ Narrowing works well for most common patterns (see [Type System](./type-system.m
 
 - A record checked against a `Map` over a type variable (`{ x = 1; }` passed where `Map(f, k -> a -> [a])` is expected) is accepted without checking its fields: the mapper can't be run backwards to constrain `f`. Two `Map`s over type variables are likewise not compared.
 - Against `Partial(f)` a record's field names are checked to be `f`'s, but not their types. Against `Required(f)` a record is accepted unchecked, like `Map`.
-- The key `k` is always `string`; there are no literal key types yet.
 - A mapper parameter that rejects a field type (`Map({ a: string }, k -> int -> T)`) makes the mapped type `any` instead of reporting an error.
 
 ## Recursive attrsets

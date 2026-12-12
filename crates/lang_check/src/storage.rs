@@ -51,6 +51,11 @@ pub struct TypeStorage {
     /// Stub-declared lower bounds (`val f :: (int|string) -> bool`) are not
     /// marked, so the fallback still expands them.
     pub(crate) default_values: FxHashSet<TyId>,
+    /// Literal string types of string literal expressions (`"hi"`). Sound
+    /// but noisy to display, so canonicalization widens them to `string`.
+    /// Like `default_values`, the mark survives `constrain` (bound TyIds
+    /// are unchanged); copies made by compaction and defaults inherit it.
+    pub(crate) value_lits: FxHashSet<TyId>,
 }
 
 impl TypeStorage {
@@ -60,6 +65,7 @@ impl TypeStorage {
             current_level: 0,
             equiv_pairs: Vec::new(),
             default_values: FxHashSet::default(),
+            value_lits: FxHashSet::default(),
         }
     }
 
@@ -69,6 +75,7 @@ impl TypeStorage {
             current_level: 0,
             equiv_pairs: Vec::new(),
             default_values: FxHashSet::default(),
+            value_lits: FxHashSet::default(),
         }
     }
 
@@ -88,6 +95,22 @@ impl TypeStorage {
     /// True iff `id` was marked by `mark_default_value`.
     pub fn is_default_value(&self, id: TyId) -> bool {
         self.default_values.contains(&id)
+    }
+
+    pub fn mark_value_lit(&mut self, id: TyId) {
+        self.value_lits.insert(id);
+    }
+
+    /// True iff `id` is the literal type of a string literal expression.
+    pub fn is_value_lit(&self, id: TyId) -> bool {
+        self.value_lits.contains(&id)
+    }
+
+    /// Give `to`, a copy of `from`, `from`'s value-literal mark.
+    pub fn copy_value_lit_mark(&mut self, from: TyId, to: TyId) {
+        if self.is_value_lit(from) {
+            self.mark_value_lit(to);
+        }
     }
 
     /// Allocate a fresh type variable at the current level.

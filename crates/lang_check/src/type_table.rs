@@ -12,6 +12,19 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::TyId;
 use crate::storage::{TypeEntry, TypeStorage, TypeVariable};
 use lang_ty::{PrimitiveTy, Ty};
+use smol_str::SmolStr;
+
+/// Where a literal string type comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum LitOrigin {
+    /// Written in a type (an annotation, a stub), a record key under `Map`,
+    /// or a test whose result is shown (`~"a"`, `a -> a is "a"`). Displayed
+    /// as written.
+    Declared,
+    /// The type of a string literal expression, or of `x` where `x == "a"`
+    /// holds. Displayed as `string`.
+    Value,
+}
 
 /// Coarse type-constructor tag used to distinguish genuine unions from
 /// compatible multi-bound variables. Two concrete types with the same head
@@ -21,6 +34,8 @@ use lang_ty::{PrimitiveTy, Ty};
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TypeHead {
     Primitive(PrimitiveTy),
+    /// Distinct literals are a genuine union, not compatible bounds.
+    StrLit(SmolStr),
     List,
     Lambda,
     AttrSet,
@@ -35,6 +50,7 @@ impl TypeHead {
         match ty {
             Ty::TyVar(_) => unreachable!("TyVar is not a concrete type"),
             Ty::Primitive(p) => TypeHead::Primitive(*p),
+            Ty::StrLit(text) => TypeHead::StrLit(text.clone()),
             Ty::List(_) => TypeHead::List,
             Ty::Lambda { .. } => TypeHead::Lambda,
             Ty::AttrSet(_) => TypeHead::AttrSet,
@@ -90,6 +106,9 @@ pub(crate) struct TypeTable {
     /// Primitive type cache for deduplication.
     pub(crate) prim_cache: FxHashMap<PrimitiveTy, TyId>,
 
+    /// Literal string type cache, per origin (see `LitOrigin`).
+    pub(crate) lit_cache: FxHashMap<(SmolStr, LitOrigin), TyId>,
+
     /// Nesting depth of default-value inference. While non-zero, primitives
     /// bypass `prim_cache` so each gets its own TyId that can be marked as a
     /// default value without marking every use of that primitive.
@@ -120,6 +139,7 @@ impl TypeTable {
             constrain_cache: FxHashSet::default(),
             neg_cache: FxHashMap::default(),
             prim_cache: FxHashMap::default(),
+            lit_cache: FxHashMap::default(),
             default_depth: 0,
             inter_var_cache: FxHashMap::default(),
             union_member_cache: FxHashSet::default(),
@@ -199,6 +219,28 @@ impl TypeTable {
         id
     }
 
+    /// Allocate a literal string type, deduplicating per origin (except
+    /// inside defaults, see `default_depth`). A `Value` literal is marked so
+    /// canonicalization widens it to `string`.
+    pub fn alloc_str_lit(&mut self, text: SmolStr, origin: LitOrigin) -> TyId {
+        let key = (text, origin);
+        if self.default_depth == 0 {
+            if let Some(&id) = self.lit_cache.get(&key) {
+                return id;
+            }
+        }
+
+        let (text, origin) = key;
+        let id = self.alloc_concrete(Ty::StrLit(text.clone()));
+        if origin == LitOrigin::Value {
+            self.storage.mark_value_lit(id);
+        }
+        if self.default_depth == 0 {
+            self.lit_cache.insert((text, origin), id);
+        }
+        id
+    }
+
     /// Check if a TyId refers to a type variable (not a concrete type).
     pub fn is_var(&self, id: TyId) -> bool {
         matches!(self.storage.get(id), TypeEntry::Variable(_))
@@ -221,7 +263,7 @@ impl TypeTable {
         let children_vf = match self.storage.get(ty_id) {
             TypeEntry::Variable(_) => return,
             TypeEntry::Concrete(ty) => match ty {
-                Ty::Primitive(_) | Ty::TyVar(_) => true,
+                Ty::Primitive(_) | Ty::StrLit(_) | Ty::TyVar(_) => true,
                 Ty::List(e) => self.variable_free.contains(e),
                 Ty::Lambda { param, body } => {
                     self.variable_free.contains(param) && self.variable_free.contains(body)
@@ -296,6 +338,7 @@ impl TypeTable {
                     _ => unreachable!(),
                 };
                 self.storage.replace_var_with_concrete(id, ty);
+                self.storage.copy_value_lit_mark(concrete_id, id);
                 self.try_mark_variable_free(id);
                 pinned_count += 1;
                 continue;

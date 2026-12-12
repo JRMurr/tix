@@ -36,6 +36,10 @@ pub enum NarrowPredicate {
     /// The variable is known to NOT be a specific primitive type.
     /// Covers else-branches of type predicates.
     IsNotType(PrimitiveTy),
+    /// The variable is the string literal (from `x == "lit"`).
+    IsStrLit(SmolStr),
+    /// The variable is not the string literal (else-branch of `x == "lit"`).
+    IsNotStrLit(SmolStr),
     /// The variable is known to have a field with this name (from `x ? field`).
     HasField(SmolStr),
     /// The variable is known to NOT have a field (else-branch of `x ? field`).
@@ -238,27 +242,30 @@ fn analyze_condition_inner(
         } if matches!(op, ExprBinOp::Equal | ExprBinOp::NotEqual) => {
             let is_eq = matches!(op, ExprBinOp::Equal);
             // Try both orientations: x == literal and literal == x.
-            let Some((binding, prim)) = try_literal_comparison(module, name_res, *lhs, *rhs)
+            let Some((binding, lit)) = try_literal_comparison(module, name_res, *lhs, *rhs)
                 .or_else(|| try_literal_comparison(module, name_res, *rhs, *lhs))
             else {
                 return NarrowInfo::default();
             };
 
-            // Only null is a singleton type where `x == null` being false
-            // proves x is not null. For other primitives (int, bool, etc.),
-            // `x == 1` being false doesn't mean x isn't an int — x could be 2.
-            let is_singleton = matches!(prim, PrimitiveTy::Null);
+            // Only singleton types (null, a string literal) let `x == lit`
+            // being false prove x is not one. For other primitives (int,
+            // bool, etc.), `x == 1` being false doesn't mean x isn't an int.
+            let (is_lit, is_not_lit) = match lit {
+                ComparedLit::Str(text) => (
+                    NarrowPredicate::IsStrLit(text.clone()),
+                    Some(NarrowPredicate::IsNotStrLit(text)),
+                ),
+                ComparedLit::Prim(prim) => (
+                    NarrowPredicate::IsType(prim),
+                    matches!(prim, PrimitiveTy::Null).then_some(NarrowPredicate::IsNotType(prim)),
+                ),
+            };
 
             let (then_pred, else_pred) = if is_eq {
-                (
-                    Some(NarrowPredicate::IsType(prim)),
-                    is_singleton.then_some(NarrowPredicate::IsNotType(prim)),
-                )
+                (Some(is_lit), is_not_lit)
             } else {
-                (
-                    is_singleton.then_some(NarrowPredicate::IsNotType(prim)),
-                    Some(NarrowPredicate::IsType(prim)),
-                )
+                (is_not_lit, Some(is_lit))
             };
 
             NarrowInfo {
@@ -574,7 +581,12 @@ fn exact_test(info: &NarrowInfo, param: NameId) -> Option<PredShape> {
 
     match (holds, predicate_on_param(&info.else_branch)?) {
         (IsType(a), IsNotType(b)) if a == b => Some(test(IsType(a))),
+        (IsStrLit(a), IsNotStrLit(b)) if a == b => Some(test(IsStrLit(a))),
         (HasField(a), NotHasField(b)) if a == b => Some(test(HasField(a))),
+        // `v != "lit"`
+        (IsNotStrLit(a), IsStrLit(b)) if a == b => {
+            Some(PredShape::Not(Box::new(test(IsStrLit(a)))))
+        }
         // `v != null`
         (IsNotType(a), IsType(b)) if a == b => Some(PredShape::Not(Box::new(test(IsType(a))))),
         _ => None,
@@ -645,15 +657,24 @@ pub fn detect_conditional_apply_narrowing(
 /// Check if `var_expr` is a reference to a local name and `literal_expr`
 /// is a recognized literal (null, true, false, int, float, string, path).
 /// Returns the NameId of the variable and the primitive type of the literal.
+/// The literal side of `x == lit`.
+enum ComparedLit {
+    Str(SmolStr),
+    Prim(PrimitiveTy),
+}
+
 fn try_literal_comparison(
     module: &Mod,
     name_res: &NameRes,
     var_expr: ExprId,
     literal_expr: ExprId,
-) -> Option<(NameId, PrimitiveTy)> {
-    let prim = expr_literal_primitive(module, name_res, literal_expr)?;
+) -> Option<(NameId, ComparedLit)> {
+    let lit = match &module[literal_expr] {
+        Expr::Literal(Literal::String(text)) => ComparedLit::Str(text.clone()),
+        _ => ComparedLit::Prim(expr_literal_primitive(module, name_res, literal_expr)?),
+    };
     let name = expr_as_local_name(module, name_res, var_expr)?;
-    Some((name, prim))
+    Some((name, lit))
 }
 
 /// If the expression is a literal (or a keyword like null/true/false that
@@ -1121,6 +1142,7 @@ mod tests {
         );
     }
 
+    /// A string literal is a singleton: both branches narrow.
     #[test]
     fn eq_string_literal() {
         let (info, module) = analyze(r#"x: if x == "hello" then x else x"#);
@@ -1129,9 +1151,15 @@ mod tests {
             &info.then_branch[0],
             &module,
             "x",
-            &NarrowPredicate::IsType(PrimitiveTy::String),
+            &NarrowPredicate::IsStrLit("hello".into()),
         );
-        assert!(info.else_branch.is_empty());
+        assert_eq!(info.else_branch.len(), 1);
+        assert_binding(
+            &info.else_branch[0],
+            &module,
+            "x",
+            &NarrowPredicate::IsNotStrLit("hello".into()),
+        );
     }
 
     #[test]

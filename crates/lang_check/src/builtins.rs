@@ -13,6 +13,7 @@ use lang_ty::{AttrSetTy, PrimitiveTy, Ty};
 use smol_str::SmolStr;
 
 use super::{CheckCtx, InferenceError, TyId};
+use crate::type_table::LitOrigin;
 
 /// All builtin names that should appear as fields in the `builtins` attrset.
 const ALL_BUILTIN_NAMES: &[&str] = &[
@@ -167,7 +168,7 @@ impl CheckCtx<'_> {
                 let test = lang_ast::narrow::builtin_type_test(name)
                     .expect("every `is*` builtin has a narrowing test");
                 let param = self.new_var();
-                let asserted = self.test_ty(&test);
+                let asserted = self.test_ty(&test, LitOrigin::Declared);
                 let body = self.alloc_concrete(Ty::Pred(asserted));
 
                 Ok(self.alloc_concrete(Ty::Lambda { param, body }))

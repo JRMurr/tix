@@ -302,6 +302,9 @@ pub enum ParsedTy {
     TyVar(TypeVarValue),
     #[debug("{_0:?}")]
     Primitive(PrimitiveTy),
+    /// Literal string type `"a"`: only the string `a`.
+    #[debug("StrLit({_0:?})")]
+    StrLit(SmolStr),
     #[debug("List({_0:?})")]
     List(ParsedTyRef),
     #[debug("Lambda({param:?} -> {body:?})")]
@@ -383,7 +386,7 @@ impl ParsedTy {
             ParsedTy::TyVar(var) => {
                 set.insert(var.clone());
             }
-            ParsedTy::Primitive(_) | ParsedTy::Top | ParsedTy::Bottom => {}
+            ParsedTy::Primitive(_) | ParsedTy::StrLit(_) | ParsedTy::Top | ParsedTy::Bottom => {}
             ParsedTy::List(inner) => inner.0.collect_free_vars(set),
             ParsedTy::Lambda { param, body } => {
                 param.0.collect_free_vars(set);
@@ -433,9 +436,11 @@ impl ParsedTy {
             ParsedTy::TyVar(TypeVarValue::Generic(name)) => ParsedTy::TyVar(TypeVarValue::Generic(
                 SmolStr::from(format!("{name}${suffix}")),
             )),
-            ParsedTy::TyVar(_) | ParsedTy::Primitive(_) | ParsedTy::Top | ParsedTy::Bottom => {
-                self.clone()
-            }
+            ParsedTy::TyVar(_)
+            | ParsedTy::Primitive(_)
+            | ParsedTy::StrLit(_)
+            | ParsedTy::Top
+            | ParsedTy::Bottom => self.clone(),
             ParsedTy::List(inner) => {
                 ParsedTy::List(ParsedTyRef::from(inner.0.rename_generics(suffix)))
             }
@@ -507,7 +512,11 @@ impl ParsedTy {
     pub fn contains_union(&self) -> bool {
         match self {
             ParsedTy::Union(_) => true,
-            ParsedTy::TyVar(_) | ParsedTy::Primitive(_) | ParsedTy::Top | ParsedTy::Bottom => false,
+            ParsedTy::TyVar(_)
+            | ParsedTy::Primitive(_)
+            | ParsedTy::StrLit(_)
+            | ParsedTy::Top
+            | ParsedTy::Bottom => false,
             // A predicate is a bool for checking; its asserted type is never constrained.
             ParsedTy::Pred(_) => false,
             ParsedTy::List(inner) => inner.0.contains_union(),
@@ -629,6 +638,7 @@ impl ParsedTy {
             }
             ParsedTy::TyVar(TypeVarValue::Generic(_))
             | ParsedTy::Primitive(_)
+            | ParsedTy::StrLit(_)
             | ParsedTy::Top
             | ParsedTy::Bottom
             | ParsedTy::Pred(_)
@@ -1247,5 +1257,57 @@ mod conformance_tests {
                 "doc comment accepted {expr}"
             );
         }
+    }
+
+    // ---- Literal string types ----
+
+    #[test]
+    fn str_lit() {
+        for expr in [
+            r#""a""#,
+            r#""a" | "b""#,
+            r#""bool" | "string" -> int"#,
+            r#"{ kind: "x", "quoted.key": "v" }"#,
+            r#"a & ~"a""#,
+            r#"["a"]"#,
+            r#""a\"b""#,
+            r#""c\\d""#,
+            r#""""#,
+        ] {
+            assert_conformance(expr);
+        }
+    }
+
+    #[test]
+    fn str_lit_structure() {
+        assert_eq!(parse_via_tix(r#""a""#), ParsedTy::StrLit("a".into()));
+        assert_eq!(
+            parse_via_tix(r#""a\"b\\c""#),
+            ParsedTy::StrLit(r#"a"b\c"#.into())
+        );
+        assert_eq!(
+            parse_via_tix(r#"~"a""#),
+            ParsedTy::Neg(ParsedTy::StrLit("a".into()).into())
+        );
+        assert_eq!(
+            parse_via_tix(r#""a" | string"#),
+            ParsedTy::Union(vec![
+                ParsedTy::StrLit("a".into()).into(),
+                known_ty!(string).into(),
+            ])
+        );
+    }
+
+    /// Quoted field names and import paths still parse as before.
+    #[test]
+    fn str_lit_does_not_shadow_quoted_strings() {
+        let ParsedTy::AttrSet(attr) = parse_via_tix(r#"{ "a.b": int }"#) else {
+            panic!("expected attrset");
+        };
+        assert!(attr.fields.contains_key("a.b"));
+        assert_eq!(
+            parse_via_tix(r#"import("./a.nix").T"#),
+            ParsedTy::ImportType("./a.nix".into(), "T".into())
+        );
     }
 }

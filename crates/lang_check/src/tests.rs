@@ -3182,7 +3182,10 @@ mod import_tests {
         );
     }
 
-    fn frozen_import_diagnostics(main_src: &str, lib_src: &str) -> Vec<crate::diagnostic::TixDiagnosticKind> {
+    fn frozen_import_diagnostics(
+        main_src: &str,
+        lib_src: &str,
+    ) -> Vec<crate::diagnostic::TixDiagnosticKind> {
         let (_, errors, diagnostics) = check_multifile_with_aliases(
             &[("/main.nix", main_src), ("/lib.nix", lib_src)],
             &TypeAliasRegistry::default(),
@@ -3194,10 +3197,7 @@ mod import_tests {
     // An imported record with a field a closed pattern doesn't declare.
     #[test]
     fn frozen_import_extra_field_error() {
-        let kinds = frozen_import_diagnostics(
-            "({ x }: x) (import /lib.nix)",
-            "{ x = 1; y = 2; }",
-        );
+        let kinds = frozen_import_diagnostics("({ x }: x) (import /lib.nix)", "{ x = 1; y = 2; }");
         assert!(
             kinds.iter().any(|k| matches!(
                 k,
@@ -4500,7 +4500,9 @@ fn closed_pattern_accepts_open_argument() {
 fn closed_stub_record_rejects_extra_field_with_suggestion() {
     let registry = registry_from_tix("val f :: { short?: string } -> int;");
     let (_module, result) = check_str_with_aliases(r#"f { shrt = "e"; }"#, &registry);
-    let err = result.expect_err("`shrt` is not a field of the closed record").kind;
+    let err = result
+        .expect_err("`shrt` is not a field of the closed record")
+        .kind;
     assert!(
         matches!(
             err,
@@ -11509,4 +11511,228 @@ fn partial_cross_file() {
     );
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(ty.to_string(), "{ x?: int, y?: string }");
+}
+
+// ==============================================================================
+// Literal string types: `"a"`
+// ==============================================================================
+
+const LIT_AB: &str = "val f :: \"a\" | \"b\" -> int;";
+
+#[test]
+fn lit_param_accepts_member() {
+    let registry = registry_from_tix(LIT_AB);
+    let ty = get_inferred_root_with_aliases("f \"a\"", &registry);
+    assert_eq!(ty.to_string(), "int");
+
+    let ty = get_inferred_root_with_aliases("f ''b''", &registry);
+    assert_eq!(ty.to_string(), "int");
+}
+
+#[test]
+fn lit_param_rejects_other_literal() {
+    let registry = registry_from_tix(LIT_AB);
+    let (_, result) = check_str_with_aliases("f \"c\"", &registry);
+    let err = result.expect_err("\"c\" is not \"a\" | \"b\"");
+    assert!(
+        matches!(err.kind, TixDiagnosticKind::TypeMismatch { .. }),
+        "{err:?}"
+    );
+    let msg = err.kind.to_string();
+    assert!(msg.contains("\"a\" | \"b\""), "{msg}");
+}
+
+#[test]
+fn lit_param_rejects_string() {
+    let registry = registry_from_tix(LIT_AB);
+    let nix = indoc! {"
+        let
+            /** type: g :: string -> int */
+            g = s: f s;
+        in g
+    "};
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    assert!(result.is_err(), "string is not \"a\" | \"b\"");
+}
+
+#[test]
+fn lit_inferred_displays_as_string() {
+    assert_eq!(
+        get_inferred_root("let x = \"hi\"; in x").to_string(),
+        "string"
+    );
+    assert_eq!(
+        get_inferred_root("{ name = \"hi\"; }").to_string(),
+        "{ name: string }"
+    );
+    assert_eq!(get_inferred_root("[ \"a\" \"b\" ]").to_string(), "[string]");
+    assert_eq!(
+        get_inferred_root("x: if x then \"a\" else \"b\"").to_string(),
+        "bool -> string"
+    );
+}
+
+#[test]
+fn lit_declared_displays() {
+    let registry = registry_from_tix("val k :: \"x\" | \"y\";");
+    let ty = get_inferred_root_with_aliases("k", &registry);
+    assert_eq!(ty.to_string(), "\"x\" | \"y\"");
+}
+
+/// A union of a declared literal with `string` is `string`.
+#[test]
+fn lit_union_with_string_collapses() {
+    let registry = registry_from_tix("val k :: \"x\" | string;");
+    let ty = get_inferred_root_with_aliases("k", &registry);
+    assert_eq!(ty.to_string(), "string");
+}
+
+#[test]
+fn lit_string_ops() {
+    assert_eq!(get_inferred_root("\"a\" + \"b\"").to_string(), "string");
+    assert_eq!(
+        get_inferred_root("let x = \"a\"; in \"${x}\"").to_string(),
+        "string"
+    );
+    assert_eq!(
+        get_inferred_root("builtins.stringLength \"a\"").to_string(),
+        "int"
+    );
+    assert_eq!(get_inferred_root("\"a\" + ./p").to_string(), "string");
+    assert_eq!(get_inferred_root("./p + \"a\"").to_string(), "path");
+}
+
+#[test]
+fn lit_declared_string_ops() {
+    let registry = registry_from_tix("val k :: \"x\" | \"y\";");
+    let ty = get_inferred_root_with_aliases("k + \"z\"", &registry);
+    assert_eq!(ty.to_string(), "string");
+
+    let ty = get_inferred_root_with_aliases("\"${k}\"", &registry);
+    assert_eq!(ty.to_string(), "string");
+}
+
+#[test]
+fn lit_narrowing_eq() {
+    let registry = registry_from_tix(indoc! {r#"
+        val f1 :: "a" -> int;
+        val f2 :: string -> int;
+    "#});
+    let nix = "x: if x == \"a\" then f1 x else f2 x";
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    assert!(result.is_ok(), "{result:?}");
+
+    let nix = "x: if \"a\" == x then f1 x else f2 x";
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    assert!(result.is_ok(), "{result:?}");
+
+    let nix = "x: if x != \"a\" then f2 x else f1 x";
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn lit_narrowing_else_excludes() {
+    let registry = registry_from_tix(indoc! {r#"
+        val f1 :: "a" -> int;
+        val k :: "a" | "b";
+    "#});
+    let nix = "let x = k; in if x == \"a\" then 1 else f1 x";
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    assert!(result.is_err(), "x is \"b\" in the else branch");
+
+    let nix = "let x = k; in if x == \"a\" then f1 x else 1";
+    let (_, result) = check_str_with_aliases(nix, &registry);
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn lit_map_key() {
+    let registry = registry_from_tix("val keys :: f -> Map(f, k -> a -> k);");
+    let ty = get_inferred_root_with_aliases("keys { x = 1; }", &registry);
+    assert_eq!(ty.to_string(), "{ x: \"x\" }");
+
+    let registry = registry_from_tix("val m :: Map({ a: int, b?: string }, k -> v -> k);");
+    let ty = get_inferred_root_with_aliases("m", &registry);
+    assert_eq!(ty.to_string(), "{ a: \"a\", b?: \"b\" }");
+}
+
+#[test]
+fn lit_display_round_trips() {
+    let registry = registry_from_tix(r#"val g :: "a\"b" | "c\\d" -> { x: "y" };"#);
+    let shown = get_inferred_root_with_aliases("g", &registry).to_string();
+    assert_eq!(shown, r#"("a\"b" | "c\\d") -> { x: "y" }"#);
+
+    let reparsed = registry_from_tix(&format!("val g :: {shown};"));
+    let reshown = get_inferred_root_with_aliases("g", &reparsed).to_string();
+    assert_eq!(shown, reshown);
+
+    let ty = get_inferred_root_with_aliases("g \"a\\\"b\"", &registry);
+    assert_eq!(ty.to_string(), "{ x: \"y\" }");
+}
+
+#[test]
+fn lit_negation() {
+    let registry = registry_from_tix("val notA :: (s & ~\"a\") -> s;");
+    let (_, result) = check_str_with_aliases("notA \"a\"", &registry);
+    assert!(result.is_err(), "\"a\" is excluded");
+
+    let (_, result) = check_str_with_aliases("notA \"b\"", &registry);
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn lit_type_alias() {
+    let registry = registry_from_tix(indoc! {r#"
+        type Kind = "bool" | "string" | "list";
+        val mk :: Kind -> int;
+    "#});
+    let (_, result) = check_str_with_aliases("mk \"list\"", &registry);
+    assert!(result.is_ok(), "{result:?}");
+
+    let (_, result) = check_str_with_aliases("mk \"lst\"", &registry);
+    assert!(result.is_err(), "\"lst\" is not a Kind");
+}
+
+/// Annotations in doc comments accept literal types.
+#[test]
+fn lit_doc_comment_annotation() {
+    let nix = indoc! {r#"
+        let
+            /** type: open :: "r" | "w" -> int */
+            open = mode: 1;
+        in open
+    "#};
+    assert_eq!(get_inferred_root(nix).to_string(), "(\"r\" | \"w\") -> int");
+
+    let nix = indoc! {r#"
+        let
+            /** type: open :: "r" | "w" -> int */
+            open = mode: 1;
+        in open "x"
+    "#};
+    let (_, result) = check_str(nix);
+    assert!(result.is_err(), "\"x\" is not \"r\" | \"w\"");
+}
+
+/// A declared literal type survives export to an importing file.
+#[test]
+fn lit_cross_file() {
+    let registry = registry_from_tix("val k :: \"x\" | \"y\";");
+    let (ty, errors, _) = check_multifile_with_aliases(
+        &[
+            ("/main.nix", "import /lib.nix"),
+            ("/lib.nix", "{ a = k; b = \"s\"; }"),
+        ],
+        &registry,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(ty.to_string(), "{ a: \"x\" | \"y\", b: string }");
+}
+
+/// `v: v == "a"` is an exact test, so it is a predicate on the literal.
+#[test]
+fn lit_predicate_inferred() {
+    let ty = get_inferred_root("v: v == \"a\"").normalize_vars();
+    assert_eq!(ty.to_string(), "a -> a is \"a\"");
 }

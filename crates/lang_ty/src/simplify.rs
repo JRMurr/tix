@@ -136,7 +136,11 @@ fn analyze_in(
             OutputTy::TyVar(v) => {
                 vars.entry(*v).or_default().record(pol, path, parent);
             }
-            OutputTy::Primitive(_) | OutputTy::Bottom | OutputTy::Top | OutputTy::Extern(_) => {}
+            OutputTy::Primitive(_)
+            | OutputTy::StrLit(_)
+            | OutputTy::Bottom
+            | OutputTy::Top
+            | OutputTy::Extern(_) => {}
             OutputTy::List(inner) => {
                 let inner = *inner;
                 path.push(PathSegment::ListElem);
@@ -342,7 +346,11 @@ fn apply_simplification_uncached(
             let resolved = substitution.get(v).copied().unwrap_or(*v);
             arena.intern(OutputTy::TyVar(resolved))
         }
-        OutputTy::Primitive(_) | OutputTy::Bottom | OutputTy::Top | OutputTy::Extern(_) => ty,
+        OutputTy::Primitive(_)
+        | OutputTy::StrLit(_)
+        | OutputTy::Bottom
+        | OutputTy::Top
+        | OutputTy::Extern(_) => ty,
         OutputTy::List(inner) => {
             let new_inner = apply_simplification(arena, *inner, substitution, removable, cache);
             arena.intern(OutputTy::List(new_inner))

@@ -103,6 +103,9 @@ macro_rules! impl_type_expr_collection {
                         .ok_or_else(|| CollectError::new("list type has empty element type"))?;
                     ParsedTy::List(inner.into())
                 }
+                Rule::str_lit_type => {
+                    ParsedTy::StrLit($crate::collect_shared::unescape_str_lit(curr.as_str()))
+                }
                 Rule::string_ref => ParsedTy::Primitive(PrimitiveTy::String),
                 Rule::number_ref => ParsedTy::Primitive(PrimitiveTy::Number),
                 Rule::int_ref => ParsedTy::Primitive(PrimitiveTy::Int),
@@ -217,6 +220,9 @@ macro_rules! impl_type_expr_collection {
                         .ok_or_else(|| CollectError::new("list type has empty element type"))?;
                     Ok(ParsedTy::List(inner.into()))
                 }
+                Rule::str_lit_type => Ok(ParsedTy::StrLit(
+                    $crate::collect_shared::unescape_str_lit(pair.as_str()),
+                )),
                 Rule::string_ref => Ok(ParsedTy::Primitive(PrimitiveTy::String)),
                 Rule::number_ref => Ok(ParsedTy::Primitive(PrimitiveTy::Number)),
                 Rule::int_ref => Ok(ParsedTy::Primitive(PrimitiveTy::Int)),
