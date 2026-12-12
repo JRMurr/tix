@@ -3,15 +3,14 @@
 // ==============================================================================
 //
 // Synthetic stubs miss regressions that only show with the generated ones
-// (huge `NixosConfig`, `@source` into the nixpkgs store path). Ignored by
-// default: building the stubs takes minutes.
-//
-// Stubs come from `TIX_BUILTIN_STUBS`, else `nix build .#stubs`.
+// (huge `NixosConfig`, `@source` into the nixpkgs store path). Building
+// them takes minutes, so the test never builds: it runs when stubs exist
+// (`TIX_BUILTIN_STUBS`, else the repo's `.stubs` link from `dev stubs`) and
+// skips otherwise.
 
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use indoc::indoc;
@@ -24,6 +23,8 @@ use common::LspTestHarness;
 const STUBS_TIMEOUT: Duration = Duration::from_secs(300);
 
 const STUBS_ENV: &str = "TIX_BUILTIN_STUBS";
+/// Link `dev stubs` builds at the repo root.
+const STUBS_LINK: &str = ".stubs";
 const NIXOS_STUBS_FILE: &str = "nixos.tix";
 const SOURCE_ROOTS_FILE: &str = "source-roots.txt";
 const NIXPKGS_ROOT: &str = "nixpkgs";
@@ -70,27 +71,15 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// Generated stubs dir from `TIX_BUILTIN_STUBS`, else `nix build .#stubs`.
+/// Generated stubs dir from `TIX_BUILTIN_STUBS`, else the repo's `.stubs`
+/// link.
 fn stubs_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var(STUBS_ENV) {
         return Some(PathBuf::from(dir));
     }
 
-    let output = Command::new("nix")
-        .args(["build", ".#stubs", "--print-out-paths", "--no-link"])
-        .current_dir(repo_root())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        eprintln!(
-            "nix build .#stubs failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        return None;
-    }
-
-    let out = String::from_utf8(output.stdout).ok()?;
-    Some(PathBuf::from(out.trim()))
+    let link = repo_root().join(STUBS_LINK);
+    link.join(NIXOS_STUBS_FILE).is_file().then_some(link)
 }
 
 /// The `nixpkgs=` entry of the stubs' `source-roots.txt`.
@@ -139,10 +128,9 @@ fn steam_enable_source(nixpkgs: &Path) -> (PathBuf, Position) {
 }
 
 #[tokio::test]
-#[ignore = "slow: needs generated NixOS stubs (nix build .#stubs)"]
 async fn nixos_stubs_module() {
     let Some(stubs) = stubs_dir() else {
-        eprintln!("skipping nixos_stubs_module: no {STUBS_ENV} and `nix build .#stubs` failed");
+        eprintln!("skipping nixos_stubs_module: no {STUBS_ENV} or {STUBS_LINK} (run `dev stubs`)");
         return;
     };
     let nixpkgs = nixpkgs_root(&stubs);

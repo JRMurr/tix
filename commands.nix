@@ -69,6 +69,9 @@ in
       ${import ./nix/bombadil.nix { inherit pkgs; }}/bin/tix-bombadil target/debug/tix "$@"
   '';
 
+  # Generated stubs at ./.stubs, used by the LSP e2e test on real stubs.
+  stubs = command "stubs" { } ''nix build .#stubs -o .stubs "$@"'';
+
   docs = command "docs" { } ''
     cd docs
     ${pkgs.mdbook-mermaid}/bin/mdbook-mermaid install .

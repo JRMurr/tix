@@ -16,7 +16,7 @@ cargo nextest run                    # Run all unit tests
 cargo nextest run -p lang_check      # Test a specific crate
 cargo nextest run -E 'test(test_name)'  # Run a single test by name
 cargo nextest run -p cli --run-ignored only -E 'test(nixpkgs_lib)'  # Run ignored integration test
-cargo nextest run -p tix-lsp --run-ignored only -E 'test(nixos_stubs)'  # LSP e2e on generated NixOS stubs (TIX_BUILTIN_STUBS, else nix build .#stubs)
+dev stubs                            # Build generated stubs to ./.stubs; the LSP e2e test on real NixOS stubs runs only when they exist (or TIX_BUILTIN_STUBS is set)
 cargo run --bin tix -- inspect test/basic.nix  # Type-check a Nix file
 cargo run --bin tix -- inspect test/basic.nix --format json  # JSON output for CI/tools
 cargo fmt                            # Format (uses .rustfmt.toml)
