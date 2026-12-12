@@ -303,6 +303,132 @@ impl CheckCtx<'_> {
         Ok(())
     }
 
+    /// Check each pending pattern default against how the body uses its
+    /// field, on a copy of the field: the default must not become a lower
+    /// bound of the field itself, or every call would see it mixed with the
+    /// passed value. Calls omitting the field get it from the param record.
+    ///
+    /// Runs when the lambda's body is inferred, before any call constrains
+    /// it. The copy takes the field's upper bounds only, unlinked: what the
+    /// body requires. Overloads pending on the field get their own instance
+    /// on the copy, resolved here and then dropped.
+    /// Checks the defaults pushed from `start` on: the current lambda's.
+    pub(crate) fn check_defaults(&mut self, start: usize) {
+        let pending: Vec<_> = self.pending_defaults.drain(start..).collect();
+        if pending.is_empty() {
+            return;
+        }
+
+        let overloads: Vec<PendingOverload> = self
+            .deferred
+            .active
+            .iter()
+            .filter_map(|c| match c {
+                super::PendingConstraint::Overload(ov) => Some(ov.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut overload_copies = Vec::new();
+
+        for pending in pending {
+            let Some(level) = self.types.storage.get_var(pending.field).map(|v| v.level) else {
+                continue;
+            };
+
+            let mut cache = std::mem::take(&mut self.extrude_scratch);
+            cache.clear();
+            let saved_floor = std::mem::replace(&mut self.extrude_floor, level);
+            let saved_end = std::mem::replace(&mut self.extrude_end, usize::MAX);
+            self.extrude_upper_only = true;
+
+            let copy = self.extrude_inner(pending.field, Polarity::Negative, &mut cache);
+            overload_copies.extend(self.copy_overloads(&overloads, &mut cache));
+
+            self.extrude_upper_only = false;
+            self.extrude_floor = saved_floor;
+            self.extrude_end = saved_end;
+            self.extrude_scratch = cache;
+
+            let saved = std::mem::replace(&mut self.current_expr, pending.at);
+            if let Err(err) = self.constrain_at(pending.default, copy) {
+                self.deferred_errors.push(err);
+                self.failed_defaults.insert(pending.default);
+            }
+            self.current_expr = saved;
+        }
+
+        if overload_copies.is_empty() {
+            return;
+        }
+        let copies = overload_copies
+            .into_iter()
+            .map(super::PendingConstraint::Overload)
+            .collect();
+        let saved = std::mem::replace(&mut self.deferred.active, copies);
+        if let Err(err) = self.resolve_pending() {
+            self.deferred_errors.push(err);
+        }
+        self.deferred.active = saved;
+    }
+
+    /// Instances of `overloads` on the copies in `cache`: one per overload
+    /// with an operand copied, its other operands copied too. A fixed point,
+    /// since copying one overload's operands can bring in another's.
+    fn copy_overloads(
+        &mut self,
+        overloads: &[PendingOverload],
+        cache: &mut FxHashMap<TyId, TyId>,
+    ) -> Vec<PendingOverload> {
+        let mut copies = Vec::new();
+        let mut done = vec![false; overloads.len()];
+        loop {
+            let mut progress = false;
+            for (ov, done) in overloads.iter().zip(done.iter_mut()) {
+                let BinConstraint {
+                    lhs,
+                    rhs,
+                    ret,
+                    at_expr,
+                } = ov.constraint;
+                if *done || ![lhs, rhs, ret].iter().any(|id| cache.contains_key(id)) {
+                    continue;
+                }
+
+                let mut copy = |id: TyId, this: &mut Self| match cache.get(&id) {
+                    Some(&fresh) => fresh,
+                    None => this.extrude_inner(id, Polarity::Positive, cache),
+                };
+                let constraint = BinConstraint {
+                    lhs: copy(lhs, self),
+                    rhs: copy(rhs, self),
+                    ret: copy(ret, self),
+                    at_expr,
+                };
+                *done = true;
+                progress = true;
+
+                // An operand left shared (an enclosing scope's var) would
+                // be pinned by resolving against the default alone.
+                let shared = [
+                    (lhs, constraint.lhs),
+                    (rhs, constraint.rhs),
+                    (ret, constraint.ret),
+                ]
+                .iter()
+                .any(|&(original, copied)| original == copied && self.types.is_var(original));
+                if !shared {
+                    copies.push(PendingOverload {
+                        op: ov.op,
+                        constraint,
+                    });
+                }
+            }
+            if !progress {
+                return copies;
+            }
+        }
+    }
+
     /// Pre-apply type annotations and context args on the entry expression's
     /// Lambda pattern fields. This runs before SCC groups so that parameter
     /// types (e.g. `lib :: Lib` from stubs) are available when bindings like
@@ -1014,6 +1140,27 @@ impl CheckCtx<'_> {
                                 }
                                 e
                             });
+                            // A default flows into its field: opposite polarity
+                            // to the record, like a lambda param. One that
+                            // failed its definition check is dropped (see
+                            // `failed_defaults`).
+                            let kept: Vec<_> = attr
+                                .defaults
+                                .iter()
+                                .filter(|(_, v)| !self.failed_defaults.contains(v))
+                                .map(|(k, &v)| (k.clone(), v))
+                                .collect();
+                            changed |= kept.len() != attr.defaults.len();
+                            let new_defaults: std::collections::BTreeMap<smol_str::SmolStr, TyId> =
+                                kept.into_iter()
+                                    .map(|(k, v)| {
+                                        let e = self.extrude_inner(v, polarity.flip(), cache);
+                                        if e != v {
+                                            changed = true;
+                                        }
+                                        (k, e)
+                                    })
+                                    .collect();
                             if !changed {
                                 return self.extrude_reuse(ty_id, cache);
                             }
@@ -1022,6 +1169,7 @@ impl CheckCtx<'_> {
                                 dyn_ty: new_dyn,
                                 open: attr.open,
                                 optional_fields: attr.optional_fields.clone(),
+                                defaults: new_defaults,
                             }));
 
                             // Link placeholder to result so any recursive
@@ -1159,9 +1307,11 @@ impl CheckCtx<'_> {
         upper: smallvec::SmallVec<[TyId; 4]>,
         cache: &mut FxHashMap<TyId, TyId>,
     ) {
-        for bound in lower {
-            let extruded = self.extrude_inner(bound, Polarity::Positive, cache);
-            self.types.storage.add_lower_bound(fresh, extruded);
+        if !self.extrude_upper_only {
+            for bound in lower {
+                let extruded = self.extrude_inner(bound, Polarity::Positive, cache);
+                self.types.storage.add_lower_bound(fresh, extruded);
+            }
         }
 
         for bound in upper {
@@ -1172,7 +1322,9 @@ impl CheckCtx<'_> {
             self.types.storage.add_upper_bound(fresh, extruded);
         }
 
-        self.types.storage.add_upper_bound(original, fresh);
+        if !self.extrude_upper_only {
+            self.types.storage.add_upper_bound(original, fresh);
+        }
     }
 
     // ==========================================================================
@@ -1733,6 +1885,7 @@ impl CheckCtx<'_> {
                 Ty::AttrSet(attr) => {
                     stack.extend(attr.fields.values().copied());
                     stack.extend(attr.dyn_ty);
+                    stack.extend(attr.defaults.values().copied());
                 }
                 Ty::Union(a, b)
                 | Ty::Inter(a, b)
@@ -1814,6 +1967,9 @@ impl CheckCtx<'_> {
                     }
                     if let Some(dyn_ty) = attr.dyn_ty {
                         self.lift_reachable_vars_inner(dyn_ty, visited);
+                    }
+                    for &default in attr.defaults.values() {
+                        self.lift_reachable_vars_inner(default, visited);
                     }
                 }
                 Ty::Union(a, b)

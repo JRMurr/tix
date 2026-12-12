@@ -276,14 +276,26 @@ Likewise `e ? a` accepts any value (`null ? a` is `false`).
 When a lambda pattern has fields with defaults (`? value`), those fields are marked as optional in the inferred type. Callers can omit optional fields without triggering a missing-field error.
 
 ```nix
-# mkGreeting :: { name: string, greeting?: string } -> string
+# mkGreeting :: { greeting?: a = string, name: b } -> string
 mkGreeting = { name, greeting ? "hello" }: "${greeting} ${name}";
 
 mkGreeting { name = "alice"; }                    # "hello alice"
 mkGreeting { name = "bob"; greeting = "hey"; }    # "hey bob"
 ```
 
-Optional fields are shown with a `?` suffix in the inferred type. Required fields (no default) still produce an error if omitted:
+Optional fields are shown with a `?` suffix, followed by `= D` for the default's type. The default applies only where a call omits the field; a passed value never mixes with it:
+
+```nix
+# f :: { x?: a = null } -> a
+f = { x ? null }: x;
+
+f { }          # null
+f { x = 1; }   # int, not int | null
+```
+
+The default is checked once, where it is written, against how the body uses the field. An error there is not repeated at each call that omits the field.
+
+Required fields (no default) still produce an error if omitted:
 
 ```nix
 # This is fine — `y` is optional:

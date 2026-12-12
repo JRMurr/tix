@@ -19,7 +19,7 @@ use smol_str::SmolStr;
 
 use super::{CancelCheck, CheckCtx, InferenceMode, InferenceResult, Polarity, TyId};
 use crate::storage::{TypeEntry, TypeStorage};
-use lang_ast::Expr;
+use lang_ast::{Expr, NameKind};
 use lang_ty::simplify::simplify;
 use lang_ty::{
     arena::import_from_arena,
@@ -179,6 +179,47 @@ impl<'a> Canonicalizer<'a> {
             cooccurring: FxHashSet::default(),
             var_polarities: FxHashMap::default(),
             equiv,
+        }
+    }
+
+    /// A member of a narrowing intersection `α ∧ T`. At positive polarity, a
+    /// var with no lower bounds would drop out as a bare var; its upper
+    /// bounds (what it must be) say more: `(string | null) ∧ ¬null` reads
+    /// `string`, not `¬null`.
+    ///
+    /// Only a plain expansion (no `&` or `~`) is used: a var narrowed many
+    /// times over has an upper bound per narrowing, and spelling them all
+    /// out reads worse than the bare var.
+    fn canonicalize_inter_member(&mut self, id: TyId, polarity: Polarity) -> OutputTy {
+        if polarity == Positive {
+            if let Some(required) = self.plain_requirement(id) {
+                return required;
+            }
+        }
+        self.canonicalize(id, polarity)
+    }
+
+    /// The plain (no `&` or `~`) expansion of a var's upper bounds, if it
+    /// has no lower bounds: what it must be, when nothing flows in.
+    fn plain_requirement(&mut self, id: TyId) -> Option<OutputTy> {
+        let only_upper = self
+            .table
+            .get_var(id)
+            .is_some_and(|v| v.lower_bounds.is_empty() && !v.upper_bounds.is_empty());
+        if !only_upper {
+            return None;
+        }
+
+        let required = self.canonicalize(id, Negative);
+        is_plain(&self.arena, &required).then_some(required)
+    }
+
+    /// `id` at positive polarity, or what it must be (`plain_requirement`)
+    /// when nothing flows into it.
+    fn canonicalize_required(&mut self, id: TyId) -> TyRef {
+        match self.plain_requirement(id) {
+            Some(required) => self.arena.intern(required),
+            None => self.canonicalize_child(id, Positive),
         }
     }
 
@@ -634,11 +675,18 @@ impl<'a> Canonicalizer<'a> {
                     new_fields.insert(k.clone(), self.canonicalize_child(v, polarity));
                 }
                 let dyn_ty = attr.dyn_ty.map(|d| self.canonicalize_child(d, polarity));
+                // A default flows into its field: flipped like a lambda param.
+                let defaults = attr
+                    .defaults
+                    .iter()
+                    .map(|(k, &v)| (k.clone(), self.canonicalize_child(v, polarity.flip())))
+                    .collect();
                 OutputTy::AttrSet(AttrSetTy {
                     fields: new_fields,
                     dyn_ty,
                     open: attr.open,
                     optional_fields: attr.optional_fields.clone(),
+                    defaults,
                 })
             }
             // Negation flips polarity: ¬T in positive position means T
@@ -702,8 +750,8 @@ impl<'a> Canonicalizer<'a> {
             // Intersection: canonicalize both members and flatten/normalize
             // using the same logic as variable bound expansion.
             Ty::Inter(a, b) => {
-                let ca = self.canonicalize(*a, polarity);
-                let cb = self.canonicalize(*b, polarity);
+                let ca = self.canonicalize_inter_member(*a, polarity);
+                let cb = self.canonicalize_inter_member(*b, polarity);
                 let members = flatten_intersection(&self.arena, vec![ca, cb]);
                 // `⊥` absorbs: a contradictory narrowing (`a & int & ~int`)
                 // must not fall back to its var.
@@ -785,6 +833,7 @@ impl<'a> Canonicalizer<'a> {
                 // Factor shared members from intersections of unions:
                 // (A|C) & (B|C) = C | (A&B).
                 let concrete = factor_shared_from_intersection(&mut self.arena, concrete);
+                let concrete = absorb_unions(&mut self.arena, concrete);
                 match concrete.len() {
                     // Tautology removal emptied a non-empty vec in positive
                     // position — return Top.
@@ -945,6 +994,38 @@ fn canonicalize_two_pass_with(
 // ==============================================================================
 // Shared helpers
 // ==============================================================================
+
+/// Absorption: `A & (A | B)` is `A`. Drops each union member of an
+/// intersection that has another of its members as an alternative.
+fn absorb_unions(arena: &mut TypeArena, members: Vec<OutputTy>) -> Vec<OutputTy> {
+    let refs: Vec<TyRef> = members.iter().map(|m| arena.intern(m.clone())).collect();
+    members
+        .into_iter()
+        .enumerate()
+        .filter(|(i, member)| {
+            let OutputTy::Union(alts) = member else {
+                return true;
+            };
+            !refs
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j != *i && alts.contains(other))
+        })
+        .map(|(_, member)| member)
+        .collect()
+}
+
+/// No intersection or negation anywhere at the top: an atom, a list, an
+/// attrset, or a union of those. Functions are excluded: their upper bounds
+/// carry use-site types (`apply = fn: args: fn args` would read `int -> never`).
+fn is_plain(arena: &TypeArena, ty: &OutputTy) -> bool {
+    match ty {
+        OutputTy::Union(members) => members.iter().all(|&m| is_plain(arena, &arena[m])),
+        OutputTy::Intersection(_) | OutputTy::Neg(_) | OutputTy::TyVar(_) => false,
+        OutputTy::Top | OutputTy::Bottom | OutputTy::Lambda { .. } => false,
+        _ => true,
+    }
+}
 
 /// Negate an OutputTy, applying normalization rules:
 ///
@@ -1803,11 +1884,21 @@ fn merge_attrset_intersection(arena: &mut TypeArena, members: Vec<OutputTy>) -> 
         }
     }
 
+    // Defaults only matter where the field stays optional.
+    let defaults = merged_optional
+        .iter()
+        .filter_map(|key| {
+            let default = attrsets.iter().find_map(|attr| attr.defaults.get(key))?;
+            Some((key.clone(), *default))
+        })
+        .collect();
+
     let merged = OutputTy::AttrSet(AttrSetTy {
         fields: merged_fields,
         dyn_ty: merged_dyn,
         open: all_open,
         optional_fields: merged_optional,
+        defaults,
     });
 
     others.push(merged);
@@ -1915,7 +2006,11 @@ impl<'db> Collector<'db> {
                 canon.arena.intern(OutputTy::TyVar(0))
             } else {
                 late_canon_count += 1;
-                canon.canonicalize_child(ty, Positive)
+                match self.ctx.module[name].kind {
+                    // A param shows what it must be when nothing flows in.
+                    NameKind::Param | NameKind::PatField => canon.canonicalize_required(ty),
+                    _ => canon.canonicalize_child(ty, Positive),
+                }
             };
             name_ty_map.insert(name, tyref);
         }
@@ -2855,6 +2950,7 @@ mod tests {
                     dyn_ty: None,
                     open: false,
                     optional_fields: Default::default(),
+                    defaults: Default::default(),
                 })
             })
             .collect();
@@ -3275,6 +3371,7 @@ mod hegel_tests {
             dyn_ty,
             open: tc.draw(generators::booleans()),
             optional_fields,
+            defaults: Default::default(),
         })
     }
 

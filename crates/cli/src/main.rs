@@ -1680,6 +1680,7 @@ mod tests {
             dyn_ty: None,
             open: false,
             optional_fields: std::collections::BTreeSet::new(),
+            defaults: Default::default(),
         }));
         let mut decl_arena = TypeArena::new();
         let x_int = decl_arena.intern(oty_int());
@@ -1690,6 +1691,7 @@ mod tests {
             dyn_ty: None,
             open: false,
             optional_fields: std::collections::BTreeSet::new(),
+            defaults: Default::default(),
         }));
         let mut m = Vec::new();
         compare_types(&ia, ir, &decl_arena, dr, "root", &mut m);

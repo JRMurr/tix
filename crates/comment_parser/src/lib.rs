@@ -496,11 +496,17 @@ impl ParsedTy {
                     .dyn_ty
                     .as_ref()
                     .map(|d| ParsedTyRef::from(d.0.rename_generics(suffix)));
+                let defaults = attr
+                    .defaults
+                    .iter()
+                    .map(|(k, v)| (k.clone(), ParsedTyRef::from(v.0.rename_generics(suffix))))
+                    .collect();
                 ParsedTy::AttrSet(AttrSetTy {
                     fields,
                     dyn_ty,
                     open: attr.open,
                     optional_fields: attr.optional_fields.clone(),
+                    defaults,
                 })
             }
             ParsedTy::Union(members) => ParsedTy::Union(
@@ -829,6 +835,7 @@ macro_rules! known_ty {
             dyn_ty: None,
             open: false,
             optional_fields: std::collections::BTreeSet::new(),
+            defaults: Default::default(),
         })
     }};
 
@@ -841,6 +848,7 @@ macro_rules! known_ty {
             dyn_ty: None,
             open: true,
             optional_fields: std::collections::BTreeSet::new(),
+            defaults: Default::default(),
         })
     }};
 
@@ -851,6 +859,7 @@ macro_rules! known_ty {
             dyn_ty: Some($crate::ParsedTyRef::from($crate::known_ty!($dyn_ty))),
             open: false,
             optional_fields: std::collections::BTreeSet::new(),
+            defaults: Default::default(),
         })
     }};
 

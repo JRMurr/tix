@@ -62,6 +62,7 @@ impl CheckCtx<'_> {
             dyn_ty: None,
             open: true,
             optional_fields: BTreeSet::new(),
+            defaults: Default::default(),
         }))
     }
 
@@ -88,6 +89,7 @@ impl CheckCtx<'_> {
             dyn_ty: None,
             open: true,
             optional_fields: BTreeSet::new(),
+            defaults: Default::default(),
         }))
     }
 
@@ -205,6 +207,7 @@ impl CheckCtx<'_> {
                 // Lambda type (with a fresh return type if the body failed) so
                 // that callers see a function type instead of `a`.
                 let mut lambda_error: Option<LocatedError> = None;
+                let defaults_start = self.pending_defaults.len();
 
                 if let Some(pat) = &pat {
                     // Determine context args for this lambda. Two sources:
@@ -219,6 +222,7 @@ impl CheckCtx<'_> {
 
                     let mut fields = BTreeMap::new();
                     let mut optional = BTreeSet::new();
+                    let mut defaults = BTreeMap::new();
 
                     for &(name, default_expr) in pat.fields.iter() {
                         let default_ty =
@@ -233,10 +237,17 @@ impl CheckCtx<'_> {
                         let name_ty = self.ty_for_name_direct(name);
                         // Lift pattern field names to current level for generalization.
                         self.set_slot_level(name_ty, self.types.storage.current_level);
-                        if let Some(default_ty) = default_ty {
-                            if let Err(err) = self.constrain_at(default_ty, name_ty) {
-                                lambda_error.get_or_insert(err);
-                            }
+                        // The default is kept on the param record, not added
+                        // to the field: it applies only where a call omits
+                        // the field. Checked against the body once the group
+                        // is inferred.
+                        if let (Some(default_ty), Some(at)) = (default_ty, default_expr) {
+                            defaults.insert(self.module[name].text.clone(), default_ty);
+                            self.pending_defaults.push(crate::PendingDefault {
+                                field: name_ty,
+                                default: default_ty,
+                                at,
+                            });
                         }
                         // Apply doc comment type annotations and context args, unless
                         // this name was already pre-annotated before SCC groups
@@ -265,6 +276,7 @@ impl CheckCtx<'_> {
                         dyn_ty: None,
                         open: pat.ellipsis,
                         optional_fields: optional,
+                        defaults,
                     }));
 
                     if let Err(err) = self.constrain_equal(param_ty, attr) {
@@ -281,6 +293,7 @@ impl CheckCtx<'_> {
                         self.new_var()
                     }
                 };
+                self.check_defaults(defaults_start);
 
                 // `v: isAttrs v && v ? f` — a body that is exactly a test on
                 // the param makes the lambda a predicate: `a -> a is T`.
@@ -393,6 +406,7 @@ impl CheckCtx<'_> {
                                 dyn_ty: Some(dyn_ty),
                                 open: true,
                                 optional_fields: BTreeSet::new(),
+                                defaults: Default::default(),
                             }));
                             let dyn_attr = self.selectable(dyn_attr, has_default);
                             self.constrain_at(set_ty, dyn_attr)?;
@@ -411,6 +425,7 @@ impl CheckCtx<'_> {
                         dyn_ty: None,
                         open: true, // there may be more fields
                         optional_fields,
+                        defaults: Default::default(),
                     }));
                     let field_attr = self.selectable(field_attr, has_default);
                     self.constrain_at(set_ty, field_attr)?;
@@ -627,6 +642,7 @@ impl CheckCtx<'_> {
                             dyn_ty: None,
                             open: true,
                             optional_fields,
+                            defaults: Default::default(),
                         }));
                         self.constrain_at(env_ty, field_attr)?;
 
@@ -1204,6 +1220,7 @@ impl CheckCtx<'_> {
             dyn_ty,
             open: false,
             optional_fields: BTreeSet::new(),
+            defaults: Default::default(),
         })
     }
 

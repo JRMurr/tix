@@ -51,6 +51,7 @@ enum PathSegment {
     ListElem,
     AttrField(smol_str::SmolStr),
     AttrDyn,
+    AttrDefault(smol_str::SmolStr),
     UnionMember(usize),
     IntersectionMember(usize),
     MapSrc,
@@ -193,6 +194,7 @@ fn analyze_in(
             OutputTy::AttrSet(attr) => {
                 let fields: Vec<_> = attr.fields.iter().map(|(k, &v)| (k.clone(), v)).collect();
                 let dyn_ty = attr.dyn_ty;
+                let defaults: Vec<_> = attr.defaults.iter().map(|(k, &v)| (k.clone(), v)).collect();
                 for (k, v) in fields {
                     path.push(PathSegment::AttrField(k));
                     analyze(arena, v, positive, path, vars);
@@ -201,6 +203,12 @@ fn analyze_in(
                 if let Some(dyn_ty) = dyn_ty {
                     path.push(PathSegment::AttrDyn);
                     analyze(arena, dyn_ty, positive, path, vars);
+                    path.pop();
+                }
+                // A default flows into its field: flipped like a lambda param.
+                for (k, v) in defaults {
+                    path.push(PathSegment::AttrDefault(k));
+                    analyze(arena, v, !positive, path, vars);
                     path.pop();
                 }
             }
@@ -423,6 +431,7 @@ fn apply_simplification_uncached(
             let fields: Vec<_> = attr.fields.iter().map(|(k, &v)| (k.clone(), v)).collect();
             let dyn_ty = attr.dyn_ty;
             let optional_fields = attr.optional_fields.clone();
+            let defaults = attr.defaults.clone();
             let open = attr.open;
 
             let new_fields = fields
@@ -436,11 +445,21 @@ fn apply_simplification_uncached(
                 .collect();
             let new_dyn_ty =
                 dyn_ty.map(|d| apply_simplification(arena, d, substitution, removable, cache));
+            let new_defaults = defaults
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        k,
+                        apply_simplification(arena, v, substitution, removable, cache),
+                    )
+                })
+                .collect();
             arena.intern(OutputTy::AttrSet(crate::AttrSetTy {
                 fields: new_fields,
                 dyn_ty: new_dyn_ty,
                 open,
                 optional_fields,
+                defaults: new_defaults,
             }))
         }
         OutputTy::Union(members) => {
@@ -778,6 +797,7 @@ mod tests {
             dyn_ty: None,
             open: false,
             optional_fields: Default::default(),
+            defaults: Default::default(),
         }))
     }
 

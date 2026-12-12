@@ -194,6 +194,12 @@ impl<R: Clone> AttrSetTy<R> {
             dyn_ty: self.dyn_ty.clone(),
             open: self.open,
             optional_fields: self.optional_fields.difference(keys).cloned().collect(),
+            defaults: self
+                .defaults
+                .iter()
+                .filter(|(key, _)| !keys.contains(*key))
+                .map(|(key, default)| (key.clone(), default.clone()))
+                .collect(),
         }
     }
 
@@ -232,6 +238,7 @@ mod tests {
             dyn_ty: None,
             open,
             optional_fields: keys(optional),
+            defaults: Default::default(),
         }
     }
 

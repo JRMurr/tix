@@ -1062,6 +1062,7 @@ fn module_to_attrset_inner(declarations: &[TixDeclaration], counter: &mut usize)
         dyn_ty: None,
         open: true,
         optional_fields: std::collections::BTreeSet::new(),
+        defaults: Default::default(),
     })
 }
 
@@ -1109,6 +1110,7 @@ fn merge_parsed_attrsets(
             .union(&new.optional_fields)
             .cloned()
             .collect(),
+        defaults: Default::default(),
     }
 }
 
@@ -1270,11 +1272,13 @@ fn parsed_ty_to_output_ty_inner(
                 let d_ty = recurse!(&d.0);
                 arena.intern(d_ty)
             });
+            // Annotations can't spell defaults.
             OutputTy::AttrSet(AttrSetTy {
                 fields,
                 dyn_ty,
                 open: attr.open,
                 optional_fields: attr.optional_fields.clone(),
+                defaults: Default::default(),
             })
         }
         ParsedTy::Union(members) => OutputTy::Union(

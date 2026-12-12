@@ -344,12 +344,18 @@ impl OutputTy {
                     .iter()
                     .map(|(k, &v)| (k.clone(), f(v)))
                     .collect();
-                let dyn_ty = attr.dyn_ty.map(f);
+                let dyn_ty = attr.dyn_ty.map(&mut *f);
+                let defaults = attr
+                    .defaults
+                    .iter()
+                    .map(|(k, &v)| (k.clone(), f(v)))
+                    .collect();
                 OutputTy::AttrSet(AttrSetTy {
                     fields,
                     dyn_ty,
                     open: attr.open,
                     optional_fields: attr.optional_fields.clone(),
+                    defaults,
                 })
             }
             OutputTy::Union(members) => {
@@ -391,6 +397,9 @@ impl OutputTy {
                 if let Some(dyn_ty) = attr.dyn_ty {
                     f(dyn_ty);
                 }
+                for &v in attr.defaults.values() {
+                    f(v);
+                }
             }
             OutputTy::Union(members) | OutputTy::Intersection(members) => {
                 for &m in members {
@@ -430,6 +439,9 @@ impl OutputTy {
                 }
                 if let Some(dyn_ty) = attr.dyn_ty {
                     f(dyn_ty)?;
+                }
+                for &v in attr.defaults.values() {
+                    f(v)?;
                 }
                 ControlFlow::Continue(())
             }

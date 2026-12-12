@@ -188,6 +188,7 @@ fn attrset_with_typeof(tc: &TestCase) -> (ParsedTy, Vec<SmolStr>) {
         dyn_ty: None,
         open: false,
         optional_fields: Default::default(),
+        defaults: Default::default(),
     });
     (attrset, typeof_names)
 }

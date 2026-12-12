@@ -277,6 +277,9 @@ impl TypeArena {
         if let Some(dyn_ty) = attr.dyn_ty {
             self.collect_free_type_vars(dyn_ty, &mut result, &mut seen, &mut visited);
         }
+        for &v in attr.defaults.values() {
+            self.collect_free_type_vars(v, &mut result, &mut seen, &mut visited);
+        }
         result
     }
 
@@ -782,6 +785,12 @@ impl TypeArena {
                         if !state.budget_exceeded {
                             self.write_truncated(v, buf, state, depth + 1);
                         }
+                        if let Some(default) = attr.shown_default(k) {
+                            state.push(buf, " = ");
+                            if !state.budget_exceeded {
+                                self.write_truncated(default, buf, state, depth + 1);
+                            }
+                        }
                         count += 1;
                     }
                     if let Some(dyn_ty) = attr.dyn_ty {
@@ -1159,6 +1168,14 @@ fn structurally_eq_inner(
                     (None, None) => true,
                     _ => false,
                 }
+                && a_attr.defaults.keys().eq(b_attr.defaults.keys())
+                && a_attr
+                    .defaults
+                    .values()
+                    .zip(b_attr.defaults.values())
+                    .all(|(av, bv)| {
+                        structurally_eq_inner(a_arena, *av, b_arena, *bv, externs, visited)
+                    })
         }
         (OutputTy::Union(am), OutputTy::Union(bm))
         | (OutputTy::Intersection(am), OutputTy::Intersection(bm)) => {
@@ -1582,6 +1599,9 @@ fn collect_var_contexts(
             if let Some(dyn_ty) = attr.dyn_ty {
                 children.push((dyn_ty, edge(&|h| None::<&smol_str::SmolStr>.hash(h))));
             }
+            for (name, &default) in &attr.defaults {
+                children.push((default, edge(&|h| (name, "default").hash(h))));
+            }
         }
         OutputTy::Named(name, inner) => children.push((*inner, edge(&|h| name.hash(h)))),
         OutputTy::KeyOp(op) => {
@@ -1655,6 +1675,7 @@ fn structural_hash(
             attr.optional_fields.hash(&mut hasher);
             attr.fields.keys().for_each(|name| name.hash(&mut hasher));
             attr.dyn_ty.is_some().hash(&mut hasher);
+            attr.defaults.keys().for_each(|name| name.hash(&mut hasher));
         }
         OutputTy::Union(members) | OutputTy::Intersection(members) => {
             members.len().hash(&mut hasher);
@@ -1662,7 +1683,7 @@ fn structural_hash(
         _ => {}
     }
 
-    // Children in `for_each_child` order (attrset fields, then dyn_ty),
+    // Children in `for_each_child` order (attrset fields, dyn_ty, defaults),
     // matching the pairing `structurally_eq_inner` compares.
     let mut children = Vec::new();
     node.for_each_child(&mut |child| children.push(child));
@@ -1804,6 +1825,9 @@ fn write_attrset_display(
             ""
         };
         write!(f, "{k}{opt}: {}", arena.display(v))?;
+        if let Some(default) = attr.shown_default(k) {
+            write!(f, " = {}", arena.display(default))?;
+        }
     }
     if let Some(dyn_ty) = attr.dyn_ty {
         if !first {
@@ -2067,6 +2091,7 @@ mod tests {
         let attrs = arena.intern(OutputTy::AttrSet(crate::AttrSetTy {
             fields,
             optional_fields: Default::default(),
+            defaults: Default::default(),
             dyn_ty: None,
             open: false,
         }));

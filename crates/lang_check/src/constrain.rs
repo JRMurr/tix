@@ -925,6 +925,13 @@ impl CheckCtx<'_> {
             match sub_attr.fields.get(key) {
                 Some(&sub_field) => pairs.push((sub_field, sup_field)),
                 None => {
+                    // The argument may omit the field: a pattern default
+                    // then takes its place.
+                    if let Some(&default) = sup_attr.defaults.get(key) {
+                        if !self.failed_defaults.contains(&default) {
+                            pairs.push((default, sup_field));
+                        }
+                    }
                     // If the sub has a dyn_ty, use it to satisfy the missing
                     // named field: dyn_ty represents the type of any field not
                     // explicitly listed, so sub.dyn_ty <: sup_field must hold.
@@ -1017,6 +1024,11 @@ impl CheckCtx<'_> {
                             self.constrain(field_ty, *sup_field)?;
                         }
                         None => {
+                            if let Some(&default) = sup_attr.defaults.get(key) {
+                                if !self.failed_defaults.contains(&default) {
+                                    self.constrain(default, *sup_field)?;
+                                }
+                            }
                             if let Some(frozen_dyn) = frozen_attr.dyn_ty {
                                 let dyn_owned = OwnedTy::new(owned.arena.clone(), frozen_dyn);
                                 let dyn_ty = self.intern_frozen_owned_ty(&dyn_owned);

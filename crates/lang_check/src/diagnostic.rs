@@ -517,11 +517,13 @@ fn canonicalize_ty_structural(
                 .map(|(k, &v)| (k.clone(), child!(v, Polarity::Positive)))
                 .collect();
             let dyn_ty = attr.dyn_ty.map(|d| child!(d, Polarity::Positive));
+            // Defaults are left out: they are noise in an error message.
             arena.intern(OutputTy::AttrSet(lang_ty::AttrSetTy {
                 fields,
                 dyn_ty,
                 open: attr.open,
                 optional_fields: attr.optional_fields.clone(),
+                defaults: Default::default(),
             }))
         }
         lang_ty::Ty::Neg(inner) => {

@@ -190,11 +190,22 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
             let dyn_ty = attr
                 .dyn_ty
                 .map(|d| ParsedTyRef::from(output_ty_to_parsed_ty(arena, d)));
+            let defaults = attr
+                .defaults
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        ParsedTyRef::from(output_ty_to_parsed_ty(arena, *v)),
+                    )
+                })
+                .collect();
             ParsedTy::AttrSet(lang_ty::AttrSetTy {
                 fields,
                 dyn_ty,
                 open: attr.open,
                 optional_fields: attr.optional_fields.clone(),
+                defaults,
             })
         }
         OutputTy::Union(members) => ParsedTy::Union(
@@ -319,11 +330,22 @@ fn resolve_typeof_in_parsed_ty(
                 .dyn_ty
                 .as_ref()
                 .map(|d| ParsedTyRef::from(resolve_typeof_in_parsed_ty(&d.0, binding_types)));
+            let defaults = attr
+                .defaults
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        ParsedTyRef::from(resolve_typeof_in_parsed_ty(&v.0, binding_types)),
+                    )
+                })
+                .collect();
             ParsedTy::AttrSet(lang_ty::AttrSetTy {
                 fields,
                 dyn_ty,
                 open: attr.open,
                 optional_fields: attr.optional_fields.clone(),
+                defaults,
             })
         }
         ParsedTy::Union(members) => ParsedTy::Union(
@@ -494,6 +516,16 @@ impl From<TyId> for usize {
     fn from(value: TyId) -> Self {
         value.0 as usize
     }
+}
+
+/// A lambda pattern default `{ x ? d }` awaiting its definition-site check.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingDefault {
+    /// The field's type variable.
+    field: TyId,
+    default: TyId,
+    /// The default expression, where a mismatch is reported.
+    at: ExprId,
 }
 
 /// A generalized name's type: variables at or above `level` (the level its
@@ -1012,6 +1044,14 @@ pub struct CheckCtx<'db> {
     /// Constraints whose resolution is deferred until operand types are known.
     deferred: DeferredConstraints,
 
+    /// Pattern defaults to check against their field once the lambda body
+    /// is inferred (see `check_defaults`).
+    pending_defaults: Vec<PendingDefault>,
+
+    /// Defaults whose definition-site check failed. Call sites omitting the
+    /// field skip them: the error is the definition's, already reported.
+    failed_defaults: FxHashSet<TyId>,
+
     /// Reusable scratch map for `extrude` — cleared per call, kept allocated.
     extrude_scratch: FxHashMap<TyId, TyId>,
 
@@ -1021,6 +1061,10 @@ pub struct CheckCtx<'db> {
     /// Upper bounds allocated at or after this slot are not copied by the
     /// running `extrude` (see `freshen_var`).
     extrude_end: usize,
+
+    /// The running `extrude` copies upper bounds only, unlinked from the
+    /// originals: a probe of what a type requires (see `check_defaults`).
+    extrude_upper_only: bool,
 
     /// Reusable scratch for `lower_escaped`: its work stack and the concrete
     /// types it has visited.
@@ -1143,9 +1187,12 @@ impl<'db> CheckCtx<'db> {
             types: TypeTable::with_capacity(module.names().len() + module.exprs().len()),
             poly_type_env: ArenaMap::new(),
             deferred: DeferredConstraints::default(),
+            pending_defaults: Vec::new(),
+            failed_defaults: FxHashSet::default(),
             extrude_scratch: FxHashMap::default(),
             extrude_floor: 0,
             extrude_end: usize::MAX,
+            extrude_upper_only: false,
             escape_scratch: Default::default(),
             early_canonical: ArenaMap::new(),
             type_aliases,

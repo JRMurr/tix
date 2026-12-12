@@ -129,6 +129,7 @@ impl CheckCtx<'_> {
             dyn_ty,
             open: record.open,
             optional_fields: mods.optional_fields(record),
+            defaults: Default::default(),
         })))
     }
 
@@ -152,6 +153,7 @@ impl CheckCtx<'_> {
             dyn_ty: src_dyn,
             open: sup.open,
             optional_fields: sup.optional_fields.clone(),
+            defaults: Default::default(),
         }));
         self.constrain(src, src_shape)?;
 
@@ -268,6 +270,11 @@ impl CheckCtx<'_> {
                 dyn_ty: attr.dyn_ty.map(|d| go(self, d)),
                 open: attr.open,
                 optional_fields: attr.optional_fields.clone(),
+                defaults: attr
+                    .defaults
+                    .iter()
+                    .map(|(key, &default)| (key.clone(), go(self, default)))
+                    .collect(),
             }),
             Ty::Neg(inner) => Ty::Neg(go(self, inner)),
             Ty::Pred(inner) => Ty::Pred(go(self, inner)),
@@ -503,6 +510,7 @@ fn map_output_src(arena: &mut TypeArena, src: TyRef, mapper: OutputMapper) -> Op
                 dyn_ty,
                 open: attr.open,
                 optional_fields: mods.optional_fields(&attr),
+                defaults: Default::default(),
             })))
         }
         OutputTy::Union(members) => {
@@ -614,6 +622,7 @@ impl CheckCtx<'_> {
             dyn_ty: None,
             open: true,
             optional_fields: Default::default(),
+            defaults: Default::default(),
         }));
         self.constrain(src, shape)
     }

@@ -129,6 +129,8 @@ impl CheckCtx<'_> {
                 let dyn_ty = attr.dyn_ty;
                 let open = attr.open;
                 let optional_fields = attr.optional_fields.clone();
+                let defaults_vec: Vec<_> =
+                    attr.defaults.iter().map(|(k, &v)| (k.clone(), v)).collect();
 
                 let mut fields = std::collections::BTreeMap::new();
                 for (k, v) in fields_vec {
@@ -137,11 +139,16 @@ impl CheckCtx<'_> {
                 }
                 let dyn_ty =
                     dyn_ty.map(|d| self.intern_output_ty_inner(arena, d, var_map, ref_cache));
+                let defaults = defaults_vec
+                    .into_iter()
+                    .map(|(k, v)| (k, self.intern_output_ty_inner(arena, v, var_map, ref_cache)))
+                    .collect();
                 self.alloc_concrete(Ty::AttrSet(lang_ty::AttrSetTy {
                     fields,
                     dyn_ty,
                     open,
                     optional_fields,
+                    defaults,
                 }))
             }
             // Union: create a fresh variable with each member as a lower bound.
@@ -864,11 +871,13 @@ impl CheckCtx<'_> {
                     .as_ref()
                     .map(|d| self.intern_parsed_ty(&d.0, substitutions, st, memo));
                 st.guard_depth -= 1;
+                // Annotations can't spell defaults.
                 self.alloc_concrete(Ty::AttrSet(lang_ty::AttrSetTy {
                     fields,
                     dyn_ty,
                     open: attr.open,
                     optional_fields: attr.optional_fields.clone(),
+                    defaults: Default::default(),
                 }))
             }
             // Union annotations: build a concrete Ty::Union tree instead of a
@@ -1067,6 +1076,7 @@ impl CheckCtx<'_> {
                         dyn_ty: None,
                         open: true,
                         optional_fields: Default::default(),
+                        defaults: Default::default(),
                     })
                 }),
             _ => self.new_var(),

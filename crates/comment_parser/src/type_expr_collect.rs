@@ -584,6 +584,7 @@ macro_rules! impl_type_expr_collection {
                 dyn_ty,
                 open,
                 optional_fields,
+                defaults: Default::default(),
             }))
         }
     };

@@ -4385,24 +4385,17 @@ fn optional_field_default_null() {
     assert_eq!(ty, expected_ty!(Null));
 }
 
-/// Inline call where a null-default field is provided with an attrset.
-/// The return type is the union of the default (null) and the provided value.
+/// Inline call where a null-default field is provided with an attrset: the
+/// default doesn't apply.
 #[test]
 fn null_default_field_provided_attrset_inline() {
     let nix_src = r#"({ config ? null }: config) { config = { foo = 1; }; }"#;
     let ty = get_inferred_root(nix_src);
-    let expected = {
-        let mut a = TypeArena::new();
-        let null = arc_ty!(&mut a, Null);
-        let foo_int = arc_ty!(&mut a, { "foo": Int });
-        let u = a.intern(OutputTy::Union(vec![null, foo_int]));
-        RootTy::new(u, Arc::new(a))
-    };
-    assert_eq!(ty, expected);
+    assert_eq!(ty, expected_ty!({ "foo": Int }));
 }
 
 /// Let-bound function with null-default field, called with an attrset:
-/// the same type as the inline call, default included.
+/// the same type as the inline call.
 #[test]
 fn null_default_field_provided_attrset_let_bound() {
     let nix_src = indoc! {"
@@ -4411,7 +4404,7 @@ fn null_default_field_provided_attrset_let_bound() {
         in f { config = { foo = 1; }; }
     "};
     let ty = get_inferred_root(nix_src);
-    assert_eq!(ty.to_string(), "null | { foo: int }");
+    assert_eq!(ty.to_string(), "{ foo: int }");
 }
 
 /// Let-bound function with null-default field, called without the field:
@@ -4439,8 +4432,9 @@ fn null_default_field_multiple_call_sites() {
         in { inherit a b; }
     "};
     let ty = get_inferred_root(nix_src);
-    // Each call site gets its own copy: `b` does not see `a`'s attrset.
-    assert_eq!(format!("{ty}"), "{ a: null | { foo: int }, b: null }");
+    // Each call site gets its own copy: `b` does not see `a`'s attrset,
+    // and `a` provides the field, so the default doesn't apply.
+    assert_eq!(format!("{ty}"), "{ a: { foo: int }, b: null }");
 }
 
 /// Field access on a null-default parameter is a type error because
@@ -4470,7 +4464,6 @@ fn null_default_with_required_field_inline() {
 /// nixpkgs `lib/types.nix` (`functor ? defaultFunctor name` in
 /// `mkOptionType`, used via `defaultTypeMerge`).
 #[test]
-#[ignore = "defaults are lower bounds of the param, mixed with the argument"]
 fn default_not_mixed_with_argument() {
     let nix_src = indoc! {"
         let
@@ -4479,6 +4472,53 @@ fn default_not_mixed_with_argument() {
     "};
     let (_, inference) = check_str(nix_src);
     assert!(inference.is_ok(), "{:?}", inference.err());
+}
+
+/// Same through an inline call, where nothing is instantiated.
+#[test]
+fn default_not_mixed_with_argument_inline() {
+    let nix_src =
+        "({ f ? { p = null; g = a: null; } }: f.g f.p) { f = { p = { x = 1; }; g = p: p.x; }; }";
+    let (_, inference) = check_str(nix_src);
+    assert!(inference.is_ok(), "{:?}", inference.err());
+}
+
+/// A default only applies where the call omits the field.
+#[test]
+fn default_applies_only_when_omitted() {
+    let nix_src = indoc! {r#"
+        let
+          f = { x ? 1 }: x;
+        in { given = f { x = "s"; }; omitted = f {}; }
+    "#};
+    assert_eq!(
+        get_inferred_root(nix_src).to_string(),
+        "{ given: string, omitted: int }"
+    );
+}
+
+/// The default is still checked against how the body uses the param.
+#[test]
+fn default_checked_against_body() {
+    let err = get_check_error(r#"{ x ? 1 }: x + "s""#);
+    assert!(
+        matches!(
+            err,
+            TixDiagnosticKind::TypeMismatch { .. } | TixDiagnosticKind::InvalidBinOp { .. }
+        ),
+        "got: {err:?}"
+    );
+}
+
+/// An omitted field's default reaches what the body passes it to.
+#[test]
+fn omitted_default_flows_to_callee() {
+    let nix_src = indoc! {"
+        let
+          f = { y, x ? null }: y x;
+        in f { y = s: s + 1; }
+    "};
+    get_check_error(nix_src);
 }
 
 /// Required fields still error when missing.
@@ -4563,7 +4603,7 @@ fn optional_field_display() {
 
 /// A let-bound function with a null default should preserve its polymorphism
 /// in the name-level canonical type. The type of `f` should be
-/// `{ config?: a } -> a | null`, NOT `{ config?: null } -> null`.
+/// `{ config?: a = null } -> a`, NOT `{ config?: null } -> null`.
 #[test]
 fn null_default_function_is_polymorphic() {
     let nix_src = indoc! {"
@@ -4573,15 +4613,14 @@ fn null_default_function_is_polymorphic() {
     "};
     let ty = get_name_type(nix_src, "f");
     let display = format!("{ty}");
-    // The return type should contain a type variable unioned with null,
-    // not just "null".
+    // The return type is the param's variable; the default is on the param.
     assert!(
         !display.ends_with("-> null"),
         "f should not collapse to -> null (should be polymorphic), got: {display}"
     );
     assert!(
-        display.contains("| null"),
-        "f's return type should include '| null' for the default, got: {display}"
+        display.contains("= null"),
+        "f's return type should include '= null' for the default, got: {display}"
     );
     // The parameter type should NOT have `& null` — the default only affects
     // the return type, not the parameter constraint.
@@ -4609,8 +4648,8 @@ fn null_default_polymorphic_through_let() {
         "let-wrapped body should not collapse to -> null, got: {display}"
     );
     assert!(
-        display.contains("| null"),
-        "let-wrapped body should retain '| null', got: {display}"
+        display.contains("= null"),
+        "let-wrapped body should retain '= null', got: {display}"
     );
     assert!(
         !display.contains("& null"),
@@ -4633,8 +4672,8 @@ fn null_default_polymorphic_through_nested_let() {
         "nested let should not collapse to -> null, got: {display}"
     );
     assert!(
-        display.contains("| null"),
-        "nested let should retain '| null', got: {display}"
+        display.contains("= null"),
+        "nested let should retain '= null', got: {display}"
     );
 }
 
@@ -4657,10 +4696,6 @@ fn null_default_polymorphic_through_narrowing_let() {
     assert!(
         !display.ends_with("-> [string]"),
         "body should retain param variable, got: {display}"
-    );
-    assert!(
-        !display.ends_with("-> ~null | [string]"),
-        "body should reference the param variable, got: {display}"
     );
     // Param position should not carry `null & <var>` — that would reject
     // valid caller arguments like `{ modules = ["x"]; }` at import sites.
@@ -4685,8 +4720,8 @@ fn int_default_function_is_polymorphic() {
         "f should not collapse to -> int (should be polymorphic), got: {display}"
     );
     assert!(
-        display.contains("| int"),
-        "f's return type should include '| int' for the default, got: {display}"
+        display.contains("= int"),
+        "f's return type should include '= int' for the default, got: {display}"
     );
 }
 
@@ -4703,8 +4738,8 @@ fn null_default_passthrough_polymorphic() {
     let display = format!("{ty}");
     // The result field type should include a variable | null
     assert!(
-        display.contains("| null"),
-        "f's result field should include '| null', got: {display}"
+        display.contains("= null"),
+        "f's result field should include '= null', got: {display}"
     );
 }
 
@@ -6873,7 +6908,7 @@ fn narrow_let_binding_under_null_guard() {
     // Should succeed without error — x is narrowed to non-null in the let.
     assert_eq!(
         ty.to_string(),
-        "{ x?: { name: a, ... } | null } -> a | string"
+        "{ x?: { name: a, ... } | null = null } -> a | string"
     );
 }
 
@@ -9486,6 +9521,7 @@ fn import_type_constrains() {
         dyn_ty: None,
         open: false,
         optional_fields: std::collections::BTreeSet::new(),
+        defaults: Default::default(),
     });
     exports.insert(smol_str::SmolStr::from("Config"), config_ty);
 
@@ -9825,6 +9861,7 @@ fn owned_ty_to_parsed_ty_attrset() {
         dyn_ty: None,
         open: false,
         optional_fields: Default::default(),
+        defaults: Default::default(),
     };
     let root = arena.intern(OutputTy::AttrSet(attrset));
     let owned = OwnedTy::new(Arc::new(arena), root);
@@ -9924,6 +9961,7 @@ fn resolve_export_typeof_nested() {
             dyn_ty: None,
             open: false,
             optional_fields: Default::default(),
+            defaults: Default::default(),
         }),
     );
 
@@ -10286,7 +10324,7 @@ fn function_default_return_stays_polymorphic() {
         "{ overrides ? (x: y: { }) }: let o = overrides 1 2; in builtins.toJSON o",
     );
     assert!(
-        !formatted.contains("{  }"),
+        formatted.contains("overrides?: int -> int -> a ="),
         "default's return type leaked into the param, got: {formatted}"
     );
 }
@@ -10299,7 +10337,7 @@ fn referenced_default_stays_polymorphic() {
         "let empty = { }; n = null; in { s ? empty, t ? n }: builtins.toJSON [ s t ]",
     );
     assert!(
-        !formatted.contains("{  }") && !formatted.contains("null"),
+        formatted.contains("s?: a =") && formatted.contains("t?: b ="),
         "referenced default leaked into the param, got: {formatted}"
     );
 }
@@ -12171,16 +12209,15 @@ fn repeated_failed_annotation_constraint_reported_twice() {
 }
 
 // A failed bound must not be re-reported in place of a later site's own
-// error when variables holding it are linked again.
+// error when variables holding it are linked again. (Found through a `? null`
+// pattern default, whose var chain into the param no longer exists; each
+// select site must still report its own error.)
 #[test]
 fn failed_bound_does_not_mask_later_errors() {
     let src = indoc::indoc! {r#"
-        { python ? null }:
-        let v = "${python.version}";
-        in {
-          a = python.pkgs;
-          b = python.isPy3k;
-        }
+        c: python:
+        let s = if c then null else python; p = s;
+        in { v = "${p.version}"; a = p.pkgs; b = p.isPy3k; }
     "#};
     let messages: Vec<String> = {
         let r = lang_ast::run_syntax_pipeline(src);
@@ -12205,3 +12242,53 @@ fn failed_bound_does_not_mask_later_errors() {
 
 #[path = "key_ops_tests.rs"]
 mod key_ops_tests;
+
+// A param with no lower bounds shows what its body requires of it.
+#[test]
+fn param_shows_body_requirement() {
+    let src = "let f = arg: arg.foo + arg.bar; in f";
+    let arg = get_name_type(src, "arg").to_string();
+    assert!(arg.contains("foo") && arg.contains("bar"), "{arg}");
+
+    let src = "let f = x: if x != null then builtins.stringLength x else 0; in f";
+    assert_eq!(get_name_type(src, "x").to_string(), "string | null");
+}
+
+// A function param's upper bounds carry use-site types: it keeps its vars.
+#[test]
+fn function_param_not_shown_from_use_sites() {
+    let src = indoc::indoc! {r#"
+        let
+          add = a: b: a + b;
+          apply = fn: args: fn args;
+          addTwo = apply add 2;
+          strApply = apply (x: x + "hi") "foo";
+        in { inherit addTwo strApply; }
+    "#};
+    let fun = get_name_type(src, "fn").to_string();
+    assert!(!fun.contains("never") && !fun.contains("int"), "{fun}");
+}
+
+/// A default that fails its definition-site check is reported once, not
+/// again at each call omitting the field.
+#[test]
+fn failed_default_reported_once() {
+    let nix_src = indoc! {"
+        let
+          mk =
+            {
+              functor ? { type = null; payload = null; },
+              typeMerge ? (if functor.payload == null then null else functor.type functor.payload),
+            }:
+            { inherit typeMerge; };
+        in { raw = mk { }; str = mk { }; }
+    "};
+    let result = crate::CheckBuilder::from_source(
+        nix_src,
+        Arc::new(TypeAliasRegistry::default()),
+        HashMap::default(),
+        Arc::default(),
+    )
+    .run();
+    assert_eq!(result.diagnostics.len(), 1, "{:#?}", result.diagnostics);
+}

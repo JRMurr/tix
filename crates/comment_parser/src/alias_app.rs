@@ -95,6 +95,11 @@ impl ParsedTy {
                 dyn_ty: attr.dyn_ty.as_ref().map(&mut *f),
                 open: attr.open,
                 optional_fields: attr.optional_fields.clone(),
+                defaults: attr
+                    .defaults
+                    .iter()
+                    .map(|(k, v)| (k.clone(), f(v)))
+                    .collect(),
             }),
             ParsedTy::Union(members) => ParsedTy::Union(members.iter().map(f).collect()),
             ParsedTy::Intersection(members) => {

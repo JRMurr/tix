@@ -353,6 +353,7 @@ fn resolve_angle_bracket_type(path: &str, registry: &TypeAliasRegistry) -> Optio
                     dyn_ty: None,
                     open: true,
                     optional_fields: BTreeSet::new(),
+                    defaults: Default::default(),
                 })),
                 body: ParsedTyRef::from(ParsedTy::TyVar(TypeVarValue::Reference(SmolStr::from(
                     "Pkgs",

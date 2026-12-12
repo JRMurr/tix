@@ -19,6 +19,11 @@ pub struct AttrSetTy<RefType> {
 
     /// Fields that may be omitted by the caller because they have default values.
     pub optional_fields: BTreeSet<SmolStr>,
+
+    /// Types of a lambda pattern's default values (`{ x ? d }`), by field.
+    /// A default reaches its field only where an argument lacks the field;
+    /// it is never mixed with a passed value.
+    pub defaults: BTreeMap<SmolStr, RefType>,
 }
 
 impl<RefType> AttrSetTy<RefType> {
@@ -28,6 +33,7 @@ impl<RefType> AttrSetTy<RefType> {
             dyn_ty: None,
             open: false,
             optional_fields: BTreeSet::new(),
+            defaults: BTreeMap::new(),
         }
     }
 
@@ -37,6 +43,7 @@ impl<RefType> AttrSetTy<RefType> {
             dyn_ty: None,
             open: false,
             optional_fields: BTreeSet::new(),
+            defaults: BTreeMap::new(),
         }
     }
 
@@ -92,6 +99,13 @@ impl<RefType: Clone + Debug> AttrSetTy<RefType> {
         }
         optional.extend(other.optional_fields);
 
+        // A field's default comes from the side that last wrote the field.
+        let mut defaults = self.defaults;
+        for key in other.fields.keys() {
+            defaults.remove(key);
+        }
+        defaults.extend(other.defaults);
+
         let mut fields = self.fields;
         for (k, v) in other.fields {
             fields.insert(k, v);
@@ -102,6 +116,7 @@ impl<RefType: Clone + Debug> AttrSetTy<RefType> {
             dyn_ty: other.dyn_ty.or(self.dyn_ty),
             open: self.open || other.open,
             optional_fields: optional,
+            defaults,
         }
     }
 }
@@ -119,10 +134,18 @@ impl Ord for AttrSetTy<TyRef> {
             .then_with(|| self.dyn_ty.cmp(&other.dyn_ty))
             .then_with(|| self.open.cmp(&other.open))
             .then_with(|| self.optional_fields.cmp(&other.optional_fields))
+            .then_with(|| self.defaults.cmp(&other.defaults))
     }
 }
 
 impl AttrSetTy<TyRef> {
+    /// The default to display after field `key`'s type: none when it
+    /// adds nothing (it is the field's type itself).
+    pub fn shown_default(&self, key: &SmolStr) -> Option<TyRef> {
+        let default = *self.defaults.get(key)?;
+        (self.fields.get(key) != Some(&default)).then_some(default)
+    }
+
     /// Build an AttrSetTy from pre-interned TyRef children.
     pub fn from_internal<'a>(iter: impl IntoIterator<Item = (&'a str, TyRef)>, open: bool) -> Self {
         let fields: BTreeMap<SmolStr, TyRef> = iter
@@ -134,6 +157,7 @@ impl AttrSetTy<TyRef> {
             open,
             dyn_ty: None,
             optional_fields: BTreeSet::new(),
+            defaults: BTreeMap::new(),
         }
     }
 }
@@ -154,6 +178,7 @@ mod tests {
             dyn_ty: None,
             open: false,
             optional_fields: BTreeSet::new(),
+            defaults: BTreeMap::new(),
         }
     }
 
@@ -359,6 +384,7 @@ mod hegel_tests {
             dyn_ty: tc.draw(generators::optional(generators::integers::<u32>())),
             open: tc.draw(generators::booleans()),
             optional_fields,
+            defaults: BTreeMap::new(),
         }
     }
 
