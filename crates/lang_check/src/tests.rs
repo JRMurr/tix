@@ -11960,3 +11960,78 @@ fn lib_filter_attrs_makes_fields_optional() {
 fn lib_map_attrs_rejects_unknown_field() {
     lib_check("(lib.mapAttrs (n: v: v) { a = 1; }).b").expect_err("no field b");
 }
+
+// ==============================================================================
+// Failed constraints are reported every time
+// ==============================================================================
+
+fn error_count(src: &str) -> usize {
+    let r = lang_ast::run_syntax_pipeline(src);
+    let check = crate::CheckCtx::new(
+        &r.module,
+        &r.name_res,
+        &r.module_indices.binding_expr,
+        Arc::new(TypeAliasRegistry::default()),
+        HashMap::default(),
+        Arc::default(),
+    );
+    let (_, diagnostics, _) = check.infer_prog_partial(r.grouped_defs);
+    diagnostics.iter().filter(|d| !d.kind.is_warning()).count()
+}
+
+#[test]
+fn repeated_failed_constraint_reported_twice() {
+    let src = indoc::indoc! {"
+        let
+          a = builtins.stringLength null;
+          b = builtins.stringLength null;
+        in [ a b ]
+    "};
+    assert_eq!(error_count(src), 2);
+}
+
+#[test]
+fn repeated_failed_annotation_constraint_reported_twice() {
+    let src = indoc::indoc! {"
+        {
+          /** type: a :: (string -> string) -> string */
+          a = p: p 1;
+          /** type: b :: (string -> string) -> string */
+          b = p: p 2;
+        }
+    "};
+    assert_eq!(error_count(src), 2);
+}
+
+// A failed bound must not be re-reported in place of a later site's own
+// error when variables holding it are linked again.
+#[test]
+fn failed_bound_does_not_mask_later_errors() {
+    let src = indoc::indoc! {r#"
+        { python ? null }:
+        let v = "${python.version}";
+        in {
+          a = python.pkgs;
+          b = python.isPy3k;
+        }
+    "#};
+    let messages: Vec<String> = {
+        let r = lang_ast::run_syntax_pipeline(src);
+        let check = crate::CheckCtx::new(
+            &r.module,
+            &r.name_res,
+            &r.module_indices.binding_expr,
+            Arc::new(TypeAliasRegistry::default()),
+            HashMap::default(),
+            Arc::default(),
+        );
+        let (_, diagnostics, _) = check.infer_prog_partial(r.grouped_defs);
+        diagnostics.iter().map(|d| d.kind.to_string()).collect()
+    };
+    for field in ["version", "pkgs", "isPy3k"] {
+        assert!(
+            messages.iter().any(|m| m.contains(&format!("{{ {field}:"))),
+            "expected an error about `{field}`, got: {messages:#?}"
+        );
+    }
+}

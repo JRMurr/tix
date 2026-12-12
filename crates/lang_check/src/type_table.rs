@@ -78,7 +78,7 @@ impl TypeHead {
 ///
 /// | Cache               | Key                    | Invalidation          | Safety invariant                                          |
 /// |---------------------|------------------------|-----------------------|-----------------------------------------------------------|
-/// | `constrain_cache`   | `(TyId, TyId)`         | Never (per-file life) | Safe: all constraints already propagated through the pinned variable |
+/// | `constrain_cache`   | `(TyId, TyId)`         | On failure (pair)    | Safe: all constraints already propagated through the pinned variable |
 /// | `neg_cache`         | `TyId → TyId`          | Never (per-file life) | Unaffected: keys are inner TyIds, not compacted variables |
 /// | `prim_cache`        | `PrimitiveTy → TyId`   | Never (per-file life) | Unaffected: keys are primitives, not variables             |
 /// | `inter_var_cache`   | `TyId → bool`          | Never (per-file life) | Conservative: may treat concrete as variable (false positive), sound but over-constraining |

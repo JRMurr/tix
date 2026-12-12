@@ -127,7 +127,7 @@ impl CheckCtx<'_> {
         // Guard against stack overflow: constrain() recurses through variable
         // bounds chains and structural children, which can be very deep on
         // complex type graphs.
-        lang_ast::stack::with_stack(|| {
+        let result = lang_ast::stack::with_stack(|| {
             // Check entry discriminants without cloning. We only clone the data
             // we actually need for each case: bounds Vecs for variables (cheap —
             // Vec<TyId> is Vec<u32>), or the full Ty for concrete types.
@@ -181,7 +181,17 @@ impl CheckCtx<'_> {
                 // Both concrete — structural subtyping.
                 (false, false) => self.constrain_concrete(sub, sup),
             }
-        })
+        });
+
+        // Atoms (primitives, literals) are interned, so the same failing
+        // atom pair recurs at unrelated sites (`stringLength null` twice):
+        // check it again next time. Other failed pairs stay cached: they
+        // only recur when linking variables re-walks bounds that already
+        // failed, and re-reporting those would hide the new site's error.
+        if result.is_err() && self.is_atom(sub) && self.is_atom(sup) {
+            self.types.constrain_cache.remove(&(sub, sup));
+        }
+        result
     }
 
     /// `bool` if `ty` is a predicate type, `ty` otherwise.
@@ -705,6 +715,14 @@ impl CheckCtx<'_> {
                 self.constrain(sub_id, b)
             }
         }
+    }
+
+    /// An interned leaf type: a primitive or a literal string.
+    fn is_atom(&self, ty: TyId) -> bool {
+        matches!(
+            self.types.storage.get(ty),
+            TypeEntry::Concrete(Ty::Primitive(_) | Ty::StrLit(_))
+        )
     }
 
     /// Follow `Named` wrappers to the aliased type.
