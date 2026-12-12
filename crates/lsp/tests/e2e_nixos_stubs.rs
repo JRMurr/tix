@@ -180,14 +180,18 @@ async fn nixos_stubs_module() {
         .expect("goto_def on enable");
     let loc = single_location(def);
     let (steam_path, steam_pos) = steam_enable_source(&nixpkgs);
-    assert_eq!(loc.uri.to_file_path().ok(), Some(steam_path));
+    assert_eq!(loc.uri.to_file_path().ok(), Some(steam_path.clone()));
     assert_eq!(loc.range.start, steam_pos);
 
-    // Go-to-type-definition: `bool` has no declaration; it must answer
-    // null rather than error.
-    let params = h.position("module.nix", enable.line, enable.character);
-    let type_def = h.request("textDocument/typeDefinition", params).await;
-    assert_eq!(type_def, Ok(serde_json::Value::Null));
+    // Go-to-type-definition: `bool` has no declaration, so it falls back
+    // to the option's `@source`.
+    let type_def = h
+        .goto_type_def("module.nix", enable.line, enable.character)
+        .await
+        .expect("type def of enable");
+    let loc = single_location(type_def);
+    assert_eq!(loc.uri.to_file_path().ok(), Some(steam_path));
+    assert_eq!(loc.range.start, steam_pos);
 
     // `config` is a `NixosConfig`, declared in the generated nixos.tix.
     let config = h.markers("module.nix")[&2];
