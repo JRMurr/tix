@@ -128,37 +128,36 @@ pub fn completion(
                 return Some(CompletionResponse::Array(items));
             }
         }
-
-        // Catch-all: suggest all visible identifiers at the cursor position.
-        if let Some(items) = try_identifier_completion(analysis, inf, &token) {
-            if !items.is_empty() {
-                return Some(CompletionResponse::Array(items));
-            }
-        }
-    } else {
-        // No inference available (cold start) — offer scope-based identifier
-        // completion without type details. (This branch only runs when
-        // inference_result() is None, so there is no arena to display
-        // types from.)
-        let scope_id = scope_at_token(analysis, &token)?;
-        let visible = collect_visible_names_no_inference(analysis, scope_id);
-
-        let items: Vec<CompletionItem> = visible
-            .into_iter()
-            .map(|(name, ty)| CompletionItem {
-                label: name.to_string(),
-                kind: Some(completion_kind_for_ty(ty.as_ref())),
-                detail: None,
-                ..Default::default()
-            })
-            .collect();
-
-        if !items.is_empty() {
-            return Some(CompletionResponse::Array(items));
-        }
     }
 
-    None
+    // Catch-all: visible identifiers plus keywords the grammar allows here.
+    let mut items = match inference {
+        Some(inf) => try_identifier_completion(analysis, inf, &token).unwrap_or_default(),
+        None => cold_identifier_completion(analysis, &token),
+    };
+    items.extend(keyword_items(&token, offset));
+    (!items.is_empty()).then_some(CompletionResponse::Array(items))
+}
+
+/// Scope-based identifier completion without type details, for when no
+/// inference exists yet (cold start).
+fn cold_identifier_completion(
+    analysis: &FileSnapshot,
+    token: &rowan::SyntaxToken<rnix::NixLanguage>,
+) -> Vec<CompletionItem> {
+    let Some(scope_id) = scope_at_token(analysis, token) else {
+        return Vec::new();
+    };
+
+    collect_visible_names_no_inference(analysis, scope_id)
+        .into_iter()
+        .map(|(name, ty)| CompletionItem {
+            label: name.to_string(),
+            kind: Some(completion_kind_for_ty(ty.as_ref())),
+            detail: None,
+            ..Default::default()
+        })
+        .collect()
 }
 
 /// Collect field names already present in an attrset literal by walking the
@@ -1183,6 +1182,191 @@ fn try_identifier_completion(
         .collect();
 
     Some(items)
+}
+
+// ==============================================================================
+// Keyword completion: syntax-only, from the tokens before the cursor
+// ==============================================================================
+
+type SyntaxToken = rowan::SyntaxToken<rnix::NixLanguage>;
+type SyntaxNode = rowan::SyntaxNode<rnix::NixLanguage>;
+
+/// Keywords that start an expression.
+const EXPR_KEYWORDS: &[&str] = &["assert", "if", "let", "rec", "with"];
+const KW_INHERIT: &str = "inherit";
+const KW_IN: &str = "in";
+const KW_THEN: &str = "then";
+const KW_ELSE: &str = "else";
+const KW_OR: &str = "or";
+
+fn keyword_items(token: &SyntaxToken, offset: u32) -> Vec<CompletionItem> {
+    keywords(token, rowan::TextSize::from(offset))
+        .into_iter()
+        .map(|kw| CompletionItem {
+            label: kw.to_string(),
+            kind: Some(CompletionItemKind::KEYWORD),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// Keywords the grammar allows at the cursor. Contexts that can't be told
+/// apart cheaply yield none.
+fn keywords(token: &SyntaxToken, offset: rowan::TextSize) -> Vec<&'static str> {
+    use rnix::SyntaxKind::*;
+
+    if matches!(
+        token.kind(),
+        TOKEN_COMMENT | TOKEN_STRING_START | TOKEN_STRING_CONTENT | TOKEN_STRING_END
+    ) {
+        return Vec::new();
+    }
+
+    let Some(anchor) = anchor(token) else {
+        return EXPR_KEYWORDS.to_vec();
+    };
+    if starts_expr(&anchor) {
+        return EXPR_KEYWORDS.to_vec();
+    }
+
+    if let Some(bindings) = binding_container(&anchor) {
+        if bindings.kind() == NODE_LET_IN && !has_token(&bindings, TOKEN_IN) {
+            return vec![KW_IN, KW_INHERIT];
+        }
+        return vec![KW_INHERIT];
+    }
+
+    if !ends_operand(&anchor) {
+        return Vec::new();
+    }
+
+    let or = ends_select(&anchor).then_some(KW_OR);
+    or.into_iter()
+        .chain(branch_keyword(&anchor, offset))
+        .collect()
+}
+
+/// The last significant token before the word being typed (or the cursor).
+fn anchor(token: &SyntaxToken) -> Option<SyntaxToken> {
+    let kind = token.kind();
+    let word = kind == rnix::SyntaxKind::TOKEN_IDENT || is_keyword(kind);
+    let start = if word || kind.is_trivia() {
+        token.prev_token()
+    } else {
+        Some(token.clone())
+    };
+    std::iter::successors(start, |t| t.prev_token()).find(|t| !t.kind().is_trivia())
+}
+
+fn is_keyword(kind: rnix::SyntaxKind) -> bool {
+    use rnix::SyntaxKind::*;
+    (TOKEN_ASSERT..=TOKEN_WITH).contains(&kind)
+}
+
+fn has_token(node: &SyntaxNode, kind: rnix::SyntaxKind) -> bool {
+    node.children_with_tokens().any(|el| el.kind() == kind)
+}
+
+/// After `=`, `in`, `:`, `(`, `${`, `if`, `then`, `else`, `assert`, `with`,
+/// or the `;` of `with`/`assert`.
+fn starts_expr(anchor: &SyntaxToken) -> bool {
+    use rnix::SyntaxKind::*;
+
+    match anchor.kind() {
+        TOKEN_ASSIGN | TOKEN_IN | TOKEN_COLON | TOKEN_L_PAREN | TOKEN_INTERPOL_START | TOKEN_IF
+        | TOKEN_THEN | TOKEN_ELSE | TOKEN_ASSERT | TOKEN_WITH => true,
+        TOKEN_SEMICOLON => anchor
+            .parent()
+            .is_some_and(|p| matches!(p.kind(), NODE_WITH | NODE_ASSERT)),
+        _ => false,
+    }
+}
+
+/// The let or attrset whose next binding starts after `anchor`.
+fn binding_container(anchor: &SyntaxToken) -> Option<SyntaxNode> {
+    use rnix::SyntaxKind::*;
+
+    let parent = anchor.parent()?;
+    let node = match anchor.kind() {
+        TOKEN_LET | TOKEN_L_BRACE => parent,
+        TOKEN_SEMICOLON if matches!(parent.kind(), NODE_ATTRPATH_VALUE | NODE_INHERIT) => {
+            parent.parent()?
+        }
+        _ => return None,
+    };
+    matches!(node.kind(), NODE_LET_IN | NODE_ATTR_SET).then_some(node)
+}
+
+fn ends_operand(anchor: &SyntaxToken) -> bool {
+    use rnix::SyntaxKind::*;
+    matches!(
+        anchor.kind(),
+        TOKEN_IDENT
+            | TOKEN_INTEGER
+            | TOKEN_FLOAT
+            | TOKEN_PATH
+            | TOKEN_URI
+            | TOKEN_STRING_END
+            | TOKEN_R_PAREN
+            | TOKEN_R_BRACK
+            | TOKEN_R_BRACE
+    )
+}
+
+/// `anchor` ends the attrpath of a select without a default: `x.y ▊`.
+fn ends_select(anchor: &SyntaxToken) -> bool {
+    use rnix::SyntaxKind::*;
+
+    let Some(path) = anchor.parent().and_then(|n| n.parent()) else {
+        return false;
+    };
+    if path.kind() != NODE_ATTRPATH || path.text_range().end() != anchor.text_range().end() {
+        return false;
+    }
+    path.parent()
+        .is_some_and(|s| s.kind() == NODE_SELECT && !has_token(&s, TOKEN_OR))
+}
+
+/// `then` or `else` when `anchor` ends a complete condition or then-branch.
+fn branch_keyword(anchor: &SyntaxToken, offset: rowan::TextSize) -> Option<&'static str> {
+    use rnix::SyntaxKind::*;
+
+    for node in anchor.parent_ancestors() {
+        if node.text_range().end() > offset {
+            return None;
+        }
+        if node.kind() == NODE_IF_ELSE && !has_token(&node, TOKEN_THEN) {
+            return Some(KW_THEN);
+        }
+        if node.kind() == NODE_IF_ELSE && !has_token(&node, TOKEN_ELSE) {
+            return Some(KW_ELSE);
+        }
+        if !is_complete(&node) {
+            return None;
+        }
+    }
+    None
+}
+
+/// An expression node an if-branch may end with: closed brackets, and
+/// let/with/assert/lambda/if once their body has started.
+fn is_complete(node: &SyntaxNode) -> bool {
+    use rnix::SyntaxKind::*;
+
+    let closer = match node.kind() {
+        NODE_IDENT | NODE_LITERAL | NODE_PATH | NODE_SELECT | NODE_ATTRPATH | NODE_APPLY
+        | NODE_BIN_OP | NODE_UNARY_OP | NODE_HAS_ATTR => return true,
+        NODE_PAREN => TOKEN_R_PAREN,
+        NODE_LIST => TOKEN_R_BRACK,
+        NODE_ATTR_SET => TOKEN_R_BRACE,
+        NODE_STRING => TOKEN_STRING_END,
+        NODE_LET_IN => TOKEN_IN,
+        NODE_WITH | NODE_ASSERT => TOKEN_SEMICOLON,
+        NODE_LAMBDA => TOKEN_COLON,
+        NODE_IF_ELSE => TOKEN_ELSE,
+        _ => return false,
+    };
+    has_token(node, closer)
 }
 
 // ==============================================================================
@@ -2319,6 +2503,107 @@ mod tests {
             Some(CompletionItemKind::FUNCTION),
             "lambda-typed name should get FUNCTION kind"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Keyword completion
+    // ------------------------------------------------------------------
+
+    /// Keyword labels offered at each marker, sorted.
+    fn keywords_at_markers(src: &str) -> BTreeMap<u32, Vec<String>> {
+        complete_at_markers(src)
+            .into_iter()
+            .map(|(num, items)| {
+                let mut kws: Vec<String> = items
+                    .into_iter()
+                    .filter(|i| i.kind == Some(CompletionItemKind::KEYWORD))
+                    .map(|i| i.label)
+                    .collect();
+                kws.sort();
+                (num, kws)
+            })
+            .collect()
+    }
+
+    const EXPR_KWS: [&str; 5] = ["assert", "if", "let", "rec", "with"];
+
+    #[test]
+    fn keywords_at_expression_start() {
+        let src = indoc! {"
+            let a = x;
+            #       ^1
+            in [ (y) ({ b = z: w; }) ]
+            #  ^2 ^3        ^4 ^5
+        "};
+        let kws = keywords_at_markers(src);
+        for marker in [1, 2, 3, 4, 5] {
+            assert_eq!(kws[&marker], EXPR_KWS, "marker {marker}");
+        }
+    }
+
+    #[test]
+    fn keywords_at_binding_start() {
+        let src = indoc! {"
+            { a = let b = 1; c = 2; in b; d = 3; }
+            #         ^1     ^2           ^3
+        "};
+        let kws = keywords_at_markers(src);
+        assert_eq!(kws[&1], ["inherit"]);
+        assert_eq!(kws[&2], ["inherit"]);
+        assert_eq!(kws[&3], ["inherit"]);
+    }
+
+    #[test]
+    fn keywords_in_unfinished_let() {
+        let src = indoc! {"
+            let a = 1;
+              b
+            # ^1
+        "};
+        assert_eq!(keywords_at_markers(src)[&1], ["in", "inherit"]);
+    }
+
+    #[test]
+    fn keywords_after_if_condition() {
+        let src = indoc! {"
+            if c t
+            #     ^1
+        "};
+        assert_eq!(keywords_at_markers(src)[&1], ["then"]);
+    }
+
+    #[test]
+    fn keywords_after_then_branch() {
+        let src = indoc! {"
+            if c then let a = 1; in a e
+            #                          ^1
+        "};
+        assert_eq!(keywords_at_markers(src)[&1], ["else"]);
+    }
+
+    #[test]
+    fn keywords_after_select() {
+        let src = indoc! {"
+            let x = { y = 1; }; in x.y o
+            #                           ^1
+        "};
+        assert_eq!(keywords_at_markers(src)[&1], ["or"]);
+    }
+
+    #[test]
+    fn no_keywords_outside_keyword_positions() {
+        let src = indoc! {r#"
+            let x = { y = 1; }; in [ x.y "a b" (1 + x) { p.q = 1; inherit x z; } (if x then [ x y ]) ]
+            #                          ^1   ^2      ^3     ^4               ^5                  ^6
+        "#};
+        let kws = keywords_at_markers(src);
+        for marker in [1, 2, 3, 4, 5, 6] {
+            assert!(
+                kws[&marker].is_empty(),
+                "marker {marker}: {:?}",
+                kws[&marker]
+            );
+        }
     }
 
     // ------------------------------------------------------------------
