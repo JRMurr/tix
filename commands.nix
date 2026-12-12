@@ -1,6 +1,11 @@
 # Dev commands, run with `dev <command> [args]` (see github.com/JRMurr/nargs).
 # Toolchain commands (cargo, nix) come from the dev shell's PATH.
-{ inputs, pkgs, command, ... }:
+{
+  inputs,
+  pkgs,
+  command,
+  ...
+}:
 let
   stubsDir = "stubs/generated";
   nixpkgsSrc = "nixpkgs=${inputs.nixpkgs}";
@@ -42,19 +47,21 @@ in
   fmt = command "fmt" { } ''cargo fmt "$@"'';
   clippy = command "clippy" { } ''cargo clippy "$@"'';
 
-  gen-stubs = command "gen-stubs" { } ''
-    ${genStubs "nixos"}
-    ${genStubs "home-manager"}
-    ${genStubs "pkgs"}
-  '' // {
-    nixos = command "gen-stubs-nixos" { } (genStubs "nixos") // {
-      flake = command "gen-stubs-nixos-flake" { } (genStubsFlake "nixos" "--hostname");
+  gen-stubs =
+    command "gen-stubs" { } ''
+      ${genStubs "nixos"}
+      ${genStubs "home-manager"}
+      ${genStubs "pkgs"}
+    ''
+    // {
+      nixos = command "gen-stubs-nixos" { } (genStubs "nixos") // {
+        flake = command "gen-stubs-nixos-flake" { } (genStubsFlake "nixos" "--hostname");
+      };
+      home-manager = command "gen-stubs-home-manager" { } (genStubs "home-manager") // {
+        flake = command "gen-stubs-hm-flake" { } (genStubsFlake "home-manager" "--username");
+      };
+      pkgs = command "gen-stubs-pkgs" { } (genStubs "pkgs");
     };
-    home-manager = command "gen-stubs-home-manager" { } (genStubs "home-manager") // {
-      flake = command "gen-stubs-hm-flake" { } (genStubsFlake "home-manager" "--username");
-    };
-    pkgs = command "gen-stubs-pkgs" { } (genStubs "pkgs");
-  };
 
   code = command "code" { } (code "dev" "") // {
     release = command "code-release" { } (code "release" "--release");

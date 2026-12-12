@@ -54,26 +54,29 @@ let
   checkArtifacts = craneLib.buildDepsOnly checkArgs;
 
   # Phase 2: Build workspace crates, reusing pre-built deps.
-  rustBin = craneLib.buildPackage (commonArgs // {
-    inherit cargoArtifacts;
-    # Only the final binary carries the rev, so dependency builds stay cached
-    # across commits. Read by `tix_lsp::VERSION`.
-    version = fullVersion;
-    TIX_VERSION = fullVersion;
-    # Tests are run separately via rustTests (checks.tests) which has the
-    # needed extra dependencies like nixfmt. Skip them here to avoid
-    # duplicating test deps in the binary build.
-    doCheck = false;
+  rustBin = craneLib.buildPackage (
+    commonArgs
+    // {
+      inherit cargoArtifacts;
+      # Only the final binary carries the rev, so dependency builds stay cached
+      # across commits. Read by `tix_lsp::VERSION`.
+      version = fullVersion;
+      TIX_VERSION = fullVersion;
+      # Tests are run separately via rustTests (checks.tests) which has the
+      # needed extra dependencies like nixfmt. Skip them here to avoid
+      # duplicating test deps in the binary build.
+      doCheck = false;
 
-    # Ship support files for runtime stub generation. When tix runs outside
-    # a dev shell, it finds these via its own store path.
-    postInstall = ''
-      mkdir -p $out/share/tix
-      cp ${../stubs/lib.tix} $out/share/tix/lib.tix
-      cp ${../nix/generate-stubs-runtime.nix} $out/share/tix/generate-stubs-runtime.nix
-      cp ${../tools/extract-options.nix} $out/share/tix/extract-options.nix
-    '';
-  });
+      # Ship support files for runtime stub generation. When tix runs outside
+      # a dev shell, it finds these via its own store path.
+      postInstall = ''
+        mkdir -p $out/share/tix
+        cp ${../stubs/lib.tix} $out/share/tix/lib.tix
+        cp ${../nix/generate-stubs-runtime.nix} $out/share/tix/generate-stubs-runtime.nix
+        cp ${../tools/extract-options.nix} $out/share/tix/extract-options.nix
+      '';
+    }
+  );
 
   # ==============================================================================
   # CI Checks — all reuse checkArtifacts so deps are compiled once
@@ -86,10 +89,13 @@ let
     # cargoFmt doesn't need compiled artifacts, just the source
   };
 
-  rustClippy = craneLib.cargoClippy (checkArgs // {
-    cargoArtifacts = checkArtifacts;
-    cargoClippyExtraArgs = "-- -D warnings";
-  });
+  rustClippy = craneLib.cargoClippy (
+    checkArgs
+    // {
+      cargoArtifacts = checkArtifacts;
+      cargoClippyExtraArgs = "-- -D warnings";
+    }
+  );
 
   # Unit tests, including the property-based (hegel) suites at an elevated
   # case count: lang_check/src/pbt, lsp/src/pbt*.rs, and the `hegel_tests`
@@ -99,26 +105,38 @@ let
   # `not kind(test)` because some of them need a real `nix` binary available
   # as a subprocess, which the nix build sandbox lacks. A separate GitHub
   # Actions job runs `kind(test)` via `nix develop`.
-  rustTests = craneLib.cargoNextest (checkArgs // {
-    cargoArtifacts = checkArtifacts;
-    nativeBuildInputs = [ pkgs.cargo-nextest pkgs.nixfmt ];
-    cargoNextestExtraArgs = "-E 'not kind(test)' --failure-output immediate --success-output never";
-    HEGEL_TEST_CASES = "10000";
-  });
+  rustTests = craneLib.cargoNextest (
+    checkArgs
+    // {
+      cargoArtifacts = checkArtifacts;
+      nativeBuildInputs = [
+        pkgs.cargo-nextest
+        pkgs.nixfmt
+      ];
+      cargoNextestExtraArgs = "-E 'not kind(test)' --failure-output immediate --success-output never";
+      HEGEL_TEST_CASES = "10000";
+    }
+  );
 
   # Full LSP golden responses over the `test/` fixtures. CI builds this for
   # every commit and cachix keeps it, so `dev golden-diff <rev>` fetches a
   # revision's responses instead of building it. Records only: the manifest
   # comparison runs in the integration-test job.
-  rustGolden = craneLib.cargoNextest (checkArgs // {
-    pname = "tix-golden";
-    cargoArtifacts = checkArtifacts;
-    nativeBuildInputs = [ pkgs.cargo-nextest pkgs.nixfmt ];
-    cargoNextestExtraArgs = "-p tix-lsp --test e2e_golden -E 'test(golden_fixtures)' --success-output never";
-    UPDATE_GOLDEN = "1";
-    GOLDEN_OUT = placeholder "out";
-    doInstallCargoArtifacts = false;
-  });
+  rustGolden = craneLib.cargoNextest (
+    checkArgs
+    // {
+      pname = "tix-golden";
+      cargoArtifacts = checkArtifacts;
+      nativeBuildInputs = [
+        pkgs.cargo-nextest
+        pkgs.nixfmt
+      ];
+      cargoNextestExtraArgs = "-p tix-lsp --test e2e_golden -E 'test(golden_fixtures)' --success-output never";
+      UPDATE_GOLDEN = "1";
+      GOLDEN_OUT = placeholder "out";
+      doInstallCargoArtifacts = false;
+    }
+  );
 in
 {
   inherit rustPlatform;
