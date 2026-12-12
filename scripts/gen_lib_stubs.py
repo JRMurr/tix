@@ -281,6 +281,8 @@ PRIMITIVE_MAP = {
     "Path": "path",
     "Null": "null",
     "Number": "int | float",
+    # A store path is a string with context.
+    "StorePath": "string",
 }
 
 # Types that map to type variables (not expressible in the type system).
