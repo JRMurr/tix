@@ -36,7 +36,7 @@ use crate::storage::TypeEntry;
 use lang_ty::{
     arc_ty::OutputTy,
     disjoint::{are_shapes_disjoint, ConstructorShape},
-    AttrSetTy, OwnedTy, PrimitiveTy, Ty, TyRef, TypeArena,
+    AttrSetTy, KeyOp, OwnedTy, PrimitiveTy, Ty, TyRef, TypeArena,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -388,6 +388,18 @@ impl CheckCtx<'_> {
                 let (a, b) = (*a, *b);
                 self.constrain(a, sup_id)?;
                 self.constrain(b, sup_id)
+            }
+
+            // ── Key operators ───────────────────────────────────────────────
+            //
+            // Same placement as Map below: after set-op decomposition.
+            (Ty::KeyOp(op), sup) => {
+                let (op, sup) = (op.clone(), sup.clone());
+                self.constrain_key_op_sub(sub_id, &op, sup_id, &sup)
+            }
+            (sub, Ty::KeyOp(op)) if !matches!(sub, Ty::Inter(..)) => {
+                let (sub, op) = (sub.clone(), op.clone());
+                self.constrain_key_op_sup(&sub, sub_id, &op)
             }
 
             // ── Mapped types ────────────────────────────────────────────────
@@ -759,9 +771,7 @@ impl CheckCtx<'_> {
                     && self.is_disjoint_from_member(sub, *y, mode, depth + 1)
             }
             // A record is never a `~{ ... }` (the `or` select's non-attrset side).
-            Ty::Neg(inner) => {
-                matches!(sub, Ty::AttrSet(_) | Ty::Map { .. }) && self.is_any_attrset(*inner)
-            }
+            Ty::Neg(inner) => is_record_like(sub) && self.is_any_attrset(*inner),
             Ty::AttrSet(sup_attr) => {
                 if mode == Disjointness::Full && are_types_disjoint(sub, member_ty) {
                     return true;
@@ -1197,13 +1207,26 @@ fn is_concrete_compatible(sub: &Ty<TyId>, target: &TypeEntry) -> bool {
     }
 }
 
+/// A record, a Map or a key operator producing a record.
+fn is_record_like(ty: &Ty<TyId>) -> bool {
+    match ty {
+        Ty::AttrSet(_) | Ty::Map { .. } => true,
+        Ty::KeyOp(op) => op.is_record(),
+        _ => false,
+    }
+}
+
 /// Check if two types have the same top-level constructor (discriminant).
-/// A Map is a record; a literal string is a primitive.
+/// A Map is a record; a literal string and `Keys(..)` are primitives.
 fn discriminant_matches(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
-    let record_or_map = |ty: &Ty<TyId>| matches!(ty, Ty::AttrSet(_) | Ty::Map { .. });
-    let prim_or_lit = |ty: &Ty<TyId>| matches!(ty, Ty::Primitive(_) | Ty::StrLit(_));
+    let prim_or_lit = |ty: &Ty<TyId>| {
+        matches!(
+            ty,
+            Ty::Primitive(_) | Ty::StrLit(_) | Ty::KeyOp(KeyOp::Keys(_))
+        )
+    };
     std::mem::discriminant(a) == std::mem::discriminant(b)
-        || (record_or_map(a) && record_or_map(b))
+        || (is_record_like(a) && is_record_like(b))
         || (prim_or_lit(a) && prim_or_lit(b))
 }
 
@@ -1233,7 +1256,8 @@ fn are_types_disjoint(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
     let a_shape = match a {
         Ty::Primitive(p) => ConstructorShape::Primitive(*p),
         Ty::StrLit(text) => ConstructorShape::StrLit(text),
-        Ty::Map { .. } => map_shape(),
+        Ty::KeyOp(KeyOp::Keys(_)) => ConstructorShape::Primitive(PrimitiveTy::String),
+        ty if is_record_like(ty) && !matches!(ty, Ty::AttrSet(_)) => map_shape(),
         Ty::AttrSet(attr) => {
             a_keys = attr.fields.keys().cloned().collect();
             ConstructorShape::AttrSet {
@@ -1251,7 +1275,8 @@ fn are_types_disjoint(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
     let b_shape = match b {
         Ty::Primitive(p) => ConstructorShape::Primitive(*p),
         Ty::StrLit(text) => ConstructorShape::StrLit(text),
-        Ty::Map { .. } => map_shape(),
+        Ty::KeyOp(KeyOp::Keys(_)) => ConstructorShape::Primitive(PrimitiveTy::String),
+        ty if is_record_like(ty) && !matches!(ty, Ty::AttrSet(_)) => map_shape(),
         Ty::AttrSet(attr) => {
             b_keys = attr.fields.keys().cloned().collect();
             ConstructorShape::AttrSet {

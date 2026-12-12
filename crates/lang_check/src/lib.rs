@@ -12,6 +12,7 @@ pub mod imports;
 mod infer;
 pub use infer::rss_mb;
 pub(crate) mod infer_expr;
+mod key_ops;
 mod mapped;
 mod narrow;
 mod operators;
@@ -96,6 +97,11 @@ fn collect_typeof_names(ty: &ParsedTy, out: &mut HashSet<smol_str::SmolStr>) {
         }
         ParsedTy::List(inner) => {
             collect_typeof_names(&inner.0, out);
+        }
+        ParsedTy::KeyOp(op) => {
+            for arg in op.args().chain(op.key_set()) {
+                collect_typeof_names(&arg.0, out);
+            }
         }
         ParsedTy::AttrSet(attr) => {
             for val in attr.fields.values() {
@@ -209,6 +215,13 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
             mapper: ParsedTyRef::from(output_ty_to_parsed_ty(arena, *mapper)),
             mods: *mods,
         },
+        OutputTy::KeyOp(op) => ParsedTy::KeyOp(op.map_both(
+            |&arg| ParsedTyRef::from(output_ty_to_parsed_ty(arena, arg)),
+            |keys| {
+                let lits = keys.iter().map(|key| ParsedTy::StrLit(key.clone()).into());
+                ParsedTyRef::from(ParsedTy::Union(lits.collect()))
+            },
+        )),
         OutputTy::Top => ParsedTy::Top,
         OutputTy::Bottom => ParsedTy::Bottom,
         OutputTy::Extern(ext) => owned_ty_to_parsed_ty(ext),
@@ -275,6 +288,12 @@ fn resolve_typeof_in_parsed_ty(
             mapper: ParsedTyRef::from(resolve_typeof_in_parsed_ty(&mapper.0, binding_types)),
             mods: *mods,
         },
+        ParsedTy::KeyOp(op) => {
+            let resolve = |arg: &ParsedTyRef| {
+                ParsedTyRef::from(resolve_typeof_in_parsed_ty(&arg.0, binding_types))
+            };
+            ParsedTy::KeyOp(op.map_both(resolve, resolve))
+        }
         ParsedTy::List(inner) => ParsedTy::List(ParsedTyRef::from(resolve_typeof_in_parsed_ty(
             &inner.0,
             binding_types,

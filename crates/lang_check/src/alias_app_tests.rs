@@ -388,3 +388,47 @@ fn param_occurrences_are_independent_copies() {
     let expanded = get_inferred_root_with_aliases("f 1", &registry).to_string();
     assert_eq!(applied, expanded);
 }
+
+// ---- Parameterized aliases with key operators ----
+
+const KEY_ALIASES: &str = indoc! {r#"
+    type Only(r) = Pick(r, "a");
+    type FromAB(k) = Pick({ a: int, b: string }, k);
+    type Names(r) = [Keys(r)];
+    val only :: Only({ a: int, b: string });
+    val fromB :: FromAB("b");
+    val names :: r -> Names(r);
+"#};
+
+fn key_alias_root(src: &str) -> String {
+    get_inferred_root_with_aliases(src, &registry_from_tix(KEY_ALIASES)).to_string()
+}
+
+fn key_alias_fails(src: &str) -> bool {
+    check_str_with_aliases(src, &registry_from_tix(KEY_ALIASES))
+        .1
+        .is_err()
+}
+
+#[test]
+fn alias_body_uses_pick() {
+    assert_eq!(key_alias_root("only.a"), "int");
+    assert!(key_alias_fails("only.b"), "Pick(r, \"a\") drops `b`");
+}
+
+#[test]
+fn alias_param_is_pick_key_set() {
+    assert_eq!(key_alias_root("fromB.b"), "string");
+    assert!(key_alias_fails("fromB.a"), "FromAB(\"b\") drops `a`");
+}
+
+#[test]
+fn generic_alias_over_keys() {
+    assert_eq!(key_alias_root("names { a = 1; b = 2; }"), r#"["a" | "b"]"#);
+}
+
+#[test]
+fn pick_key_set_var_must_be_alias_param() {
+    assert!(comment_parser::parse_tix_file(r#"type Bad(r) = Pick(r, k);"#).is_err());
+    assert!(comment_parser::parse_tix_file(r#"type Ok(r, k) = Pick(r, k);"#).is_ok());
+}

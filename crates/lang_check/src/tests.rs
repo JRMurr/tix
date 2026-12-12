@@ -1103,8 +1103,8 @@ test_case!(builtin_filter, "builtins.filter (x: x == 1) [1 2]", [Int]);
 test_case!(builtin_tail, "builtins.tail [''a'' ''b'']", [String]);
 test_case!(
     builtin_attr_names,
-    "builtins.attrNames { a = 1; }",
-    [String]
+    "builtins.concatStringsSep \",\" (builtins.attrNames { a = 1; })",
+    String
 );
 
 // Polymorphism through let — each use of `h` gets independent type vars.
@@ -12035,3 +12035,6 @@ fn failed_bound_does_not_mask_later_errors() {
         );
     }
 }
+
+#[path = "key_ops_tests.rs"]
+mod key_ops_tests;

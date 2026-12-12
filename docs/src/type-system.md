@@ -355,7 +355,7 @@ Tix knows the types of ~75 Nix builtins. Some examples:
 builtins.map       :: (a -> b) -> [a] -> [b]
 builtins.filter    :: (a -> bool) -> [a] -> [a]
 builtins.head      :: [a] -> a
-builtins.attrNames :: { ... } -> [string]
+builtins.attrNames :: (r & { ... }) -> [Keys(r)]
 builtins.length    :: [a] -> int
 builtins.typeOf    :: a -> string
 ```

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use smol_str::SmolStr;
 
 use crate::{ParsedTy, ParsedTyRef, TypeVarValue};
+use lang_ty::KeyOp;
 
 /// Distinguishes the body generics of each instantiation, so an argument's
 /// generics are never captured by the body's.
@@ -110,8 +111,17 @@ impl ParsedTy {
             },
             ParsedTy::App { head, args } => ParsedTy::App {
                 head: f(head),
-                args: args.iter().map(f).collect(),
+                args: args.iter().map(&mut *f).collect(),
             },
+            ParsedTy::KeyOp(op) => ParsedTy::KeyOp(match op {
+                KeyOp::Keys(src) => KeyOp::Keys(f(src)),
+                KeyOp::Pick(src, keys) => KeyOp::Pick(f(src), f(keys)),
+                KeyOp::Omit(src, keys) => KeyOp::Omit(f(src), f(keys)),
+                KeyOp::Record { keys, value } => KeyOp::Record {
+                    keys: f(keys),
+                    value: f(value),
+                },
+            }),
         }
     }
 

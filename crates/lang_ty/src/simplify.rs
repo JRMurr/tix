@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::arena::TyRef;
-use crate::{OutputTy, TypeArena};
+use crate::{KeyOp, OutputTy, TypeArena};
 
 // ==============================================================================
 // Polarity tracking
@@ -55,6 +55,7 @@ enum PathSegment {
     IntersectionMember(usize),
     MapSrc,
     MapMapper,
+    KeyOpArg(usize),
 }
 
 /// Where a variable occurs, for polar co-occurrence.
@@ -213,6 +214,18 @@ fn analyze_in(
                 path.push(PathSegment::MapMapper);
                 analyze(arena, mapper, positive, path, vars);
                 path.pop();
+            }
+            // `Record`'s keys are invariant: both polarities.
+            OutputTy::KeyOp(op) => {
+                let invariant_keys = matches!(op, KeyOp::Record { .. });
+                for (i, &arg) in op.args().enumerate() {
+                    path.push(PathSegment::KeyOpArg(i));
+                    analyze(arena, arg, positive, path, vars);
+                    if invariant_keys && i == 0 {
+                        analyze(arena, arg, !positive, path, vars);
+                    }
+                    path.pop();
+                }
             }
         }
     });
@@ -500,6 +513,11 @@ fn apply_simplification_uncached(
             let src = apply_simplification(arena, *src, substitution, removable, cache);
             let mapper = apply_simplification(arena, *mapper, substitution, removable, cache);
             arena.intern(OutputTy::Map { src, mapper, mods })
+        }
+        OutputTy::KeyOp(op) => {
+            let op =
+                op.map(|&arg| apply_simplification(arena, arg, substitution, removable, cache));
+            arena.intern(OutputTy::KeyOp(op))
         }
     })
 }

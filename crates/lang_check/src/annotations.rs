@@ -200,6 +200,14 @@ impl CheckCtx<'_> {
                 let mapper = self.intern_output_ty_inner(arena, mapper, var_map, ref_cache);
                 self.intern_map(src, mapper, mods)
             }
+            OutputTy::KeyOp(op) => {
+                let op = op.clone();
+                let op = op.map(|&arg| self.intern_output_ty_inner(arena, arg, var_map, ref_cache));
+                match self.reduce_key_op(&op) {
+                    Some(reduced) => reduced,
+                    None => self.alloc_concrete(Ty::KeyOp(op)),
+                }
+            }
         };
 
         ref_cache.insert(ty, result);
@@ -816,6 +824,20 @@ impl CheckCtx<'_> {
                 };
                 self.intern_map(src, mapper, *mods)
             }
+            ParsedTy::KeyOp(op) => {
+                let mut go = |arg: &comment_parser::ParsedTyRef| {
+                    self.intern_parsed_ty(&arg.0, substitutions, st, memo)
+                };
+                let op = op.map_both(&mut go, |keys| keys.clone());
+                let op = match op.key_set() {
+                    Some(keys) => {
+                        let keys = self.intern_parsed_ty(&keys.0, substitutions, st, memo);
+                        op.map_both(|&arg| arg, |_| keys)
+                    }
+                    None => op.map_both(|&arg| arg, |_| unreachable!("no key argument")),
+                };
+                self.intern_key_op(op)
+            }
             ParsedTy::App { head, args } => {
                 let Some((base, abs)) = self.alias_head(&head.0) else {
                     return self.new_var();
@@ -1038,16 +1060,15 @@ impl CheckCtx<'_> {
                 self.extract_field_ty(inner, key)
             }
             crate::storage::TypeEntry::Variable(_)
-            | crate::storage::TypeEntry::Concrete(Ty::Map { .. }) => {
-                self.extract_by_constraint(ty, |_, field| {
+            | crate::storage::TypeEntry::Concrete(Ty::Map { .. } | Ty::KeyOp(_)) => self
+                .extract_by_constraint(ty, |_, field| {
                     Ty::AttrSet(lang_ty::AttrSetTy {
                         fields: [(SmolStr::from(key), field)].into_iter().collect(),
                         dyn_ty: None,
                         open: true,
                         optional_fields: Default::default(),
                     })
-                })
-            }
+                }),
             _ => self.new_var(),
         }
     }

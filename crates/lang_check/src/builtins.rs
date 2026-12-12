@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lang_ty::{AttrSetTy, MapMods, PrimitiveTy, Ty};
+use lang_ty::{AttrSetTy, KeyOp, MapMods, PrimitiveTy, Ty};
 use smol_str::SmolStr;
 
 use super::{CheckCtx, InferenceError, TyId};
@@ -216,7 +216,7 @@ impl CheckCtx<'_> {
             // =================================================================
             // {..} builtins
             // =================================================================
-            "attrNames" => synth_ty!(self; => {..} -> [String]),
+            "attrNames" => Ok(self.synth_attr_names()),
             "hasAttr" => synth_ty!(self; => String -> {..} -> Bool),
             "getAttr" => synth_ty!(self; a => String -> { _ : a } -> a),
             "removeAttrs" => synth_ty!(self; => {..} -> [String] -> {..}),
@@ -344,6 +344,19 @@ impl CheckCtx<'_> {
         })
     }
 
+    /// `(r & { ... }) -> [Keys(r)]`.
+    fn synth_attr_names(&mut self) -> TyId {
+        let src = self.new_var();
+        let any_attrs = self.alloc_concrete(Ty::AttrSet(AttrSetTy {
+            open: true,
+            ..AttrSetTy::new()
+        }));
+        let param = self.alloc_concrete(Ty::Inter(src, any_attrs));
+        let keys = self.intern_key_op(KeyOp::Keys(src));
+        let body = self.alloc_concrete(Ty::List(keys));
+        self.alloc_concrete(Ty::Lambda { param, body })
+    }
+
     fn synth_partition(&mut self) -> Result<TyId, InferenceError> {
         let a = self.new_var();
         let bool_ty = self.alloc_prim(PrimitiveTy::Bool);
@@ -391,11 +404,12 @@ impl CheckCtx<'_> {
     }
 
     /// [{"name": string, "value": a}] -> {_ : a}
+    /// `[{ name: k, value: a }] -> Record(k, a)`.
     fn synth_list_to_attrs(&mut self) -> Result<TyId, InferenceError> {
         let a = self.new_var();
-        let string_ty = self.alloc_prim(PrimitiveTy::String);
+        let k = self.new_var();
         let mut elem_fields = BTreeMap::new();
-        elem_fields.insert(SmolStr::from("name"), string_ty);
+        elem_fields.insert(SmolStr::from("name"), k);
         elem_fields.insert(SmolStr::from("value"), a);
         let elem_attr = self.alloc_concrete(Ty::AttrSet(AttrSetTy {
             fields: elem_fields,
@@ -404,12 +418,7 @@ impl CheckCtx<'_> {
             optional_fields: BTreeSet::new(),
         }));
         let list_elems = self.alloc_concrete(Ty::List(elem_attr));
-        let result = self.alloc_concrete(Ty::AttrSet(AttrSetTy {
-            fields: BTreeMap::new(),
-            dyn_ty: Some(a),
-            open: true,
-            optional_fields: BTreeSet::new(),
-        }));
+        let result = self.intern_key_op(KeyOp::Record { keys: k, value: a });
         Ok(self.alloc_concrete(Ty::Lambda {
             param: list_elems,
             body: result,

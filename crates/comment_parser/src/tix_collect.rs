@@ -82,10 +82,12 @@ fn collect_tix_file_inner(
                 // Set path context so field-level doc comments in the body
                 // get the correct prefix (e.g. ["Config", "services", "enable"]).
                 ctx.set_path(vec![name.clone()]);
+                ctx.set_alias_params(params.clone().unwrap_or_default());
                 let body = collect_type_expr(inner, ctx)?.ok_or_else(|| {
                     CollectError::new(format!("type alias '{name}' has empty body"))
                 })?;
                 ctx.set_path(Vec::new());
+                ctx.set_alias_params(Vec::new());
 
                 let body = match params {
                     Some(params) => crate::ParsedTy::Abs {

@@ -21,7 +21,7 @@ use crate::storage::{TypeEntry, TypeStorage};
 use lang_ty::{
     arena::import_from_arena,
     disjoint::{are_shapes_disjoint, ConstructorShape},
-    AttrSetTy, OutputTy, PrimitiveTy, Ty, TyRef, TypeArena,
+    AttrSetTy, KeyOp, OutputTy, PrimitiveTy, Ty, TyRef, TypeArena,
 };
 
 use Polarity::{Negative, Positive};
@@ -654,6 +654,27 @@ impl<'a> Canonicalizer<'a> {
                 match mapped {
                     Some(record) => self.arena[record].clone(),
                     None => OutputTy::Map { src, mapper, mods },
+                }
+            }
+
+            // In positive position a key operator over a record (or keys
+            // with literal lower bounds) is shown rewritten.
+            Ty::KeyOp(op) => {
+                let out = op.map(|&arg| self.canonicalize_child(arg, polarity));
+                let reduced = match (polarity, op) {
+                    (Positive, &KeyOp::Record { keys, .. }) => {
+                        crate::key_ops::lower_record_keys(self.table, keys).and_then(|keys| {
+                            crate::key_ops::reduce_output_key_op(&mut self.arena, &out, Some(keys))
+                        })
+                    }
+                    (Positive, _) => {
+                        crate::key_ops::reduce_output_key_op(&mut self.arena, &out, None)
+                    }
+                    (Negative, _) => None,
+                };
+                match reduced {
+                    Some(reduced) => self.arena[reduced].clone(),
+                    None => OutputTy::KeyOp(out),
                 }
             }
 
@@ -1298,7 +1319,8 @@ fn are_output_types_disjoint(a: &OutputTy, b: &OutputTy) -> bool {
     let a_shape = match a {
         OutputTy::Primitive(p) => ConstructorShape::Primitive(*p),
         OutputTy::StrLit(text) => ConstructorShape::StrLit(text),
-        OutputTy::Map { .. } => map_shape(),
+        OutputTy::KeyOp(KeyOp::Keys(_)) => ConstructorShape::Primitive(PrimitiveTy::String),
+        OutputTy::Map { .. } | OutputTy::KeyOp(_) => map_shape(),
         OutputTy::AttrSet(attr) => {
             a_keys = attr.fields.keys().cloned().collect();
             ConstructorShape::AttrSet {
@@ -1315,7 +1337,8 @@ fn are_output_types_disjoint(a: &OutputTy, b: &OutputTy) -> bool {
     let b_shape = match b {
         OutputTy::Primitive(p) => ConstructorShape::Primitive(*p),
         OutputTy::StrLit(text) => ConstructorShape::StrLit(text),
-        OutputTy::Map { .. } => map_shape(),
+        OutputTy::KeyOp(KeyOp::Keys(_)) => ConstructorShape::Primitive(PrimitiveTy::String),
+        OutputTy::Map { .. } | OutputTy::KeyOp(_) => map_shape(),
         OutputTy::AttrSet(attr) => {
             b_keys = attr.fields.keys().cloned().collect();
             ConstructorShape::AttrSet {
@@ -1565,6 +1588,8 @@ fn known_non_attrsets(arena: &TypeArena, ty: &OutputTy) -> Option<Vec<OutputTy>>
     for m in members {
         match m {
             OutputTy::AttrSet(_) | OutputTy::Map { .. } => {}
+            OutputTy::KeyOp(op) if op.is_record() => {}
+            OutputTy::KeyOp(_) => non_attrsets.push(m.clone()),
             OutputTy::Primitive(_)
             | OutputTy::StrLit(_)
             | OutputTy::List(_)

@@ -53,6 +53,12 @@ Narrowing works well for most common patterns (see [Type System](./type-system.m
 - Against `Partial(f)` a record's field names are checked to be `f`'s, but not their types. Against `Required(f)` a record is accepted unchecked, like `Map`.
 - A mapper parameter that rejects a field type (`Map({ a: string }, k -> int -> T)`) makes the mapped type `any` instead of reporting an error.
 
+## Key operators
+
+- `Pick`/`Omit` keys can't be a type variable, so `removeAttrs`/`getAttrs` keep their old types.
+- On a type variable some checks are skipped: a literal passed where `Keys(r)` is expected, a record passed where `Pick`/`Omit(r, ..)` is expected, keys of `Pick(r, K)` that a closed record lacks, and a required field missing from `Record(k, T)`'s keys `k`.
+- `Pick`/`Omit` keys given through an alias that is not a literal union make the type `any` instead of reporting an error.
+
 ## Recursive attrsets
 
 `rec { ... }` works but types that refer to themselves can produce verbose output in some cases.

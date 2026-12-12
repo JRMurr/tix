@@ -2,6 +2,7 @@ pub mod arc_ty;
 pub mod arena;
 mod attrset;
 pub mod disjoint;
+mod key_op;
 pub mod simplify;
 pub mod stack;
 
@@ -16,6 +17,7 @@ pub use arena::{
 };
 pub use attrset::{AttrSetTy, MapMods};
 use derive_more::Debug;
+pub use key_op::{display_key_set, KeyOp, KeySet, RecordKeys};
 pub use primitive::PrimitiveTy;
 
 mod primitive;
@@ -101,6 +103,11 @@ where
     /// with `AllOptional`/`AllRequired`.
     #[debug("Map({src:?}, {mapper:?}, {mods:?})")]
     Map { src: R, mapper: R, mods: MapMods },
+
+    /// Key operator — `Keys(R)`, `Pick(R, K)`, `Omit(R, K)`, `Record(K, T)`.
+    /// Only kept while an argument is not concrete. See `key_op` for variance.
+    #[debug("{_0:?}")]
+    KeyOp(KeyOp<R>),
 }
 
 /// Macro for constructing types in a TypeArena. Returns TyRef (arena index).

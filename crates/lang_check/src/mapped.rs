@@ -279,6 +279,7 @@ impl CheckCtx<'_> {
                 mapper,
                 mods,
             },
+            Ty::KeyOp(op) => Ty::KeyOp(op.map(|&arg| go(self, arg))),
             Ty::TyVar(_) | Ty::Primitive(_) | Ty::StrLit(_) | Ty::Frozen(_) => {
                 unreachable!("handled above")
             }
@@ -371,6 +372,7 @@ fn walk_parsed(
             go(&param.0);
             go(&body.0);
         }
+        ParsedTy::KeyOp(op) => op.args().chain(op.key_set()).for_each(|arg| go(&arg.0)),
         ParsedTy::AttrSet(attr) => {
             attr.fields.values().for_each(|field| go(&field.0));
             if let Some(dyn_ty) = &attr.dyn_ty {

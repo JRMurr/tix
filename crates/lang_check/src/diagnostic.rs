@@ -554,6 +554,11 @@ fn canonicalize_ty_structural(
             let mods = *mods;
             arena.intern(OutputTy::Map { src, mapper, mods })
         }
+        lang_ty::Ty::KeyOp(op) => {
+            let op = op.map(|&arg| child!(arg, Polarity::Positive));
+            crate::key_ops::reduce_output_key_op(arena, &op, None)
+                .unwrap_or_else(|| arena.intern(OutputTy::KeyOp(op)))
+        }
     }
 }
 

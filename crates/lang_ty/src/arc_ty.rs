@@ -83,6 +83,10 @@ pub enum OutputTy {
         mapper: TyRef,
         mods: crate::MapMods,
     },
+
+    /// Key operator whose arguments are not concrete.
+    #[debug("{_0:?}")]
+    KeyOp(crate::KeyOp<TyRef>),
 }
 
 impl PartialOrd for OutputTy {
@@ -113,6 +117,7 @@ impl Ord for OutputTy {
                 OutputTy::Pred(_) => 12,
                 OutputTy::Map { .. } => 13,
                 OutputTy::StrLit(_) => 14,
+                OutputTy::KeyOp(_) => 15,
             }
         }
 
@@ -160,6 +165,7 @@ impl Ord for OutputTy {
                 },
             ) => sa.cmp(sb).then_with(|| ma.cmp(mb)).then_with(|| da.cmp(db)),
             (OutputTy::Extern(a), OutputTy::Extern(b)) => a.cmp(b),
+            (OutputTy::KeyOp(a), OutputTy::KeyOp(b)) => a.cmp(b),
             _ => unreachable!(),
         }
     }
@@ -360,6 +366,7 @@ impl OutputTy {
                 mapper: f(*mapper),
                 mods: *mods,
             },
+            OutputTy::KeyOp(op) => OutputTy::KeyOp(op.map(|&arg| f(arg))),
         }
     }
 
@@ -396,6 +403,7 @@ impl OutputTy {
                 f(*src);
                 f(*mapper);
             }
+            OutputTy::KeyOp(op) => op.args().for_each(|&arg| f(arg)),
         }
     }
 
@@ -437,6 +445,7 @@ impl OutputTy {
                 f(*src)?;
                 f(*mapper)
             }
+            OutputTy::KeyOp(op) => op.args().try_for_each(|&arg| f(arg)),
         }
     }
 }

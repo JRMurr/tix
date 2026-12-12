@@ -1168,6 +1168,11 @@ fn collect_references_inner(ty: &ParsedTy, depth: usize, refs: &mut Vec<(SmolStr
                 collect_references_inner(&arg.0, depth, refs);
             }
         }
+        ParsedTy::KeyOp(op) => {
+            for arg in op.args().chain(op.key_set()) {
+                collect_references_inner(&arg.0, depth, refs);
+            }
+        }
     }
 }
 
@@ -1336,6 +1341,16 @@ fn parsed_ty_to_output_ty_inner(
         }
         // A parameterized alias's body, its params unknown.
         ParsedTy::Abs { body, .. } => recurse!(&body.0),
+        ParsedTy::KeyOp(op) => {
+            let lookup = |name: &str| registry.get(name);
+            let Some(op) = crate::key_ops::parsed_key_sets(op, &lookup) else {
+                return OutputTy::TyVar(0);
+            };
+            OutputTy::KeyOp(op.map(|arg| {
+                let arg = recurse!(&arg.0);
+                arena.intern(arg)
+            }))
+        }
         ParsedTy::Top => OutputTy::Top,
         ParsedTy::Bottom => OutputTy::Bottom,
         // Type-level operators are not resolvable at the ParsedTy→OutputTy level

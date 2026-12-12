@@ -349,7 +349,14 @@ macro_rules! impl_type_expr_collection {
                 return collect_map(iter, ctx);
             }
             let func_name = func.as_str();
-            let inner = collect_type_expr(iter, ctx)?
+            if matches!(func_name, "Pick" | "Omit" | "Record") {
+                return collect_key_op(func_name, iter, ctx);
+            }
+            let mut args: Vec<_> = iter.collect();
+            if args.len() != 1 {
+                return Err(CollectError::new(format!("{func_name} takes one argument")));
+            }
+            let inner = collect_type_expr(args.remove(0).into_inner(), ctx)?
                 .ok_or_else(|| CollectError::new("applied_type missing inner type"))?;
             match func_name {
                 "Param" => Ok(ParsedTy::Param(ParsedTyRef::from(inner))),
@@ -362,6 +369,9 @@ macro_rules! impl_type_expr_collection {
                     inner,
                     lang_ty::MapMods::AllRequired,
                 )),
+                "Keys" => Ok(ParsedTy::KeyOp(lang_ty::KeyOp::Keys(ParsedTyRef::from(
+                    inner,
+                )))),
                 _ => Err(CollectError::new(format!(
                     "unknown type function: {func_name}"
                 ))),
@@ -419,6 +429,27 @@ macro_rules! impl_type_expr_collection {
             let src = next_arg("source type")?;
             let mapper = next_arg("mapper")?;
             $crate::collect_shared::map_type(src, mapper)
+        }
+
+        /// Collect the arguments of `Pick(R, K)`, `Omit(R, K)` or `Record(K, T)`.
+        fn collect_key_op(
+            keyword: &str,
+            mut args: Pairs<Rule>,
+            ctx: &mut $crate::collect_shared::CollectCtx,
+        ) -> Result<ParsedTy, CollectError> {
+            let mut next_arg = || -> Result<ParsedTy, CollectError> {
+                let arg = args
+                    .next()
+                    .ok_or_else(|| CollectError::new(format!("{keyword} missing an argument")))?;
+                collect_type_expr(arg.into_inner(), ctx)?
+                    .ok_or_else(|| CollectError::new(format!("{keyword} has an empty argument")))
+            };
+            let first = next_arg()?;
+            let second = next_arg()?;
+            if args.next().is_some() {
+                return Err(CollectError::new(format!("{keyword} takes two arguments")));
+            }
+            $crate::collect_shared::key_op(keyword, first, second, ctx.alias_params())
         }
 
         /// Extract the path string from an import_path rule.

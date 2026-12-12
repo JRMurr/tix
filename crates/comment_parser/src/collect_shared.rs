@@ -6,7 +6,7 @@
 // `tix_collect.rs` (.tix file parser). These don't depend on pest's
 // grammar-specific `Rule` enums, so they can be shared without macros.
 
-use lang_ty::MapMods;
+use lang_ty::{KeyOp, MapMods, PrimitiveTy};
 use smol_str::SmolStr;
 
 use crate::{
@@ -68,6 +68,8 @@ pub(crate) struct CollectCtx {
     pub(crate) field_sources: Vec<FieldSource>,
     /// Current nesting path within a type alias body (e.g. `["NixosConfig", "services"]`).
     field_path: Vec<SmolStr>,
+    /// Params of the parameterized alias whose body is being collected.
+    alias_params: Vec<SmolStr>,
 }
 
 impl CollectCtx {
@@ -76,7 +78,16 @@ impl CollectCtx {
             field_docs: Vec::new(),
             field_sources: Vec::new(),
             field_path: Vec::new(),
+            alias_params: Vec::new(),
         }
+    }
+
+    pub(crate) fn set_alias_params(&mut self, params: Vec<SmolStr>) {
+        self.alias_params = params;
+    }
+
+    pub(crate) fn alias_params(&self) -> &[SmolStr] {
+        &self.alias_params
     }
 
     pub(crate) fn push_field_doc(&mut self, field_name: SmolStr, doc: SmolStr) {
@@ -151,7 +162,8 @@ fn is_negatable(ty: &ParsedTy) -> bool {
         | ParsedTy::AttrSet(_)
         | ParsedTy::Pred(_)
         | ParsedTy::Map { .. }
-        | ParsedTy::Abs { .. } => false,
+        | ParsedTy::Abs { .. }
+        | ParsedTy::KeyOp(KeyOp::Pick(..) | KeyOp::Omit(..) | KeyOp::Record { .. }) => false,
         ParsedTy::Union(members) | ParsedTy::Intersection(members) => {
             members.iter().all(|m| is_negatable(&m.0))
         }
@@ -167,7 +179,84 @@ fn is_negatable(ty: &ParsedTy) -> bool {
         | ParsedTy::Param(_)
         | ParsedTy::Return(_)
         | ParsedTy::FieldAccess(..)
-        | ParsedTy::App { .. } => true,
+        | ParsedTy::App { .. }
+        | ParsedTy::KeyOp(KeyOp::Keys(_)) => true,
+    }
+}
+
+/// `keyword(first, second)` for a two-argument key operator: `Pick(R, K)`,
+/// `Omit(R, K)` or `Record(K, T)`.
+///
+/// `alias_params` are the params of an enclosing parameterized alias: one may
+/// stand for the key set, filled in with literals when the alias is applied.
+pub fn key_op(
+    keyword: &str,
+    first: ParsedTy,
+    second: ParsedTy,
+    alias_params: &[SmolStr],
+) -> Result<ParsedTy, CollectError> {
+    let op = match keyword {
+        "Pick" | "Omit" => {
+            if !is_key_set(&second, alias_params) {
+                return Err(CollectError::new(format!(
+                    "the second argument of {keyword} must be literal strings like `\"a\" | \"b\"`"
+                )));
+            }
+            let (src, keys) = (first.into(), second.into());
+            if keyword == "Pick" {
+                KeyOp::Pick(src, keys)
+            } else {
+                KeyOp::Omit(src, keys)
+            }
+        }
+        "Record" => {
+            if !is_key_type(&first) {
+                return Err(CollectError::new(
+                    "the first argument of Record must be a string type like `\"a\" | \"b\"`",
+                ));
+            }
+            KeyOp::Record {
+                keys: first.into(),
+                value: second.into(),
+            }
+        }
+        _ => {
+            return Err(CollectError::new(format!(
+                "unknown key operator: {keyword}"
+            )))
+        }
+    };
+    Ok(ParsedTy::KeyOp(op))
+}
+
+/// Whether `ty` can be a literal key set. Aliases and `Keys(..)` are checked
+/// when interned.
+fn is_key_set(ty: &ParsedTy, alias_params: &[SmolStr]) -> bool {
+    match ty {
+        ParsedTy::TyVar(TypeVarValue::Generic(name)) => alias_params.contains(name),
+        ParsedTy::StrLit(_)
+        | ParsedTy::TyVar(TypeVarValue::Reference(_))
+        | ParsedTy::ImportType(..)
+        | ParsedTy::App { .. }
+        | ParsedTy::KeyOp(KeyOp::Keys(_)) => true,
+        ParsedTy::Union(members) => members.iter().all(|m| is_key_set(&m.0, alias_params)),
+        _ => false,
+    }
+}
+
+/// Whether `ty` can be a string type: the keys of `Record`.
+fn is_key_type(ty: &ParsedTy) -> bool {
+    match ty {
+        ParsedTy::Primitive(PrimitiveTy::String) | ParsedTy::TyVar(_) => true,
+        ParsedTy::Union(members) => members.iter().all(|m| is_key_type(&m.0)),
+        ParsedTy::Primitive(_)
+        | ParsedTy::List(_)
+        | ParsedTy::Lambda { .. }
+        | ParsedTy::AttrSet(_)
+        | ParsedTy::Pred(_)
+        | ParsedTy::Map { .. }
+        | ParsedTy::KeyOp(KeyOp::Pick(..) | KeyOp::Omit(..) | KeyOp::Record { .. }) => false,
+        _ => true,
     }
 }
 

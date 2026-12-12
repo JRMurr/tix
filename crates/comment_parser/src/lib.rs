@@ -17,7 +17,7 @@ pub const SKIP_STUB_DIRS: &[&str] = &["contexts", "generated"];
 
 use collect::collect_type_decls;
 use derive_more::Debug;
-use lang_ty::{AttrSetTy, MapMods, PrimitiveTy};
+use lang_ty::{AttrSetTy, KeyOp, MapMods, PrimitiveTy};
 use pest::{iterators::Pairs, Parser};
 use pest_derive::Parser;
 use smol_str::SmolStr;
@@ -376,6 +376,10 @@ pub enum ParsedTy {
         head: ParsedTyRef,
         args: Vec<ParsedTyRef>,
     },
+    /// `Keys(R)`, `Pick(R, K)`, `Omit(R, K)`, `Record(K, T)`. `K` of
+    /// `Pick`/`Omit` is a type here, a literal key set once interned.
+    #[debug("{_0:?}")]
+    KeyOp(KeyOp<ParsedTyRef, ParsedTyRef>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -449,6 +453,12 @@ impl ParsedTy {
             ParsedTy::App { head, args } => {
                 head.0.collect_free_vars(set);
                 args.iter().for_each(|arg| arg.0.collect_free_vars(set));
+            }
+            ParsedTy::KeyOp(op) => {
+                op.args().for_each(|arg| arg.0.collect_free_vars(set));
+                if let Some(keys) = op.key_set() {
+                    keys.0.collect_free_vars(set);
+                }
             }
         }
     }
@@ -541,6 +551,10 @@ impl ParsedTy {
             ParsedTy::App { .. } => {
                 self.map_children(&mut |child| child.0.rename_generics(suffix).into())
             }
+            ParsedTy::KeyOp(op) => {
+                let rename = |arg: &ParsedTyRef| ParsedTyRef::from(arg.0.rename_generics(suffix));
+                ParsedTy::KeyOp(op.map_both(rename, rename))
+            }
         }
     }
 
@@ -575,6 +589,8 @@ impl ParsedTy {
             }
             ParsedTy::Abs { body, .. } => body.0.contains_union(),
             ParsedTy::App { args, .. } => args.iter().any(|arg| arg.0.contains_union()),
+            // `Pick`/`Omit` keys are a set of names, not a value type.
+            ParsedTy::KeyOp(op) => op.args().any(|arg| arg.0.contains_union()),
         }
     }
 
@@ -703,6 +719,7 @@ impl ParsedTy {
             | ParsedTy::FieldAccess(inner, _) => search(inner),
             ParsedTy::Lambda { param, body } => search(param) || search(body),
             ParsedTy::Map { src, mapper, .. } => search(src) || search(mapper),
+            ParsedTy::KeyOp(op) => op.args().any(search),
             ParsedTy::AttrSet(attr) => {
                 attr.fields.values().any(search) || attr.dyn_ty.as_ref().is_some_and(search)
             }
@@ -1225,6 +1242,93 @@ mod conformance_tests {
             assert!(
                 parse_tix_file(&format!("val x :: {expr};")).is_err(),
                 "tix accepted {expr}"
+            );
+        }
+    }
+
+    // ---- Keys / Pick / Omit / Record ----
+
+    #[test]
+    fn key_ops() {
+        for expr in [
+            "Keys(r)",
+            "r -> [Keys(r)]",
+            r#"Pick(r, "a" | "b")"#,
+            r#"Omit({ a: int, ... }, "a")"#,
+            "Omit(r, Secret)",
+            r#"Pick(r, Keys({ a: int }))"#,
+            "Record(k, a)",
+            r#"Record("a" | "b", [int])"#,
+            "Record(string, a)",
+            "~Keys(r)",
+        ] {
+            assert_conformance(expr);
+        }
+    }
+
+    #[test]
+    fn key_ops_structure() {
+        let r = || ParsedTyRef::from(known_ty!(# "r"));
+        let lit = |text: &str| ParsedTyRef::from(ParsedTy::StrLit(text.into()));
+        assert_eq!(parse_via_tix("Keys(r)"), ParsedTy::KeyOp(KeyOp::Keys(r())));
+        assert_eq!(
+            parse_via_tix(r#"Omit(r, "a")"#),
+            ParsedTy::KeyOp(KeyOp::Omit(r(), lit("a")))
+        );
+        assert_eq!(
+            parse_via_tix(r#"Record("a", r)"#),
+            ParsedTy::KeyOp(KeyOp::Record {
+                keys: lit("a"),
+                value: r()
+            })
+        );
+    }
+
+    #[test]
+    fn key_ops_keyword_prefix_is_user_type() {
+        for name in ["Keyset", "Picker", "Omitted", "Records", "Record"] {
+            assert_conformance(name);
+            assert_eq!(
+                parse_via_tix(name),
+                ParsedTy::TyVar(TypeVarValue::Reference(name.into())),
+            );
+        }
+    }
+
+    #[test]
+    fn key_ops_arity() {
+        for expr in [
+            "Keys(r, s)",
+            "Pick(r)",
+            "Record(k)",
+            "Param(a, b)",
+            "Omit(r, \"a\", \"b\")",
+        ] {
+            assert!(
+                parse_tix_file(&format!("val x :: {expr};")).is_err(),
+                "tix accepted {expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_ops_bad_arguments_rejected() {
+        for expr in [
+            "Pick(r, string)",
+            "Omit(r, k)",
+            "Pick(r, { a: int })",
+            r#"Pick(r, "a" | int)"#,
+            "Record({ a: int }, int)",
+            "Record(int, int)",
+            "~Pick(r, \"a\")",
+        ] {
+            assert!(
+                parse_tix_file(&format!("val x :: {expr};")).is_err(),
+                "tix accepted {expr}"
+            );
+            assert!(
+                parse_and_collect(&format!("type: x :: {expr}")).is_err(),
+                "doc comment accepted {expr}"
             );
         }
     }

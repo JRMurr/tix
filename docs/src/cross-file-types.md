@@ -115,6 +115,33 @@ withDefaults { aa = 1; } { a = 2; b = "x"; }  # missing field `aa`
 
 On a type variable they display as `Partial(f)`/`Required(f)` until the record is known. Against `Partial(f)` only field names are checked, not their types.
 
+### Key operators: `Keys`, `Pick`, `Omit`, `Record`
+
+```tix
+# R = { a: int, b?: string, c: bool }
+# Keys(R)            → "a" | "b" | "c"
+# Pick(R, "a" | "b") → { a: int, b?: string }
+# Omit(R, "a")       → { b?: string, c: bool }
+# Record("x" | "y", int) → { x: int, y: int }
+# Record(string, int)    → { _: int }
+val names :: r -> [Keys(r)];
+val strip :: r -> Omit(r, "password");
+val gen :: [k] -> (k -> a) -> Record(k, a);
+```
+
+```nix
+names { x = 1; y = 2; }        # ["x" | "y"]
+(strip { user = "u"; password = "p"; }).password   # missing field `password`
+gen [ "a" "b" ] (n: 1)         # { a: int, b: int }
+```
+
+- `Keys(R)` includes optional fields. An open record (`...`) or one with a dynamic field has `string` keys; an empty closed record has none (`never`).
+- `Pick`/`Omit` keys must be literal strings: `"a"`, a union of them, an alias to one, or `Keys(...)` of a known record. A type variable or `string` is an annotation error. Picking a key the record lacks drops it; on an open record it is optional with type `any` (with a dynamic field, that field's type).
+- `Record`'s keys may be a type variable: the list literal `[ "a" "b" ]` keeps its literal elements, so the record keeps the names. Computed names (`"a" + x`) give `{ _: T }`.
+- On a type variable each operator displays as written (`Keys(r)`) until the record is known.
+
+All four are monotone, so they stay sound under subtyping: `Keys`, `Pick` and `Omit` are covariant in `R`; `Record` is covariant in `T` and invariant in `K` (exactly these keys, each required).
+
 ## Cross-File Type Imports
 
 ### `import("./path.nix").TypeName`

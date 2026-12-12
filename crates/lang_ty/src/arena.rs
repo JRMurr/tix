@@ -724,6 +724,30 @@ impl TypeArena {
                     state.push(buf, ")");
                 }
             }
+            OutputTy::KeyOp(op) => {
+                let keyword = op.keyword();
+                if state.at_depth_limit(depth) {
+                    state.push(buf, &format!("{keyword}(...)"));
+                    return;
+                }
+                state.push(buf, &format!("{keyword}("));
+                for (i, &arg) in op.args().enumerate() {
+                    if i > 0 && !state.budget_exceeded {
+                        state.push(buf, ", ");
+                    }
+                    if !state.budget_exceeded {
+                        self.write_truncated(arg, buf, state, depth + 1);
+                    }
+                }
+                if let Some(keys) = op.key_set() {
+                    if !state.budget_exceeded {
+                        state.push(buf, &format!(", {}", crate::display_key_set(keys)));
+                    }
+                }
+                if !state.budget_exceeded {
+                    state.push(buf, ")");
+                }
+            }
             OutputTy::AttrSet(attr) => {
                 if state.at_depth_limit(depth) {
                     let total =
@@ -1166,6 +1190,14 @@ fn structurally_eq_inner(
                 && structurally_eq_inner(a_arena, *a_src, b_arena, *b_src, externs, visited)
                 && structurally_eq_inner(a_arena, *a_mapper, b_arena, *b_mapper, externs, visited)
         }
+        (OutputTy::KeyOp(a_op), OutputTy::KeyOp(b_op)) => {
+            std::mem::discriminant(a_op) == std::mem::discriminant(b_op)
+                && a_op.key_set() == b_op.key_set()
+                && a_op
+                    .args()
+                    .zip(b_op.args())
+                    .all(|(a, b)| structurally_eq_inner(a_arena, *a, b_arena, *b, externs, visited))
+        }
         (OutputTy::Extern(a_owned), _) if !externs.scopes(a_owned) => {
             structurally_eq_inner(&a_owned.arena, a_owned.root, b_arena, b, externs, visited)
         }
@@ -1552,6 +1584,11 @@ fn collect_var_contexts(
             }
         }
         OutputTy::Named(name, inner) => children.push((*inner, edge(&|h| name.hash(h)))),
+        OutputTy::KeyOp(op) => {
+            for (i, &arg) in op.args().enumerate() {
+                children.push((arg, edge(&|h| i.hash(h))));
+            }
+        }
         _ => {
             let unlabeled = edge(&|_| {});
             node.for_each_child(&mut |child| children.push((child, unlabeled)));
@@ -1733,6 +1770,19 @@ fn write_ty(arena: &TypeArena, ty: TyRef, f: &mut fmt::Formatter<'_>) -> fmt::Re
                 arena.display(*mapper)
             ),
         },
+        OutputTy::KeyOp(op) => {
+            write!(f, "{}(", op.keyword())?;
+            for (i, &arg) in op.args().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{}", arena.display(arg))?;
+            }
+            if let Some(keys) = op.key_set() {
+                write!(f, ", {}", crate::display_key_set(keys))?;
+            }
+            write!(f, ")")
+        }
     })
 }
 

@@ -1024,6 +1024,14 @@ impl CheckCtx<'_> {
                                 mods
                             })
                         }
+                        // Arguments at the operator's polarity, like Map.
+                        Ty::KeyOp(op) => {
+                            let extruded = op.map(|&arg| self.extrude_inner(arg, polarity, cache));
+                            if extruded == op {
+                                return self.extrude_reuse(ty_id, cache);
+                            }
+                            self.alloc_concrete(Ty::KeyOp(extruded))
+                        }
                         Ty::Named(name, inner) => {
                             // Every recursive-alias cycle passes through a
                             // Named node (see `intern_alias_ref`). Once
@@ -1445,6 +1453,16 @@ impl CheckCtx<'_> {
             let mapped = self.map_record(&record, mapper, mods).ok()?;
             return self.types.find_concrete(mapped);
         }
+        if let Ty::KeyOp(op) = &current {
+            // The rewritten type once the record argument is concrete. Keys
+            // are strings regardless.
+            let op = op.map(|&arg| self.types.resolve_to_concrete_id(arg).unwrap_or(arg));
+            return match self.reduce_key_op(&op) {
+                Some(reduced) => self.resolve_operand_concrete(reduced),
+                None if !op.is_record() => Some(Ty::Primitive(PrimitiveTy::String)),
+                None => None,
+            };
+        }
         if matches!(current, Ty::Union(..)) && self.is_literal_union(&current) {
             return Some(Ty::Primitive(PrimitiveTy::String));
         }
@@ -1644,6 +1662,11 @@ impl CheckCtx<'_> {
                 Ty::Neg(inner) | Ty::Pred(inner) => {
                     self.lift_reachable_vars_inner(inner, visited);
                 }
+                Ty::KeyOp(ref op) => {
+                    for &arg in op.args() {
+                        self.lift_reachable_vars_inner(arg, visited);
+                    }
+                }
                 Ty::Named(_, inner) => {
                     self.lift_reachable_vars_inner(inner, visited);
                 }
@@ -1752,8 +1775,8 @@ fn is_type_interpolable(types: &crate::type_table::TypeTable, ty: &lang_ty::Ty<T
         // Frozen types come from imports/stubs — can't inspect cheaply,
         // assume interpolable (derivations are common).
         Ty::Frozen(_) => true,
-        // A mapped record, like an attrset.
-        Ty::Map { .. } => true,
+        // A mapped record, like an attrset; keys are strings.
+        Ty::Map { .. } | Ty::KeyOp(_) => true,
         // Union/Inter: could be partially interpolable, skip to avoid
         // false positives.
         Ty::Union(..) | Ty::Inter(..) => true,

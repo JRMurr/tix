@@ -1055,8 +1055,9 @@ fn compare_types(
             );
         }
 
-        // A Map over a variable can't be compared structurally.
-        (OutputTy::Map { .. }, _) | (_, OutputTy::Map { .. }) => {}
+        // A Map or key operator over a variable can't be compared structurally.
+        (OutputTy::Map { .. } | OutputTy::KeyOp(_), _)
+        | (_, OutputTy::Map { .. } | OutputTy::KeyOp(_)) => {}
 
         // Type kind mismatch.
         _ => {

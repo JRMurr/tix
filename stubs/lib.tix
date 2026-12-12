@@ -223,7 +223,7 @@ module lib {
     ## sorted list. For instance, builtins.attrNames { y = 1; x = "foo"; }
     ## evaluates to [ "x" "y" ].
     @source nixpkgs:lib/attrsets.nix:31:5
-    val attrNames :: { ... } -> [string];
+    val attrNames :: (r & { ... }) -> [Keys(r)];
     ## Returns the specified attributes from a set.
     @source nixpkgs:lib/attrsets.nix:530:14
     val attrVals :: [string] -> { _: a, ... } -> [a];
@@ -271,7 +271,7 @@ module lib {
     ## Generate an attribute set by mapping a function over a list of
     ## attribute names.
     @source nixpkgs:lib/attrsets.nix:1343:14
-    val genAttrs :: [string] -> (string -> a) -> { _: a, ... };
+    val genAttrs :: [k] -> (k -> a) -> Record(k, a);
     ## getAttr returns the attribute named s from set. Evaluation aborts if
     ## the attribute doesn’t exist. This is a dynamic version of the .
     ## operator, since s is an expression rather than an identifier.
@@ -333,7 +333,7 @@ module lib {
     ## attribute. Each element of the list should be a set consisting of a
     ## string-valued attribute name specifying the name of the attri...
     @source nixpkgs:lib/attrsets.nix:32:5
-    val listToAttrs :: [{ name: string, value: a }] -> { _: a, ... };
+    val listToAttrs :: [{ name: k, value: a }] -> Record(k, a);
     ## Returns the longest prefix of an attribute path that refers to an
     ## existing attribute in a nesting of attribute sets.
     @source nixpkgs:lib/attrsets.nix:225:5
@@ -1596,7 +1596,7 @@ module lib {
   val assertMsg :: bool -> string -> bool;
   val assertOneOf :: string -> a -> [a] -> bool;
   val attrByPath :: [string] -> Any -> { ... } -> Any;
-  val attrNames :: { ... } -> [string];
+  val attrNames :: (r & { ... }) -> [Keys(r)];
   val attrVals :: [string] -> { _: a, ... } -> [a];
   val attrValues :: { _: a, ... } -> [a];
   val bitNot :: int | float -> int | float;
@@ -1664,7 +1664,7 @@ module lib {
   val foldlAttrs :: ( a -> string -> b -> a ) -> a -> { _: b, ... } -> a;
   val forEach :: [a] -> (a -> b) -> [b];
   val fromHexString :: string -> int;
-  val genAttrs :: [string] -> (string -> a) -> { _: a, ... };
+  val genAttrs :: [k] -> (k -> a) -> Record(k, a);
   val getAttr :: string -> { _: a, ... } -> a;
   val getAttrFromPath :: [string] -> { ... } -> Any;
   val getAttrs :: [string] -> { _: a, ... } -> { _: a, ... };
@@ -1710,7 +1710,7 @@ module lib {
   val join :: string -> [string] -> string;
   val last :: [a] -> a;
   val length :: [a] -> int;
-  val listToAttrs :: [{ name: string, value: a }] -> { _: a, ... };
+  val listToAttrs :: [{ name: k, value: a }] -> Record(k, a);
   val literalExpression :: string -> { ... };
   val literalMD :: string -> { ... };
   val lowPrio :: Derivation -> Derivation;

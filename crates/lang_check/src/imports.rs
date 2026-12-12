@@ -737,6 +737,11 @@ fn collect_paths(ty: &ParsedTy, visit: &mut impl FnMut(&ParsedTy)) {
         ParsedTy::List(inner) => {
             collect_paths(&inner.0, visit);
         }
+        ParsedTy::KeyOp(op) => {
+            for arg in op.args().chain(op.key_set()) {
+                collect_paths(&arg.0, visit);
+            }
+        }
         ParsedTy::AttrSet(attr) => {
             for val in attr.fields.values() {
                 collect_paths(&val.0, visit);

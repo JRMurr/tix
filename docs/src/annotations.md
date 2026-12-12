@@ -111,6 +111,10 @@ Casing matters: lowercase names like `a` and `b` are generic type variables (imp
 | `Map(R, k -> a -> T)` | `R`'s fields, each of type `T`: `k` is the key (the literal `"name"`; `string` for a dynamic field), `a` the field's type. Optionality and openness come from `R` |
 | `Partial(R)` | `R` with every named field optional |
 | `Required(R)` | `R` with every named field required |
+| `Keys(R)` | Union of `R`'s keys as literals (`"a" \| "b"`); `string` if `R` is open or has a dynamic field |
+| `Pick(R, K)` | `R`'s fields named in `K`, a union of literals (`"a" \| "b"`) or a param of the enclosing alias (`type Only(r, k) = Pick(r, k);`) |
+| `Omit(R, K)` | `R`'s fields not named in `K` |
+| `Record(K, T)` | A field of type `T` for each key in `K`; `{ _: T }` if `K` is `string` |
 
 Precedence (low to high): `->` then `|` then `&` then `~` then atoms. Use parens to override.
 
@@ -120,11 +124,14 @@ Precedence (low to high): `->` then `|` then `&` then `~` then atoms. Use parens
 Param(typeof f)               # parameter type of f
 Map(f, k -> a -> [a])         # each field of f wrapped in a list
 Partial(f) -> f -> f          # defaults for some of f's fields
+r -> [Keys(r)]                # r's field names
+Omit(f, "password" | "token") # f without two fields
+[k] -> (k -> a) -> Record(k, a)  # a record with the list's names as keys
 (a & ~null) -> a              # any non-null argument
 ~(int | null)                 # same as ~int & ~null
 ```
 
-`builtins.mapAttrs` and the shipped `lib.mapAttrs` / `lib.filterAttrs` stubs use these, so their results keep the input's field names: `builtins.mapAttrs (n: v: toString v) { a = 1; }` is `{ a: string }`, and `lib.filterAttrs` makes each field optional.
+`builtins.mapAttrs` and the shipped `lib.mapAttrs` / `lib.filterAttrs` stubs use these, so their results keep the input's field names: `builtins.mapAttrs (n: v: toString v) { a = 1; }` is `{ a: string }`, and `lib.filterAttrs` makes each field optional. Likewise `attrNames { a = 1; }` is `["a"]`, and `genAttrs [ "a" "b" ] f` / `listToAttrs` with literal names give `{ a: …, b: … }`.
 
 See [Cross-File Types](./cross-file-types.md) for details on `typeof`, type operators, and cross-file type imports.
 
