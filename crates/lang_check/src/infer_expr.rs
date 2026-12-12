@@ -833,6 +833,34 @@ impl CheckCtx<'_> {
         }
     }
 
+    /// Constrain the operands of `<`, `<=`, `>`, `>=` to the same type.
+    ///
+    /// A narrowed operand `α ∧ T` only reads `α`: comparing it must not make
+    /// the other operand a lower bound of `α`, or that type leaks into every
+    /// use of the variable. So the other operand is checked against `T` alone.
+    fn constrain_ordered(&mut self, lhs: TyId, rhs: TyId) -> Result<(), LocatedError> {
+        let lhs_sink = self.narrowed_sink(lhs);
+        let rhs_sink = self.narrowed_sink(rhs);
+        if lhs_sink == lhs && rhs_sink == rhs {
+            return self.constrain_equal(lhs, rhs);
+        }
+
+        self.constrain_at(lhs, rhs_sink)?;
+        self.constrain_at(rhs, lhs_sink)
+    }
+
+    /// The narrowing `T` of a narrowed reference `α ∧ T`, else `ty` itself.
+    fn narrowed_sink(&self, ty: TyId) -> TyId {
+        if !self.narrow_overrides.values().any(|&o| o == ty) {
+            return ty;
+        }
+
+        match self.decompose_narrow_inter(ty) {
+            (_, Some(narrowing)) => narrowing,
+            (base, None) => base,
+        }
+    }
+
     /// Decompose a narrowing override `Inter(base, constraint)` into its parts.
     ///
     /// After this fix, overrides always have the shape `Inter(var, C)` where
@@ -1038,7 +1066,7 @@ impl CheckCtx<'_> {
             // Ordering — runtime errors on cross-type comparisons, so
             // bidirectional constraints are correct.
             BinOP::Normal(NormalBinOp::Expr(_)) => {
-                self.constrain_equal(lhs_ty, rhs_ty)?;
+                self.constrain_ordered(lhs_ty, rhs_ty)?;
                 Ok(self.alloc_prim(PrimitiveTy::Bool))
             }
 

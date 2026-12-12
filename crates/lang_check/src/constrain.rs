@@ -501,6 +501,10 @@ impl CheckCtx<'_> {
                         sup.clone(),
                     ))));
                 }
+                // C <: U already gives α ∧ C <: U, whatever α is.
+                if self.is_prim_below_sup(b, sup) {
+                    return Ok(());
+                }
                 // α ∧ C <: U → α <: U ∨ ¬C (α side absorbs the constraint)
                 let neg_b = self.alloc_concrete(Ty::Neg(b));
                 // Union absorption: (A ∨ B) ∨ B = A ∨ B. If sup_id's union
@@ -522,6 +526,9 @@ impl CheckCtx<'_> {
                         Ty::Inter(a, b),
                         sup.clone(),
                     ))));
+                }
+                if self.is_prim_below_sup(a, sup) {
+                    return Ok(());
                 }
                 // C ∧ α <: U → α <: U ∨ ¬C
                 let neg_a = self.alloc_concrete(Ty::Neg(a));
@@ -563,6 +570,29 @@ impl CheckCtx<'_> {
                     })
             }
             TypeEntry::Concrete(ty) => are_types_disjoint(ty, sup),
+            _ => false,
+        }
+    }
+
+    /// Whether a concrete (possibly composed `Inter`) narrowing `id` has a
+    /// primitive member that is a subtype of a primitive `sup`. Then `id <: sup`,
+    /// since `A ∧ B ⊆ A`.
+    fn is_prim_below_sup(&self, id: TyId, sup: &Ty<TyId>) -> bool {
+        let Ty::Primitive(sup_prim) = sup else {
+            return false;
+        };
+
+        match self.types.storage.get(id) {
+            TypeEntry::Concrete(Ty::Inter(a, b)) => {
+                let (a, b) = (*a, *b);
+                lang_ast::stack::with_stack(|| {
+                    self.is_prim_below_sup(a, sup) || self.is_prim_below_sup(b, sup)
+                })
+            }
+            TypeEntry::Concrete(Ty::Primitive(prim)) => {
+                prim == sup_prim || prim.is_subtype_of(sup_prim)
+            }
+            TypeEntry::Concrete(Ty::StrLit(_)) => *sup_prim == PrimitiveTy::String,
             _ => false,
         }
     }

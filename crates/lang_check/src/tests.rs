@@ -4981,6 +4981,35 @@ fn narrow_null_eq_then_is_null() {
     }
 }
 
+/// Comparing a narrowed `v & int` must not make `int` a lower bound of `v`
+/// itself, or `int` leaks into the param and every branch returning `v`.
+/// Nor may `v & int <: int` leave the tautology `v <: int | ~int`.
+#[test]
+fn narrow_compare_keeps_param_lower_bounds() {
+    let nix = indoc! {r#"
+        v: if builtins.isString v then v
+          else if builtins.isInt v then (if 1 <= v then throw "x" else throw "z")
+          else throw "y"
+    "#};
+    let ty = get_inferred_root(nix);
+    assert_eq!(ty.to_string(), "a -> string");
+}
+
+/// Regression: an int compare in a later branch must not flow `int` into
+/// the result of a branch that returns the narrowed param.
+#[test]
+fn narrow_compare_no_int_leak_into_result() {
+    let nix = indoc! {r#"
+        let
+          isG = v: v._type or "" == "g";
+          f = v: if builtins.isString v then { type = "s"; } else if isG v then v
+            else if builtins.isInt v then (if 1 <= v then throw "x" else throw "z") else throw "y";
+        in (f { _type = "g"; type = "b"; }).type
+    "#};
+    let (_module, result) = check_str(nix);
+    assert!(result.is_ok(), "unexpected error: {:?}", result.err());
+}
+
 /// Regression: `if true then 1 else "hi"` should still produce a union
 /// (narrowing shouldn't interfere when condition isn't a type guard).
 #[test]
