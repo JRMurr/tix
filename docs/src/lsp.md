@@ -27,6 +27,7 @@ Communicates over stdin/stdout. Stubs are loaded from `tix.toml` (auto-discovere
 | **Document Links** | Clickable `import` and `callPackage` paths |
 | **Semantic Tokens** | Syntax highlighting based on name kind |
 | **Selection Range** | Smart expand/shrink selection |
+| **Folding Range** | Fold multi-line attrsets, lists, `let` blocks, lambdas, strings and block comments |
 | **Document Highlight** | Highlight all uses of the name under cursor |
 | **Code Actions** | Quick fixes: add missing field, add type annotation, remove unused binding |
 | **Formatting** | Runs `nixfmt` |

@@ -700,6 +700,9 @@ impl Server {
             req::Formatting::METHOD => {
                 self.spawn::<req::Formatting>(req, Normal, No, handlers::formatting)
             }
+            req::FoldingRangeRequest::METHOD => {
+                self.spawn::<req::FoldingRangeRequest>(req, Normal, No, handlers::folding_range)
+            }
             req::SelectionRangeRequest::METHOD => {
                 self.spawn::<req::SelectionRangeRequest>(req, Normal, No, handlers::selection_range)
             }
@@ -1073,6 +1076,7 @@ fn capabilities() -> ServerCapabilities {
             work_done_progress_options: Default::default(),
         }),
         document_formatting_provider: Some(OneOf::Left(true)),
+        folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
         selection_range_provider: Some(SelectionRangeProviderCapability::Simple(true)),
         references_provider: Some(OneOf::Left(true)),
         document_highlight_provider: Some(OneOf::Left(true)),

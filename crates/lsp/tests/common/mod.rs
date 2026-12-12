@@ -727,6 +727,12 @@ impl LspTestHarness {
         self.query("textDocument/documentLink", params).await
     }
 
+    /// Folding ranges for a file.
+    pub async fn folding_ranges(&mut self, name: &str) -> Option<Vec<FoldingRange>> {
+        let params = json!({ "textDocument": { "uri": self.uri(name).as_str() } });
+        self.query("textDocument/foldingRange", params).await
+    }
+
     /// Format a document.
     pub async fn formatting(&mut self, name: &str) -> Option<Vec<TextEdit>> {
         let params = json!({
