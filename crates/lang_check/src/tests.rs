@@ -2337,6 +2337,23 @@ mod import_tests {
         );
     }
 
+    // An exported function whose let-bound body passes its param into an
+    // enclosing one (`evalTest` in nixos/lib/testing) used to export with
+    // that param fixed to the other branch's type (`int -> a`).
+    #[test]
+    fn import_function_passing_param_to_enclosing_param() {
+        let (ty, errors, diagnostics) = check_multifile_with_aliases(
+            &[
+                ("/main.nix", r#"(import /lib.nix (x: x)) "s""#),
+                ("/lib.nix", "g: let f = m: g (if true then 1 else m); in f"),
+            ],
+            &TypeAliasRegistry::default(),
+        );
+        assert!(errors.is_empty(), "import errors: {errors:?}");
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(ty.to_string(), "int | string");
+    }
+
     // Transitive imports: A → B → C.
     #[test]
     fn import_transitive() {
@@ -12085,6 +12102,30 @@ fn nested_let_instance_sees_later_param_types() {
     let nix_src = "let f0 = x: { a = x; }; f1 = x: let y = f0 x; in y.a; in (f1 true) + 1";
     let (_, inference) = check_str(nix_src);
     assert!(inference.is_err(), "bool + int must not type-check");
+}
+
+/// A let-bound function's types that flow into an enclosing param are part
+/// of that param's type, not copied per use: `f "s"` reaches `g`.
+#[test]
+fn let_instantiation_keeps_escaped_vars_shared() {
+    let nix_src = r#"let h = g: let f = m: g (if true then 1 else m); in f; in h (x: x) "s""#;
+    assert_eq!(get_inferred_root(nix_src).to_string(), "int | string");
+
+    let nix_src = r#"g: let f = m: g [ m ]; in [ (f 1) (f "s") ]"#;
+    assert_eq!(
+        get_inferred_root(nix_src).to_string(),
+        "([int | string] -> a) -> [a]"
+    );
+}
+
+/// Sharing escaped types with the enclosing param keeps the enclosing
+/// function polymorphic: each `h` call has its own `x`.
+#[test]
+fn escaped_vars_stay_polymorphic_in_enclosing_binding() {
+    let nix_src = r#"let h = x: let f = y: x y; in f; in [ (h (a: a + 1) 1) (h (a: a + "") "s") ]"#;
+    let (_, inference) = check_str(nix_src);
+    assert!(inference.is_ok(), "{inference:?}");
+    assert_eq!(get_inferred_root(nix_src).to_string(), "[int | string]");
 }
 
 // ==============================================================================

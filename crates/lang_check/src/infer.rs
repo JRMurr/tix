@@ -426,9 +426,7 @@ impl CheckCtx<'_> {
         // right level for generalization.
         for def in &group {
             let name_ty = self.ty_for_name_direct(def.name());
-            self.types
-                .storage
-                .set_var_level(name_ty, self.types.storage.current_level);
+            self.set_slot_level(name_ty, self.types.storage.current_level);
         }
 
         // Also lift pre-allocated expression slots for all sub-expressions
@@ -1662,8 +1660,92 @@ impl CheckCtx<'_> {
             return;
         };
         if v.level < level {
-            self.types.storage.set_var_level(slot, level);
+            self.set_slot_level(slot, level);
         }
+    }
+
+    /// Set a pre-allocated slot's level, lowering what escaped into its
+    /// bounds while it sat below its final level (see `lower_escapes_into`).
+    pub(crate) fn set_slot_level(&mut self, slot: TyId, level: u32) {
+        self.types.storage.set_var_level(slot, level);
+        let Some(v) = self.types.storage.get_var(slot) else {
+            return;
+        };
+        let bounds: smallvec::SmallVec<[TyId; 8]> = v
+            .lower_bounds
+            .iter()
+            .chain(&v.upper_bounds)
+            .copied()
+            .collect();
+        self.lower_escaped(bounds, level);
+    }
+
+    /// Lower the variables `bound` reaches above `owner`'s level, after
+    /// `bound` became a bound of `owner`.
+    ///
+    /// Those variables escaped their scheme: in
+    /// `g: let f = m: g (if c then 1 else m); in f`, `g <: arg -> res` makes
+    /// `arg` part of `g`'s type, and copying it per use of `f` would cut `m`
+    /// off from `g`. SimpleSub extrudes such types to the owner's level;
+    /// lowering is the conservative version: they are not quantified.
+    ///
+    /// A module slot below the current level is skipped: it belongs to an
+    /// enclosing lambda not inferred yet, whose final level is set later by
+    /// `set_slot_level`.
+    pub(crate) fn lower_escapes_into(&mut self, owner: TyId, bound: TyId) {
+        let Some(v) = self.types.storage.get_var(owner) else {
+            return;
+        };
+        let level = v.level;
+        if level >= self.types.storage.current_level || self.is_module_slot(owner) {
+            return;
+        }
+        self.lower_escaped([bound], level);
+    }
+
+    /// Lower to `level` the variables above it reachable from `roots`
+    /// through bounds and type structure.
+    fn lower_escaped(&mut self, roots: impl IntoIterator<Item = TyId>, level: u32) {
+        let (mut stack, mut seen) = std::mem::take(&mut self.escape_scratch);
+        stack.extend(roots);
+
+        while let Some(ty) = stack.pop() {
+            if let Some(v) = self.types.storage.get_var(ty) {
+                if v.level <= level {
+                    continue;
+                }
+                stack.extend(v.lower_bounds.iter().chain(&v.upper_bounds).copied());
+                self.types.storage.set_var_level(ty, level);
+                continue;
+            }
+
+            if self.types.variable_free.contains(&ty) || !seen.insert(ty) {
+                continue;
+            }
+            let TypeEntry::Concrete(concrete) = self.types.storage.get(ty) else {
+                continue;
+            };
+            match concrete {
+                Ty::Lambda { param, body } => stack.extend([*param, *body]),
+                Ty::List(inner) | Ty::Neg(inner) | Ty::Pred(inner) | Ty::Named(_, inner) => {
+                    stack.push(*inner)
+                }
+                Ty::AttrSet(attr) => {
+                    stack.extend(attr.fields.values().copied());
+                    stack.extend(attr.dyn_ty);
+                }
+                Ty::Union(a, b)
+                | Ty::Inter(a, b)
+                | Ty::Map {
+                    src: a, mapper: b, ..
+                } => stack.extend([*a, *b]),
+                Ty::KeyOp(op) => stack.extend(op.args().copied()),
+                Ty::Primitive(_) | Ty::StrLit(_) | Ty::TyVar(_) | Ty::Frozen(_) => {}
+            }
+        }
+
+        seen.clear();
+        self.escape_scratch = (stack, seen);
     }
 
     /// Walk the type graph reachable from `ty_id` and lift any variables

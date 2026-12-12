@@ -78,7 +78,7 @@ This is where SimpleSub runs. The main orchestrator (`CheckCtx::infer_prog_parti
 
 **Per-SCC iteration.** For each group:
 
-1. **Enter a new binding level** for let-polymorphism. Groups run before the bindings that enclose them, so a group nested in another binding's value gets a deeper level (one per enclosing binding): the enclosing function's params stay below it and are shared, not quantified.
+1. **Enter a new binding level** for let-polymorphism. Groups run before the bindings that enclose them, so a group nested in another binding's value gets a deeper level (one per enclosing binding): the enclosing function's params stay below it and are shared, not quantified. A variable that becomes part of a lower-level variable's bounds (`arg` in `g: let f = m: g (if c then 1 else m); in f`, from `g <: arg -> res`) is lowered to that level, so it is shared too; for an enclosing param not inferred yet, this happens when the param gets its level.
 2. **Infer each definition** via `infer_expr` — a single-pass walk over the AST that allocates type variables and calls `constrain(sub, sup)` inline as it discovers subtyping relationships.
 3. **Resolve deferred constraints** — overloaded operators (`+`, `*`, etc.), `with`-environment lookups, and attrset merges are resolved once enough type information has accumulated.
 4. **Generalize** — the name's type is recorded with its group's level. Each reference copies the variables at or above that level, with both bound sets (SimpleSub's `freshenAbove`), and links the original to the copy so types that reach the original later through a shared variable reach every copy.

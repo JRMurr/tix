@@ -1022,6 +1022,10 @@ pub struct CheckCtx<'db> {
     /// running `extrude` (see `freshen_var`).
     extrude_end: usize,
 
+    /// Reusable scratch for `lower_escaped`: its work stack and the concrete
+    /// types it has visited.
+    escape_scratch: (Vec<TyId>, FxHashSet<TyId>),
+
     /// Early-canonicalized types for names, captured at generalization time
     /// before use-site extrusions contaminate polymorphic variables with
     /// concrete bounds.
@@ -1142,6 +1146,7 @@ impl<'db> CheckCtx<'db> {
             extrude_scratch: FxHashMap::default(),
             extrude_floor: 0,
             extrude_end: usize::MAX,
+            escape_scratch: Default::default(),
             early_canonical: ArenaMap::new(),
             type_aliases,
             import_types,

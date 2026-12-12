@@ -194,9 +194,7 @@ impl CheckCtx<'_> {
                 // 3. Deferred overloads that reference the param TyId are found in the extrude cache
                 let param_ty = if let Some(name) = param {
                     let name_ty = self.ty_for_name_direct(name);
-                    self.types
-                        .storage
-                        .set_var_level(name_ty, self.types.storage.current_level);
+                    self.set_slot_level(name_ty, self.types.storage.current_level);
                     name_ty
                 } else {
                     self.new_var()
@@ -234,9 +232,7 @@ impl CheckCtx<'_> {
                         let Some(name) = name else { continue };
                         let name_ty = self.ty_for_name_direct(name);
                         // Lift pattern field names to current level for generalization.
-                        self.types
-                            .storage
-                            .set_var_level(name_ty, self.types.storage.current_level);
+                        self.set_slot_level(name_ty, self.types.storage.current_level);
                         if let Some(default_ty) = default_ty {
                             if let Err(err) = self.constrain_at(default_ty, name_ty) {
                                 lambda_error.get_or_insert(err);

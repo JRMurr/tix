@@ -145,6 +145,7 @@ impl CheckCtx<'_> {
                         self.current_expr = expr;
                     }
                     self.types.storage.add_upper_bound(sub, sup);
+                    self.lower_escapes_into(sub, sup);
                     // Clone just the bounds Vec (Vec<TyId> ~ Vec<u32>, cheap)
                     // to release the borrow on storage before recursive calls.
                     let lower_bounds = self
@@ -165,6 +166,7 @@ impl CheckCtx<'_> {
                         self.current_expr = expr;
                     }
                     self.types.storage.add_lower_bound(sup, sub);
+                    self.lower_escapes_into(sup, sub);
                     let upper_bounds = self
                         .types
                         .storage
