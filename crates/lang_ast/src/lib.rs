@@ -5,6 +5,7 @@ mod ast_utils;
 mod cancel;
 pub mod classify;
 mod comment;
+pub mod lint;
 mod lower;
 pub mod nameres;
 pub mod narrow;
@@ -147,13 +148,15 @@ pub struct SyntaxResult {
     pub scopes: ModuleScopes,
     pub name_res: NameResolution,
     pub grouped_defs: GroupedDefs,
+    /// Lint findings. Kept out of `module` because their byte ranges shift
+    /// on every edit, and `module` is compared to skip re-inference.
+    pub lints: Vec<LowerDiagnostic>,
 }
 
 /// Run the full syntax pipeline: parse → lower → module indices → scopes →
 /// name resolution → SCC grouping.
 pub fn run_syntax_pipeline(contents: &str) -> SyntaxResult {
-    let lowered = parse_and_lower(contents);
-    syntax_pipeline_from_lowered(lowered, &mut Poller::default()).expect(NO_HOOK)
+    run_syntax_pipeline_on(&rnix::Root::parse(contents))
 }
 
 /// Like [`run_syntax_pipeline`], for an already-parsed tree.
@@ -177,10 +180,11 @@ fn try_pipeline(
 ) -> Result<SyntaxResult, Cancelled> {
     let lowered = lower_polled(parse, &mut poller);
     poller.check()?;
-    syntax_pipeline_from_lowered(lowered, &mut poller)
+    syntax_pipeline_from_lowered(&parse.tree(), lowered, &mut poller)
 }
 
 fn syntax_pipeline_from_lowered(
+    root: &rnix::Root,
     (module, source_map): (Module, ModuleSourceMap),
     poller: &mut Poller,
 ) -> Result<SyntaxResult, Cancelled> {
@@ -196,6 +200,8 @@ fn syntax_pipeline_from_lowered(
     let grouped_defs = compute_group_def(&module, &name_res, &module_indices);
     poller.check()?;
 
+    let lints = lint::lints(root, &module, &source_map, &name_res);
+
     Ok(SyntaxResult {
         module,
         source_map,
@@ -203,6 +209,7 @@ fn syntax_pipeline_from_lowered(
         scopes,
         name_res,
         grouped_defs,
+        lints,
     })
 }
 
@@ -297,6 +304,8 @@ pub enum LowerDiagnostic {
     },
     /// rnix failed to parse the source; the tree holds error recovery.
     SyntaxError { message: String, range: TextRange },
+    /// A static lint finding.
+    Lint { lint: lint::Lint, range: TextRange },
 }
 
 pub type DocComment = String; // TODO: real type

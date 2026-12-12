@@ -8,7 +8,10 @@ use std::sync::{Arc, LazyLock};
 
 use comment_parser::ParsedTy;
 use lang_ast::NameResolution;
-use lang_ast::{ExprId, GroupedDefs, Module, ModuleIndices, ModuleScopes, ModuleSourceMap, NameId};
+use lang_ast::{
+    ExprId, GroupedDefs, LowerDiagnostic, Module, ModuleIndices, ModuleScopes, ModuleSourceMap,
+    NameId,
+};
 use lang_check::imports::{
     resolve_import_types_with, scan_type_import_anchors, scan_typeof_import_paths, ImportLookup,
 };
@@ -80,14 +83,22 @@ pub struct Syntax<'db> {
     #[no_eq]
     #[returns(ref)]
     pub source_map: Arc<ModuleSourceMap>,
+
+    /// Lint findings: byte ranges, so never compared, like `source_map`.
+    #[tracked]
+    #[no_eq]
+    #[returns(ref)]
+    pub lints: Arc<Vec<LowerDiagnostic>>,
 }
 
 #[salsa::tracked]
 pub fn syntax(db: &dyn Db, file: SourceFile) -> Syntax<'_> {
     let _span =
         tracing::info_span!("syntax", file = %lang_ast::display_path(file.path(db))).entered();
-    let (module, source_map) = split(lower(db, parse(db, file).parse()));
-    Syntax::new(db, Arc::new(module), Arc::new(source_map))
+    let mut result = lower(db, parse(db, file).parse());
+    let lints = std::mem::take(&mut result.lints);
+    let (module, source_map) = split(result);
+    Syntax::new(db, Arc::new(module), Arc::new(source_map), Arc::new(lints))
 }
 
 /// Syntax pipeline on `parse`, polling the database's cancel hook, so a

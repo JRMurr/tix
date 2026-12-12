@@ -4,18 +4,20 @@
 
 use std::collections::HashSet;
 
+use lang_ast::lint::Lint;
 use lang_ast::{Module, ModuleSourceMap, NameId, NameKind};
-use lang_check::diagnostic::{TixDiagnostic, TixDiagnosticKind};
+use lang_check::diagnostic::{Severity, TixDiagnostic, TixDiagnosticKind};
 use lang_check::CheckResult;
 use lang_ty::OutputTy;
 use lsp_types::{
-    CodeDescription, Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, Location,
-    NumberOrString, Range, Url,
+    CodeDescription, Diagnostic, DiagnosticRelatedInformation, DiagnosticSeverity, DiagnosticTag,
+    Location, NumberOrString, Range, Url,
 };
 use rowan::ast::AstNode;
 
 use crate::config::{DiagnosticLevel, DiagnosticsConfig};
 use crate::convert::LineIndex;
+use crate::project_config::DiagnosticFilter;
 
 /// Syntax-side inputs for [`build_lsp_diagnostics`], all from one analysis.
 pub struct DiagnosticSource<'a> {
@@ -75,6 +77,14 @@ pub fn build_lsp_diagnostics(
     diags
 }
 
+/// Whether `filter` drops `diag` by its code.
+pub fn suppressed(filter: &DiagnosticFilter, diag: &Diagnostic) -> bool {
+    match &diag.code {
+        Some(NumberOrString::String(code)) => filter.suppresses(code),
+        _ => false,
+    }
+}
+
 /// Convert collected TixDiagnostics into LSP diagnostics.
 /// Each diagnostic is mapped to the source range of its associated expression,
 /// falling back to the file start if the expression has no source location.
@@ -93,8 +103,8 @@ pub fn to_lsp_diagnostics(
             let (range, related_information) =
                 if matches!(diag.kind, TixDiagnosticKind::InferenceAborted { .. }) {
                     (Range::new(Default::default(), Default::default()), None)
-                } else if let TixDiagnosticKind::SyntaxError { range, .. } = &diag.kind {
-                    (line_index.range(*range), None)
+                } else if let Some(range) = diag.kind.own_range() {
+                    (line_index.range(range), None)
                 } else if let TixDiagnosticKind::DuplicateKey { first, second, .. } = &diag.kind {
                     // DuplicateKey carries its own AstPtr spans; point the diagnostic
                     // at the duplicate (second) definition for maximum visibility.
@@ -124,15 +134,14 @@ pub fn to_lsp_diagnostics(
                     (range, None)
                 };
 
-            let severity = if diag.kind.is_warning() {
+            let severity = match diag.kind.severity() {
                 // ImportUnresolved is hint-level (normal for unconfigured projects).
-                if matches!(diag.kind, TixDiagnosticKind::ImportUnresolved { .. }) {
+                _ if matches!(diag.kind, TixDiagnosticKind::ImportUnresolved { .. }) => {
                     DiagnosticSeverity::HINT
-                } else {
-                    DiagnosticSeverity::WARNING
                 }
-            } else {
-                DiagnosticSeverity::ERROR
+                Severity::Hint => DiagnosticSeverity::HINT,
+                Severity::Warning => DiagnosticSeverity::WARNING,
+                Severity::Error => DiagnosticSeverity::ERROR,
             };
 
             Diagnostic {
@@ -145,10 +154,27 @@ pub fn to_lsp_diagnostics(
                 source: Some("tix".to_string()),
                 message: diag.kind.to_string(),
                 related_information,
+                tags: tag(&diag.kind).map(|t| vec![t]),
                 ..Default::default()
             }
         })
         .collect()
+}
+
+/// Editors fade unnecessary code and strike through deprecated code.
+fn tag(kind: &TixDiagnosticKind) -> Option<DiagnosticTag> {
+    let TixDiagnosticKind::Lint { lint, .. } = kind else {
+        return None;
+    };
+    match lint {
+        Lint::UnusedBinding { .. }
+        | Lint::UnusedFormal { .. }
+        | Lint::UnusedWith
+        | Lint::UnnecessaryRec
+        | Lint::EmptyInherit => Some(DiagnosticTag::UNNECESSARY),
+        Lint::UrlLiteral | Lint::LegacyLet => Some(DiagnosticTag::DEPRECATED),
+        Lint::DuplicateFormal { .. } => None,
+    }
 }
 
 // ==============================================================================

@@ -238,8 +238,10 @@
                   fi
 
                   echo "=== Checking generated stubs parse ==="
+                  # An empty file is a Nix syntax error; check a trivial one.
+                  echo null > trivial.nix
                   for f in nixos.tix pkgs.tix lib.tix; do
-                    tix inspect --no-default-stubs --stubs ${stubs}/$f /dev/null \
+                    tix inspect --no-default-stubs --stubs ${stubs}/$f trivial.nix \
                       || { echo "FAIL: $f failed to parse"; exit 1; }
                     echo "  $f parses OK"
                   done

@@ -2221,6 +2221,34 @@ test_case!(
     { "a": { "b": Int, "c": Int } }
 );
 
+// Regression: an explicit set before a nested path into it lost its fields.
+test_case!(
+    nested_attr_merge_explicit_first,
+    "{ a = { c = 2; }; a.b = 1; }",
+    { "a": { "b": Int, "c": Int } }
+);
+
+// Regression: the explicit set and the later path merge deeply, as in Nix.
+test_case!(
+    nested_attr_merge_explicit_first_deep,
+    "{ a = { b.c = 1; }; a.b.d = 2; }",
+    { "a": { "b": { "c": Int, "d": Int } } }
+);
+
+// A `rec` set merged with a later path stays recursive.
+test_case!(
+    nested_attr_merge_explicit_first_rec,
+    "{ a = rec { x = 1; y = x; }; a.z = 2; }",
+    { "a": { "x": Int, "y": Int, "z": Int } }
+);
+
+// Two explicit sets for one key merge, as in Nix.
+test_case!(
+    nested_attr_merge_two_explicit,
+    "{ a = { x = 1; }; a = { y = \"s\"; }; }",
+    { "a": { "x": Int, "y": String } }
+);
+
 // Nested paths inside a let-in binding.
 test_case!(
     nested_attr_let,
@@ -8420,6 +8448,28 @@ fn no_duplicate_key_for_nested_merge() {
 }
 
 #[test]
+fn duplicate_key_explicit_set_then_path() {
+    // Nix: "attribute 'a.b' already defined".
+    let diags = collect_diagnostics("{ a = { b = 1; }; a.b = 2; }");
+    let keys: Vec<_> = diags
+        .iter()
+        .filter_map(|d| match &d.kind {
+            TixDiagnosticKind::DuplicateKey { key, .. } => Some(key.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, ["b"]);
+}
+
+#[test]
+fn no_duplicate_key_for_two_explicit_sets() {
+    let diags = collect_diagnostics("{ a = { x = 1; }; a = { y = 2; }; }");
+    assert!(!diags
+        .iter()
+        .any(|d| matches!(&d.kind, TixDiagnosticKind::DuplicateKey { .. })));
+}
+
+#[test]
 fn no_duplicate_key_for_distinct_keys() {
     let diags = collect_diagnostics("{ a = 1; b = 2; }");
     let dup_diags: Vec<_> = diags
@@ -10241,7 +10291,7 @@ fn filter_ignored_diagnostics_suppresses_target_line() {
           x = (1 + 2).foo;
           y = (3 + 4).bar;
         in
-          x
+          { inherit x y; }
     "};
 
     let r = lang_ast::run_syntax_pipeline(nix);
@@ -10514,7 +10564,13 @@ fn function_alias_annotation_arity() {
             w = { script, parent, ... }: parent "x";
         in w
     "#});
-    let kinds: Vec<_> = result.diagnostics.iter().map(|d| &d.kind).collect();
+    // `script` is unused (E020): only type diagnostics matter here.
+    let kinds: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| &d.kind)
+        .filter(|k| !matches!(k, TixDiagnosticKind::Lint { .. }))
+        .collect();
     assert!(kinds.is_empty(), "expected no diagnostics, got: {kinds:?}");
 }
 

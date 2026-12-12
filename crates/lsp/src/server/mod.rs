@@ -49,7 +49,7 @@ use serde::de::DeserializeOwned;
 
 use crate::config::{DiagnosticsConfig, TixConfig};
 use crate::db::TixDatabase;
-use crate::project_config::ProjectConfig;
+use crate::project_config::{rooted, ProjectConfig};
 use crate::store_stubs::GeneratedStubs;
 use handlers::{uri_to_path, Ctx};
 use pull_diags::{PullState, Scope};
@@ -434,17 +434,26 @@ impl Server {
     }
 
     /// The editor's diagnostics settings, overridden by tix.toml's
-    /// `[diagnostics]`.
+    /// `[diagnostics]`; suppressions and exclusions from both apply, with
+    /// globs anchored at the workspace root and tix.toml directory.
     fn diagnostics_config(&self) -> DiagnosticsConfig {
         let mut config = self.editor.diagnostics.clone();
-        let project_level = self
-            .project
-            .as_ref()
-            .and_then(|p| p.config.diagnostics.as_ref())
-            .and_then(|d| d.unknown_type);
-        if let Some(level) = project_level {
+        config.excluded_files = rooted_all(self.root.as_deref(), &config.excluded_files);
+
+        let Some(project) = &self.project else {
+            return config;
+        };
+        let Some(section) = &project.config.diagnostics else {
+            return config;
+        };
+
+        if let Some(level) = section.unknown_type {
             config.unknown_type = level;
         }
+        config.suppress.extend(section.suppress.iter().cloned());
+        config
+            .excluded_files
+            .extend(rooted_all(Some(&project.dir), &section.excluded_files));
         config
     }
 
@@ -1030,6 +1039,10 @@ impl Server {
 }
 
 /// Whether the client can register file watchers at runtime.
+fn rooted_all(base: Option<&Path>, patterns: &[String]) -> Vec<String> {
+    patterns.iter().map(|p| rooted(base, p)).collect()
+}
+
 fn supports_watching(caps: &ClientCapabilities) -> bool {
     caps.workspace
         .as_ref()

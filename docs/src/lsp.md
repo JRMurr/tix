@@ -43,9 +43,10 @@ When diagnostics are enabled (`"diagnostics": { "enable": true }`), tix reports:
 - **Unresolved names** (WARNING): references to names that can't be resolved ([E005](./diagnostics/e005.md))
 - **Import errors** (WARNING): `import ./missing.nix` where the target file doesn't exist ([E007](./diagnostics/e007.md)) or angle bracket imports like `<nixpkgs>` ([E012](./diagnostics/e012.md))
 - **Inference aborted** (WARNING): when type inference is aborted due to memory pressure ([E008](./diagnostics/e008.md))
+- **Lints** (WARNING): unused `let` bindings ([E019](./diagnostics/e019.md)) and pattern formals ([E020](./diagnostics/e020.md), a hint under `...` or `args@`), unused `with` ([E021](./diagnostics/e021.md)), unnecessary `rec` ([E022](./diagnostics/e022.md)), deprecated URL literals ([E024](./diagnostics/e024.md)) and `let { body = ...; }` ([E025](./diagnostics/e025.md)), empty `inherit` ([E026](./diagnostics/e026.md)). Unused and needless code is tagged `Unnecessary` (editors fade it), deprecated syntax `Deprecated`. Duplicate formals ([E023](./diagnostics/e023.md)) are errors, as in Nix
 - **Unknown type** (configurable): bindings whose type is `?` ([E014](./diagnostics/e014.md)) — default severity: hint; skipped in files with a syntax error
 
-Every diagnostic has a stable error code (e.g. `E001`) that links to documentation. In VS Code, click the code in the Problems panel to open the docs page.
+Every diagnostic has a stable error code (e.g. `E001`), published as the LSP `code`, that links to documentation, and a kebab-case name (e.g. `type-mismatch`). Either one suppresses it via `diagnostics.suppress`. In VS Code, click the code in the Problems panel to open the docs page.
 
 Import errors appear at the `import` expression so you can see which import failed and why. The CLI (`tix`) shows the same diagnostics with error codes in Rust-style format: `error[E001]: message`.
 
@@ -175,6 +176,16 @@ The LSP accepts configuration via `initializationOptions`. How you pass these de
 {
   "stubs": ["/path/to/extra/stubs"],
   "inlayHints": { "enable": true },
-  "diagnostics": { "enable": true }
+  "diagnostics": {
+    "enable": true,
+    "unknownType": "hint",
+    "suppress": ["unused-formal", "E013"],
+    "excludedFiles": ["generated/**"]
+  }
 }
 ```
+
+- `diagnostics.suppress` — diagnostic names or codes to drop ([reference](./diagnostics/index.md)).
+- `diagnostics.excludedFiles` — globs, relative to the workspace root, of files that get no diagnostics (and no inference for diagnostics).
+
+Both add to `tix.toml`'s `[diagnostics]` `suppress` and `excluded_files` (see [Configuration](./configuration.md#diagnostics)).

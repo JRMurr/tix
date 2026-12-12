@@ -139,14 +139,18 @@ in
 
 ### Diagnostics
 
-Control the severity of optional diagnostics. Currently the only configurable diagnostic is `unknown_type` ([E014](./diagnostics/e014.md)), which fires when a binding has type `?`.
-
 ```toml
 [diagnostics]
-unknown_type = "hint"  # "off", "hint", "warning", or "error" (default: "hint")
+unknown_type = "hint"                      # "off", "hint", "warning", or "error" (default: "hint")
+suppress = ["unused-formal", "E013"]       # diagnostic names or codes
+excluded_files = ["generated/**", "vendor/**"]
 ```
 
-The LSP editor settings (`tix.diagnostics.unknownType`) take precedence over `tix.toml` when both are set.
+- **unknown_type** — severity of [E014](./diagnostics/e014.md), which fires when a binding has type `?`. Overrides the editor's `diagnostics.unknownType`.
+- **suppress** — diagnostics to drop everywhere, by code (`E019`) or name (`unused-binding`). The [diagnostics reference](./diagnostics/index.md) lists both. Unknown entries are ignored with a log warning.
+- **excluded_files** — glob patterns, relative to the `tix.toml` directory, of files that get no diagnostics. Unlike `[project] excludes`, excluded files are still checked and their types still flow to importers.
+
+`tix check` and `tix inspect` honour `suppress` and `excluded_files`. The LSP combines them with the editor settings `diagnostics.suppress` and `diagnostics.excludedFiles` (see [LSP](./lsp.md#initialization-options)).
 
 ### Runtime stub generation
 

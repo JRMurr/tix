@@ -618,13 +618,29 @@ impl MergingSet {
                 let key = key.unwrap_or_default();
                 let BindingValueKind::Expr(e) = value;
 
-                // If the key already has an implicit nested set (from `a.b = 1`)
-                // and the expression is an explicit attrset (`a = { c = 2; }`),
-                // merge the explicit set's bindings into the implicit one.
+                // An explicit attrset (`a = { c = 2; }`) merges with other
+                // definitions of `a`: into an existing nested set, or as a
+                // new one that later `a.b = 1` paths merge into, as in Nix.
                 if let Some(ast::Expr::AttrSet(attr_set)) = &e {
-                    if let Some(entry) = self.statics.get_mut(&key) {
-                        if let Some(nested) = &mut entry.set {
+                    match self.statics.get_mut(&key) {
+                        Some(MergingEntry {
+                            set: Some(nested), ..
+                        }) => {
                             nested.merge_bindings(ctx, attr_set);
+                            return;
+                        }
+                        Some(_) => {}
+                        None => {
+                            let set =
+                                MergingSet::desugar(ctx, name_kind_of_set(attr_set), attr_set);
+                            let name =
+                                ctx.alloc_name(key.clone(), self.name_kind, attr_ptr, doc_comments);
+                            let entry = MergingEntry {
+                                name,
+                                set: Some(set),
+                                value: None,
+                            };
+                            self.statics.insert(key, entry);
                             return;
                         }
                     }
@@ -683,9 +699,10 @@ impl MergingSet {
     /// Used for implicit nested attrsets created by multi-segment attribute paths.
     fn finish_expr(self, ctx: &mut LowerCtx) -> ExprId {
         let ptr = self.ptr;
+        let name_kind = self.name_kind;
         let bindings = self.finish(ctx);
         let expr = Expr::AttrSet {
-            is_rec: false,
+            is_rec: name_kind == NameKind::RecAttrset,
             bindings,
         };
         ctx.alloc_expr(expr, ptr)

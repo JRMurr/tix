@@ -55,6 +55,10 @@ pub struct DiagnosticsConfig {
     /// Severity for "unknown type" (`?`) diagnostics on non-param bindings.
     /// Default: Hint (least intrusive).
     pub unknown_type: DiagnosticLevel,
+    /// Diagnostic codes (`E005`) or names (`unresolved-name`) to drop.
+    pub suppress: Vec<String>,
+    /// Globs of files that get no diagnostics.
+    pub excluded_files: Vec<String>,
 }
 
 impl Default for DiagnosticsConfig {
@@ -62,6 +66,8 @@ impl Default for DiagnosticsConfig {
         Self {
             enable: true,
             unknown_type: DiagnosticLevel::Hint,
+            suppress: Vec::new(),
+            excluded_files: Vec::new(),
         }
     }
 }
@@ -97,6 +103,16 @@ mod tests {
         let config: DiagnosticsConfig =
             serde_json::from_str(r#"{"unknownType": "warning"}"#).unwrap();
         assert_eq!(config.unknown_type, DiagnosticLevel::Warning);
+    }
+
+    #[test]
+    fn diagnostics_config_suppress_and_excluded_files() {
+        let config: DiagnosticsConfig = serde_json::from_str(
+            r#"{"suppress": ["unused-binding", "E005"], "excludedFiles": ["gen/**"]}"#,
+        )
+        .unwrap();
+        assert_eq!(config.suppress, ["unused-binding", "E005"]);
+        assert_eq!(config.excluded_files, ["gen/**"]);
     }
 
     #[test]

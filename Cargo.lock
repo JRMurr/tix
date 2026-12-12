@@ -945,6 +945,7 @@ name = "lang_ast"
 version = "0.2.0"
 dependencies = [
  "derive_more",
+ "hegeltest",
  "indoc",
  "la-arena",
  "lang_ty",

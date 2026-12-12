@@ -416,3 +416,51 @@ async fn tix_toml_diagnostics_reload() {
 
     h.shutdown().await;
 }
+
+/// Codes of the pulled diagnostics of `name`.
+async fn diag_codes(h: &mut LspTestHarness, name: &str) -> Vec<String> {
+    let report = h.pull_diagnostics(name, None).await.expect("report");
+    let DocumentDiagnosticReport::Full(full) = report else {
+        panic!("expected a full report, got {report:?}");
+    };
+    full.full_document_diagnostic_report
+        .items
+        .into_iter()
+        .filter_map(|d| match d.code {
+            Some(NumberOrString::String(code)) => Some(code),
+            _ => None,
+        })
+        .collect()
+}
+
+const UNRESOLVED_CODE: &str = "E005";
+
+/// tix.toml's `suppress` and `excluded_files`, and the editor's `suppress`,
+/// all apply; tix.toml globs are relative to its directory.
+#[tokio::test]
+async fn suppress_and_exclude_diagnostics() {
+    let mut h = LspTestHarness::with_diagnostics(
+        &[
+            (
+                "tix.toml",
+                "[diagnostics]\nsuppress = [\"unknown-type\"]\nexcluded_files = [\"gen/**\"]\n",
+            ),
+            ("main.nix", "let x = undefined_var; in x"),
+            ("gen/out.nix", "let x = undefined_var; in x"),
+        ],
+        common::ClientDiagnostics::Pull,
+    )
+    .await;
+    h.open("main.nix").await;
+    h.open("gen/out.nix").await;
+
+    assert_eq!(diag_codes(&mut h, "main.nix").await, [UNRESOLVED_CODE]);
+    assert!(diag_codes(&mut h, "gen/out.nix").await.is_empty());
+
+    h.change_configuration(serde_json::json!({
+        "diagnostics": { "suppress": ["unresolved-name"] }
+    }));
+    assert!(diag_codes(&mut h, "main.nix").await.is_empty());
+
+    h.shutdown().await;
+}

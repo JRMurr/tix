@@ -116,26 +116,25 @@ pub fn diagnostics_to_json(
             error_count += 1;
         }
 
-        // Resolve span: DuplicateKey and SyntaxError carry their own spans,
-        // others use ExprId.
-        let (start_offset, end_offset) =
-            if let TixDiagnosticKind::SyntaxError { range, .. } = &diag.kind {
-                (u32::from(range.start()), u32::from(range.end()))
-            } else if let TixDiagnosticKind::DuplicateKey { second, .. } = &diag.kind {
-                // Point at the duplicate (second) definition.
-                let node = second.to_node(root.syntax());
-                let range = node.text_range();
-                (u32::from(range.start()), u32::from(range.end()))
-            } else {
-                source_map
-                    .node_for_expr(diag.at_expr)
-                    .map(|ptr| {
-                        let node = ptr.to_node(root.syntax());
-                        let range = node.text_range();
-                        (u32::from(range.start()), u32::from(range.end()))
-                    })
-                    .unwrap_or((0, 0))
-            };
+        // Resolve span: DuplicateKey, SyntaxError and Lint carry their own
+        // spans, others use ExprId.
+        let (start_offset, end_offset) = if let Some(range) = diag.kind.own_range() {
+            (u32::from(range.start()), u32::from(range.end()))
+        } else if let TixDiagnosticKind::DuplicateKey { second, .. } = &diag.kind {
+            // Point at the duplicate (second) definition.
+            let node = second.to_node(root.syntax());
+            let range = node.text_range();
+            (u32::from(range.start()), u32::from(range.end()))
+        } else {
+            source_map
+                .node_for_expr(diag.at_expr)
+                .map(|ptr| {
+                    let node = ptr.to_node(root.syntax());
+                    let range = node.text_range();
+                    (u32::from(range.start()), u32::from(range.end()))
+                })
+                .unwrap_or((0, 0))
+        };
 
         let (line, column) = line_index.line_col(source_text, start_offset);
         let (end_line, end_column) = line_index.line_col(source_text, end_offset);

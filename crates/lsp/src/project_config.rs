@@ -168,6 +168,93 @@ pub struct DiagnosticsProjectConfig {
     /// Severity for unknown-type (`?`) diagnostics: "off", "hint", "warning", "error".
     #[serde(default)]
     pub unknown_type: Option<crate::config::DiagnosticLevel>,
+
+    /// Diagnostic codes (`E005`) or names (`unresolved-name`) to drop.
+    #[serde(default)]
+    pub suppress: Vec<String>,
+
+    /// Globs (relative to the tix.toml directory) of files that get no
+    /// diagnostics.
+    #[serde(default)]
+    pub excluded_files: Vec<String>,
+}
+
+/// Which diagnostics to drop: by code and by file. File globs match
+/// absolute paths (see [`rooted`]).
+#[derive(Debug)]
+pub struct DiagnosticFilter {
+    codes: HashSet<&'static str>,
+    files: globset::GlobSet,
+}
+
+impl DiagnosticFilter {
+    /// `suppress` holds codes or names; unknown ones are logged and ignored.
+    pub fn new(suppress: &[String], excluded_files: &[String]) -> Self {
+        let codes = suppress
+            .iter()
+            .filter_map(|entry| {
+                let code = lang_check::diagnostic::resolve_code(entry);
+                if code.is_none() {
+                    log::warn!("Unknown diagnostic '{entry}' in suppress list");
+                }
+                code
+            })
+            .collect();
+
+        Self {
+            codes,
+            files: glob_set(excluded_files),
+        }
+    }
+
+    /// tix.toml's `[diagnostics]` filter, its globs anchored at `config_dir`.
+    pub fn from_project(config: &ProjectConfig, config_dir: &Path) -> Self {
+        let Some(section) = &config.diagnostics else {
+            return Self::new(&[], &[]);
+        };
+        let dir = config_dir
+            .canonicalize()
+            .unwrap_or(config_dir.to_path_buf());
+        let files: Vec<String> = section
+            .excluded_files
+            .iter()
+            .map(|p| rooted(Some(&dir), p))
+            .collect();
+        Self::new(&section.suppress, &files)
+    }
+
+    /// Drop the diagnostics of `path` this filter excludes or suppresses.
+    pub fn apply(&self, path: &Path, diags: &mut Vec<lang_check::diagnostic::TixDiagnostic>) {
+        if self.excludes(path) {
+            diags.clear();
+            return;
+        }
+        diags.retain(|d| !self.suppresses(d.kind.code()));
+    }
+
+    pub fn suppresses(&self, code: &str) -> bool {
+        self.codes.contains(code)
+    }
+
+    pub fn excludes(&self, path: &Path) -> bool {
+        self.files.is_match(path)
+    }
+}
+
+/// Anchor a relative glob at `base`, so it matches absolute paths. With no
+/// base, it matches at any depth.
+pub fn rooted(base: Option<&Path>, pattern: &str) -> String {
+    if pattern.starts_with('/') {
+        return pattern.to_string();
+    }
+
+    match base {
+        Some(base) => {
+            let base = globset::escape(&base.to_string_lossy());
+            format!("{}/{pattern}", base.trim_end_matches('/'))
+        }
+        None => format!("**/{pattern}"),
+    }
 }
 
 /// The `[project]` section of `tix.toml`.
@@ -866,6 +953,34 @@ mod tests {
             diag.unknown_type,
             Some(crate::config::DiagnosticLevel::Warning)
         );
+    }
+
+    #[test]
+    fn diagnostics_suppress_and_excluded_files_parse() {
+        let toml_str = r#"
+            [diagnostics]
+            suppress = ["unused-binding", "E013"]
+            excluded_files = ["generated/**"]
+        "#;
+        let config: ProjectConfig = toml::from_str(toml_str).expect("parse error");
+        let diag = config.diagnostics.expect("diagnostics section");
+        assert_eq!(diag.suppress, ["unused-binding", "E013"]);
+        assert_eq!(diag.excluded_files, ["generated/**"]);
+    }
+
+    #[test]
+    fn diagnostic_filter_matches_codes_names_and_files() {
+        let dir = Path::new("/proj");
+        let filter = DiagnosticFilter::new(
+            &["unresolved-name".into(), "E006".into()],
+            &[rooted(Some(dir), "gen/**")],
+        );
+        assert!(filter.suppresses("E005"));
+        assert!(filter.suppresses("E006"));
+        assert!(!filter.suppresses("E001"));
+        assert!(filter.excludes(Path::new("/proj/gen/a/b.nix")));
+        assert!(!filter.excludes(Path::new("/proj/src/gen/b.nix")));
+        assert!(!filter.excludes(Path::new("/proj/main.nix")));
     }
 
     #[test]

@@ -11,6 +11,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use lang_ast::lint::Lint;
 use lang_ast::{AstPtr, Expr, ExprId, Module, OverloadBinOp};
 use lang_ty::{DisplayConfig, OutputTy, OwnedTy, TypeArena};
 use smol_str::SmolStr;
@@ -128,6 +129,11 @@ pub enum TixDiagnosticKind {
         message: String,
         range: rnix::TextRange,
     },
+    /// A static lint finding, with its own span.
+    Lint {
+        lint: Lint,
+        range: rnix::TextRange,
+    },
     /// An imported file could not be found on disk.
     ImportNotFound {
         path: String,
@@ -176,11 +182,58 @@ pub enum TixDiagnosticKind {
 // Diagnostic Error Codes
 // ==============================================================================
 //
-// Every diagnostic has a stable error code (E001–E018) that appears in CLI
+// Every diagnostic has a stable error code (E001–E026) that appears in CLI
 // output (`error[E001]: ...`) and as a clickable link in the LSP.  Once
 // assigned, a code never changes meaning — new diagnostics get new codes.
 
 const DOCS_BASE_URL: &str = "https://jrmurr.github.io/tix/diagnostics";
+
+/// Every diagnostic's code and stable kebab-case name. Either one selects
+/// the diagnostic in `suppress` settings.
+pub const DIAGNOSTIC_NAMES: &[(&str, &str)] = &[
+    ("E001", "type-mismatch"),
+    ("E002", "missing-field"),
+    ("E003", "invalid-bin-op"),
+    ("E004", "invalid-attr-merge"),
+    ("E005", "unresolved-name"),
+    ("E006", "duplicate-key"),
+    ("E007", "import-not-found"),
+    ("E008", "inference-aborted"),
+    ("E009", "annotation-arity-mismatch"),
+    ("E010", "annotation-unchecked"),
+    ("E011", "annotation-parse-error"),
+    ("E012", "angle-bracket-import"),
+    ("E013", "import-unresolved"),
+    ("E014", "unknown-type"),
+    ("E015", "invalid-interpolation"),
+    ("E016", "cyclic-type-import"),
+    ("E017", "unexpected-field"),
+    ("E018", "syntax-error"),
+    ("E019", "unused-binding"),
+    ("E020", "unused-formal"),
+    ("E021", "unused-with"),
+    ("E022", "unnecessary-rec"),
+    ("E023", "duplicate-formal"),
+    ("E024", "url-literal"),
+    ("E025", "legacy-let"),
+    ("E026", "empty-inherit"),
+];
+
+/// How serious a diagnostic is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+    Hint,
+}
+
+/// The code a diagnostic code or name stands for.
+pub fn resolve_code(code_or_name: &str) -> Option<&'static str> {
+    DIAGNOSTIC_NAMES
+        .iter()
+        .find(|(code, name)| *code == code_or_name || *name == code_or_name)
+        .map(|(code, _)| *code)
+}
 
 impl TixDiagnosticKind {
     /// Stable error code for this diagnostic kind.
@@ -203,7 +256,37 @@ impl TixDiagnosticKind {
             TixDiagnosticKind::CyclicTypeImport { .. } => "E016",
             TixDiagnosticKind::UnexpectedField { .. } => "E017",
             TixDiagnosticKind::SyntaxError { .. } => "E018",
+            TixDiagnosticKind::Lint { lint, .. } => match lint {
+                Lint::UnusedBinding { .. } => "E019",
+                Lint::UnusedFormal { .. } => "E020",
+                Lint::UnusedWith => "E021",
+                Lint::UnnecessaryRec => "E022",
+                Lint::DuplicateFormal { .. } => "E023",
+                Lint::UrlLiteral => "E024",
+                Lint::LegacyLet => "E025",
+                Lint::EmptyInherit => "E026",
+            },
         }
+    }
+
+    /// The span of a diagnostic that carries its own rather than an
+    /// expression's.
+    pub fn own_range(&self) -> Option<rnix::TextRange> {
+        match self {
+            TixDiagnosticKind::SyntaxError { range, .. }
+            | TixDiagnosticKind::Lint { range, .. } => Some(*range),
+            _ => None,
+        }
+    }
+
+    /// Stable kebab-case name for this diagnostic kind.
+    pub fn name(&self) -> &'static str {
+        let code = self.code();
+        DIAGNOSTIC_NAMES
+            .iter()
+            .find(|(c, _)| *c == code)
+            .map(|(_, name)| *name)
+            .expect("every code has a name")
     }
 
     /// URL to the documentation page for this error code.
@@ -212,21 +295,38 @@ impl TixDiagnosticKind {
         format!("{DOCS_BASE_URL}/{code}.html")
     }
 
-    /// Whether this diagnostic is a warning (true) or an error (false).
+    pub fn severity(&self) -> Severity {
+        match self {
+            TixDiagnosticKind::Lint {
+                lint: Lint::UnusedFormal { args: Some(_), .. },
+                ..
+            }
+            | TixDiagnosticKind::Lint {
+                lint: Lint::UnusedFormal { ellipsis: true, .. },
+                ..
+            } => Severity::Hint,
+            TixDiagnosticKind::Lint {
+                lint: Lint::DuplicateFormal { .. },
+                ..
+            } => Severity::Error,
+            TixDiagnosticKind::Lint { .. }
+            | TixDiagnosticKind::UnresolvedName { .. }
+            | TixDiagnosticKind::AnnotationArityMismatch { .. }
+            | TixDiagnosticKind::AnnotationUnchecked { .. }
+            | TixDiagnosticKind::AnnotationParseError { .. }
+            | TixDiagnosticKind::DuplicateKey { .. }
+            | TixDiagnosticKind::ImportNotFound { .. }
+            | TixDiagnosticKind::InferenceAborted { .. }
+            | TixDiagnosticKind::AngleBracketImport { .. }
+            | TixDiagnosticKind::ImportUnresolved { .. }
+            | TixDiagnosticKind::CyclicTypeImport { .. } => Severity::Warning,
+            _ => Severity::Error,
+        }
+    }
+
+    /// Whether this diagnostic is a warning or hint (true) or an error (false).
     pub fn is_warning(&self) -> bool {
-        matches!(
-            self,
-            TixDiagnosticKind::UnresolvedName { .. }
-                | TixDiagnosticKind::AnnotationArityMismatch { .. }
-                | TixDiagnosticKind::AnnotationUnchecked { .. }
-                | TixDiagnosticKind::AnnotationParseError { .. }
-                | TixDiagnosticKind::DuplicateKey { .. }
-                | TixDiagnosticKind::ImportNotFound { .. }
-                | TixDiagnosticKind::InferenceAborted { .. }
-                | TixDiagnosticKind::AngleBracketImport { .. }
-                | TixDiagnosticKind::ImportUnresolved { .. }
-                | TixDiagnosticKind::CyclicTypeImport { .. }
-        )
+        self.severity() != Severity::Error
     }
 }
 
@@ -339,6 +439,7 @@ impl fmt::Display for TixDiagnosticKind {
             TixDiagnosticKind::SyntaxError { message, .. } => {
                 write!(f, "syntax error: {message}")
             }
+            TixDiagnosticKind::Lint { lint, .. } => write_lint(f, lint),
             TixDiagnosticKind::AngleBracketImport { path } => {
                 write!(
                     f,
@@ -392,6 +493,26 @@ impl fmt::Display for TixDiagnosticKind {
                 }
             }
         }
+    }
+}
+
+fn write_lint(f: &mut fmt::Formatter<'_>, lint: &Lint) -> fmt::Result {
+    match lint {
+        Lint::UnusedBinding { name } => write!(f, "unused binding `{name}`"),
+        Lint::UnusedFormal {
+            name, args: None, ..
+        } => write!(f, "unused formal `{name}`"),
+        Lint::UnusedFormal {
+            name,
+            args: Some(args),
+            ..
+        } => write!(f, "unused formal `{name}` (may be used through `{args}`)"),
+        Lint::UnusedWith => write!(f, "unused `with`: no name in its body resolves through it"),
+        Lint::UnnecessaryRec => write!(f, "unnecessary `rec`: no binding refers to another"),
+        Lint::DuplicateFormal { name } => write!(f, "duplicate formal `{name}`"),
+        Lint::UrlLiteral => write!(f, "URL literals are deprecated; use a string"),
+        Lint::LegacyLet => write!(f, "`let {{ body = ...; }}` is deprecated; use `let ... in`"),
+        Lint::EmptyInherit => write!(f, "empty `inherit`"),
     }
 }
 
@@ -843,7 +964,8 @@ pub fn filter_ignored_diagnostics(
                     let node = second.to_node(syntax_root);
                     Some(usize::from(node.text_range().start()))
                 }
-                TixDiagnosticKind::SyntaxError { range, .. } => Some(usize::from(range.start())),
+                TixDiagnosticKind::SyntaxError { range, .. }
+                | TixDiagnosticKind::Lint { range, .. } => Some(usize::from(range.start())),
                 _ => source_map.node_for_expr(diag.at_expr).map(|ptr| {
                     let node = ptr.to_node(syntax_root);
                     usize::from(node.text_range().start())
@@ -887,6 +1009,13 @@ pub fn lower_diagnostics_to_tix(
                 at_expr: fallback_expr,
                 kind: TixDiagnosticKind::SyntaxError {
                     message: message.clone(),
+                    range: *range,
+                },
+            },
+            lang_ast::LowerDiagnostic::Lint { lint, range } => TixDiagnostic {
+                at_expr: fallback_expr,
+                kind: TixDiagnosticKind::Lint {
+                    lint: lint.clone(),
                     range: *range,
                 },
             },
@@ -1190,5 +1319,99 @@ mod tests {
             msg,
             "imported file `/tmp/lib.nix` is not among the checked files, so its type is unknown — add it to [project] includes in tix.toml"
         );
+    }
+
+    // ==================================================================
+    // Codes and names
+    // ==================================================================
+
+    #[test]
+    fn resolve_code_accepts_code_or_name() {
+        assert_eq!(resolve_code("E005"), Some("E005"));
+        assert_eq!(resolve_code("unresolved-name"), Some("E005"));
+        assert_eq!(resolve_code("syntax-error"), Some("E018"));
+        assert_eq!(resolve_code("unknown-type"), Some("E014"));
+        assert_eq!(resolve_code("no-such-lint"), None);
+    }
+
+    #[test]
+    fn codes_and_names_are_unique() {
+        let codes: std::collections::HashSet<_> = DIAGNOSTIC_NAMES.iter().map(|d| d.0).collect();
+        let names: std::collections::HashSet<_> = DIAGNOSTIC_NAMES.iter().map(|d| d.1).collect();
+        assert_eq!(codes.len(), DIAGNOSTIC_NAMES.len());
+        assert_eq!(names.len(), DIAGNOSTIC_NAMES.len());
+    }
+
+    /// Overrides the docs location; the Nix build keeps docs out of the
+    /// crate source.
+    const DOCS_ENV: &str = "TIX_DIAGNOSTIC_DOCS";
+
+    /// Each code has a docs page, listed with its name in the index.
+    #[test]
+    fn every_code_is_documented() {
+        let docs = std::env::var_os(DOCS_ENV).map_or_else(
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/src/diagnostics"),
+            std::path::PathBuf::from,
+        );
+        let index = std::fs::read_to_string(docs.join("index.md")).unwrap();
+        for (code, name) in DIAGNOSTIC_NAMES {
+            let page = docs.join(format!("{}.md", code.to_ascii_lowercase()));
+            assert!(page.exists(), "{code} has no page");
+            let row = format!(
+                "| [{code}](./{}.md) | `{name}` |",
+                code.to_ascii_lowercase()
+            );
+            assert!(index.contains(&row), "index lacks {row}");
+        }
+    }
+
+    fn lint(lint: lang_ast::lint::Lint) -> TixDiagnosticKind {
+        TixDiagnosticKind::Lint {
+            lint,
+            range: rnix::TextRange::default(),
+        }
+    }
+
+    #[test]
+    fn lint_codes_names_and_severity() {
+        use lang_ast::lint::Lint;
+
+        let binding = lint(Lint::UnusedBinding { name: "x".into() });
+        assert_eq!((binding.code(), binding.name()), ("E019", "unused-binding"));
+        assert_eq!(binding.severity(), Severity::Warning);
+        assert_eq!(binding.to_string(), "unused binding `x`");
+
+        let closed = lint(Lint::UnusedFormal {
+            name: "a".into(),
+            args: None,
+            ellipsis: false,
+        });
+        assert_eq!(closed.severity(), Severity::Warning);
+
+        let via_args = lint(Lint::UnusedFormal {
+            name: "a".into(),
+            args: Some("args".into()),
+            ellipsis: false,
+        });
+        assert_eq!(via_args.name(), "unused-formal");
+        assert_eq!(via_args.severity(), Severity::Hint);
+
+        let open = lint(Lint::UnusedFormal {
+            name: "a".into(),
+            args: None,
+            ellipsis: true,
+        });
+        assert_eq!(open.severity(), Severity::Hint);
+
+        let dup = lint(Lint::DuplicateFormal { name: "a".into() });
+        assert_eq!(dup.severity(), Severity::Error);
+        assert_eq!(lint(Lint::EmptyInherit).name(), "empty-inherit");
+    }
+
+    #[test]
+    fn kind_name_matches_code() {
+        let kind = TixDiagnosticKind::UnresolvedName { name: "x".into() };
+        assert_eq!(kind.name(), "unresolved-name");
+        assert_eq!(resolve_code(kind.name()), Some(kind.code()));
     }
 }
