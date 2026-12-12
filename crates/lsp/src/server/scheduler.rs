@@ -53,15 +53,28 @@ impl Pool {
     }
 
     pub fn background(&self) -> Background {
-        Background(self.normal.clone())
+        Background(Spawner::Pool(self.normal.clone()))
     }
 }
 
 /// Queues work from a handler onto the normal lane.
 #[derive(Clone)]
-pub struct Background(Sender<Job>);
+pub struct Background(Spawner);
+
+#[derive(Clone)]
+enum Spawner {
+    Pool(Sender<Job>),
+    /// Runs jobs on the caller's thread, for deterministic handler tests.
+    #[cfg(test)]
+    Inline,
+}
 
 impl Background {
+    #[cfg(test)]
+    pub fn inline() -> Self {
+        Background(Spawner::Inline)
+    }
+
     /// Cancellation ends `job` quietly; a panic is logged.
     pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
         let job = move || {
@@ -69,8 +82,12 @@ impl Background {
                 log::error!("background job panicked: {message}");
             }
         };
-        // Workers only exit once the pool is dropped.
-        self.0.send(Box::new(job)).expect("worker pool is alive");
+        match &self.0 {
+            // Workers only exit once the pool is dropped.
+            Spawner::Pool(queue) => queue.send(Box::new(job)).expect("worker pool is alive"),
+            #[cfg(test)]
+            Spawner::Inline => job(),
+        }
     }
 }
 

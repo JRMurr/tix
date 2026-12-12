@@ -42,6 +42,17 @@ pub struct Ctx {
     pub background: Background,
 }
 
+#[cfg(test)]
+impl Ctx {
+    /// Inlay hints on; background jobs run inline.
+    pub fn for_tests() -> Self {
+        Ctx {
+            inlay_hints: true,
+            background: Background::inline(),
+        }
+    }
+}
+
 /// Canonical path of a `file://` URI. Falls back to the raw path for files
 /// that don't exist on disk (yet).
 pub fn uri_to_path(uri: &Url) -> Option<PathBuf> {
@@ -421,3 +432,6 @@ pub fn debug_sleep(
         Some(serde_json::json!({ "snapshot": snap.is_some() }))
     })
 }
+
+#[cfg(test)]
+mod tests;
