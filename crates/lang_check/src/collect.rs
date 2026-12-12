@@ -18,6 +18,8 @@ use smol_str::SmolStr;
 
 use super::{CancelCheck, CheckCtx, InferenceMode, InferenceResult, Polarity, TyId};
 use crate::storage::{TypeEntry, TypeStorage};
+use lang_ast::Expr;
+use lang_ty::simplify::simplify;
 use lang_ty::{
     arena::import_from_arena,
     disjoint::{are_shapes_disjoint, ConstructorShape},
@@ -413,6 +415,16 @@ impl<'a> Canonicalizer<'a> {
         }
     }
 
+    /// Whether `m` is filler in a narrowing `Inter` at `polarity`. In
+    /// positive position a narrowed var reads as its narrowed type: `a & T`
+    /// widens to `T`.
+    fn drops_inter_member(&self, m: &OutputTy, polarity: Polarity) -> bool {
+        match (m, polarity) {
+            (OutputTy::TyVar(_), Positive) => true,
+            _ => should_drop_filler(m, &self.cooccurring, self.table.len()),
+        }
+    }
+
     /// Expand bounds of a variable into a union (positive) or intersection (negative).
     ///
     /// Shared logic for both polarities:
@@ -692,13 +704,18 @@ impl<'a> Canonicalizer<'a> {
                 let ca = self.canonicalize(*a, polarity);
                 let cb = self.canonicalize(*b, polarity);
                 let members = flatten_intersection(&self.arena, vec![ca, cb]);
+                // `⊥` absorbs: a contradictory narrowing (`a & int & ~int`)
+                // must not fall back to its var.
+                if members.contains(&OutputTy::Bottom) {
+                    return OutputTy::Bottom;
+                }
                 // Filter bare TyVar, Bottom, and Top. Keep all members
                 // around for fallback if every concrete member is filtered out.
-                // Cooccurring TyVars survive — see `should_drop_filler`.
+                // See `drops_inter_member`.
                 let all_members = members.clone();
                 let concrete: Vec<OutputTy> = members
                     .into_iter()
-                    .filter(|m| !should_drop_filler(m, &self.cooccurring, self.table.len()))
+                    .filter(|m| !self.drops_inter_member(m, polarity))
                     .collect();
                 // Check for contradictions in all polarities for Inter types.
                 // Unlike variable-bound intersections (negative polarity only),
@@ -733,7 +750,7 @@ impl<'a> Canonicalizer<'a> {
                             flatten_intersection(&self.arena, vec![ca_retry, cb_retry]);
                         let retry_concrete: Vec<OutputTy> = retry_members
                             .into_iter()
-                            .filter(|m| !should_drop_filler(m, &self.cooccurring, self.table.len()))
+                            .filter(|m| !self.drops_inter_member(m, polarity))
                             .collect();
                         // Distribute negations into unions before re-checking.
                         let retry_concrete =
@@ -819,6 +836,14 @@ impl<'a> Canonicalizer<'a> {
             }
         }
     }
+}
+
+/// Whether `Collector::canonicalize_linked` runs co-occurrence simplification,
+/// as name types get.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Linked {
+    Simplified,
+    Raw,
 }
 
 /// Canonicalize a TyId into an OutputTy using only a TypeStorage reference.
@@ -1903,7 +1928,19 @@ impl<'db> Collector<'db> {
                 .collect();
 
             for (expr, ty) in expr_tys {
-                let tyref = canon.canonicalize_child(ty, Positive);
+                // A lambda's display links its param to its body through
+                // co-occurring vars, which the shared single-pass
+                // canonicalizer drops (`x: f x` would read `a -> b`).
+                let tyref = if matches!(self.ctx.module[expr], Expr::Lambda { .. }) {
+                    self.canonicalize_linked(
+                        &mut canon.arena,
+                        ty,
+                        canon_deadline,
+                        Linked::Simplified,
+                    )
+                } else {
+                    canon.canonicalize_child(ty, Positive)
+                };
                 expr_ty_map.insert(expr, tyref);
             }
             let exprs_elapsed = t_exprs.elapsed();
@@ -1995,16 +2032,31 @@ impl<'db> Collector<'db> {
     /// detects co-occurring variables within this specific type graph.
     fn file_sig_ty(&self, arena: &mut TypeArena, deadline: Option<Instant>) -> TyRef {
         let entry_ty = self.ctx.ty_for_expr(self.ctx.module.entry_expr);
-        let (sig_arena, sig_ref) = canonicalize_standalone_with_deadline(
+        let linked = self.canonicalize_linked(arena, entry_ty, deadline, Linked::Raw);
+        arena.normalize_vars(linked)
+    }
+
+    /// Two-pass (co-occurrence-aware) canonicalization of `ty` at positive
+    /// polarity, imported into `arena`.
+    fn canonicalize_linked(
+        &self,
+        arena: &mut TypeArena,
+        ty: TyId,
+        deadline: Option<Instant>,
+        linked: Linked,
+    ) -> TyRef {
+        let (mut src_arena, mut src_ref) = canonicalize_standalone_with_deadline(
             &self.ctx.types.storage,
-            entry_ty,
+            ty,
             Positive,
             deadline,
             self.ctx.cancel_check.clone(),
         );
+        if linked == Linked::Simplified {
+            src_ref = simplify(&mut src_arena, src_ref);
+        }
         let mut import_cache = FxHashMap::default();
-        let imported = import_from_arena(arena, &sig_arena, sig_ref, &mut import_cache);
-        arena.normalize_vars(imported)
+        import_from_arena(arena, &src_arena, src_ref, &mut import_cache)
     }
 }
 

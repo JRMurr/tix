@@ -193,10 +193,14 @@ Negation types are normalized during canonicalization using standard Boolean alg
 
 ### Type variable simplification
 
-Binding types are simplified before display (SimpleSub §4.2, `lang_ty/src/simplify.rs`):
+Binding and function types are canonicalized with co-occurrence analysis, so a variable linking a function's input to its output survives: `v: [v.a 3]` is `{ a: a, ... } -> [a | int]`, and `x: i x` with `val i :: r -> r` is `a -> a`. They are then simplified before display (SimpleSub §4.2, `lang_ty/src/simplify.rs`):
 
 - **Polar variables**: a variable that occurs only in inputs or only in outputs is dropped.
 - **Co-occurring variables**: variables that always occur together in the same input intersections (or output unions) merge. `(a & b) -> { x: a, y: b }` displays as `a -> { x: a, y: a }`; the two types are equivalent.
+- **Sandwiched variables**: a variable that always sits beside the same type `T`, as `a & T` in inputs and `a | T` in outputs, is dropped. `(a & bool) -> a | bool` displays as `bool -> bool`.
+- Variables inside an alias (`Lib`) are not shown, so they don't count.
+
+A narrowed variable in an output shows as its narrowed type: `x: if x == true then x else 1` is `a -> bool | int`.
 
 ## LSP architecture
 

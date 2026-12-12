@@ -15,7 +15,7 @@
 use rustc_hash::FxHashMap as HashMap;
 use std::fmt::Write as _;
 
-use comment_parser::ParsedTy;
+use comment_parser::{ParsedTy, TypeVarValue};
 use hegel::generators;
 use hegel::TestCase;
 use lang_ty::{raw_ty::RawTy, OutputTy, PrimitiveTy};
@@ -387,26 +387,23 @@ fn wrap_expr(pattern: AccessPattern, expr: &str) -> String {
     }
 }
 
-/// Build context args for patterns that need them.
+/// Build context args for patterns that need them. Like a context stub's
+/// `val lib :: Lib;`, each arg references its alias.
 fn make_context_args(
     pattern: AccessPattern,
     registry: &TypeAliasRegistry,
 ) -> HashMap<SmolStr, ParsedTy> {
-    match pattern {
-        AccessPattern::LambdaParam => {
-            let lib_ty = registry.get("Lib").expect("Lib alias must exist").clone();
-            let mut map = HashMap::default();
-            map.insert(SmolStr::new("lib"), lib_ty);
-            map
-        }
-        AccessPattern::PkgsLib => {
-            let pkgs_ty = registry.get("Pkgs").expect("Pkgs alias must exist").clone();
-            let mut map = HashMap::default();
-            map.insert(SmolStr::new("pkgs"), pkgs_ty);
-            map
-        }
-        _ => HashMap::default(),
-    }
+    let (arg, alias) = match pattern {
+        AccessPattern::LambdaParam => ("lib", "Lib"),
+        AccessPattern::PkgsLib => ("pkgs", "Pkgs"),
+        AccessPattern::Bare => return HashMap::default(),
+    };
+    assert!(registry.get(alias).is_some(), "{alias} alias must exist");
+
+    let alias_ref = ParsedTy::TyVar(TypeVarValue::Reference(SmolStr::new(alias)));
+    let mut map = HashMap::default();
+    map.insert(SmolStr::new(arg), alias_ref);
+    map
 }
 
 /// Check a composed expression and return the inferred type of the body.

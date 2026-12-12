@@ -1140,7 +1140,12 @@ test_case!(
 );
 
 // Unary negation constrains the operand to Number immediately.
-test_case!(negate_lambda_number, "a: -a", (Number -> Number));
+/// The result keeps the operand's type: `int -> int`, `float -> float`.
+#[test]
+fn negate_lambda_number() {
+    let ty = get_inferred_root("a: -a");
+    assert_eq!(ty.to_string(), "(a & number) -> a");
+}
 
 // Eager resolution: literal binary ops with concrete operands resolve
 // immediately without going through the deferred overload path.
@@ -4818,7 +4823,7 @@ fn select_or_default_dynamic_on_nullable() {
 #[test]
 fn select_or_default_param_accepts_non_attrset() {
     let ty = get_inferred_root(r#"v: v.type or null"#);
-    assert_eq!(ty.to_string(), "({ type?: a, ... } | ~{ ... }) -> null");
+    assert_eq!(ty.to_string(), "({ type?: a, ... } | ~{ ... }) -> a | null");
 
     let nix_src = r#"(v: v.type or null) "s""#;
     assert_eq!(get_inferred_root(nix_src), expected_ty!(Null));
@@ -4828,6 +4833,14 @@ fn select_or_default_param_accepts_non_attrset() {
 
     let nix_src = r#"(v: v.type or null) { type = 1; }"#;
     assert_eq!(get_inferred_root(nix_src).to_string(), "null | int");
+}
+
+/// A field var read from a param and returned keeps its link to the param,
+/// even with no lower bounds.
+#[test]
+fn field_var_links_param_and_result() {
+    let ty = get_inferred_root("v: [v.a 3]");
+    assert_eq!(ty.to_string(), "{ a: a, ... } -> [a | int]");
 }
 
 /// `or` keeps the field type through a let-bound function, default
@@ -4840,15 +4853,15 @@ fn select_or_default_param_keeps_field_type() {
 }
 
 /// A param also used as an attrset shows as one record; `null` is folded
-/// into `~{ ... }`.
+/// into `~{ ... }`. Field vars read into one list merge.
 #[test]
 fn select_or_default_param_display() {
     let ty = get_inferred_root("v: [ v.x (v.type or null) ]");
     let (param, _) = unwrap_lambda(&ty);
-    assert_eq!(param.to_string(), "{ type?: a, x: b, ... }");
+    assert_eq!(param.to_string(), "{ type?: a, x: a, ... }");
 
     let ty = get_inferred_root("v: if v == null then 1 else v.a or 2");
-    assert_eq!(ty.to_string(), "({ a?: int, ... } | ~{ ... }) -> int");
+    assert_eq!(ty.to_string(), "({ a?: a, ... } | ~{ ... }) -> a | int");
 }
 
 /// `null ? a` is `false`, not an error.
@@ -4871,17 +4884,13 @@ fn unwrap_lambda(ty: &RootTy) -> (RootTy, RootTy) {
 }
 
 /// `if x == null then null else x.name` — the else-branch narrows x to
-/// non-null (fresh var), so field access succeeds. The body should be
-/// null (the else-branch's field access produces an unconstrained var
-/// that collapses to bottom in positive position, leaving just null).
+/// non-null (fresh var), so field access succeeds. The field var links the
+/// param and the result.
 #[test]
 fn narrow_null_eq_else_field_access() {
     let nix = r#"x: if x == null then null else x.name"#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    // The unconstrained field var from x.name has no lower bounds, so
-    // in positive position it's bottom and `null | bottom = null`.
-    assert_eq!(body, expected_ty!(Null), "body should be null");
+    assert_eq!(ty.to_string(), "({ name: a, ... } | null) -> a | null");
 }
 
 /// `if x != null then x.name else "default"` — then-branch narrows x to
@@ -4891,18 +4900,16 @@ fn narrow_null_eq_else_field_access() {
 fn narrow_null_neq_then_field_access() {
     let nix = r#"x: if x != null then x.name else "default""#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(String), "body should be string");
+    assert_eq!(ty.to_string(), "({ name: a, ... } | null) -> a | string");
 }
 
 /// `if isNull x then 0 else x.y` — isNull builtin narrowing.
-/// Then-branch returns int, else-branch's unconstrained var collapses.
+/// Then-branch returns int, else-branch the field var.
 #[test]
 fn narrow_isnull_builtin() {
     let nix = "x: if isNull x then 0 else x.y";
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(Int), "body should be int");
+    assert_eq!(ty.to_string(), "({ y: a, ... } | null) -> a | int");
 }
 
 /// `if builtins.isNull x then 0 else x.y` — qualified builtin.
@@ -4911,8 +4918,7 @@ fn narrow_isnull_builtin() {
 fn narrow_builtins_isnull() {
     let nix = "x: if builtins.isNull x then 0 else x.y";
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(Int), "body should be int");
+    assert_eq!(ty.to_string(), "({ y: a, ... } | null) -> a | int");
 }
 
 /// `if !isNull x then x.y else 0` — negation flips narrowing.
@@ -4921,8 +4927,7 @@ fn narrow_builtins_isnull() {
 fn narrow_negated_isnull() {
     let nix = "x: if !(isNull x) then x.y else 0";
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(Int), "body should be int");
+    assert_eq!(ty.to_string(), "({ y: a, ... } | null) -> a | int");
 }
 
 /// `assert x != null; x.name` — assert narrows body so field access on
@@ -5020,8 +5025,7 @@ fn narrow_nested_same_var() {
 fn narrow_null_on_lhs() {
     let nix = "x: if null == x then 0 else x.y";
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(Int), "body should be int");
+    assert_eq!(ty.to_string(), "({ y: a, ... } | null) -> a | int");
 }
 
 /// Both branches produce concrete types: `if x == null then "was null" else 42`.
@@ -5520,10 +5524,10 @@ fn wrapper_foldl_like_nixpkgs() {
 fn narrow_hasattr_then_field_access() {
     let nix = r#"x: if x ? name then x.name else "default""#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    // Then-branch: x.name (unconstrained field var → bottom in positive pos).
-    // Else-branch: "default" (string). Union collapses to string.
-    assert_eq!(body, expected_ty!(String), "body should be string");
+    assert_eq!(
+        ty.to_string(),
+        "({ name: a, ... } | ~{ name: b, ... }) -> a | string"
+    );
 }
 
 /// Chained hasattr: `if x ? a then x.a else if x ? b then x.b else null`.
@@ -5532,14 +5536,8 @@ fn narrow_hasattr_then_field_access() {
 fn narrow_hasattr_chained() {
     let nix = r#"x: if x ? a then x.a else if x ? b then x.b else null"#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    // All field vars are unconstrained → bottom. The else-else is null.
-    // Union of bottom | bottom | null = null.
-    assert_eq!(
-        body,
-        expected_ty!(Null),
-        "chained hasattr body should be null"
-    );
+    // Both field vars read into the result, so they merge.
+    assert_eq!(ty.to_string(), "(({ a: a, ... } | ~{ a: b, ... }) & ({ b: a, ... } | { a: c, ... } | ~{ b: d, ... })) -> a | null");
 }
 
 /// `if !(x ? name) then "default" else x.name` — negation flips narrowing,
@@ -5548,11 +5546,9 @@ fn narrow_hasattr_chained() {
 fn narrow_hasattr_negated() {
     let nix = r#"x: if !(x ? name) then "default" else x.name"#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
     assert_eq!(
-        body,
-        expected_ty!(String),
-        "negated hasattr body should be string"
+        ty.to_string(),
+        "({ name: a, ... } | ~{ name: b, ... }) -> a | string"
     );
 }
 
@@ -5666,12 +5662,10 @@ fn narrow_not_hasfield_else_branch_typechecks() {
 fn narrow_not_hasfield_negated_flip() {
     let nix = r#"x: if !(x ? name) then "no-name" else x.name"#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
     // else-branch has HasField narrowing (flipped), so x.name succeeds.
     assert_eq!(
-        body,
-        expected_ty!(String),
-        "negated hasattr flip should work"
+        ty.to_string(),
+        "({ name: a, ... } | ~{ name: b, ... }) -> a | string"
     );
 }
 
@@ -5689,8 +5683,7 @@ fn narrow_not_hasfield_chained_on_param() {
           "default"
     "#};
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(String), "chained hasattr on param");
+    assert_eq!(ty.to_string(), "(({ escaped: a, ... } | ~{ escaped: b, ... }) & ({ unescaped: a, ... } | { escaped: c, ... } | ~{ unescaped: d, ... })) -> a | string");
 }
 
 /// `builtins.hasAttr "field" x` else-branch should also produce
@@ -5729,7 +5722,7 @@ fn narrow_isstring_then_is_string() {
 
 #[test]
 fn narrow_isstring_then_is_string_ret() {
-    let nix = r#"x: if isString x then x else "else case""#;
+    let nix = r#"x: if builtins.isString x then x else "else case""#;
     let ty = get_inferred_root(nix);
     let (_param, body) = unwrap_lambda(&ty);
     assert_eq!(body, expected_ty!(String), "body should be string");
@@ -6016,8 +6009,7 @@ fn narrow_nested_different_pred() {
 fn narrow_isattrs_then_field_access() {
     let nix = r#"x: if isAttrs x then x.name else "default""#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(String), "body should be string");
+    assert_eq!(ty.to_string(), "{ name: a, ... } -> a | string");
 }
 
 /// `builtins.isAttrs x` — qualified form.
@@ -6025,21 +6017,18 @@ fn narrow_isattrs_then_field_access() {
 fn narrow_builtins_isattrs() {
     let nix = r#"x: if builtins.isAttrs x then x.name else "default""#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(String), "body should be string");
+    assert_eq!(
+        ty.to_string(),
+        "({ name: a, ... } | ~{ ... }) -> a | string"
+    );
 }
 
 /// `isAttrs x` then-branch: returning x preserves the attrset constraint.
 #[test]
 fn narrow_isattrs_then_returns_attrset() {
-    let nix = r#"x: if isAttrs x then x else {}"#;
+    let nix = r#"x: if builtins.isAttrs x then x else {}"#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    // Both branches produce attrsets, so the result should be an attrset.
-    assert!(
-        matches!(body.output_ty(), OutputTy::AttrSet(_)),
-        "expected attrset, got: {body}"
-    );
+    assert_eq!(ty.to_string(), "a -> { ... } | {  }");
 }
 
 /// `isList x` narrows x to a list in the then-branch.
@@ -6115,8 +6104,7 @@ fn narrow_islist_inherit_alias() {
 fn narrow_negated_isattrs() {
     let nix = r#"x: if !(isAttrs x) then "not an attrset" else x.name"#;
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(body, expected_ty!(String), "body should be string");
+    assert_eq!(ty.to_string(), "{ name: a, ... } -> a | string");
 }
 
 // ==============================================================================
@@ -6821,11 +6809,9 @@ fn narrow_let_binding_under_null_guard() {
     "#};
     let ty = get_inferred_root(nix);
     // Should succeed without error — x is narrowed to non-null in the let.
-    let (_param, body) = unwrap_lambda(&ty);
     assert_eq!(
-        body,
-        expected_ty!(String),
-        "let binding under null guard should succeed, got: {body}"
+        ty.to_string(),
+        "{ x?: { name: a, ... } | null } -> a | string"
     );
 }
 
@@ -6854,12 +6840,10 @@ fn narrow_nested_let_bindings() {
         else "null"
     "#};
     let ty = get_inferred_root(nix);
-    let (_param, body) = unwrap_lambda(&ty);
     // Should succeed: x is narrowed to non-null and has `name` field.
     assert_eq!(
-        body,
-        expected_ty!(String),
-        "nested narrowing with let binding should succeed, got: {body}"
+        ty.to_string(),
+        "({ name: a, ... } | null | ~{ name: b, ... }) -> a | string"
     );
 }
 
@@ -7749,6 +7733,36 @@ fn stub_polymorphic_fresh_instantiation() {
     // instantiation of `a`, so string and bool don't unify.
     let (_module, result) = check_str_with_aliases(nix_src, &registry);
     result.expect("stub polymorphic function should not produce type errors");
+}
+
+/// Calling a polymorphic stub on a param links the param to the result.
+#[test]
+fn stub_polymorphic_call_on_param_display() {
+    let cases = [
+        ("r -> r", "a -> a"),
+        ("r -> [r]", "a -> [a]"),
+        ("(r & { x: int, ... }) -> r", "(a & { x: int, ... }) -> a"),
+        ("r -> Partial(r)", "a -> Partial(a)"),
+        (
+            "(r & { _: a, ... }) -> Map(r, k -> v -> a)",
+            "(a & { _: b, ... }) -> Map(a, c -> d -> b)",
+        ),
+    ];
+    for (sig, expected) in cases {
+        let registry = registry_from_tix(&format!("val i :: {sig};"));
+        let ty = get_inferred_root_with_aliases("x: i x", &registry);
+        assert_eq!(ty.to_string(), expected, "stub {sig}");
+    }
+}
+
+/// `builtins.mapAttrs` over a param shows the param as the Map source.
+#[test]
+fn map_attrs_on_param_display() {
+    let ty = get_inferred_root(r#"x: builtins.mapAttrs (k: v: "s") x"#);
+    assert_eq!(
+        ty.to_string(),
+        "(a & { _: b, ... }) -> Map(a, c -> d -> string)"
+    );
 }
 
 /// Same as above but using `rec { ... }` to match the nixpkgs lib/strings.nix
@@ -10858,7 +10872,7 @@ fn stub_predicate_types_field_reads() {
 
     let root =
         get_inferred_root_with_aliases("x: if isCommand x then x._nargs.name else 0", &registry);
-    assert!(root.to_string().ends_with("-> int | string"), "{root}");
+    assert!(root.to_string().ends_with("-> a | int | string"), "{root}");
 
     let (_, result) =
         check_str_with_aliases("x: if isCommand x then x._nargs.name + 1 else 0", &registry);
