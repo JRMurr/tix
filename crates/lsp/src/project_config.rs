@@ -251,7 +251,9 @@ fn load_stub_entry(
         let path = config_dir.join(entry);
         let source = std::fs::read_to_string(&path)
             .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-        registry.load_context_stubs(&source).map(Arc::new)?
+        registry
+            .load_context_stubs_with_path(&source, &path)
+            .map(Arc::new)?
     };
 
     // Warn on silent misconfiguration: a stub file with only type aliases
