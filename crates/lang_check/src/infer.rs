@@ -1015,40 +1015,17 @@ impl CheckCtx<'_> {
 
         // Guard against stack overflow on deeply nested type graphs.
         lang_ast::stack::with_stack(|| {
-            // For polymorphic variables and structural concrete types, clone to
-            // release the borrow on storage before calling &mut self methods.
+            // Polymorphic variables: the fast path above returned the rest.
+            if self.types.storage.get_var(ty_id).is_some() {
+                return self.extrude_var(ty_id, ex);
+            }
+
+            // Clone to release the borrow on storage before calling &mut
+            // self methods.
             let entry = self.types.storage.get(ty_id).clone();
 
             match entry {
-                TypeEntry::Variable(ref v) if v.level >= ex.floor => {
-                    // This variable was bound at a deeper level — it's polymorphic.
-                    // However, if it has been pinned to a concrete type (has the same
-                    // concrete type as both a direct lower and upper bound), it was
-                    // fully resolved by e.g. overload resolution. Extrude the concrete
-                    // type instead of creating a fresh variable, to avoid losing the
-                    // resolved type information.
-                    if let Some(pinned) = self.types.find_pinned_concrete(v) {
-                        // Insert into cache so deferred overload re-instantiation
-                        // can find this var was extruded.
-                        let concrete_id = self.alloc_concrete(pinned);
-                        let result = self.extrude_inner(concrete_id, ex);
-                        ex.cache.insert(ty_id, result);
-                        return result;
-                    }
-
-                    // Truly polymorphic — create a fresh variable at the current level.
-                    let lower = v.lower_bounds.clone();
-                    let upper = v.upper_bounds.clone();
-                    let fresh = self.new_var();
-                    ex.cache.insert(ty_id, fresh);
-                    self.freshen_var(ty_id, fresh, lower, upper, ex);
-
-                    fresh
-                }
-                TypeEntry::Variable(_) => {
-                    // Non-polymorphic variables are handled by the fast path above.
-                    unreachable!()
-                }
+                TypeEntry::Variable(_) => unreachable!("handled above"),
                 TypeEntry::Concrete(mut ty) => {
                     // Lambda, AttrSet and Named can close a cycle (compaction
                     // pins variables of recursive types, e.g. `let self = {
@@ -1124,6 +1101,38 @@ impl CheckCtx<'_> {
         })
     }
 
+    /// Extrude a polymorphic variable: a fresh copy of it, or the type it
+    /// is pinned to.
+    fn extrude_var(&mut self, ty_id: TyId, ex: &mut Extrusion) -> TyId {
+        let TypeEntry::Variable(v) = self.types.storage.get(ty_id) else {
+            unreachable!("extrude_var called on a concrete type")
+        };
+        // Links to this scheme's earlier copies don't count (see
+        // `freshen_var`).
+        let upper = self.types.storage.upper_bounds_below(ty_id, ex.end);
+
+        // If it has been pinned to a concrete type (has the same concrete
+        // type as both a direct lower and upper bound), it was fully resolved
+        // by e.g. overload resolution. Extrude the concrete type instead of
+        // creating a fresh variable, to avoid losing the resolved type.
+        if let Some(pinned) = self.types.pinned_prim(&v.lower_bounds, upper) {
+            // Insert into cache so deferred overload re-instantiation
+            // can find this var was extruded.
+            let concrete_id = self.alloc_concrete(pinned);
+            let result = self.extrude_inner(concrete_id, ex);
+            ex.cache.insert(ty_id, result);
+            return result;
+        }
+
+        // Truly polymorphic — create a fresh variable at the current level.
+        let lower = v.lower_bounds.clone();
+        let upper = upper.into();
+        let fresh = self.new_var();
+        ex.cache.insert(ty_id, fresh);
+        self.freshen_var(ty_id, fresh, lower, upper, ex);
+        fresh
+    }
+
     /// Mark a concrete type as unchanged during extrusion: cache it as
     /// identity-mapped and mark variable-free. Returns the original TyId
     /// for use in early-return.
@@ -1148,7 +1157,9 @@ impl CheckCtx<'_> {
     /// `x <: original` is recorded only on `x`'s side. Links are not copied
     /// into later copies, which would make each use site feed the others.
     /// Once a scheme's group is done, constraints only add lower bounds to
-    /// its variables, so the upper bounds allocated after it are links.
+    /// its variables, so the upper bounds allocated after it are links. The
+    /// caller leaves those out up front (`upper_bounds_below`), so n uses
+    /// don't each rescan the links of all earlier ones.
     fn freshen_var(
         &mut self,
         original: TyId,
@@ -1173,7 +1184,7 @@ impl CheckCtx<'_> {
         }
 
         if ex.mode == ExtrudeMode::Instance {
-            self.types.storage.add_upper_bound(original, fresh);
+            self.types.storage.add_link(original, fresh);
         }
     }
 

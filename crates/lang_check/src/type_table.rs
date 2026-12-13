@@ -528,9 +528,13 @@ impl TypeTable {
     /// (Lambda, List, AttrSet) may contain distinct sub-allocations that need
     /// proper extrusion, even if the outer constructors match.
     pub fn find_pinned_concrete(&self, v: &TypeVariable) -> Option<Ty<TyId>> {
+        self.pinned_prim(&v.lower_bounds, &v.upper_bounds)
+    }
+
+    /// [`Self::find_pinned_concrete`] over the given bound lists.
+    pub fn pinned_prim(&self, lower: &[TyId], upper: &[TyId]) -> Option<Ty<TyId>> {
         // Collect primitive types from direct lower bounds.
-        let lower_prims: Vec<_> = v
-            .lower_bounds
+        let lower_prims: Vec<_> = lower
             .iter()
             .filter_map(|&lb| {
                 if let TypeEntry::Concrete(ty @ Ty::Primitive(_)) = self.storage.get(lb) {
@@ -540,9 +544,12 @@ impl TypeTable {
                 }
             })
             .collect();
+        if lower_prims.is_empty() {
+            return None;
+        }
 
         // Check if any of those also appear as a direct upper bound.
-        for &ub in &v.upper_bounds {
+        for &ub in upper {
             if let TypeEntry::Concrete(ub_ty @ Ty::Primitive(_)) = self.storage.get(ub) {
                 if lower_prims.contains(ub_ty) {
                     return Some(ub_ty.clone());
