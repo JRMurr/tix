@@ -128,7 +128,11 @@ pub fn type_exports(db: &dyn Db, file: SourceFile) -> TypeExports {
         return TypeExports::Exports(Arc::default());
     }
 
-    let data = module_data(db, file);
+    // Type-import targets are mostly closed: lower them without memoizing.
+    with_module(db, file, |data| exports_of(db, file, data))
+}
+
+fn exports_of(db: &dyn Db, file: SourceFile, data: &ModuleData) -> TypeExports {
     let raw = lang_check::extract_type_exports(&data.module);
     let typeof_targets = lang_check::find_typeof_targets(&raw);
     if typeof_targets.is_empty() {
@@ -401,7 +405,7 @@ fn type_imports(
         if let TypeExports::Exports(exports) = with_stack(|| type_exports(db, target)) {
             if !exports.is_empty() {
                 res.imported_type_exports
-                    .insert(canonical.clone(), (**exports).clone());
+                    .insert(canonical.clone(), Arc::clone(exports));
             }
         }
 

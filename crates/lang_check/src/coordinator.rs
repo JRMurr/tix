@@ -136,8 +136,7 @@ fn take_cycle_hit(path: &Path) -> bool {
 /// Resolved cross-file type references for one file.
 #[derive(Default)]
 pub struct TypeImportResolution {
-    pub imported_type_exports:
-        HashMap<PathBuf, HashMap<smol_str::SmolStr, comment_parser::ParsedTy>>,
+    pub imported_type_exports: crate::ImportedTypeExports,
     pub typeof_import_types: HashMap<PathBuf, OwnedTy>,
     /// Cyclic type imports, one per offending path.
     pub errors: Vec<ImportError>,
@@ -471,7 +470,8 @@ impl InferenceCoordinator {
             if let Some(provider) = syntax_provider {
                 if let Some(exports) = self.demand_type_exports(&canonical, provider) {
                     if !exports.is_empty() {
-                        res.imported_type_exports.insert(canonical.clone(), exports);
+                        res.imported_type_exports
+                            .insert(canonical.clone(), Arc::new(exports));
                     }
                 }
             }

@@ -280,6 +280,31 @@ fn import_signatures_memoize_no_syntax() {
     }
 }
 
+/// Like `import_signatures_memoize_no_syntax`, for doc-comment type imports.
+#[test]
+fn type_exports_memoize_no_syntax() {
+    let mut fx = Fixture::new(&[
+        (
+            "main.nix",
+            "let /** type: v :: import(\"./types.nix\").Point */ v = { x = 1; }; in v",
+        ),
+        ("types.nix", "/** type Point = { x: int }; */\n{ }"),
+    ]);
+    let main = fx.open("main.nix");
+    let result = fx.db.check(&main).expect("main is open");
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+
+    let events = fx.log.take();
+    let describe = fx.describe(&events);
+    assert!(fx.ran(&events, "type_exports", "types.nix"), "{describe:?}");
+    for query in [PARSE, SYNTAX] {
+        assert!(
+            !fx.ran(&events, query, "types.nix"),
+            "{query}: {describe:?}"
+        );
+    }
+}
+
 /// Fields of a.nix in `reexport_shares_import_signature`.
 const IMPORTED_FIELDS: usize = 200;
 

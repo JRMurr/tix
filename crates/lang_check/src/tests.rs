@@ -9913,7 +9913,7 @@ fn import_type_constrains() {
     exports.insert(smol_str::SmolStr::from("Config"), config_ty);
 
     let mut imported_exports = rustc_hash::FxHashMap::default();
-    imported_exports.insert(PathBuf::from("/a.nix"), exports);
+    imported_exports.insert(PathBuf::from("/a.nix"), Arc::new(exports));
 
     // File B: annotate x with import("/a.nix").Config, but x = "hello" (string)
     let nix = indoc! {r#"
@@ -9960,7 +9960,7 @@ fn import_type_basic() {
     exports.insert(smol_str::SmolStr::from("MyInt"), config_ty);
 
     let mut imported_exports = rustc_hash::FxHashMap::default();
-    imported_exports.insert(PathBuf::from("/a.nix"), exports);
+    imported_exports.insert(PathBuf::from("/a.nix"), Arc::new(exports));
 
     let nix = indoc! {r#"
         let
