@@ -1114,6 +1114,47 @@ test_case!(
     { "a": Int, "b": String }
 );
 
+// Each `builtins.f` use gets its own copy of `f`'s type vars.
+test_case!(
+    builtin_select_polymorphic,
+    "{ a = builtins.head [1]; b = builtins.head [''x'']; }",
+    { "a": Int, "b": String }
+);
+#[test]
+fn builtin_select_default() {
+    let ty = get_inferred_root("builtins.length or null");
+    assert_eq!(ty.to_string(), "([a] -> int) | null");
+}
+test_case!(builtin_select_unknown, "builtins.notABuiltin", (# 0));
+test_case!(
+    builtin_select_shadowed,
+    "let builtins = { length = 1; }; in builtins.length",
+    Int
+);
+
+/// Slots `src` allocates during inference.
+fn type_slots(src: &str) -> usize {
+    let (_, result) = check_str(src);
+    result.expect("inference should succeed").type_slots
+}
+
+// Regression: every `builtins` reference synthesized the whole builtins
+// record (~250 slots); `builtins.f` only needs `f`.
+#[test]
+fn builtin_select_synthesizes_one_field() {
+    let per_use = |call: &str| {
+        let once = type_slots(&format!("[ ({call} 1) ]"));
+        let twice = type_slots(&format!("[ ({call} 1) ({call} 2) ]"));
+        twice - once
+    };
+    let qualified = per_use("builtins.toString");
+    let bare = per_use("toString");
+    assert!(
+        qualified < bare + 10,
+        "builtins.toString used {qualified} slots per use, bare toString {bare}"
+    );
+}
+
 // ==============================================================================
 // Number-based partial resolution for arithmetic ops
 // ==============================================================================

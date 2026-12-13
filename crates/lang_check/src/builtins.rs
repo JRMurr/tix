@@ -262,8 +262,20 @@ impl CheckCtx<'_> {
         }
     }
 
+    /// `builtins.<name>`'s type, if `name` is a modeled builtin.
+    pub(crate) fn builtins_field(&mut self, name: &str) -> Option<Result<TyId, InferenceError>> {
+        ALL_BUILTIN_NAMES
+            .contains(&name)
+            .then(|| self.synthesize_builtin(name))
+    }
+
     /// Synthesize the `builtins` attrset containing all known builtins as fields.
     pub(crate) fn synth_builtins_attrset(&mut self) -> Result<TyId, InferenceError> {
+        let record = self.synth_builtins_record()?;
+        Ok(self.alloc_concrete(Ty::AttrSet(record)))
+    }
+
+    pub(crate) fn synth_builtins_record(&mut self) -> Result<AttrSetTy<TyId>, InferenceError> {
         let mut fields = BTreeMap::new();
         for &name in ALL_BUILTIN_NAMES {
             let ty = self.synthesize_builtin(name)?;
@@ -272,12 +284,12 @@ impl CheckCtx<'_> {
         // open: true — builtins we don't model yet are still accessible
         // (as fresh vars via dyn_ty).
         let dyn_var = self.new_var();
-        Ok(self.alloc_concrete(Ty::AttrSet(AttrSetTy {
+        Ok(AttrSetTy {
             fields,
             dyn_ty: Some(dyn_var),
             open: true,
             extras: Default::default(),
-        })))
+        })
     }
 
     // =========================================================================

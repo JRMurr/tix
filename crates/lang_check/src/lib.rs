@@ -1120,6 +1120,10 @@ pub struct CheckCtx<'db> {
     /// its `scheme_refs`. The scheme itself also carries every use's bounds.
     scheme_shown: FxHashMap<NameId, TyId>,
 
+    /// One unconstrained `builtins` record, the base of what the
+    /// `builtins` references a select skipped show (see `scheme_refs`).
+    builtins_shown: Option<lang_ty::AttrSetTy<TyId>>,
+
     /// Operation counter for periodic RSS checks. Incremented in
     /// constrain() (the main hotspot for cascading work). Checked every
     /// RSS_CHECK_INTERVAL operations to avoid excessive procfs reads.
@@ -1214,6 +1218,7 @@ impl<'db> CheckCtx<'db> {
             pre_annotated_params: FxHashSet::default(),
             scheme_refs: FxHashMap::default(),
             scheme_shown: FxHashMap::default(),
+            builtins_shown: None,
             op_counter: 0,
             bailed_out: false,
             rss_limit_mb: None,

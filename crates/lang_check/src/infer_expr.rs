@@ -380,7 +380,11 @@ impl CheckCtx<'_> {
                 attrpath,
                 default_expr,
             } => {
-                let (set_ty, attrpath) = match self.select_scheme_field(set, &attrpath)? {
+                let field = match self.select_scheme_field(set, &attrpath)? {
+                    Some(field) => Some(field),
+                    None => self.select_builtins_field(set, &attrpath)?,
+                };
+                let (set_ty, attrpath) = match field {
                     Some((field, depth)) => (field, &attrpath[depth..]),
                     None => (self.infer_expr(set)?, &attrpath[..]),
                 };
@@ -607,6 +611,66 @@ impl CheckCtx<'_> {
             self.infer_expr(attr)?;
         }
         Ok(Some((field, depth)))
+    }
+
+    /// `builtins.f`: just `f`'s type, and one key consumed. Synthesizing the
+    /// whole `builtins` record per reference costs ~250 slots; `builtins`
+    /// itself is left uncopied.
+    fn select_builtins_field(
+        &mut self,
+        set: ExprId,
+        attrpath: &[ExprId],
+    ) -> Result<Option<(TyId, usize)>, LocatedError> {
+        if !self.is_builtins_ref(set) {
+            return Ok(None);
+        }
+        let Some(&attr) = attrpath.first() else {
+            return Ok(None);
+        };
+        let Expr::Literal(Literal::String(key)) = &self.module[attr] else {
+            return Ok(None);
+        };
+        let key = key.clone();
+        let Some(field) = self.builtins_field(&key) else {
+            return Ok(None);
+        };
+        let field = field.map_err(|err| self.locate_err(err))?;
+
+        if self.inferred_exprs.insert(set) {
+            let shown = self
+                .builtins_shown(key, field)
+                .map_err(|err| self.locate_err(err))?;
+            self.scheme_refs.insert(set, shown);
+        }
+        self.infer_expr(attr)?;
+        Ok(Some((field, 1)))
+    }
+
+    /// Whether `e` references the global `builtins`, not a shadowing binding.
+    fn is_builtins_ref(&self, e: ExprId) -> bool {
+        let Expr::Reference(name) = &self.module[e] else {
+            return false;
+        };
+        match self.name_res.get(e) {
+            Some(ResolveResult::Builtin(builtin)) => *builtin == "builtins",
+            None => name == "builtins",
+            Some(_) => false,
+        }
+    }
+
+    /// The type a skipped `builtins` reference shows: one shared record of
+    /// unconstrained builtins, with the selected `key` swapped for `field`.
+    fn builtins_shown(&mut self, key: SmolStr, field: TyId) -> Result<TyId, crate::InferenceError> {
+        let mut record = match &self.builtins_shown {
+            Some(record) => record.clone(),
+            None => {
+                let record = self.synth_builtins_record()?;
+                self.builtins_shown = Some(record.clone());
+                record
+            }
+        };
+        record.fields.insert(key, field);
+        Ok(self.alloc_concrete(Ty::AttrSet(record)))
     }
 
     fn infer_reference(&mut self, e: ExprId, var_name: &SmolStr) -> Result<TyId, LocatedError> {
