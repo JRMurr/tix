@@ -121,6 +121,23 @@ let
     }
   );
 
+  # The batch-only CLI (`--no-default-features`, no `tix lsp`) must keep
+  # compiling and must not link the LSP stack.
+  rustBatchOnly = craneLib.cargoClippy (
+    checkArgs
+    // {
+      pname = "tix-batch-only";
+      cargoArtifacts = checkArtifacts;
+      cargoClippyExtraArgs = "-p cli --no-default-features -- -D warnings";
+      postBuild = ''
+        if cargo tree --offline -p cli --no-default-features -e normal | grep -E 'salsa|lsp-server|tix-lsp'; then
+          echo "batch-only cli links the LSP stack" >&2
+          exit 1
+        fi
+      '';
+    }
+  );
+
   # Full LSP golden responses over the `test/` fixtures. CI builds this for
   # every commit and cachix keeps it, so `dev golden-diff <rev>` fetches a
   # revision's responses instead of building it. Records only: the manifest
@@ -157,5 +174,6 @@ in
     clippy = rustClippy;
     tests = rustTests;
     golden = rustGolden;
+    batch-only = rustBatchOnly;
   };
 }
