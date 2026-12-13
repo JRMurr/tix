@@ -4155,6 +4155,122 @@ fn context_args_preserve_alias_provenance() {
     }
 }
 
+/// The body type of a context-arg module, failing on any error.
+fn context_body(src: &str) -> String {
+    let (_, result) = check_str_with_context(src, nixos_context_args());
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| !d.kind.is_warning())
+        .map(|d| d.kind.to_string())
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let ty = get_inferred_root_with_context(src, nixos_context_args());
+    match ty.output_ty() {
+        OutputTy::Lambda { body, .. } => ty.arena.display(*body).to_string(),
+        _ => panic!("expected lambda type, got: {ty}"),
+    }
+}
+
+/// Each use of a context arg's polymorphic field gets its own instance.
+#[test]
+fn context_arg_field_instantiated_per_use() {
+    let body = context_body(indoc! { r#"
+        { lib, ... }:
+        let
+          pins = lib.optional true { workspace = "1"; monitor = "m"; };
+          pads = lib.optional true { workspace = "t"; class = "k"; };
+        in map (sp: sp.class) pads
+    "# });
+    assert_eq!(body, "[string]");
+}
+
+/// Names resolved through `with <context arg>` are instantiated per lookup.
+#[test]
+fn with_context_arg_instantiated_per_lookup() {
+    let body = context_body(indoc! { r#"
+        { lib, ... }:
+        with lib;
+        let
+          a = optional true 1;
+          b = optional true "s";
+        in b
+    "# });
+    assert_eq!(body, "[string]");
+}
+
+/// Upper bound on type slots one `lib.f` reference may allocate: the field
+/// is copied, not the whole `Lib` record (thousands of slots).
+const MAX_SLOTS_PER_REF: usize = 60;
+
+/// Average type slots allocated per reference in `body(n)`, a context-arg
+/// module with `n` references.
+fn slots_per_ref(body: impl Fn(usize) -> String) -> usize {
+    const BASE: usize = 10;
+    let slots = |n: usize| {
+        let (_, result) = check_str_with_context(&body(n), nixos_context_args());
+        result.inference.expect("inference succeeds").type_slots
+    };
+    (slots(2 * BASE) - slots(BASE)) / BASE
+}
+
+fn bindings(n: usize, value: impl Fn(usize) -> String) -> String {
+    (0..n).map(|i| format!("x{i} = {}; ", value(i))).collect()
+}
+
+/// Selecting a field of a generalized record copies only that field.
+#[test]
+fn select_on_scheme_copies_only_the_field() {
+    let per_ref = slots_per_ref(|n| {
+        let lets = bindings(n, |i| format!("lib.id {i}"));
+        format!("{{ lib, ... }}: let {lets} in 1")
+    });
+    assert!(per_ref < MAX_SLOTS_PER_REF, "{per_ref} slots per `lib.id`");
+}
+
+/// A lookup through `with lib;` copies only the looked-up field.
+#[test]
+fn with_lookup_copies_only_the_field() {
+    let per_ref = slots_per_ref(|n| {
+        let lets = bindings(n, |i| format!("id {i}"));
+        format!("{{ lib, ... }}: with lib; let {lets} in 1")
+    });
+    assert!(per_ref < MAX_SLOTS_PER_REF, "{per_ref} slots per `id`");
+}
+
+/// A reference whose select copied only one field still has a type: the
+/// scheme, as hover on `lib` in `lib.id 1` shows.
+#[test]
+fn scheme_reference_keeps_its_type() {
+    let src = "{ lib, ... }: lib.id 1";
+    let (module, result) = check_str_with_context(src, nixos_context_args());
+    let inference = result.inference.expect("inference succeeds");
+    let lib_ref = module
+        .exprs()
+        .find(|(_, e)| matches!(e, Expr::Reference(name) if name == "lib"))
+        .map(|(id, _)| id)
+        .expect("`lib` reference");
+    let ty = inference.expr_ty_map[lib_ref];
+    assert_eq!(inference.arena.display(ty).to_string(), "Lib");
+}
+
+// Names resolved through `with <poly let binding>` are instantiated per lookup.
+test_case!(
+    with_poly_binding_instantiated_per_lookup,
+    "
+    let
+      lib = { optional = c: x: if c then [ x ] else [ ]; };
+    in
+    with lib;
+    let
+      a = optional true 1;
+      b = optional true \"s\";
+    in b
+    ",
+    [String]
+);
+
 /// Context args should type `config` as an open attrset.
 #[test]
 fn context_args_config_is_open_attrset() {

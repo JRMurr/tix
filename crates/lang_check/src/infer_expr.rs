@@ -380,7 +380,10 @@ impl CheckCtx<'_> {
                 attrpath,
                 default_expr,
             } => {
-                let set_ty = self.infer_expr(set)?;
+                let (set_ty, attrpath) = match self.select_scheme_field(set, &attrpath)? {
+                    Some((field, depth)) => (field, &attrpath[depth..]),
+                    None => (self.infer_expr(set)?, &attrpath[..]),
+                };
 
                 // When a default expression is present (`x.field or default`),
                 // mark each field access as optional so that missing fields
@@ -539,6 +542,73 @@ impl CheckCtx<'_> {
         }
     }
 
+    /// The type of a `with` env for one name lookup through it. An env that
+    /// names a generalized binding (`with lib;`) is instantiated per lookup,
+    /// so two lookups don't share its type variables.
+    fn with_env_ty(&mut self, env: ExprId) -> TyId {
+        self.poly_reference(env)
+            .and_then(|name| self.instantiate_name(name))
+            .unwrap_or_else(|| self.ty_for_expr(env))
+    }
+
+    /// The type `name`'s skipped references display: a copy of its scheme
+    /// made once and never constrained.
+    fn scheme_shown(&mut self, name: NameId) -> TyId {
+        if let Some(&shown) = self.scheme_shown.get(&name) {
+            return shown;
+        }
+        let scheme = self.poly_type_env[name];
+        let shown = self.instantiate_scheme(scheme);
+        self.scheme_shown.insert(name, shown);
+        shown
+    }
+
+    /// The generalized name `e` references, unless narrowed here.
+    fn poly_reference(&self, e: ExprId) -> Option<NameId> {
+        let Expr::Reference(_) = &self.module[e] else {
+            return None;
+        };
+        let &ResolveResult::Definition(name) = self.name_res.get(e)? else {
+            return None;
+        };
+        if self.narrow_overrides.contains_key(&name) {
+            return None;
+        }
+        self.poly_type_env.contains_idx(name).then_some(name)
+    }
+
+    /// `x.a.b` with `x` generalized: a copy of the field the static keys
+    /// reach, and how many keys that took. `x` itself is left uncopied and
+    /// shows the scheme.
+    fn select_scheme_field(
+        &mut self,
+        set: ExprId,
+        attrpath: &[ExprId],
+    ) -> Result<Option<(TyId, usize)>, LocatedError> {
+        let Some(name) = self.poly_reference(set) else {
+            return Ok(None);
+        };
+        let keys: Vec<SmolStr> = attrpath
+            .iter()
+            .map_while(|&attr| match &self.module[attr] {
+                Expr::Literal(Literal::String(key)) => Some(key.clone()),
+                _ => None,
+            })
+            .collect();
+        let Some((field, depth)) = self.instantiate_field(name, &keys) else {
+            return Ok(None);
+        };
+
+        if self.inferred_exprs.insert(set) {
+            let shown = self.scheme_shown(name);
+            self.scheme_refs.insert(set, shown);
+        }
+        for &attr in &attrpath[..depth] {
+            self.infer_expr(attr)?;
+        }
+        Ok(Some((field, depth)))
+    }
+
     fn infer_reference(&mut self, e: ExprId, var_name: &SmolStr) -> Result<TyId, LocatedError> {
         match self.name_res.get(e) {
             None => {
@@ -604,7 +674,14 @@ impl CheckCtx<'_> {
                             Expr::With { env, .. } => *env,
                             _ => unreachable!("WithExprs should reference With nodes"),
                         };
-                        let env_ty = self.ty_for_expr(env_id);
+                        // `with lib;`: copy just the looked-up field.
+                        let field = self.poly_reference(env_id).and_then(|name| {
+                            self.instantiate_field(name, std::slice::from_ref(var_name))
+                        });
+                        if let Some((field, _)) = field {
+                            return Ok(field);
+                        }
+                        let env_ty = self.with_env_ty(env_id);
                         let value_ty = self.new_var();
                         let field_attr =
                             self.alloc_single_field_open_attrset(var_name.clone(), value_ty);
@@ -625,7 +702,7 @@ impl CheckCtx<'_> {
                             Expr::With { env, .. } => *env,
                             _ => unreachable!("WithExprs should reference With nodes"),
                         };
-                        let env_ty = self.ty_for_expr(env_id);
+                        let env_ty = self.with_env_ty(env_id);
                         let value_ty = self.new_var();
 
                         // Mark the field as optional so a closed attrset without

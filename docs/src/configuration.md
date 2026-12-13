@@ -52,6 +52,8 @@ When a file matches a context, tix automatically types the module's function par
 
 Gets `config`, `lib`, and `pkgs` typed according to the context's stubs, without any doc comment annotations in the file.
 
+Generic functions in those stubs are instantiated per use, as for a `let`-bound function: `lib.optional true 1` and `lib.optional true "s"` in one file don't constrain each other. The same holds for names found through `with lib;`.
+
 ### callPackage / dependency-injected files
 
 For files loaded via `callPackage` or `import` that take a package set as their parameter:
