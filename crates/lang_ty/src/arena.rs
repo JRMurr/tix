@@ -1001,14 +1001,17 @@ impl OwnedTy {
 
     /// Copy with vars renamed `a`, `b`, ... in order of first appearance, so
     /// displays don't expose inference-internal var indices.
+    /// An `Extern` root (a frozen import or context arg) is normalized as
+    /// the node it stands for.
     pub fn normalized(&self) -> OwnedTy {
-        if !self.arena.needs_var_normalization(self.root) {
+        let src = self.through_externs();
+        if !src.arena.needs_var_normalization(src.root) {
             return self.clone();
         }
 
         let mut arena = TypeArena::new();
         let mut cache = FxHashMap::default();
-        let local = import_from_arena(&mut arena, &self.arena, self.root, &mut cache);
+        let local = import_from_arena(&mut arena, &src.arena, src.root, &mut cache);
         let root = arena.normalize_vars(local);
         OwnedTy::new(Arc::new(arena), root)
     }

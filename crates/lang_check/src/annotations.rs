@@ -7,6 +7,7 @@
 // knot tying, frozen import wrapping, and annotation-bound propagation.
 // Split out of lib.rs; all methods are on CheckCtx.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -459,8 +460,13 @@ impl CheckCtx<'_> {
 
     /// Resolve type-level operators (Param, Return, FieldAccess) by expanding
     /// aliases and destructuring at the ParsedTy level. Depth-guarded to 20.
-    pub(crate) fn resolve_type_operators(&self, ty: &ParsedTy) -> ParsedTy {
-        self.resolve_type_operators_inner(ty, 0)
+    pub(crate) fn resolve_type_operators<'a>(&self, ty: &'a ParsedTy) -> Cow<'a, ParsedTy> {
+        match ty {
+            ParsedTy::Param(_) | ParsedTy::Return(_) | ParsedTy::FieldAccess(..) => {
+                Cow::Owned(self.resolve_type_operators_inner(ty, 0))
+            }
+            _ => Cow::Borrowed(ty),
+        }
     }
 
     pub(crate) fn resolve_type_operators_inner(&self, ty: &ParsedTy, depth: usize) -> ParsedTy {
@@ -526,12 +532,12 @@ impl CheckCtx<'_> {
     /// "instance" — analogous to polymorphic instantiation.
     pub(crate) fn intern_fresh_ty(&mut self, ty: ParsedTy) -> TyId {
         let mut st = AliasInternState::default();
-        self.intern_fresh_ty_inner(ty, &mut st)
+        self.intern_fresh_ty_inner(&ty, &mut st)
     }
 
     pub(crate) fn intern_fresh_ty_inner(
         &mut self,
-        ty: ParsedTy,
+        ty: &ParsedTy,
         st: &mut AliasInternState,
     ) -> TyId {
         self.intern_fresh_ty_bound(ty, HashMap::default(), st)
@@ -541,14 +547,14 @@ impl CheckCtx<'_> {
     /// parameterized alias's params) stand for the given types.
     fn intern_fresh_ty_bound(
         &mut self,
-        ty: ParsedTy,
+        ty: &ParsedTy,
         bound: HashMap<TypeVarValue, TyId>,
         st: &mut AliasInternState,
     ) -> TyId {
         // Pre-resolve type operators (Param, Return, FieldAccess) at the
         // ParsedTy level before interning. This expands aliases and
         // destructures types so the result is a plain ParsedTy.
-        let ty = self.resolve_type_operators(&ty);
+        let ty = self.resolve_type_operators(ty);
 
         // Generic vars get one fresh variable per instance. Alias references
         // are resolved lazily during the walk (see `intern_alias_ref`) so that
@@ -582,7 +588,7 @@ impl CheckCtx<'_> {
     pub(crate) fn intern_alias_ref(
         &mut self,
         key: AliasKey,
-        body: ParsedTy,
+        body: &ParsedTy,
         st: &mut AliasInternState,
         memo: &mut HashMap<AliasKey, TyId>,
     ) -> TyId {
@@ -633,7 +639,7 @@ impl CheckCtx<'_> {
             .collect();
         let key = AliasKey::Applied(Box::new(base), args.to_vec());
         self.intern_alias(key, display, st, memo, |this, st| {
-            this.intern_fresh_ty_bound(body, bound, st)
+            this.intern_fresh_ty_bound(&body, bound, st)
         })
     }
 
@@ -760,7 +766,10 @@ impl CheckCtx<'_> {
                 if name == "Any" && self.type_aliases.get("Any").is_none() {
                     return self.new_var();
                 }
-                if let Some(body) = self.type_aliases.get(name).cloned() {
+                // Borrow the body through our own handle on the registry:
+                // stub aliases like `Pkgs` are large to clone.
+                let aliases = Arc::clone(&self.type_aliases);
+                if let Some(body) = aliases.get(name) {
                     // A parameterized alias needs arguments (reported by
                     // `report_alias_app_errors`).
                     if !body.alias_params().is_empty() {
@@ -969,7 +978,7 @@ impl CheckCtx<'_> {
                     if let Some(exports) = self.imported_type_exports.get(&resolved) {
                         if let Some(alias_body) = exports.get(name.as_str()).cloned() {
                             let key = AliasKey::Imported(resolved, name.clone());
-                            return self.intern_alias_ref(key, alias_body, st, memo);
+                            return self.intern_alias_ref(key, &alias_body, st, memo);
                         }
                     }
                 }

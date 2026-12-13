@@ -15,6 +15,7 @@ use lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position, Range
 use rowan::ast::AstNode;
 
 use crate::state::FileSnapshot;
+use crate::ty_nav::ty_at;
 
 /// Whether this name kind represents a parameter (genuine polymorphism).
 /// Param/PatField keep letter names; all others use `?` for unknowns.
@@ -64,15 +65,17 @@ pub fn hover(
                 let is_unknown =
                     !is_param_kind(kind) && matches!(inference.arena[ty_ref], OutputTy::TyVar(_));
                 let dc = lang_ty::DisplayConfig::hover();
+                // An `Extern` root stands for a node of a frozen arena.
+                let src = ty_at(&inference.arena, ty_ref).through_externs();
                 let ty_str = if is_param_kind(kind) {
                     inference.arena.display_truncated(ty_ref, &dc)
-                } else if inference.arena.needs_var_normalization(ty_ref) {
+                } else if src.arena.needs_var_normalization(src.root) {
                     // Import only the displayed subtree into a small scratch
                     // arena — O(subtree) instead of cloning the whole arena.
                     let mut tmp = lang_ty::TypeArena::new();
                     let mut cache = rustc_hash::FxHashMap::default();
                     let local =
-                        lang_ty::import_from_arena(&mut tmp, &inference.arena, ty_ref, &mut cache);
+                        lang_ty::import_from_arena(&mut tmp, &src.arena, src.root, &mut cache);
                     let normalized = tmp.normalize_replacing_unknown(local);
                     tmp.display_truncated(normalized, &dc)
                 } else {
@@ -135,13 +138,15 @@ pub fn hover(
                 // TypeArena; import the displayed subtree into a small scratch
                 // arena (O(subtree)) instead of cloning the whole shared arena.
                 // Skip entirely when no normalization is needed (common case).
-                let ty_str = if !is_param_ref && !inference.arena.needs_var_normalization(ty_ref) {
+                // An `Extern` root stands for a node of a frozen arena.
+                let src = ty_at(&inference.arena, ty_ref).through_externs();
+                let ty_str = if !is_param_ref && !src.arena.needs_var_normalization(src.root) {
                     inference.arena.display_truncated(ty_ref, &dc)
                 } else {
                     let mut tmp = lang_ty::TypeArena::new();
                     let mut cache = rustc_hash::FxHashMap::default();
                     let local =
-                        lang_ty::import_from_arena(&mut tmp, &inference.arena, ty_ref, &mut cache);
+                        lang_ty::import_from_arena(&mut tmp, &src.arena, src.root, &mut cache);
                     let normalized = if is_param_ref {
                         tmp.normalize_vars(local)
                     } else {

@@ -4143,7 +4143,7 @@ fn context_args_preserve_alias_provenance() {
         .expect("config should have an inferred type");
     let config_ty = RootTy::new(config_ref, inference.arena.clone());
 
-    match config_ty.output_ty() {
+    match config_ty.resolve().output_ty() {
         OutputTy::Named(name, _) => {
             assert_eq!(
                 name.as_str(),
@@ -4153,6 +4153,66 @@ fn context_args_preserve_alias_provenance() {
         }
         other => panic!("config should be Named(\"NixosConfig\", ...), got: {other:?}"),
     }
+}
+
+/// An inner `with` over an open alias-typed record (`Pkgs`) might still
+/// have the name, so the lookup is unresolved, not a missing field.
+#[test]
+fn nested_with_over_open_alias_env_is_not_missing() {
+    // `context_body` fails on any error.
+    context_body("{ pkgs, lib, ... }: with lib; with pkgs; optional true 1");
+}
+
+/// Nested `with`s over a frozen type (a context arg or an import) find
+/// its fields.
+#[test]
+fn nested_with_finds_frozen_field() {
+    assert_eq!(
+        context_body("{ lib, ... }: with lib; with lib; id 1"),
+        "int"
+    );
+}
+
+/// Merging into a frozen alias-typed value (`types.str // { ... }`) sees
+/// the record under the alias.
+#[test]
+fn merge_into_frozen_alias() {
+    let body =
+        context_body(r#"{ lib, ... }: (lib.types.str // { description = "x"; }).description"#);
+    assert_eq!(body, "string");
+}
+
+/// Context arg types are canonicalized once per registry; changing the
+/// aliases they name must not reuse the old form.
+#[test]
+fn context_arg_cache_follows_alias_changes() {
+    let src = "{ lib, ... }: lib.answer";
+    let context = || {
+        let lib = ParsedTy::TyVar(comment_parser::TypeVarValue::Reference("Lib".into()));
+        [(SmolStr::from("lib"), lib)].into_iter().collect()
+    };
+    let body = |registry: &TypeAliasRegistry| {
+        let (module, result) = check_str_with_aliases_and_context(src, registry, context());
+        let inference = result.inference.expect("inference succeeds");
+        let root = RootTy::new(inference.expr_ty_map[module.entry_expr], inference.arena);
+        let OutputTy::Lambda { body, .. } = root.output_ty() else {
+            panic!("expected a lambda, got {root}");
+        };
+        root.child(*body).to_string()
+    };
+    let lib_alias = |field: &str| {
+        let decls = format!("type Lib = {{ answer: {field} }};");
+        comment_parser::parse_tix_file(&decls).expect("valid stub")
+    };
+
+    let mut registry = TypeAliasRegistry::default();
+    registry.load_tix_file(&lib_alias("int"));
+    assert_eq!(body(&registry), "int");
+
+    let before = registry.clone();
+    registry.load_tix_file(&lib_alias("string"));
+    assert_eq!(body(&registry), "string");
+    assert_eq!(body(&before), "int");
 }
 
 /// The body type of a context-arg module, failing on any error.
@@ -4332,7 +4392,7 @@ fn callpackage_context_types_pkgs_parameter_as_alias() {
         .expect("pkgs should have an inferred type");
     let pkgs_ty = RootTy::new(pkgs_ref, inference.arena.clone());
 
-    match pkgs_ty.output_ty() {
+    match pkgs_ty.resolve().output_ty() {
         OutputTy::Named(name, _) => {
             assert_eq!(
                 name.as_str(),
@@ -4415,7 +4475,7 @@ fn callpackage_context_loads_pkgs_from_builtin_stubs_dir() {
     match root_ty.output_ty() {
         OutputTy::Lambda { body, .. } => {
             // The body is just `emilua`, which should be Derivation.
-            match &root_ty.arena[*body] {
+            match root_ty.child(*body).resolve().output_ty() {
                 OutputTy::Named(name, _) => {
                     assert_eq!(
                         name.as_str(),

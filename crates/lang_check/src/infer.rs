@@ -492,31 +492,36 @@ impl CheckCtx<'_> {
             return Ok(());
         };
 
-        // The module system supplies context args, so their stub types'
-        // generics are quantified: each reference instantiates them afresh,
-        // like a let-bound name's.
-        let scheme = self.context_scheme(ctx_ty);
-        self.poly_type_env.insert(name, scheme);
-
-        let instance = self.instantiate_scheme(scheme);
-        self.constrain_equal(instance, name_ty)?;
-
-        // Uses go through the scheme, so this instance stays clean enough
-        // to display for references that skip it.
-        self.scheme_shown.insert(name, instance);
+        // Frozen, like an import: each use materializes only the fields it
+        // reaches, with fresh variables, so generics are instantiated per use
+        // and the (large) type is never copied whole. Uses go through the
+        // scheme rather than the name slot, so the slot (and the module's
+        // signature) shows just the context type.
+        let frozen = self.frozen_context_ty(&ctx_ty);
+        self.poly_type_env.insert(
+            name,
+            PolyTy {
+                ty: frozen,
+                level: self.types.storage.current_level + 1,
+                end: self.types.storage.len(),
+            },
+        );
+        self.constrain_equal(frozen, name_ty)?;
         Ok(())
     }
 
-    /// Intern a context arg's type one level deeper, so its variables are
-    /// quantified.
-    fn context_scheme(&mut self, ty: comment_parser::ParsedTy) -> PolyTy {
-        let level = self.types.storage.current_level + 1;
-        let outer = self.types.storage.set_level(level);
-        let ty = self.intern_fresh_ty(ty);
-        self.types.storage.set_level(outer);
-
-        let end = self.types.storage.len();
-        PolyTy { ty, level, end }
+    /// A context arg's type as a frozen import. The canonical form is built
+    /// once per alias registry and shared by every file.
+    fn frozen_context_ty(&mut self, ty: &comment_parser::ParsedTy) -> TyId {
+        let registry = Arc::clone(&self.type_aliases);
+        let owned = registry.frozen_context(ty, || {
+            let interned = self.intern_fresh_ty(ty.clone());
+            let storage = &self.types.storage;
+            let (arena, root) =
+                crate::collect::canonicalize_standalone(storage, interned, Polarity::Positive);
+            lang_ty::OwnedTy::new(Arc::new(arena), root)
+        });
+        self.intern_frozen_owned_ty(&owned)
     }
 
     /// A fresh instance of `scheme`.
@@ -1650,40 +1655,28 @@ impl CheckCtx<'_> {
         let mut all_concrete_or_closed = true;
 
         for &(env_ty, value_ty) in &wf.envs {
-            let Some(concrete) = self.types.find_concrete_through_inter(env_ty) else {
-                // Not yet concrete — can't determine field presence. We must
-                // stop here and wait, because an inner env that's still unknown
-                // might have the field, and we must respect shadowing order.
+            // Not yet concrete — can't determine field presence. We must stop
+            // here and wait, because an inner env that's still unknown might
+            // have the field, and we must respect shadowing order.
+            let Some(env) = self.with_env_keys(env_ty) else {
                 all_concrete_or_closed = false;
                 break;
             };
 
-            match concrete {
-                Ty::AttrSet(ref attr) => {
-                    if attr.fields.contains_key(&wf.field) {
-                        // This env has the field — it's the winner. Connect
-                        // its value variable to the result and stop.
-                        self.constrain(value_ty, wf.result)?;
-                        self.constrain(wf.result, value_ty)?;
-                        return Ok(true);
-                    } else if attr.dyn_ty.is_some() {
-                        // Dynamic field type — field might be present.
-                        all_concrete_or_closed = false;
-                        break;
-                    } else if attr.open {
-                        // Open attrset — field might appear via future constraints.
-                        all_concrete_or_closed = false;
-                        break;
-                    }
-                    // Closed without the field: this env definitely doesn't
-                    // have it, continue checking the next outer env.
-                }
-                _ => {
-                    // Non-attrset: TypeMismatch is already caught by the
-                    // constrain() in infer_reference. Treat as "no field here"
-                    // and continue to the next env.
-                }
+            if env.fields.contains(&wf.field) {
+                // This env has the field — it's the winner. Connect its value
+                // variable to the result and stop.
+                self.constrain(value_ty, wf.result)?;
+                self.constrain(wf.result, value_ty)?;
+                return Ok(true);
             }
+            if !env.closed {
+                // Dynamic or open: the field may still be present.
+                all_concrete_or_closed = false;
+                break;
+            }
+            // Closed without the field (or not an attrset: the constrain in
+            // infer_reference reports that): try the next outer env.
         }
 
         if all_concrete_or_closed {
@@ -1691,11 +1684,12 @@ impl CheckCtx<'_> {
             // Collect available fields from all envs for the error message.
             let mut available: Vec<smol_str::SmolStr> = Vec::new();
             for &(env_ty, _) in &wf.envs {
-                if let Some(Ty::AttrSet(attr)) = self.types.find_concrete_through_inter(env_ty) {
-                    for key in attr.fields.keys() {
-                        if !available.contains(key) {
-                            available.push(key.clone());
-                        }
+                let Some(env) = self.with_env_keys(env_ty) else {
+                    continue;
+                };
+                for key in env.fields {
+                    if !available.contains(&key) {
+                        available.push(key);
                     }
                 }
             }
@@ -1710,6 +1704,36 @@ impl CheckCtx<'_> {
         Ok(false)
     }
 
+    /// The field names of a `with` env, through aliases and frozen imports;
+    /// `None` while it is not concrete. A non-attrset has no fields and is
+    /// closed.
+    fn with_env_keys(&self, env_ty: TyId) -> Option<WithEnvKeys> {
+        let mut concrete = self.types.find_concrete_through_inter(env_ty)?;
+        while let Ty::Named(_, inner) = concrete {
+            concrete = self.types.find_concrete_through_inter(inner)?;
+        }
+
+        let keys = match concrete {
+            Ty::AttrSet(attr) => WithEnvKeys {
+                fields: attr.fields.into_keys().collect(),
+                closed: !attr.open && attr.dyn_ty.is_none(),
+            },
+            Ty::Frozen(owned) => {
+                let owned = owned.through_externs();
+                let root = owned.arena.unwrap_named(owned.root);
+                match owned.arena.get(root) {
+                    lang_ty::OutputTy::AttrSet(attr) => WithEnvKeys {
+                        fields: attr.fields.keys().cloned().collect(),
+                        closed: !attr.open && attr.dyn_ty.is_none(),
+                    },
+                    _ => WithEnvKeys::NONE,
+                }
+            }
+            _ => WithEnvKeys::NONE,
+        };
+        Some(keys)
+    }
+
     /// Resolve an operand for overload/merge resolution: look through Inter
     /// wrappers for a concrete type, unwrap transparent Named layers, and
     /// intern Frozen imports so the caller's match sees the real constructor.
@@ -1722,9 +1746,10 @@ impl CheckCtx<'_> {
             }
         }
         if let Ty::Frozen(owned) = &current {
+            // The interned root may itself be an alias (`OptionType`).
             let owned = owned.clone();
             let interned = self.intern_output_ty(&owned);
-            return self.types.find_concrete(interned);
+            return self.resolve_operand_concrete(interned);
         }
         if let Ty::Map { src, mapper, mods } = current {
             // The mapped record once `src` has a concrete record.
@@ -2184,4 +2209,19 @@ fn is_type_interpolable(types: &crate::type_table::TypeTable, ty: &lang_ty::Ty<T
         // is not interpolable.
         _ => false,
     }
+}
+
+/// The fields a `with` env is known to have; see `with_env_keys`.
+struct WithEnvKeys {
+    fields: Vec<smol_str::SmolStr>,
+    /// No other field can appear.
+    closed: bool,
+}
+
+impl WithEnvKeys {
+    /// A non-attrset env.
+    const NONE: Self = Self {
+        fields: Vec::new(),
+        closed: true,
+    };
 }
