@@ -1970,7 +1970,7 @@ impl<'db> Collector<'db> {
 
     #[tracing::instrument(level = "info", skip_all, name = "canonicalize")]
     pub fn finalize_inference(&mut self, mode: InferenceMode) -> InferenceResult {
-        let bailed_out = self.ctx.bailed_out;
+        let bailed_out = self.ctx.budget.bailed_out();
 
         if mode == InferenceMode::SignatureOnly {
             return self.finalize_signature_only();
@@ -2005,8 +2005,8 @@ impl<'db> Collector<'db> {
         // vars are detected per-standalone call; the shared canonicalizer here
         // uses normal expansion (names prefer early canonical, and expressions
         // are call-site results that don't need co-occurring preservation).
-        let mut canon =
-            Canonicalizer::new(&self.ctx.types.storage).with_cancel(self.ctx.cancel_check.clone());
+        let mut canon = Canonicalizer::new(&self.ctx.types.storage)
+            .with_cancel(self.ctx.budget.cancel_check().cloned());
         if let Some(d) = canon_deadline {
             canon = canon.with_deadline(d);
         }
@@ -2143,7 +2143,7 @@ impl<'db> Collector<'db> {
 
         // The signature pass degrades silently when cancelled; re-poll so a
         // degraded signature is never returned as complete.
-        let cancel = self.ctx.cancel_check.as_ref();
+        let cancel = self.ctx.budget.cancel_check();
         if cancel.is_some_and(CancelCheck::is_cancelled) {
             self.cancelled = true;
             return InferenceResult::empty();
@@ -2162,7 +2162,7 @@ impl<'db> Collector<'db> {
     /// When bailed out there is no signature, matching `Full`.
     fn finalize_signature_only(&mut self) -> InferenceResult {
         let mut arena = TypeArena::new();
-        let file_sig_ty = if self.ctx.bailed_out {
+        let file_sig_ty = if self.ctx.budget.bailed_out() {
             None
         } else {
             Some(self.file_sig_ty(&mut arena, None))
@@ -2170,7 +2170,7 @@ impl<'db> Collector<'db> {
 
         // Same re-poll as `finalize_inference`: never return a signature
         // degraded by cancellation.
-        let cancel = self.ctx.cancel_check.as_ref();
+        let cancel = self.ctx.budget.cancel_check();
         if cancel.is_some_and(CancelCheck::is_cancelled) {
             self.cancelled = true;
             return InferenceResult::empty();
@@ -2213,7 +2213,7 @@ impl<'db> Collector<'db> {
             ty,
             Positive,
             deadline,
-            self.ctx.cancel_check.clone(),
+            self.ctx.budget.cancel_check().cloned(),
             ValueLits::Widened,
             equiv,
         );

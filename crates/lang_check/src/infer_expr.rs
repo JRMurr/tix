@@ -96,7 +96,7 @@ impl CheckCtx<'_> {
         // Bail out if memory pressure was detected (flag set by constrain()'s
         // periodic check). Return a fresh variable so callers still get a
         // valid TyId.
-        if self.bailed_out {
+        if self.budget.bailed_out() {
             return Ok(self.new_var());
         }
 

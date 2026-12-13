@@ -134,13 +134,13 @@ mod tests {
         )
         .with_cancel_check(hook);
 
-        for _ in 0..crate::CheckCtx::RSS_CHECK_INTERVAL {
+        for _ in 0..crate::Budget::RSS_CHECK_INTERVAL {
             let (sub, sup) = (ctx.new_var(), ctx.new_var());
             ctx.constrain(sub, sup).unwrap();
         }
 
         assert_eq!(polls.load(Ordering::Relaxed), 1);
-        assert!(ctx.cancelled);
+        assert!(ctx.budget.cancelled());
     }
 
     #[test]

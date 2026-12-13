@@ -1,7 +1,9 @@
 pub mod aliases;
 mod annotations;
+mod budget;
 mod builtins;
 mod cancel;
+use budget::Budget;
 pub use cancel::{CancelCheck, InferOutcome};
 pub(crate) mod collect;
 mod constrain;
@@ -1120,28 +1122,8 @@ pub struct CheckCtx<'db> {
     /// `builtins` references a select skipped show (see `scheme_refs`).
     builtins_shown: Option<lang_ty::AttrSetTy<TyId>>,
 
-    /// Operation counter for periodic RSS checks. Incremented in
-    /// constrain() (the main hotspot for cascading work). Checked every
-    /// RSS_CHECK_INTERVAL operations to avoid excessive procfs reads.
-    op_counter: u32,
-
-    /// Set when an RSS check fires. Once set, constrain()
-    /// returns Ok(()) immediately, infer_expr short-circuits to a fresh
-    /// variable, and extrude returns the original type as-is.
-    bailed_out: bool,
-
-    /// Optional RSS limit in MB. When set, `should_bail()` periodically
-    /// checks the process RSS and triggers early exit if it exceeds this
-    /// threshold, so the process degrades gracefully instead of being
-    /// OOM-killed.
-    rss_limit_mb: Option<f64>,
-
-    /// Caller-supplied cancellation hook, polled alongside the RSS check.
-    cancel_check: Option<CancelCheck>,
-
-    /// Set when `cancel_check` fires. Implies `bailed_out`, so every
-    /// short-circuit path also applies to cancellation.
-    cancelled: bool,
+    /// When inference gives up: RSS limit and cancellation.
+    budget: Budget,
 
     /// Tracks which expressions have already been inferred. Prevents O(N²)
     /// re-evaluation of shared sub-expressions — e.g. `inherit (from) f1..fN`
@@ -1214,11 +1196,7 @@ impl<'db> CheckCtx<'db> {
             scheme_refs: FxHashMap::default(),
             scheme_shown: FxHashMap::default(),
             builtins_shown: None,
-            op_counter: 0,
-            bailed_out: false,
-            rss_limit_mb: None,
-            cancel_check: None,
-            cancelled: false,
+            budget: Budget::default(),
             inferred_exprs: FxHashSet::default(),
             imported_type_exports: HashMap::default(),
             file_base_dir: None,
@@ -1247,52 +1225,14 @@ impl<'db> CheckCtx<'db> {
     /// Set an RSS limit in MB. When RSS exceeds this threshold, inference
     /// bails out with partial results. Used by the LSP to bound memory.
     pub fn with_rss_limit(mut self, limit_mb: f64) -> Self {
-        self.rss_limit_mb = Some(limit_mb);
+        self.budget.set_rss_limit(limit_mb);
         self
     }
 
     /// Set a cancellation hook, polled wherever the RSS limit is checked.
     pub fn with_cancel_check(mut self, check: CancelCheck) -> Self {
-        self.cancel_check = Some(check);
+        self.budget.set_cancel_check(check);
         self
-    }
-
-    /// How often (in constrain ops) to check RSS. `/proc/self/statm` is a
-    /// procfs read so we don't want to do it on every constrain call.
-    const RSS_CHECK_INTERVAL: u32 = 4096;
-
-    /// Check whether inference should bail out due to memory pressure or
-    /// cancellation. Caches a positive result in `bailed_out` so subsequent
-    /// checks are O(1).
-    fn should_bail(&mut self) -> bool {
-        if self.bailed_out {
-            return true;
-        }
-        if self
-            .cancel_check
-            .as_ref()
-            .is_some_and(CancelCheck::is_cancelled)
-        {
-            log::info!("inference cancelled");
-            self.cancelled = true;
-            self.bailed_out = true;
-            return true;
-        }
-        if let Some(limit) = self.rss_limit_mb {
-            if self.op_counter.is_multiple_of(Self::RSS_CHECK_INTERVAL) {
-                let rss = infer::rss_mb();
-                if rss > limit {
-                    log::warn!(
-                        "RSS limit exceeded during inference: {:.0}MB > {:.0}MB limit, bailing out",
-                        rss,
-                        limit,
-                    );
-                    self.bailed_out = true;
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     /// Allocate a fresh type variable at the current level.

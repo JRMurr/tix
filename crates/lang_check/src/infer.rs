@@ -203,7 +203,7 @@ impl CheckCtx<'_> {
             }
             // Check memory pressure / cancellation before each SCC group.
             // Partial results (types inferred so far) are still returned.
-            if self.should_bail() {
+            if self.budget.should_bail() {
                 log::warn!("inference bailed out after {i}/{n_groups} SCC groups");
                 break;
             }
@@ -226,7 +226,7 @@ impl CheckCtx<'_> {
             // Partial inference: only name-level types up to the stop group
             // are needed — no root inference or interpolation validation.
             Vec::new()
-        } else if !self.should_bail() {
+        } else if !self.budget.should_bail() {
             let root_err = log_if_slow!(10, self.infer_root(), |elapsed| log::debug!(
                 "infer_root took {:.1}ms (cache: {}, slots: {}, RSS: {:.0}MB)",
                 elapsed.as_secs_f64() * 1000.0,
@@ -257,37 +257,21 @@ impl CheckCtx<'_> {
         diagnostics.extend(diagnostic::warnings_to_diagnostics(&warnings));
         diagnostics.extend(interpolation_diagnostics);
 
-        // Check memory pressure before canonicalization. Canonicalization can
-        // easily double RSS (it creates OutputTy for every expression), so if
-        // we're already using a large fraction of the memory budget, force the
-        // bailed_out path which skips expr-level canonicalization and degrades
-        // name-level types to cheap fallbacks.
-        if !self.bailed_out {
-            if let Some(limit) = self.rss_limit_mb {
-                let rss = rss_mb();
-                if rss > limit {
-                    log::warn!(
-                        "memory pressure before canonicalization: {:.0}MB RSS > {:.0}MB limit, \
-                         skipping expr canonicalization",
-                        rss,
-                        limit,
-                    );
-                    self.bailed_out = true;
-                }
-            }
-        }
+        // Over the memory budget, the bailed-out path skips expr-level
+        // canonicalization and degrades name-level types to cheap fallbacks.
+        self.budget.check_rss_before_canonicalization();
 
         if stop_after_group.is_some() {
             // Force bailed_out so finalize_inference skips expr
             // canonicalization and file_sig_ty computation.
-            self.bailed_out = true;
+            self.budget.force_bail();
         }
 
         // Capture before self is moved into Collector.
-        let bailed_out = self.should_bail();
+        let bailed_out = self.budget.should_bail();
 
         // Cancelled results are discarded; skip canonicalization.
-        if self.cancelled {
+        if self.budget.cancelled() {
             return (
                 InferenceResult::empty(),
                 diagnostics,
@@ -830,7 +814,7 @@ impl CheckCtx<'_> {
         let infer_start = std::time::Instant::now();
 
         for def in group {
-            if self.should_bail() {
+            if self.budget.should_bail() {
                 break;
             }
 
@@ -999,7 +983,7 @@ impl CheckCtx<'_> {
         // Bail out early if memory pressure was detected. Return the original
         // type as-is — extrusion results will be incomplete but we avoid
         // spending unbounded time in the bounds-copying loop.
-        if self.bailed_out {
+        if self.budget.bailed_out() {
             return ty_id;
         }
 
@@ -1208,7 +1192,7 @@ impl CheckCtx<'_> {
         // Fixed-point loop: keep trying until no more progress.
         let mut iterations = 0;
         loop {
-            if self.should_bail() {
+            if self.budget.should_bail() {
                 break;
             }
 
