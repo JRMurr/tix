@@ -5,7 +5,6 @@ use derive_more::Debug;
 use smol_str::SmolStr;
 
 use crate::arc_ty::TyRef;
-use crate::Variance;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 pub struct AttrSetTy<RefType> {
@@ -164,28 +163,27 @@ impl<RefType> AttrSetTy<RefType> {
         self.extras.defaults().into_iter().flatten()
     }
 
-    /// Visit each child: fields, the dyn field, then defaults. A default
-    /// flows into its field, so it is contravariant, like a lambda param.
+    /// Visit each child: fields, the dyn field, then defaults.
     pub fn try_for_each_child<B>(
         &self,
-        f: &mut impl FnMut(&RefType, Variance) -> ControlFlow<B>,
+        f: &mut impl FnMut(&RefType) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
         for field in self.fields.values().chain(&self.dyn_ty) {
-            f(field, Variance::Covariant)?;
+            f(field)?;
         }
         for (_, default) in self.defaults() {
-            f(default, Variance::Contravariant)?;
+            f(default)?;
         }
         ControlFlow::Continue(())
     }
 
     /// `try_for_each_child`, mutably.
-    pub fn for_each_child_mut(&mut self, f: &mut impl FnMut(&mut RefType, Variance)) {
+    pub fn for_each_child_mut(&mut self, f: &mut impl FnMut(&mut RefType)) {
         for field in self.fields.values_mut().chain(&mut self.dyn_ty) {
-            f(field, Variance::Covariant);
+            f(field);
         }
         for default in self.extras.defaults_mut() {
-            f(default, Variance::Contravariant);
+            f(default);
         }
     }
 

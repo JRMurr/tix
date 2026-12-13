@@ -1058,7 +1058,7 @@ impl CheckCtx<'_> {
                     // Children are copied in place. Copying through Inter
                     // is what makes narrowing survive generalization:
                     // Inter(α, ¬T) extrudes to Inter(α', ¬T').
-                    ty.for_each_child_mut(|child, _| {
+                    ty.for_each_child_mut(|child| {
                         let copy = self.extrude_inner(*child, ex);
                         changed |= copy != *child;
                         *child = copy;
@@ -1758,7 +1758,7 @@ impl CheckCtx<'_> {
             let TypeEntry::Concrete(concrete) = self.types.storage.get(ty) else {
                 continue;
             };
-            concrete.for_each_child(|child, _| stack.push(child));
+            concrete.for_each_child(|child| stack.push(child));
         }
 
         seen.clear();
@@ -1817,7 +1817,7 @@ impl CheckCtx<'_> {
         // Concrete type — clone and recurse into children.
         let entry = self.types.storage.get(ty_id).clone();
         if let TypeEntry::Concrete(ty) = entry {
-            ty.for_each_child(|child, _| self.lift_reachable_vars_inner(child, visited));
+            ty.for_each_child(|child| self.lift_reachable_vars_inner(child, visited));
         }
     }
 

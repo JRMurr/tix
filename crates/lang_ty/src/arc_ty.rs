@@ -363,7 +363,7 @@ impl OutputTy {
                 f(*a)?;
                 f(*b)
             }
-            OutputTy::AttrSet(attr) => attr.try_for_each_child(&mut |&child, _| f(child)),
+            OutputTy::AttrSet(attr) => attr.try_for_each_child(&mut |&child| f(child)),
             OutputTy::Union(members) | OutputTy::Intersection(members) => {
                 members.iter().try_for_each(|&m| f(m))
             }
@@ -391,7 +391,7 @@ impl OutputTy {
                 f(a);
                 f(b);
             }
-            OutputTy::AttrSet(attr) => attr.for_each_child_mut(&mut |child, _| f(child)),
+            OutputTy::AttrSet(attr) => attr.for_each_child_mut(&mut |child| f(child)),
             OutputTy::Union(members) | OutputTy::Intersection(members) => {
                 members.iter_mut().for_each(f)
             }
