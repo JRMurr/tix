@@ -1080,6 +1080,10 @@ pub struct CheckCtx<'db> {
     /// deep-copying it per field.
     early_canonical: ArenaMap<NameId, (Arc<TypeArena>, TyRef)>,
 
+    /// How much the collector canonicalizes. `SignatureOnly` reads no
+    /// `early_canonical`, so inference skips building it.
+    mode: InferenceMode,
+
     /// Type alias registry loaded from .tix declaration files.
     /// Wrapped in Arc for copy-on-write: most files share the registry
     /// without cloning; Arc::make_mut clones only when mutation is needed
@@ -1211,6 +1215,7 @@ impl<'db> CheckCtx<'db> {
             extrude_upper_only: false,
             escape_scratch: Default::default(),
             early_canonical: ArenaMap::new(),
+            mode: InferenceMode::Full,
             type_aliases,
             import_types,
             context_args,

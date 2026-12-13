@@ -141,6 +141,8 @@ impl CheckCtx<'_> {
         stop_after_group: Option<usize>,
         mode: InferenceMode,
     ) -> (InferenceResult, Vec<TixDiagnostic>, InferOutcome) {
+        self.mode = mode;
+
         // Pre-allocate TyIds for all names and expressions so they can be
         // referenced before they are inferred (needed for recursive definitions).
         let len = self.module.names().len() + self.module.exprs().len();
@@ -638,66 +640,10 @@ impl CheckCtx<'_> {
             // previous behavior.)
         }
 
-        // Snapshot each successfully-inferred name's canonical type NOW, before
-        // exit_level and before use-site extrusions add concrete bounds.
-        //
-        // Canonicalize via name_slot (the pre-allocated variable for this name)
-        // rather than poly_ty (the concrete inferred type), because name_slot
-        // may have Named lower bounds from apply_type_annotation that aren't
-        // visible on the concrete type itself.
-        let canon_start = std::time::Instant::now();
-        for &(name_id, bound_ty) in &inferred {
-            // A predicate is shown as bound: the name slot also holds the
-            // same lambda with the `Pred` read as `bool`, and their union
-            // would print as `(a -> bool) | (a -> a is T)`.
-            let root = match self.is_predicate(bound_ty) {
-                true => bound_ty,
-                false => self.ty_for_name_direct(name_id),
-            };
-            let (mut arena, ty) =
-                canonicalize_standalone(&self.types.storage, root, Polarity::Positive);
-            let simplified = simplify(&mut arena, ty);
-            self.early_canonical
-                .insert(name_id, (Arc::new(arena), simplified));
+        // Snapshot canonical types before use-site extrusions add bounds.
+        if self.mode == InferenceMode::Full {
+            self.snapshot_early_canonical(&group, &inferred);
         }
-
-        // Also capture early canonical for lambda parameter names by extracting
-        // their field types from the enclosing function's early canonical.
-        // Without this, PatField names only get late-canonicalized in positive
-        // polarity, which shows only lower bounds (e.g. just `null` for `? null`
-        // defaults instead of `null | { ... }`). The function's early canonical
-        // has the correct type because the parameter variable appears in both
-        // polarities within the function type, triggering co-occurring variable
-        // detection.
-        for def in &group {
-            let expr = self.module[def.expr()].clone();
-            let Expr::Lambda { pat: Some(pat), .. } = &expr else {
-                continue;
-            };
-            let Some((func_arena, func_ty)) = self.early_canonical.get(def.name()) else {
-                continue;
-            };
-            let func_arena = Arc::clone(func_arena);
-            let func_ty = *func_ty;
-
-            let Some(field_types) = extract_lambda_param_fields(&func_arena, func_ty) else {
-                continue;
-            };
-            for &(opt_name, _default) in pat.fields.iter() {
-                let Some(name_id) = opt_name else { continue };
-                let field_text = &self.module[name_id].text;
-                if let Some(&field_tyref) = field_types.get(field_text) {
-                    self.early_canonical
-                        .insert(name_id, (Arc::clone(&func_arena), field_tyref));
-                }
-            }
-        }
-
-        log::trace!(
-            "  early canonicalization: {:.1}ms for {} names",
-            canon_start.elapsed().as_secs_f64() * 1000.0,
-            inferred.len(),
-        );
 
         // Lift any sub-level variables in the type graph to the current SCC
         // level. Stub-interned variables (created at level 0 during annotation
@@ -784,6 +730,73 @@ impl CheckCtx<'_> {
         );
 
         errors
+    }
+
+    /// Snapshot each successfully-inferred name's canonical type NOW, before
+    /// exit_level and before use-site extrusions add concrete bounds.
+    ///
+    /// Canonicalize via name_slot (the pre-allocated variable for this name)
+    /// rather than poly_ty (the concrete inferred type), because name_slot
+    /// may have Named lower bounds from apply_type_annotation that aren't
+    /// visible on the concrete type itself.
+    fn snapshot_early_canonical(
+        &mut self,
+        group: &DependentGroup,
+        inferred: &[(lang_ast::NameId, TyId)],
+    ) {
+        let canon_start = std::time::Instant::now();
+        for &(name_id, bound_ty) in inferred {
+            // A predicate is shown as bound: the name slot also holds the
+            // same lambda with the `Pred` read as `bool`, and their union
+            // would print as `(a -> bool) | (a -> a is T)`.
+            let root = match self.is_predicate(bound_ty) {
+                true => bound_ty,
+                false => self.ty_for_name_direct(name_id),
+            };
+            let (mut arena, ty) =
+                canonicalize_standalone(&self.types.storage, root, Polarity::Positive);
+            let simplified = simplify(&mut arena, ty);
+            self.early_canonical
+                .insert(name_id, (Arc::new(arena), simplified));
+        }
+
+        // Also capture early canonical for lambda parameter names by extracting
+        // their field types from the enclosing function's early canonical.
+        // Without this, PatField names only get late-canonicalized in positive
+        // polarity, which shows only lower bounds (e.g. just `null` for `? null`
+        // defaults instead of `null | { ... }`). The function's early canonical
+        // has the correct type because the parameter variable appears in both
+        // polarities within the function type, triggering co-occurring variable
+        // detection.
+        for def in group {
+            let expr = self.module[def.expr()].clone();
+            let Expr::Lambda { pat: Some(pat), .. } = &expr else {
+                continue;
+            };
+            let Some((func_arena, func_ty)) = self.early_canonical.get(def.name()) else {
+                continue;
+            };
+            let func_arena = Arc::clone(func_arena);
+            let func_ty = *func_ty;
+
+            let Some(field_types) = extract_lambda_param_fields(&func_arena, func_ty) else {
+                continue;
+            };
+            for &(opt_name, _default) in pat.fields.iter() {
+                let Some(name_id) = opt_name else { continue };
+                let field_text = &self.module[name_id].text;
+                if let Some(&field_tyref) = field_types.get(field_text) {
+                    self.early_canonical
+                        .insert(name_id, (Arc::clone(&func_arena), field_tyref));
+                }
+            }
+        }
+
+        log::trace!(
+            "  early canonicalization: {:.1}ms for {} names",
+            canon_start.elapsed().as_secs_f64() * 1000.0,
+            inferred.len(),
+        );
     }
 
     /// Inner logic for SCC group inference. Returns the inferred (name, ty)
