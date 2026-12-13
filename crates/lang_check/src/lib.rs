@@ -545,6 +545,8 @@ pub struct InferenceResult {
     /// Used by `extract_file_signature` for cross-file polymorphism.
     /// `None` when no co-occurring variables were detected (use expr_ty_map).
     pub file_sig_ty: Option<TyRef>,
+    /// Type slots inference allocated: a cost measure for tests.
+    pub type_slots: usize,
 }
 
 impl PartialEq for InferenceResult {
@@ -1104,6 +1106,15 @@ pub struct CheckCtx<'db> {
     /// double-applying the annotation.
     pre_annotated_params: FxHashSet<NameId>,
 
+    /// References to generalized names that inference skipped because a
+    /// select copied only one field of the scheme, with the type they
+    /// display (hover, completion after `lib.`).
+    scheme_refs: FxHashMap<ExprId, TyId>,
+
+    /// Per generalized name, one unconstrained copy of its scheme, shown by
+    /// its `scheme_refs`. The scheme itself also carries every use's bounds.
+    scheme_shown: FxHashMap<NameId, TyId>,
+
     /// Operation counter for periodic RSS checks. Incremented in
     /// constrain() (the main hotspot for cascading work). Checked every
     /// RSS_CHECK_INTERVAL operations to avoid excessive procfs reads.
@@ -1196,6 +1207,8 @@ impl<'db> CheckCtx<'db> {
             context_args,
             narrow_overrides: FxHashMap::default(),
             pre_annotated_params: FxHashSet::default(),
+            scheme_refs: FxHashMap::default(),
+            scheme_shown: FxHashMap::default(),
             op_counter: 0,
             bailed_out: false,
             rss_limit_mb: None,

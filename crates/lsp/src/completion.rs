@@ -3215,6 +3215,39 @@ mod tests {
         val config :: TestConfig;
     "};
 
+    /// A context `lib` with polymorphic functions.
+    const LIB_CONTEXT_STUBS: &str = indoc! {"
+        module lib {
+            val id :: a -> a;
+            val optional :: bool -> a -> [a];
+        }
+        val lib :: Lib;
+    "};
+
+    /// Completion on a context `lib` lists its functions, including where a
+    /// select copies only one field of `lib`'s scheme.
+    #[test]
+    fn dot_completion_on_context_lib() {
+        let src = indoc! {"
+            { lib, ... }:
+            let
+              a = lib.id 1;
+            #         ^1
+              b = with lib; optional true 2;
+            #               ^2
+            in lib.
+            #      ^3
+        "};
+        let results = complete_at_markers_with_context(src, LIB_CONTEXT_STUBS);
+        for marker in [1, 2, 3] {
+            let names = labels(&results[&marker]);
+            assert!(
+                names.contains(&"id") && names.contains(&"optional"),
+                "marker {marker}: should complete lib's functions, got: {names:?}"
+            );
+        }
+    }
+
     /// Run completions at marker positions with context stubs injected.
     ///
     /// Writes the context stubs to a temp directory, configures a

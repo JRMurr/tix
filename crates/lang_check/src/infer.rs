@@ -484,14 +484,50 @@ impl CheckCtx<'_> {
     ) -> Result<(), LocatedError> {
         self.apply_type_annotation(name, name_ty)?;
 
-        if let Some(ctx_args) = effective_context {
-            let field_text = self.module[name].text.clone();
-            if let Some(ctx_ty) = ctx_args.get(&field_text).cloned() {
-                let interned = self.intern_fresh_ty(ctx_ty);
-                self.constrain_equal(interned, name_ty)?;
-            }
-        }
+        let Some(ctx_args) = effective_context else {
+            return Ok(());
+        };
+        let field_text = self.module[name].text.clone();
+        let Some(ctx_ty) = ctx_args.get(&field_text).cloned() else {
+            return Ok(());
+        };
+
+        // The module system supplies context args, so their stub types'
+        // generics are quantified: each reference instantiates them afresh,
+        // like a let-bound name's.
+        let scheme = self.context_scheme(ctx_ty);
+        self.poly_type_env.insert(name, scheme);
+
+        let instance = self.instantiate_scheme(scheme);
+        self.constrain_equal(instance, name_ty)?;
+
+        // Uses go through the scheme, so this instance stays clean enough
+        // to display for references that skip it.
+        self.scheme_shown.insert(name, instance);
         Ok(())
+    }
+
+    /// Intern a context arg's type one level deeper, so its variables are
+    /// quantified.
+    fn context_scheme(&mut self, ty: comment_parser::ParsedTy) -> PolyTy {
+        let level = self.types.storage.current_level + 1;
+        let outer = self.types.storage.set_level(level);
+        let ty = self.intern_fresh_ty(ty);
+        self.types.storage.set_level(outer);
+
+        let end = self.types.storage.len();
+        PolyTy { ty, level, end }
+    }
+
+    /// A fresh instance of `scheme`.
+    pub(crate) fn instantiate_scheme(&mut self, scheme: PolyTy) -> TyId {
+        self.extrude_above(
+            scheme.ty,
+            scheme.level,
+            scheme.end,
+            Polarity::Positive,
+            None,
+        )
     }
 
     /// Bind `name` to its inferred value: link the name slot and apply its
@@ -841,6 +877,48 @@ impl CheckCtx<'_> {
             Polarity::Positive,
             Some(name),
         ))
+    }
+
+    /// A copy of the field at `keys` in `name`'s scheme, and how many keys it
+    /// went through. It equals that field of a full instance, without copying
+    /// the rest of the record. `None` if no key resolves statically.
+    pub(crate) fn instantiate_field(
+        &mut self,
+        name: lang_ast::NameId,
+        keys: &[smol_str::SmolStr],
+    ) -> Option<(TyId, usize)> {
+        // Only a full instance re-creates the name's deferred overloads.
+        if self.deferred.carried.contains_key(&name) {
+            return None;
+        }
+        let poly = *self.poly_type_env.get(name)?;
+
+        let mut field = poly.ty;
+        let mut depth = 0;
+        for key in keys {
+            let Some(inner) = self.scheme_field(field, key) else {
+                break;
+            };
+            field = inner;
+            depth += 1;
+        }
+        if depth == 0 {
+            return None;
+        }
+
+        let copy = self.extrude_above(field, poly.level, poly.end, Polarity::Positive, None);
+        Some((copy, depth))
+    }
+
+    /// The type of required field `key` of a scheme's record, through aliases.
+    fn scheme_field(&self, ty: TyId, key: &str) -> Option<TyId> {
+        match self.types.storage.get(ty) {
+            TypeEntry::Concrete(Ty::Named(_, inner)) => self.scheme_field(*inner, key),
+            TypeEntry::Concrete(Ty::AttrSet(set)) if !set.is_optional(key) => {
+                set.fields.get(key).copied()
+            }
+            _ => None,
+        }
     }
 
     /// Extrude copying the variables at or above `floor`, and of their upper

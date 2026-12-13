@@ -31,6 +31,7 @@ impl crate::InferenceResult {
             name_ty_map: la_arena::ArenaMap::default(),
             expr_ty_map: la_arena::ArenaMap::default(),
             file_sig_ty: None,
+            type_slots: 0,
         }
     }
 }

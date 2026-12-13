@@ -2036,7 +2036,10 @@ impl<'db> Collector<'db> {
                 .module
                 .exprs()
                 .map(|(expr, _)| {
-                    let ty = self.ctx.ty_for_expr(expr);
+                    let ty = match self.ctx.scheme_refs.get(&expr) {
+                        Some(&scheme) => scheme,
+                        None => self.ctx.ty_for_expr(expr),
+                    };
                     (expr, ty)
                 })
                 .collect();
@@ -2112,6 +2115,7 @@ impl<'db> Collector<'db> {
             name_ty_map,
             expr_ty_map,
             file_sig_ty,
+            type_slots: self.ctx.types.storage.len(),
         }
     }
 
@@ -2138,6 +2142,7 @@ impl<'db> Collector<'db> {
             name_ty_map: ArenaMap::new(),
             expr_ty_map: ArenaMap::new(),
             file_sig_ty,
+            type_slots: self.ctx.types.storage.len(),
         }
     }
 
