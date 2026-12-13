@@ -480,14 +480,6 @@ impl Polarity {
     pub fn is_positive(self) -> bool {
         matches!(self, Polarity::Positive)
     }
-
-    /// The polarity of a child with `variance` under this position.
-    pub fn of_child(self, variance: lang_ty::Variance) -> Self {
-        match variance {
-            lang_ty::Variance::Covariant => self,
-            lang_ty::Variance::Contravariant => self.flip(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Copy, Hash)]
@@ -1066,17 +1058,6 @@ pub struct CheckCtx<'db> {
     /// Reusable scratch map for `extrude` — cleared per call, kept allocated.
     extrude_scratch: FxHashMap<TyId, TyId>,
 
-    /// Variables at or above this level are copied by the running `extrude`.
-    extrude_floor: u32,
-
-    /// Upper bounds allocated at or after this slot are not copied by the
-    /// running `extrude` (see `freshen_var`).
-    extrude_end: usize,
-
-    /// The running `extrude` copies upper bounds only, unlinked from the
-    /// originals: a probe of what a type requires (see `check_defaults`).
-    extrude_upper_only: bool,
-
     /// Reusable scratch for `lower_escaped`: its work stack and the concrete
     /// types it has visited.
     escape_scratch: (Vec<TyId>, FxHashSet<TyId>),
@@ -1221,9 +1202,6 @@ impl<'db> CheckCtx<'db> {
             pending_defaults: Vec::new(),
             failed_defaults: FxHashSet::default(),
             extrude_scratch: FxHashMap::default(),
-            extrude_floor: 0,
-            extrude_end: usize::MAX,
-            extrude_upper_only: false,
             escape_scratch: Default::default(),
             early_canonical: ArenaMap::new(),
             early_equiv: Default::default(),

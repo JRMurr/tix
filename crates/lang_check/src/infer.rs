@@ -41,6 +41,38 @@ use lang_ast::Expr;
 use lang_ty::simplify::simplify;
 use lang_ty::{OutputTy, PrimitiveTy, Ty, TyRef, TypeArena};
 
+/// What an extrusion does with the variables it copies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtrudeMode {
+    /// An instance: copies take both bound sets and are linked to their
+    /// originals (see `freshen_var`).
+    Instance,
+    /// A probe of what a type requires: copies take upper bounds only,
+    /// unlinked (see `check_defaults`).
+    Requirements,
+}
+
+/// One running extrusion: which variables it copies, and the copies so far.
+struct Extrusion {
+    /// Variables at or above this level are copied.
+    floor: u32,
+    /// Upper bounds allocated at or after this slot are links, not copied.
+    end: usize,
+    mode: ExtrudeMode,
+    /// Original → copy, for variables and concrete types (identity when
+    /// unchanged).
+    cache: FxHashMap<TyId, TyId>,
+}
+
+/// Whether an overload copy that still shares a variable operand with the
+/// original is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SharedOperand {
+    Keep,
+    /// Resolving it against a default alone would pin the shared variable.
+    Skip,
+}
+
 /// Read current process RSS from /proc/self/statm (Linux). Returns MB, or 0
 /// on non-Linux platforms.
 pub fn rss_mb() -> f64 {
@@ -337,19 +369,10 @@ impl CheckCtx<'_> {
                 continue;
             };
 
-            let mut cache = std::mem::take(&mut self.extrude_scratch);
-            cache.clear();
-            let saved_floor = std::mem::replace(&mut self.extrude_floor, level);
-            let saved_end = std::mem::replace(&mut self.extrude_end, usize::MAX);
-            self.extrude_upper_only = true;
-
-            let copy = self.extrude_inner(pending.field, Polarity::Negative, &mut cache);
-            overload_copies.extend(self.copy_overloads(&overloads, &mut cache));
-
-            self.extrude_upper_only = false;
-            self.extrude_floor = saved_floor;
-            self.extrude_end = saved_end;
-            self.extrude_scratch = cache;
+            let mut ex = self.begin_extrusion(level, usize::MAX, ExtrudeMode::Requirements);
+            let copy = self.extrude_inner(pending.field, &mut ex);
+            overload_copies.extend(self.copy_overloads(&overloads, &mut ex, SharedOperand::Skip));
+            self.end_extrusion(ex);
 
             let saved = std::mem::replace(&mut self.current_expr, pending.at);
             if let Err(err) = self.constrain_at(pending.default, copy) {
@@ -373,13 +396,15 @@ impl CheckCtx<'_> {
         self.deferred.active = saved;
     }
 
-    /// Instances of `overloads` on the copies in `cache`: one per overload
+    /// Instances of `overloads` on the copies made by `ex`: one per overload
     /// with an operand copied, its other operands copied too. A fixed point,
-    /// since copying one overload's operands can bring in another's.
+    /// since copying one overload's operands can bring in another's (chains
+    /// sharing intermediate results, like `(a + b) + (c + d)`).
     fn copy_overloads(
         &mut self,
         overloads: &[PendingOverload],
-        cache: &mut FxHashMap<TyId, TyId>,
+        ex: &mut Extrusion,
+        on_shared: SharedOperand,
     ) -> Vec<PendingOverload> {
         let mut copies = Vec::new();
         let mut done = vec![false; overloads.len()];
@@ -392,25 +417,19 @@ impl CheckCtx<'_> {
                     ret,
                     at_expr,
                 } = ov.constraint;
-                if *done || ![lhs, rhs, ret].iter().any(|id| cache.contains_key(id)) {
+                if *done || ![lhs, rhs, ret].iter().any(|id| ex.cache.contains_key(id)) {
                     continue;
                 }
 
-                let mut copy = |id: TyId, this: &mut Self| match cache.get(&id) {
-                    Some(&fresh) => fresh,
-                    None => this.extrude_inner(id, Polarity::Positive, cache),
-                };
                 let constraint = BinConstraint {
-                    lhs: copy(lhs, self),
-                    rhs: copy(rhs, self),
-                    ret: copy(ret, self),
+                    lhs: self.extrude_inner(lhs, ex),
+                    rhs: self.extrude_inner(rhs, ex),
+                    ret: self.extrude_inner(ret, ex),
                     at_expr,
                 };
                 *done = true;
                 progress = true;
 
-                // An operand left shared (an enclosing scope's var) would
-                // be pinned by resolving against the default alone.
                 let shared = [
                     (lhs, constraint.lhs),
                     (rhs, constraint.rhs),
@@ -418,12 +437,13 @@ impl CheckCtx<'_> {
                 ]
                 .iter()
                 .any(|&(original, copied)| original == copied && self.types.is_var(original));
-                if !shared {
-                    copies.push(PendingOverload {
-                        op: ov.op,
-                        constraint,
-                    });
+                if shared && on_shared == SharedOperand::Skip {
+                    continue;
                 }
+                copies.push(PendingOverload {
+                    op: ov.op,
+                    constraint,
+                });
             }
             if !progress {
                 return copies;
@@ -528,13 +548,7 @@ impl CheckCtx<'_> {
 
     /// A fresh instance of `scheme`.
     pub(crate) fn instantiate_scheme(&mut self, scheme: PolyTy) -> TyId {
-        self.extrude_above(
-            scheme.ty,
-            scheme.level,
-            scheme.end,
-            Polarity::Positive,
-            None,
-        )
+        self.extrude_above(scheme.ty, scheme.level, scheme.end, None)
     }
 
     /// Bind `name` to its inferred value: link the name slot and apply its
@@ -875,30 +889,17 @@ impl CheckCtx<'_> {
     // When referencing a polymorphic name, we "extrude" its type to the current
     // level. Variables at a deeper level get fresh copies at the current level,
     // with appropriate subtyping constraints linking them to the original.
-    // The `polarity` parameter tracks variance: positive = output/covariant,
-    // negative = input/contravariant.
 
-    pub fn extrude(
-        &mut self,
-        ty_id: TyId,
-        polarity: Polarity,
-        name: Option<lang_ast::NameId>,
-    ) -> TyId {
+    pub fn extrude(&mut self, ty_id: TyId) -> TyId {
         let floor = self.types.storage.current_level;
-        self.extrude_above(ty_id, floor, usize::MAX, polarity, name)
+        self.extrude_above(ty_id, floor, usize::MAX, None)
     }
 
     /// Instantiate a generalized name: a copy of its scheme's quantified
     /// variables. `None` if the name is not generalized yet.
     pub(crate) fn instantiate_name(&mut self, name: lang_ast::NameId) -> Option<TyId> {
         let poly = *self.poly_type_env.get(name)?;
-        Some(self.extrude_above(
-            poly.ty,
-            poly.level,
-            poly.end,
-            Polarity::Positive,
-            Some(name),
-        ))
+        Some(self.extrude_above(poly.ty, poly.level, poly.end, Some(name)))
     }
 
     /// A copy of the field at `keys` in `name`'s scheme, and how many keys it
@@ -928,7 +929,7 @@ impl CheckCtx<'_> {
             return None;
         }
 
-        let copy = self.extrude_above(field, poly.level, poly.end, Polarity::Positive, None);
+        let copy = self.extrude_above(field, poly.level, poly.end, None);
         Some((copy, depth))
     }
 
@@ -944,129 +945,54 @@ impl CheckCtx<'_> {
     }
 
     /// Extrude copying the variables at or above `floor`, and of their upper
-    /// bounds those allocated before `end`.
+    /// bounds those allocated before `end`. Instantiating `name` also copies
+    /// the overloads carried under it that the copy reaches: only those, so
+    /// growth stays O(N) instead of O(3^N) when many groups carry overloads.
     fn extrude_above(
         &mut self,
         ty_id: TyId,
         floor: u32,
         end: usize,
-        polarity: Polarity,
         name: Option<lang_ast::NameId>,
     ) -> TyId {
+        let mut ex = self.begin_extrusion(floor, end, ExtrudeMode::Instance);
+        let result = self.extrude_inner(ty_id, &mut ex);
+
+        // Taken out while copying, which needs `&mut self`.
+        let carried = name.and_then(|name| {
+            let overloads = std::mem::take(self.deferred.carried.get_mut(&name)?);
+            Some((name, overloads))
+        });
+        if let Some((name, overloads)) = carried {
+            let copies = self.copy_overloads(&overloads, &mut ex, SharedOperand::Keep);
+            self.deferred.carried.insert(name, overloads);
+            let copies = copies.into_iter().map(super::PendingConstraint::Overload);
+            self.deferred.active.extend(copies);
+        }
+
+        self.end_extrusion(ex);
+        result
+    }
+
+    fn begin_extrusion(&mut self, floor: u32, end: usize, mode: ExtrudeMode) -> Extrusion {
         // Reuse one scratch map across calls — extrude runs per reference,
         // and a fresh 64-slot map each time showed up in profiles.
         let mut cache = std::mem::take(&mut self.extrude_scratch);
         cache.clear();
-        let saved_floor = std::mem::replace(&mut self.extrude_floor, floor);
-        let saved_end = std::mem::replace(&mut self.extrude_end, end);
-        let result = self.extrude_with_cache(ty_id, polarity, name, &mut cache);
-        self.extrude_floor = saved_floor;
-        self.extrude_end = saved_end;
-        self.extrude_scratch = cache;
-        result
-    }
-
-    fn extrude_with_cache(
-        &mut self,
-        ty_id: TyId,
-        polarity: Polarity,
-        name: Option<lang_ast::NameId>,
-        cache: &mut FxHashMap<TyId, TyId>,
-    ) -> TyId {
-        let result = self.extrude_inner(ty_id, polarity, cache);
-
-        // Re-instantiate deferred overloads for the name being instantiated.
-        // Only overloads carried under this name are scanned — this keeps
-        // growth O(N) instead of O(3^N) when many SCC groups carry overloads.
-        //
-        // When at least one operand of a deferred overload was extruded, we need
-        // a fresh copy of the entire overload for this call site. For operand
-        // vars already in the extrude cache (at either polarity), we use the
-        // cached fresh copy. For operand vars NOT in the cache (e.g. Select
-        // result vars connected only via bounds, not via structural type), we
-        // extrude them explicitly to create per-call-site copies.
-        //
-        // We use a fixed-point loop because extruding one overload's operands
-        // may add new entries to the cache, which then makes other overloads
-        // eligible for re-instantiation (e.g. when overload chains share
-        // intermediate result vars like `(a + b) + (c + d)`).
-        let Some(name_id) = name else {
-            return result;
-        };
-        let Some(carried) = self.deferred.carried.get(&name_id) else {
-            return result;
-        };
-        let num_carried = carried.len();
-        let mut processed = vec![false; num_carried];
-        loop {
-            let mut made_progress = false;
-
-            for (i, done) in processed.iter_mut().enumerate() {
-                if *done {
-                    continue;
-                }
-
-                // Extract fields by index to avoid holding a borrow on self.deferred
-                // while calling &mut self methods below.
-                let carried = &self.deferred.carried[&name_id];
-                let ov_lhs = carried[i].constraint.lhs;
-                let ov_rhs = carried[i].constraint.rhs;
-                let ov_ret = carried[i].constraint.ret;
-                let ov_op = carried[i].op;
-                let ov_at = carried[i].constraint.at_expr;
-
-                let any_extruded = cache.contains_key(&ov_lhs)
-                    || cache.contains_key(&ov_rhs)
-                    || cache.contains_key(&ov_ret);
-
-                if any_extruded {
-                    // For each operand, use the cached fresh var if available,
-                    // otherwise extrude it now in positive polarity.
-                    let get_or_extrude =
-                        |id: TyId, this: &mut Self, cache: &mut FxHashMap<TyId, TyId>| -> TyId {
-                            if let Some(&fresh) = cache.get(&id) {
-                                fresh
-                            } else {
-                                this.extrude_inner(id, Polarity::Positive, cache)
-                            }
-                        };
-
-                    let new_lhs = get_or_extrude(ov_lhs, self, cache);
-                    let new_rhs = get_or_extrude(ov_rhs, self, cache);
-                    let new_ret = get_or_extrude(ov_ret, self, cache);
-
-                    self.deferred
-                        .active
-                        .push(super::PendingConstraint::Overload(PendingOverload {
-                            op: ov_op,
-                            constraint: BinConstraint {
-                                lhs: new_lhs,
-                                rhs: new_rhs,
-                                ret: new_ret,
-                                at_expr: ov_at,
-                            },
-                        }));
-
-                    *done = true;
-                    made_progress = true;
-                }
-            }
-
-            if !made_progress {
-                break;
-            }
+        Extrusion {
+            floor,
+            end,
+            mode,
+            cache,
         }
-
-        result
     }
 
-    fn extrude_inner(
-        &mut self,
-        ty_id: TyId,
-        polarity: Polarity,
-        cache: &mut FxHashMap<TyId, TyId>,
-    ) -> TyId {
-        if let Some(&cached) = cache.get(&ty_id) {
+    fn end_extrusion(&mut self, ex: Extrusion) {
+        self.extrude_scratch = ex.cache;
+    }
+
+    fn extrude_inner(&mut self, ty_id: TyId, ex: &mut Extrusion) -> TyId {
+        if let Some(&cached) = ex.cache.get(&ty_id) {
             return cached;
         }
 
@@ -1081,14 +1007,14 @@ impl CheckCtx<'_> {
         // types / primitives, no type variables), it can never change during
         // extrusion regardless of level. Skip it in O(1).
         if self.types.variable_free.contains(&ty_id) {
-            cache.insert(ty_id, ty_id);
+            ex.cache.insert(ty_id, ty_id);
             return ty_id;
         }
 
         // Fast path: non-polymorphic variables (at or below current level) and
         // primitive/TyVar concrete types are returned as-is without cloning.
         match self.types.storage.get(ty_id) {
-            TypeEntry::Variable(v) if v.level < self.extrude_floor => {
+            TypeEntry::Variable(v) if v.level < ex.floor => {
                 return ty_id;
             }
             TypeEntry::Concrete(
@@ -1108,7 +1034,7 @@ impl CheckCtx<'_> {
             let entry = self.types.storage.get(ty_id).clone();
 
             match entry {
-                TypeEntry::Variable(ref v) if v.level >= self.extrude_floor => {
+                TypeEntry::Variable(ref v) if v.level >= ex.floor => {
                     // This variable was bound at a deeper level — it's polymorphic.
                     // However, if it has been pinned to a concrete type (has the same
                     // concrete type as both a direct lower and upper bound), it was
@@ -1119,8 +1045,8 @@ impl CheckCtx<'_> {
                         // Insert into cache so deferred overload re-instantiation
                         // can find this var was extruded.
                         let concrete_id = self.alloc_concrete(pinned);
-                        let result = self.extrude_inner(concrete_id, polarity, cache);
-                        cache.insert(ty_id, result);
+                        let result = self.extrude_inner(concrete_id, ex);
+                        ex.cache.insert(ty_id, result);
                         return result;
                     }
 
@@ -1128,8 +1054,8 @@ impl CheckCtx<'_> {
                     let lower = v.lower_bounds.clone();
                     let upper = v.upper_bounds.clone();
                     let fresh = self.new_var();
-                    cache.insert(ty_id, fresh);
-                    self.freshen_var(ty_id, fresh, lower, upper, cache);
+                    ex.cache.insert(ty_id, fresh);
+                    self.freshen_var(ty_id, fresh, lower, upper, ex);
 
                     fresh
                 }
@@ -1146,7 +1072,7 @@ impl CheckCtx<'_> {
                         matches!(ty, Ty::Lambda { .. } | Ty::AttrSet(_) | Ty::Named(..)).then(
                             || {
                                 let placeholder = self.new_var();
-                                cache.insert(ty_id, placeholder);
+                                ex.cache.insert(ty_id, placeholder);
                                 placeholder
                             },
                         );
@@ -1166,11 +1092,11 @@ impl CheckCtx<'_> {
                         }
                     }
 
-                    // Children are copied in place. Inter/Union keep the
-                    // polarity, which is what makes narrowing survive
-                    // generalization: Inter(α, ¬T) extrudes to Inter(α', ¬T').
-                    ty.for_each_child_mut(|child, variance| {
-                        let copy = self.extrude_inner(*child, polarity.of_child(variance), cache);
+                    // Children are copied in place. Copying through Inter
+                    // is what makes narrowing survive generalization:
+                    // Inter(α, ¬T) extrudes to Inter(α', ¬T').
+                    ty.for_each_child_mut(|child, _| {
+                        let copy = self.extrude_inner(*child, ex);
                         changed |= copy != *child;
                         *child = copy;
                     });
@@ -1180,7 +1106,7 @@ impl CheckCtx<'_> {
                     // TypeStorage, so sharing is safe; only type *variables*
                     // need fresh copies for polymorphism.
                     if !changed {
-                        return self.extrude_reuse(ty_id, cache);
+                        return self.extrude_reuse(ty_id, &mut ex.cache);
                     }
                     let result = self.alloc_concrete(ty);
 
@@ -1204,8 +1130,8 @@ impl CheckCtx<'_> {
                     // Cache changed concrete types so repeated visits to the
                     // same TyId (from structural sharing) don't re-traverse
                     // the whole subtree. Safe because extrude_inner is
-                    // deterministic for a given (ty_id, polarity, cache) triple.
-                    cache.insert(ty_id, result);
+                    // deterministic for a given (ty_id, cache) pair.
+                    ex.cache.insert(ty_id, result);
                     result
                 }
             }
@@ -1243,24 +1169,24 @@ impl CheckCtx<'_> {
         fresh: TyId,
         lower: smallvec::SmallVec<[TyId; 4]>,
         upper: smallvec::SmallVec<[TyId; 4]>,
-        cache: &mut FxHashMap<TyId, TyId>,
+        ex: &mut Extrusion,
     ) {
-        if !self.extrude_upper_only {
+        if ex.mode == ExtrudeMode::Instance {
             for bound in lower {
-                let extruded = self.extrude_inner(bound, Polarity::Positive, cache);
+                let extruded = self.extrude_inner(bound, ex);
                 self.types.storage.add_lower_bound(fresh, extruded);
             }
         }
 
         for bound in upper {
-            if usize::from(bound) >= self.extrude_end {
+            if usize::from(bound) >= ex.end {
                 continue;
             }
-            let extruded = self.extrude_inner(bound, Polarity::Negative, cache);
+            let extruded = self.extrude_inner(bound, ex);
             self.types.storage.add_upper_bound(fresh, extruded);
         }
 
-        if !self.extrude_upper_only {
+        if ex.mode == ExtrudeMode::Instance {
             self.types.storage.add_upper_bound(original, fresh);
         }
     }

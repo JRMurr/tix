@@ -205,7 +205,7 @@ impl CheckCtx<'_> {
         // generalized binding (a same-file predicate inlined at this call),
         // or be a generalized type from `peek_callee_ty`. For a callee in
         // the condition itself there is nothing to copy.
-        Some(self.extrude(asserted, super::Polarity::Positive, None))
+        Some(self.extrude(asserted))
     }
 
     /// Whether inference has reached the expression owning `slot`.
