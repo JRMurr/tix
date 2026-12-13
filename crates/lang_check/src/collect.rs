@@ -69,20 +69,30 @@ const CANON_DEADLINE_CHECK_INTERVAL: u32 = 512;
 /// `OutputTy::TyVar` emissions. Without this, let-bridged param/body slots
 /// (`{ x ? null }: let r = x; in r`) export as distinct free vars and
 /// cross-file callers lose the polymorphic link.
-struct EquivDsu {
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EquivDsu {
     parent: Vec<u32>,
+    /// How many of `equiv_pairs` are unioned in.
+    synced_pairs: usize,
 }
 
 impl EquivDsu {
     fn from_storage(table: &TypeStorage) -> Self {
-        let n = table.len();
-        let mut dsu = Self {
-            parent: (0..n as u32).collect(),
-        };
-        for &(a, b) in &table.equiv_pairs {
-            dsu.union(a, b);
-        }
+        let mut dsu = Self::default();
+        dsu.sync(table);
         dsu
+    }
+
+    /// Catch up with slots and pairs `table` added since the last sync.
+    /// Storage only grows and pairs only append, so the classes and their
+    /// roots match a fresh `from_storage`.
+    fn sync(&mut self, table: &TypeStorage) {
+        let synced = self.parent.len() as u32;
+        self.parent.extend(synced..table.len() as u32);
+        for &(a, b) in &table.equiv_pairs[self.synced_pairs..] {
+            self.union(a, b);
+        }
+        self.synced_pairs = table.equiv_pairs.len();
     }
 
     fn find(&mut self, id: TyId) -> TyId {
@@ -945,6 +955,30 @@ fn canonicalize_two_pass(
     let equiv = EquivDsu::from_storage(table);
     let (arena, ty, _) =
         canonicalize_two_pass_with(table, ty_id, polarity, deadline, cancel, value_lits, equiv);
+    (arena, ty)
+}
+
+/// `canonicalize_standalone` reusing `equiv` across calls while inference
+/// still grows `table`: a fresh DSU per call is O(storage), quadratic over
+/// many names.
+pub(crate) fn canonicalize_standalone_shared(
+    table: &TypeStorage,
+    ty_id: TyId,
+    polarity: Polarity,
+    equiv: &mut EquivDsu,
+) -> (TypeArena, TyRef) {
+    let mut shared = std::mem::take(equiv);
+    shared.sync(table);
+    let (arena, ty, shared) = canonicalize_two_pass_with(
+        table,
+        ty_id,
+        polarity,
+        None,
+        None,
+        ValueLits::Widened,
+        shared,
+    );
+    *equiv = shared;
     (arena, ty)
 }
 

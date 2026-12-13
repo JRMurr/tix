@@ -29,7 +29,7 @@ use super::{
     CheckCtx, InferOutcome, InferenceError, InferenceMode, InferenceResult, LocatedError, Polarity,
     PolyTy, TyId,
 };
-use crate::collect::{canonicalize_standalone, Collector};
+use crate::collect::{canonicalize_standalone_shared, Collector};
 use crate::diagnostic;
 use crate::diagnostic::TixDiagnostic;
 use crate::infer_expr::{
@@ -753,8 +753,12 @@ impl CheckCtx<'_> {
                 true => bound_ty,
                 false => self.ty_for_name_direct(name_id),
             };
-            let (mut arena, ty) =
-                canonicalize_standalone(&self.types.storage, root, Polarity::Positive);
+            let (mut arena, ty) = canonicalize_standalone_shared(
+                &self.types.storage,
+                root,
+                Polarity::Positive,
+                &mut self.early_equiv,
+            );
             let simplified = simplify(&mut arena, ty);
             self.early_canonical
                 .insert(name_id, (Arc::new(arena), simplified));

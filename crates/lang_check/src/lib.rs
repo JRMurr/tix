@@ -1080,6 +1080,9 @@ pub struct CheckCtx<'db> {
     /// deep-copying it per field.
     early_canonical: ArenaMap<NameId, (Arc<TypeArena>, TyRef)>,
 
+    /// DSU shared by the `early_canonical` snapshots, synced per use.
+    early_equiv: collect::EquivDsu,
+
     /// How much the collector canonicalizes. `SignatureOnly` reads no
     /// `early_canonical`, so inference skips building it.
     mode: InferenceMode,
@@ -1215,6 +1218,7 @@ impl<'db> CheckCtx<'db> {
             extrude_upper_only: false,
             escape_scratch: Default::default(),
             early_canonical: ArenaMap::new(),
+            early_equiv: Default::default(),
             mode: InferenceMode::Full,
             type_aliases,
             import_types,
