@@ -12,6 +12,7 @@ use lsp_types::*;
 use rowan::ast::AstNode;
 
 use crate::state::FileSnapshot;
+use crate::ty_nav::{display_binding, VarNames};
 
 pub fn inlay_hints(analysis: &FileSnapshot, range: Range, root: &rnix::Root) -> Vec<InlayHint> {
     let inference = match analysis.inference_result() {
@@ -20,12 +21,6 @@ pub fn inlay_hints(analysis: &FileSnapshot, range: Range, root: &rnix::Root) -> 
     };
 
     let mut hints = Vec::new();
-    // One scratch arena per request: normalization interns new nodes and
-    // needs `&mut`, but cloning the full inference arena per binding is
-    // wasteful. Each displayed subtree is imported (O(subtree), shared
-    // nodes cached) instead.
-    let mut scratch = lang_ty::TypeArena::new();
-    let mut import_cache = rustc_hash::FxHashMap::default();
 
     for (name_id, name) in analysis.syntax.module.names() {
         // Skip inherit-style attrset keys where there's no binding value to
@@ -73,16 +68,7 @@ pub fn inlay_hints(analysis: &FileSnapshot, range: Range, root: &rnix::Root) -> 
         // Param/PatField: keep letter names (genuine polymorphism).
         // All other bindings: replace single-occurrence TyVars with `?`.
         let dc = lang_ty::DisplayConfig::inlay();
-        let ty_str = if matches!(name.kind, NameKind::Param | NameKind::PatField) {
-            inference.arena.display_truncated(*ty, &dc)
-        } else if inference.arena.needs_var_normalization(*ty) {
-            let local =
-                lang_ty::import_from_arena(&mut scratch, &inference.arena, *ty, &mut import_cache);
-            let normalized = scratch.normalize_replacing_unknown(local);
-            scratch.display_truncated(normalized, &dc)
-        } else {
-            inference.arena.display_truncated(*ty, &dc)
-        };
+        let ty_str = display_binding(&inference.arena, *ty, VarNames::of(name.kind), &dc);
 
         hints.push(InlayHint {
             position,
@@ -298,5 +284,41 @@ mod tests {
             !id_hint.contains("?"),
             "polymorphic let binding should not show `?`, got: {id_hint}"
         );
+    }
+
+    /// Context arg types are frozen: bindings typed from them have an
+    /// `Extern` root. Hints must normalize them like hover does.
+    #[test]
+    fn context_arg_binding_matches_hover() {
+        use crate::test_util::ContextTestSetup;
+
+        let stubs = "val lib :: { id: a -> a, ... };\nval cfg :: { x: c, ... };";
+        let src = "{ lib, cfg, ... }: let f = lib.id; h = cfg.x; in [f h]";
+        let ctx = ContextTestSetup::new(src, stubs);
+        let analysis = ctx.snapshot();
+        let root = ctx.root();
+
+        let full_range = Range::new(Position::new(0, 0), Position::new(u32::MAX, 0));
+        let labels = hint_labels(&inlay_hints(&analysis, full_range, &root));
+
+        for (name, ty) in [("f", "a -> a"), ("h", "?")] {
+            let pos = analysis
+                .syntax
+                .line_index
+                .position(src.find(&format!("{name} =")).unwrap() as u32);
+            let hover = crate::hover::hover(&analysis, pos, &root, ctx.docs()).unwrap();
+            let HoverContents::Markup(markup) = hover.contents else {
+                panic!("markup hover");
+            };
+            assert!(
+                markup.value.contains(&format!("{name} :: {ty}")),
+                "hover: {}",
+                markup.value
+            );
+            assert!(
+                labels.contains(&format!(" :: {ty}")),
+                "hint for {name} should be `{ty}`, got: {labels:?}"
+            );
+        }
     }
 }
