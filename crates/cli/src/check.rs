@@ -19,13 +19,13 @@ use std::sync::Arc;
 
 use dashmap::DashMap;
 use lang_ast::classify::{classify_nix_file, NixFileKind};
+use lang_ast::LineIndex;
 use lang_ast::ModuleSourceMap;
 use lang_check::coordinator::{InferenceCoordinator, SyntaxProvider};
-use lang_check::diagnostic::Severity;
 use lang_check::SyntaxBundle;
 use rayon::prelude::*;
-use rowan::ast::AstNode;
 use tix_project::config::{context_for_file, load_contexts, DiagnosticFilter, LoadedContext};
+use tix_project::diagnostics::{finalize_diagnostics, DiagnosticSite, Hints};
 
 use crate::config::{self, TixConfig};
 use crate::json_output;
@@ -669,32 +669,26 @@ pub fn run_check_project(
 
     // Apply suppression directives before rendering.
     let filter = DiagnosticFilter::from_project(&toml_config, &config_dir);
-    let results: Vec<RenderableResult> = results
+    let results: Vec<(RenderableResult, LineIndex)> = results
         .into_iter()
         .map(|mut r| {
-            filter.apply(&r.file_path, &mut r.diagnostics);
-            // Hints are for editors.
-            r.diagnostics
-                .retain(|d| d.kind.severity() != Severity::Hint);
-            if r.nocheck {
-                r.diagnostics.clear();
-            } else if !r.ignore_lines.is_empty() {
-                let root = rnix::Root::parse(&r.source_text).tree();
-                r.diagnostics = lang_check::diagnostic::filter_ignored_diagnostics(
-                    r.diagnostics,
-                    &r.ignore_lines,
-                    &r.source_map,
-                    root.syntax(),
-                    &r.source_text,
-                );
-            }
-            r
+            let line_index = LineIndex::new(&r.source_text);
+            let site = DiagnosticSite {
+                path: &r.file_path,
+                source_map: &r.source_map,
+                nocheck: r.nocheck,
+                ignore_lines: &r.ignore_lines,
+            };
+            finalize_diagnostics(&mut r.diagnostics, &site, &filter, Hints::Drop, |offset| {
+                line_index.line(offset)
+            });
+            (r, line_index)
         })
         .collect();
 
     match format {
         OutputFormat::Human => {
-            for result in &results {
+            for (result, _) in &results {
                 if !result.diagnostics.is_empty() {
                     let (errors, warnings) = render_diagnostics(
                         &result.file_path,
@@ -731,19 +725,18 @@ pub fn run_check_project(
         OutputFormat::Json => {
             let mut json_files = Vec::with_capacity(results.len());
 
-            for result in &results {
+            // Only include files that have diagnostics.
+            for (result, line_index) in results.iter().filter(|(r, _)| !r.diagnostics.is_empty()) {
                 let (file_result, errors, warnings) = json_output::diagnostics_to_json(
                     &result.file_path,
                     &result.source_text,
+                    line_index,
                     &result.diagnostics,
                     &result.source_map,
                 );
                 total_errors += errors;
                 total_warnings += warnings;
-                // Only include files that have diagnostics.
-                if !file_result.diagnostics.is_empty() {
-                    json_files.push(file_result);
-                }
+                json_files.push(file_result);
             }
 
             let output = json_output::JsonOutput {

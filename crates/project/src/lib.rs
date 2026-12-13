@@ -6,6 +6,7 @@
 // and diagnostic filtering.
 
 pub mod config;
+pub mod diagnostics;
 pub mod gen_stubs;
 pub mod json;
 pub mod store_stubs;

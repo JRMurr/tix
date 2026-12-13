@@ -25,12 +25,11 @@ pub struct DiagnosticSource<'a> {
     pub source_map: &'a ModuleSourceMap,
     pub line_index: &'a LineIndex,
     pub root: &'a rnix::Root,
-    pub source_text: &'a str,
 }
 
-/// Build the LSP diagnostics for one analyzed file: honors the diagnostics
-/// config and the module's `# tix: nocheck` directive, applies `# tix-ignore`
-/// line filtering, and appends unknown-type hints.
+/// Build the LSP diagnostics for one analyzed file from its finalized
+/// diagnostics (see [`tix_project::diagnostics::finalize_diagnostics`]), and
+/// append unknown-type hints.
 pub fn build_lsp_diagnostics(
     src: &DiagnosticSource,
     diagnostics: Vec<TixDiagnostic>,
@@ -38,23 +37,7 @@ pub fn build_lsp_diagnostics(
     uri: &Url,
     dc: &DiagnosticsConfig,
 ) -> Vec<Diagnostic> {
-    if !dc.enable || src.module.nocheck {
-        return vec![];
-    }
-
-    let filtered = if src.module.ignore_lines.is_empty() {
-        diagnostics
-    } else {
-        lang_check::diagnostic::filter_ignored_diagnostics(
-            diagnostics,
-            &src.module.ignore_lines,
-            src.source_map,
-            src.root.syntax(),
-            src.source_text,
-        )
-    };
-
-    let mut diags = to_lsp_diagnostics(&filtered, src.source_map, src.line_index, src.root, uri);
+    let mut diags = to_lsp_diagnostics(&diagnostics, src.source_map, src.line_index, uri);
 
     // Unknown types in a file that fails to parse are fallout of the parse
     // error, not a missing annotation.
@@ -92,7 +75,6 @@ pub fn to_lsp_diagnostics(
     diagnostics: &[TixDiagnostic],
     source_map: &ModuleSourceMap,
     line_index: &LineIndex,
-    root: &rnix::Root,
     uri: &Url,
 ) -> Vec<Diagnostic> {
     diagnostics
@@ -108,13 +90,11 @@ pub fn to_lsp_diagnostics(
                 } else if let TixDiagnosticKind::DuplicateKey { first, second, .. } = &diag.kind {
                     // DuplicateKey carries its own AstPtr spans; point the diagnostic
                     // at the duplicate (second) definition for maximum visibility.
-                    let second_node = second.to_node(root.syntax());
-                    let range = line_index.range(second_node.text_range());
+                    let range = line_index.range(second.text_range());
 
                     // Add related_information pointing to the first definition so
                     // users can navigate to it directly from the diagnostic.
-                    let first_node = first.to_node(root.syntax());
-                    let first_range = line_index.range(first_node.text_range());
+                    let first_range = line_index.range(first.text_range());
                     let related = DiagnosticRelatedInformation {
                         location: Location {
                             uri: uri.clone(),
@@ -126,10 +106,7 @@ pub fn to_lsp_diagnostics(
                 } else {
                     let range = source_map
                         .node_for_expr(diag.at_expr)
-                        .map(|ptr| {
-                            let node = ptr.to_node(root.syntax());
-                            line_index.range(node.text_range())
-                        })
+                        .map(|ptr| line_index.range(ptr.text_range()))
                         .unwrap_or_else(|| Range::new(Default::default(), Default::default()));
                     (range, None)
                 };

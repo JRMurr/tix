@@ -4,6 +4,7 @@ version.workspace = true
 edition = "2021"
 
 [dependencies]
+lang_ast = { path = "../lang_ast" }
 lang_check = { path = "../lang_check" }
 comment_parser = { path = "../comment_parser" }
 

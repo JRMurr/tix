@@ -36,7 +36,8 @@ use lang_check::diagnostic::{TixDiagnostic, TixDiagnosticKind};
 use lang_check::imports::{import_errors_to_diagnostics, resolve_import_types_from_stubs};
 use lang_ty::{OutputTy, TypeArena};
 use miette::{LabeledSpan, NamedSource};
-use rowan::ast::AstNode;
+use tix_project::config::DiagnosticFilter;
+use tix_project::diagnostics::{finalize_diagnostics, DiagnosticSite, Hints};
 use tix_project::gen_stubs;
 
 #[cfg(feature = "dhat-heap")]
@@ -1284,29 +1285,24 @@ fn run_check(
         });
     }
 
-    // Apply suppression directives: tix.toml's `[diagnostics]`,
-    // `# tix-nocheck` clears all diagnostics, `# tix-ignore` filters
-    // diagnostics on the next line.
-    if let (Some(cfg), Some(dir)) = (&toml_config, &config_dir) {
-        tix_project::config::DiagnosticFilter::from_project(cfg, dir)
-            .apply(&canonical_path, &mut result.diagnostics);
-    }
-    // Hints are for editors.
-    result
-        .diagnostics
-        .retain(|d| d.kind.severity() != lang_check::diagnostic::Severity::Hint);
-    if module.nocheck {
-        result.diagnostics.clear();
-    } else if !module.ignore_lines.is_empty() {
-        let root = rnix::Root::parse(&source_text).tree();
-        result.diagnostics = lang_check::diagnostic::filter_ignored_diagnostics(
-            result.diagnostics,
-            &module.ignore_lines,
-            &source_map,
-            root.syntax(),
-            &source_text,
-        );
-    }
+    let filter = match (&toml_config, &config_dir) {
+        (Some(cfg), Some(dir)) => DiagnosticFilter::from_project(cfg, dir),
+        _ => DiagnosticFilter::new(&[], &[]),
+    };
+    let line_index = lang_ast::LineIndex::new(&source_text);
+    let site = DiagnosticSite {
+        path: &canonical_path,
+        source_map: &source_map,
+        nocheck: module.nocheck,
+        ignore_lines: &module.ignore_lines,
+    };
+    finalize_diagnostics(
+        &mut result.diagnostics,
+        &site,
+        &filter,
+        Hints::Drop,
+        |offset| line_index.line(offset),
+    );
 
     // Collect binding types and root type (shared by both output modes).
     let display_config = if full_types {
@@ -1347,6 +1343,7 @@ fn run_check(
             let (file_result, error_count, warning_count) = json_output::diagnostics_to_json(
                 &file_path,
                 &source_text,
+                &line_index,
                 &result.diagnostics,
                 &source_map,
             );
@@ -1459,7 +1456,6 @@ fn render_diagnostics(
     source_map: &lang_ast::ModuleSourceMap,
 ) -> (usize, usize) {
     let filename = file_path.display().to_string();
-    let root = rnix::Root::parse(source_text).tree();
     let mut error_count = 0;
     let mut warning_count = 0;
 
@@ -1485,37 +1481,16 @@ fn render_diagnostics(
         }
         rendered += 1;
 
-        // DuplicateKey, SyntaxError and Lint carry their own spans; other
-        // diagnostics resolve ExprId → source span via the ModuleSourceMap.
-        let labels = if let Some(range) = diag.kind.own_range() {
-            vec![LabeledSpan::at(
-                range.start().into()..range.end().into(),
-                "here",
-            )]
-        } else if let TixDiagnosticKind::DuplicateKey { first, second, .. } = &diag.kind {
-            let to_span = |ptr: &lang_ast::AstPtr| {
-                let node = ptr.to_node(root.syntax());
-                let range = node.text_range();
-                let start: usize = range.start().into();
-                let len: usize = range.len().into();
-                (start, len)
-            };
-            let (s1, l1) = to_span(first);
-            let (s2, l2) = to_span(second);
-            vec![
-                LabeledSpan::at(s1..s1 + l1, "first defined here"),
-                LabeledSpan::at(s2..s2 + l2, "duplicate defined here"),
-            ]
-        } else {
-            let span = source_map.node_for_expr(diag.at_expr).map(|ptr| {
-                let node = ptr.to_node(root.syntax());
-                let range = node.text_range();
-                let start: usize = range.start().into();
-                let len: usize = range.len().into();
-                (start, len)
-            });
-            span.map(|(offset, len)| vec![LabeledSpan::at(offset..offset + len, "here")])
-                .unwrap_or_default()
+        let span = |range: rnix::TextRange| range.start().into()..range.end().into();
+        let labels = match &diag.kind {
+            TixDiagnosticKind::DuplicateKey { first, second, .. } => vec![
+                LabeledSpan::at(span(first.text_range()), "first defined here"),
+                LabeledSpan::at(span(second.text_range()), "duplicate defined here"),
+            ],
+            _ => diag
+                .range(source_map)
+                .map(|range| vec![LabeledSpan::at(span(range), "here")])
+                .unwrap_or_default(),
         };
 
         // Build help text for MissingField suggestions.

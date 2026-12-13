@@ -2035,6 +2035,7 @@ dependencies = [
  "dirs",
  "globset",
  "indexmap",
+ "lang_ast",
  "lang_check",
  "log",
  "rustc-hash 2.1.0",
