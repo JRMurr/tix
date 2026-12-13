@@ -269,6 +269,37 @@ mod tests {
     }
 
     #[test]
+    fn syntax_error_is_error_diagnostic() {
+        let src = indoc::indoc! {"
+            let x = 1; y = ; in x
+            #              ^1
+        "};
+        let markers = crate::test_util::parse_markers(src);
+        let path = temp_path("syntax_error.nix");
+
+        let mut state = TestDb::new(TypeAliasRegistry::default());
+        state.update_file(path.clone(), src.to_string());
+        let lsp_diags = state.db.file_diagnostics(&path);
+
+        let syntax = lsp_diags
+            .iter()
+            .find(|d| d.code == Some(lsp_types::NumberOrString::String("E018".into())))
+            .unwrap_or_else(|| panic!("expected a syntax error, got: {lsp_diags:?}"));
+        assert_eq!(syntax.severity, Some(lsp_types::DiagnosticSeverity::ERROR));
+        assert_eq!(syntax.range.start.line, 0);
+        assert_eq!(syntax.range.start.character, markers[&1]);
+
+        // `y` has no type because of the parse error; an annotation hint
+        // would mislead.
+        assert!(
+            lsp_diags
+                .iter()
+                .all(|d| d.code != Some(lsp_types::NumberOrString::String("E014".into()))),
+            "unknown-type hint alongside syntax error: {lsp_diags:?}"
+        );
+    }
+
+    #[test]
     fn duplicate_key_diagnostic_has_related_information() {
         // A let block with duplicate key `x` should produce a diagnostic
         // with related_information pointing to the first definition.

@@ -112,11 +112,11 @@ mod tests {
     }
 
     fn timed(src: &str, hook: Option<CancelCheck>) -> (Result<SyntaxResult, Cancelled>, Duration) {
-        let root = rnix::Root::parse(src).tree();
+        let parse = rnix::Root::parse(src);
         let t0 = Instant::now();
         let result = match hook {
-            Some(hook) => try_syntax_pipeline_on(root, hook),
-            None => Ok(run_syntax_pipeline_on(root)),
+            Some(hook) => try_syntax_pipeline_on(&parse, hook),
+            None => Ok(run_syntax_pipeline_on(&parse)),
         };
         (result, t0.elapsed())
     }

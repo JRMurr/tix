@@ -28,6 +28,15 @@
   - [E015: Invalid String Interpolation](./diagnostics/e015.md)
   - [E016: Cyclic Type Import](./diagnostics/e016.md)
   - [E017: Unexpected Field](./diagnostics/e017.md)
+  - [E018: Syntax Error](./diagnostics/e018.md)
+  - [E019: Unused Binding](./diagnostics/e019.md)
+  - [E020: Unused Formal](./diagnostics/e020.md)
+  - [E021: Unused With](./diagnostics/e021.md)
+  - [E022: Unnecessary Rec](./diagnostics/e022.md)
+  - [E023: Duplicate Formal](./diagnostics/e023.md)
+  - [E024: URL Literal](./diagnostics/e024.md)
+  - [E025: Legacy Let](./diagnostics/e025.md)
+  - [E026: Empty Inherit](./diagnostics/e026.md)
 
 ---
 

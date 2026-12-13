@@ -76,7 +76,6 @@ pub const GLOBAL_BUILTIN_NAMES: &[&str] = &[
     "fetchMercurial",
     "fetchTarball",
     "fetchTree",
-    "fetchurl",
     "fromTOML",
     "import",
     "isNull",

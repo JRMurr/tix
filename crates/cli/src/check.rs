@@ -21,9 +21,11 @@ use dashmap::DashMap;
 use lang_ast::classify::{classify_nix_file, NixFileKind};
 use lang_ast::ModuleSourceMap;
 use lang_check::coordinator::{InferenceCoordinator, SyntaxProvider};
+use lang_check::diagnostic::Severity;
 use lang_check::SyntaxBundle;
 use rayon::prelude::*;
 use rowan::ast::AstNode;
+use tix_lsp::project_config::DiagnosticFilter;
 
 use crate::config::{self, TixConfig};
 use crate::json_output;
@@ -71,6 +73,7 @@ impl SyntaxProvider for CliSyntaxProvider {
 struct FileMetadata {
     source_text: String,
     source_map: ModuleSourceMap,
+    lints: Vec<lang_check::diagnostic::TixDiagnostic>,
 }
 
 /// Renderable result for a single file (produced by Phase 2).
@@ -261,6 +264,7 @@ pub fn run_check_project(
         canonical_path: PathBuf,
         source_text: String,
         source_map: ModuleSourceMap,
+        lints: Vec<lang_check::diagnostic::TixDiagnostic>,
         module: lang_ast::Module,
         module_indices: lang_ast::ModuleIndices,
         name_res: lang_ast::NameResolution,
@@ -329,6 +333,7 @@ pub fn run_check_project(
             canonical_path: pf.canonical_path,
             source_text: pf.contents,
             source_map: r.source_map,
+            lints: lang_check::diagnostic::lower_diagnostics_to_tix(&r.lints, r.module.entry_expr),
             module: r.module,
             module_indices: r.module_indices,
             name_res: r.name_res,
@@ -363,6 +368,7 @@ pub fn run_check_project(
             FileMetadata {
                 source_text: pp.source_text,
                 source_map: pp.source_map,
+                lints: pp.lints,
             },
         );
         precomputed.insert(
@@ -440,7 +446,7 @@ pub fn run_check_project(
                     file_path,
                     source_text: fm.source_text,
                     source_map: fm.source_map,
-                    diagnostics: vec![],
+                    diagnostics: fm.lints,
                     nocheck: false,
                     ignore_lines: Default::default(),
                 });
@@ -457,11 +463,14 @@ pub fn run_check_project(
             "finished file"
         );
 
+        let mut diagnostics = result.diagnostics;
+        diagnostics.extend(fm.lints);
+
         Some(RenderableResult {
             file_path,
             source_text: fm.source_text,
             source_map: fm.source_map,
-            diagnostics: result.diagnostics,
+            diagnostics,
             nocheck: result.nocheck,
             ignore_lines: result.ignore_lines,
         })
@@ -582,11 +591,14 @@ pub fn run_check_project(
                     let result = infer_bundle(&coordinator, &file_path, bundle);
 
                     if let Some(fm) = scc_metadata.get(path) {
+                        let mut diagnostics = result.diagnostics;
+                        diagnostics.extend(fm.lints.iter().cloned());
+
                         last_results.push(RenderableResult {
                             file_path,
                             source_text: fm.source_text.clone(),
                             source_map: fm.source_map.clone(),
-                            diagnostics: result.diagnostics,
+                            diagnostics,
                             nocheck: result.nocheck,
                             ignore_lines: result.ignore_lines,
                         });
@@ -667,9 +679,14 @@ pub fn run_check_project(
     let mut total_warnings = 0usize;
 
     // Apply suppression directives before rendering.
+    let filter = DiagnosticFilter::from_project(&toml_config, &config_dir);
     let results: Vec<RenderableResult> = results
         .into_iter()
         .map(|mut r| {
+            filter.apply(&r.file_path, &mut r.diagnostics);
+            // Hints are for editors.
+            r.diagnostics
+                .retain(|d| d.kind.severity() != Severity::Hint);
             if r.nocheck {
                 r.diagnostics.clear();
             } else if !r.ignore_lines.is_empty() {

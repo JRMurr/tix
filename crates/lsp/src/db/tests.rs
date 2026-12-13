@@ -205,6 +205,31 @@ fn whitespace_edit_stops_at_parse() {
     }
 }
 
+#[test]
+fn whitespace_edit_with_lint_stops_at_parse() {
+    const SRC: &str = "let unused = 1; in 2";
+    let mut fx = Fixture::new(&[("main.nix", SRC)]);
+    let main = fx.open("main.nix");
+    fx.db.check(&main);
+    fx.db.file_diagnostics(&main);
+    fx.log.take();
+
+    fx.db.change(&main, format!("\n{SRC}").into());
+    fx.db.check(&main);
+    let diags = fx.db.file_diagnostics(&main);
+
+    let events = fx.log.take();
+    let describe = fx.describe(&events);
+    assert!(!fx.ran(&events, CHECK_FILE, "main.nix"), "{describe:?}");
+
+    // The lint moved with the text.
+    let lint = diags
+        .iter()
+        .find(|d| d.message.contains("unused binding"))
+        .expect("unused-binding lint");
+    assert_eq!(lint.range.start.line, 1);
+}
+
 // =============================================================================
 // Open/close lifecycle
 // =============================================================================
@@ -809,6 +834,20 @@ fn golden_fixtures() -> Vec<Golden> {
             ],
         },
         Golden {
+            files: vec![("main.nix", "let unused = 1; z = 2; in z")],
+            open: "main.nix",
+            expected: &["0:4-0:10 Warning [E019] unused binding `unused` | tags [Unnecessary]"],
+        },
+        Golden {
+            files: vec![("main.nix", "args@{ a, b }: with a; http://x.org")],
+            open: "main.nix",
+            expected: &[
+                "0:10-0:11 Hint [E020] unused formal `b` (may be used through `args`) | tags [Unnecessary]",
+                "0:15-0:22 Warning [E021] unused `with`: no name in its body resolves through it | tags [Unnecessary]",
+                "0:23-0:35 Warning [E024] URL literals are deprecated; use a string | tags [Deprecated]",
+            ],
+        },
+        Golden {
             files: vec![("main.nix", "let x = 1; x = 2; in x")],
             open: "main.nix",
             expected: &[
@@ -1114,4 +1153,52 @@ fn open_import_inferred_once() {
         .filter(|(path, _)| *path == mid)
         .count();
     assert_eq!(mid_runs, 1);
+}
+
+// =============================================================================
+// Suppression by kind and file exclusion
+// =============================================================================
+
+const UNRESOLVED_SRC: &str = "let x = undefined_var; in x";
+
+fn suppress_config(suppress: &[&str], excluded_files: &[&str]) -> crate::config::DiagnosticsConfig {
+    crate::config::DiagnosticsConfig {
+        suppress: suppress.iter().map(|s| s.to_string()).collect(),
+        excluded_files: excluded_files.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn suppress_by_name_or_code() {
+    for entry in ["unresolved-name", "E005"] {
+        let mut fx = Fixture::new(&[("main.nix", UNRESOLVED_SRC)]);
+        fx.open("main.nix");
+        fx.db
+            .set_diagnostics_config(suppress_config(&[entry, "unknown-type"], &[]));
+        assert_eq!(fx.diag_codes("main.nix"), Vec::<String>::new(), "{entry}");
+    }
+}
+
+#[test]
+fn excluded_file_gets_no_diagnostics_or_inference() {
+    let mut fx = Fixture::new(&[
+        ("gen/main.nix", UNRESOLVED_SRC),
+        ("main.nix", UNRESOLVED_SRC),
+    ]);
+    fx.open("gen/main.nix");
+    fx.open("main.nix");
+    let pattern = format!("{}/gen/**", fx.project.root_dir().display());
+    fx.db
+        .set_diagnostics_config(suppress_config(&[], &[&pattern]));
+    fx.log.take();
+
+    assert!(fx.diag_codes("gen/main.nix").is_empty());
+    let events = fx.log.take();
+    assert!(
+        !fx.ran(&events, CHECK_FILE, "gen/main.nix"),
+        "{:?}",
+        fx.describe(&events)
+    );
+    assert!(fx.diag_codes("main.nix").contains(&"E005".to_string()));
 }

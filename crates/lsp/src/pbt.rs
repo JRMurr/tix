@@ -17,6 +17,7 @@ use crate::completion::completion;
 use crate::document_highlight::document_highlight;
 use crate::document_link::document_links;
 use crate::document_symbol::document_symbols;
+use crate::folding_range::folding_ranges;
 use crate::goto_def::goto_definition;
 use crate::hover::hover;
 use crate::inlay_hint::inlay_hints;
@@ -332,6 +333,20 @@ fn pbt_selection_range_no_crash(tc: TestCase) {
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
         let _ = selection_ranges(&snapshot, vec![pos], &t.root);
+    }
+}
+
+/// Every range spans lines, and no two share a start line.
+#[hegel::test(test_cases = CASES)]
+fn pbt_folding_ranges_multi_line_unique_start(tc: TestCase) {
+    let src = tc.draw(nix_source());
+    let t = TestAnalysis::new(&src);
+    let ranges = folding_ranges(&t.snapshot(), &t.root);
+
+    let mut starts = std::collections::HashSet::new();
+    for r in &ranges {
+        assert!(r.start_line < r.end_line, "{r:?}");
+        assert!(starts.insert(r.start_line), "duplicate start: {r:?}");
     }
 }
 

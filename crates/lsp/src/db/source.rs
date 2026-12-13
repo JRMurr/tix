@@ -8,7 +8,10 @@ use std::sync::{Arc, LazyLock};
 
 use comment_parser::ParsedTy;
 use lang_ast::NameResolution;
-use lang_ast::{ExprId, GroupedDefs, Module, ModuleIndices, ModuleScopes, ModuleSourceMap, NameId};
+use lang_ast::{
+    ExprId, GroupedDefs, LowerDiagnostic, Module, ModuleIndices, ModuleScopes, ModuleSourceMap,
+    NameId,
+};
 use lang_check::imports::{
     resolve_import_types_with, scan_type_import_anchors, scan_typeof_import_paths, ImportLookup,
 };
@@ -80,20 +83,28 @@ pub struct Syntax<'db> {
     #[no_eq]
     #[returns(ref)]
     pub source_map: Arc<ModuleSourceMap>,
+
+    /// Lint findings: byte ranges, so never compared, like `source_map`.
+    #[tracked]
+    #[no_eq]
+    #[returns(ref)]
+    pub lints: Arc<Vec<LowerDiagnostic>>,
 }
 
 #[salsa::tracked]
 pub fn syntax(db: &dyn Db, file: SourceFile) -> Syntax<'_> {
     let _span =
         tracing::info_span!("syntax", file = %lang_ast::display_path(file.path(db))).entered();
-    let (module, source_map) = split(lower(db, parse(db, file).tree()));
-    Syntax::new(db, Arc::new(module), Arc::new(source_map))
+    let mut result = lower(db, parse(db, file).parse());
+    let lints = std::mem::take(&mut result.lints);
+    let (module, source_map) = split(result);
+    Syntax::new(db, Arc::new(module), Arc::new(source_map), Arc::new(lints))
 }
 
-/// Syntax pipeline on `root`, polling the database's cancel hook, so a
+/// Syntax pipeline on `parse`, polling the database's cancel hook, so a
 /// pending write needn't wait for a big file's lowering.
-fn lower(db: &dyn Db, root: rnix::Root) -> lang_ast::SyntaxResult {
-    match lang_ast::try_syntax_pipeline_on(root, db.cancel_check()) {
+fn lower(db: &dyn Db, parse: &rnix::Parse<rnix::Root>) -> lang_ast::SyntaxResult {
+    match lang_ast::try_syntax_pipeline_on(parse, db.cancel_check()) {
         Ok(result) => result,
         Err(lang_ast::Cancelled) => unreachable!("the database's cancel hook unwinds"),
     }
@@ -108,7 +119,7 @@ pub struct UntrackedSyntax {
 
 pub fn syntax_untracked(db: &dyn Db, text: &str) -> UntrackedSyntax {
     let parsed = rnix::Root::parse(text);
-    let (module, source_map) = split(lower(db, parsed.tree()));
+    let (module, source_map) = split(lower(db, &parsed));
     UntrackedSyntax {
         parsed,
         module,

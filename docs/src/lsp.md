@@ -15,7 +15,7 @@ Communicates over stdin/stdout. Stubs are loaded from `tix.toml` (auto-discovere
 | Feature | What it does |
 |---------|-------------|
 | **Hover** | Shows inferred type and doc comments |
-| **Completion** | Attrset field access (`.`), function args, expected-type fields in nested values (list elements, nested attrsets), identifiers, inherit targets |
+| **Completion** | Attrset field access (`.`), function args, expected-type fields in nested values (list elements, nested attrsets), identifiers, inherit targets, keywords where the grammar allows them (`let`, `if`, `then`, `inherit`, `or`, ...) |
 | **Signature Help** | Parameter names and types when calling functions; highlights the active parameter for curried calls |
 | **Go to Definition** | Jump to let bindings, lambda params, imports, cross-file field definitions (including `callPackage`-style patterns and transitive barrel re-exports), any path literal (including directory→`default.nix` resolution), and NixOS/Home Manager config option definitions via `@source` annotations |
 | **Go to Type Definition** | Jump to the `.tix` stub file where a type alias is declared, or to the original source of a config field via `@source`. Works on any name or expression whose inferred type is a named alias (e.g. `Derivation`, `Lib`). Only available for stubs loaded from disk. |
@@ -27,23 +27,26 @@ Communicates over stdin/stdout. Stubs are loaded from `tix.toml` (auto-discovere
 | **Document Links** | Clickable `import` and `callPackage` paths |
 | **Semantic Tokens** | Syntax highlighting based on name kind |
 | **Selection Range** | Smart expand/shrink selection |
+| **Folding Range** | Fold multi-line attrsets, lists, `let` blocks, lambdas, strings and block comments |
 | **Document Highlight** | Highlight all uses of the name under cursor |
 | **Code Actions** | Quick fixes: add missing field, add type annotation, remove unused binding |
 | **Formatting** | Runs `nixfmt` |
-| **Diagnostics** | Type errors, missing fields, import resolution errors — each with a stable [error code](./diagnostics/index.md) |
+| **Diagnostics** | Syntax errors, type errors, missing fields, import resolution errors — each with a stable [error code](./diagnostics/index.md) |
 
 ## Diagnostics
 
 When diagnostics are enabled (`"diagnostics": { "enable": true }`), tix reports:
 
+- **Syntax errors** (ERROR): source that doesn't parse ([E018](./diagnostics/e018.md))
 - **Type errors** (ERROR): type mismatches ([E001](./diagnostics/e001.md)), invalid operators ([E003](./diagnostics/e003.md)), invalid attrset merges ([E004](./diagnostics/e004.md))
 - **Missing fields** (ERROR): accessing a field that doesn't exist on a closed attrset ([E002](./diagnostics/e002.md))
 - **Unresolved names** (WARNING): references to names that can't be resolved ([E005](./diagnostics/e005.md))
 - **Import errors** (WARNING): `import ./missing.nix` where the target file doesn't exist ([E007](./diagnostics/e007.md)) or angle bracket imports like `<nixpkgs>` ([E012](./diagnostics/e012.md))
 - **Inference aborted** (WARNING): when type inference is aborted due to memory pressure ([E008](./diagnostics/e008.md))
-- **Unknown type** (configurable): bindings whose type is `?` ([E014](./diagnostics/e014.md)) — default severity: hint
+- **Lints** (WARNING): unused `let` bindings ([E019](./diagnostics/e019.md)) and pattern formals ([E020](./diagnostics/e020.md), a hint under `...` or `args@`), unused `with` ([E021](./diagnostics/e021.md)), unnecessary `rec` ([E022](./diagnostics/e022.md)), deprecated URL literals ([E024](./diagnostics/e024.md)) and `let { body = ...; }` ([E025](./diagnostics/e025.md)), empty `inherit` ([E026](./diagnostics/e026.md)). Unused and needless code is tagged `Unnecessary` (editors fade it), deprecated syntax `Deprecated`. Duplicate formals ([E023](./diagnostics/e023.md)) are errors, as in Nix
+- **Unknown type** (configurable): bindings whose type is `?` ([E014](./diagnostics/e014.md)) — default severity: hint; skipped in files with a syntax error
 
-Every diagnostic has a stable error code (e.g. `E001`) that links to documentation. In VS Code, click the code in the Problems panel to open the docs page.
+Every diagnostic has a stable error code (e.g. `E001`), published as the LSP `code`, that links to documentation, and a kebab-case name (e.g. `type-mismatch`). Either one suppresses it via `diagnostics.suppress`. In VS Code, click the code in the Problems panel to open the docs page.
 
 Import errors appear at the `import` expression so you can see which import failed and why. The CLI (`tix`) shows the same diagnostics with error codes in Rust-style format: `error[E001]: message`.
 
@@ -173,6 +176,16 @@ The LSP accepts configuration via `initializationOptions`. How you pass these de
 {
   "stubs": ["/path/to/extra/stubs"],
   "inlayHints": { "enable": true },
-  "diagnostics": { "enable": true }
+  "diagnostics": {
+    "enable": true,
+    "unknownType": "hint",
+    "suppress": ["unused-formal", "E013"],
+    "excludedFiles": ["generated/**"]
+  }
 }
 ```
+
+- `diagnostics.suppress` — diagnostic names or codes to drop ([reference](./diagnostics/index.md)).
+- `diagnostics.excludedFiles` — globs, relative to the workspace root, of files that get no diagnostics (and no inference for diagnostics).
+
+Both add to `tix.toml`'s `[diagnostics]` `suppress` and `excluded_files` (see [Configuration](./configuration.md#diagnostics)).

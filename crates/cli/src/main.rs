@@ -1167,6 +1167,7 @@ fn run_check(
         module_indices,
         name_res,
         grouped_defs,
+        lints,
         ..
     } = lang_ast::run_syntax_pipeline_for_file(&file_path, &source_text);
     timer.mark("parse+lower+nameres");
@@ -1253,8 +1254,14 @@ fn run_check(
     .run();
     timer.mark("inference+collect");
 
-    // Merge import diagnostics into the check result.
+    // Merge import diagnostics and lints into the check result.
     result.diagnostics.extend(import_diagnostics);
+    result
+        .diagnostics
+        .extend(lang_check::diagnostic::lower_diagnostics_to_tix(
+            &lints,
+            module.entry_expr,
+        ));
 
     // If inference timed out, identify which bindings are incomplete
     // and include them in the diagnostic for actionable feedback.
@@ -1283,8 +1290,17 @@ fn run_check(
         });
     }
 
-    // Apply suppression directives: `# tix-nocheck` clears all diagnostics,
-    // `# tix-ignore` filters diagnostics on the next line.
+    // Apply suppression directives: tix.toml's `[diagnostics]`,
+    // `# tix-nocheck` clears all diagnostics, `# tix-ignore` filters
+    // diagnostics on the next line.
+    if let (Some(cfg), Some(dir)) = (&toml_config, &config_dir) {
+        tix_lsp::project_config::DiagnosticFilter::from_project(cfg, dir)
+            .apply(&canonical_path, &mut result.diagnostics);
+    }
+    // Hints are for editors.
+    result
+        .diagnostics
+        .retain(|d| d.kind.severity() != lang_check::diagnostic::Severity::Hint);
     if module.nocheck {
         result.diagnostics.clear();
     } else if !module.ignore_lines.is_empty() {
@@ -1475,9 +1491,14 @@ fn render_diagnostics(
         }
         rendered += 1;
 
-        // DuplicateKey carries its own AstPtr spans; other diagnostics
-        // resolve ExprId → source span via the ModuleSourceMap.
-        let labels = if let TixDiagnosticKind::DuplicateKey { first, second, .. } = &diag.kind {
+        // DuplicateKey, SyntaxError and Lint carry their own spans; other
+        // diagnostics resolve ExprId → source span via the ModuleSourceMap.
+        let labels = if let Some(range) = diag.kind.own_range() {
+            vec![LabeledSpan::at(
+                range.start().into()..range.end().into(),
+                "here",
+            )]
+        } else if let TixDiagnosticKind::DuplicateKey { first, second, .. } = &diag.kind {
             let to_span = |ptr: &lang_ast::AstPtr| {
                 let node = ptr.to_node(root.syntax());
                 let range = node.text_range();

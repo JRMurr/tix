@@ -4,13 +4,15 @@
 
 use std::sync::Arc;
 
+use lang_check::diagnostic::lower_diagnostics_to_tix;
 use lsp_types::{Diagnostic, Url};
 
 use super::infer::full_check;
 use super::inputs::{Config, SourceFile};
 use super::source::{line_index, parse, syntax};
 use super::Db;
-use crate::diagnostics::{build_lsp_diagnostics, DiagnosticSource};
+use crate::diagnostics::{build_lsp_diagnostics, suppressed, DiagnosticSource};
+use crate::project_config::DiagnosticFilter;
 use crate::snapshot::syntax_data;
 
 /// Compared by value, so an edit that leaves the diagnostics unchanged
@@ -25,7 +27,8 @@ pub fn diagnostics(db: &dyn Db, file: SourceFile) -> Arc<Vec<Diagnostic>> {
     let dc = Config::get(db).diagnostics(db);
     let syntax = syntax(db, file);
     let module = &syntax.module(db).module;
-    if !dc.enable || module.nocheck {
+    let filter = DiagnosticFilter::new(&dc.suppress, &dc.excluded_files);
+    if !dc.enable || module.nocheck || filter.excludes(file.path(db)) {
         return Arc::default();
     }
 
@@ -46,11 +49,13 @@ pub fn diagnostics(db: &dyn Db, file: SourceFile) -> Arc<Vec<Diagnostic>> {
     let uri = Url::from_file_path(file.path(db))
         .unwrap_or_else(|_| Url::parse("file:///unknown").expect("static URL parses"));
 
-    Arc::new(build_lsp_diagnostics(
-        &src,
-        result.diagnostics.clone(),
-        &result,
-        &uri,
-        &dc,
-    ))
+    let mut tix_diags = result.diagnostics.clone();
+    tix_diags.extend(lower_diagnostics_to_tix(
+        syntax.lints(db),
+        module.entry_expr,
+    ));
+
+    let mut diags = build_lsp_diagnostics(&src, tix_diags, &result, &uri, &dc);
+    diags.retain(|d| !suppressed(&filter, d));
+    Arc::new(diags)
 }

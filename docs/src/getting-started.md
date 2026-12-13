@@ -154,7 +154,7 @@ tix check --config path/to/tix.toml  # Explicit config path
 tix check -j 4         # Limit to 4 parallel inference threads
 ```
 
-Exit code is 1 if any type errors are found, 0 otherwise (config warnings don't affect the exit code).
+Exit code is 1 if any errors (syntax, type, or [duplicate formals](./diagnostics/e023.md)) are found, 0 otherwise: warnings, including lints, and config warnings don't affect it. Hint-level diagnostics are left to the LSP.
 
 ### Machine-readable output
 

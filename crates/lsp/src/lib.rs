@@ -7,6 +7,7 @@ mod diagnostics;
 mod document_highlight;
 mod document_link;
 mod document_symbol;
+mod folding_range;
 mod formatting;
 #[cfg(feature = "test_support")]
 pub mod gate;

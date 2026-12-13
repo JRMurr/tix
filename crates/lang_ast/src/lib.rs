@@ -5,9 +5,11 @@ mod ast_utils;
 mod cancel;
 pub mod classify;
 mod comment;
+pub mod lint;
 mod lower;
 pub mod nameres;
 pub mod narrow;
+mod syntax_error;
 pub use lang_ty::stack;
 
 #[cfg(any(test, feature = "test_support"))]
@@ -28,7 +30,7 @@ pub use nameres::{
     compute_group_def, compute_name_resolution, compute_scopes, GroupedDefs, ModuleScopes,
     NameResolution,
 };
-use rnix::NixLanguage;
+use rnix::{NixLanguage, TextRange};
 use rowan::ast::AstNode;
 use smol_str::SmolStr;
 use tracing::instrument;
@@ -54,17 +56,18 @@ pub fn display_path(p: &Path) -> String {
 /// Parse Nix source and lower to the Tix AST with source maps.
 #[instrument(level = "info", skip_all, name = "parse+lower")]
 pub fn parse_and_lower(contents: &str) -> (Module, ModuleSourceMap) {
-    lower_root(rnix::Root::parse(contents).tree())
+    lower_parsed(&rnix::Root::parse(contents))
 }
 
 /// Lower an already-parsed tree to the Tix AST with source maps.
-pub fn lower_root(root: rnix::Root) -> (Module, ModuleSourceMap) {
-    lower_polled(root, &mut Poller::default())
+pub fn lower_parsed(parse: &rnix::Parse<rnix::Root>) -> (Module, ModuleSourceMap) {
+    lower_polled(parse, &mut Poller::default())
 }
 
 /// Lowering that ticks `poller`. Once it fired, the walks stop early and
 /// the result is partial: callers check the poller.
-fn lower_polled(root: rnix::Root, poller: &mut Poller) -> (Module, ModuleSourceMap) {
+fn lower_polled(parse: &rnix::Parse<rnix::Root>, poller: &mut Poller) -> (Module, ModuleSourceMap) {
+    let root = parse.tree();
     let nocheck = has_nocheck_directive(&root, poller);
     let source_text = root.syntax().text().to_string();
     let ignore_lines = gather_ignore_lines(&root, &source_text, poller);
@@ -74,6 +77,9 @@ fn lower_polled(root: rnix::Root, poller: &mut Poller) -> (Module, ModuleSourceM
     let (mut module, source_map) = lower(root, docs, poller);
     module.nocheck = nocheck;
     module.ignore_lines = ignore_lines;
+    module
+        .lower_diagnostics
+        .extend(syntax_error::syntax_errors(parse));
 
     (module, source_map)
 }
@@ -142,37 +148,43 @@ pub struct SyntaxResult {
     pub scopes: ModuleScopes,
     pub name_res: NameResolution,
     pub grouped_defs: GroupedDefs,
+    /// Lint findings. Kept out of `module` because their byte ranges shift
+    /// on every edit, and `module` is compared to skip re-inference.
+    pub lints: Vec<LowerDiagnostic>,
 }
 
 /// Run the full syntax pipeline: parse → lower → module indices → scopes →
 /// name resolution → SCC grouping.
 pub fn run_syntax_pipeline(contents: &str) -> SyntaxResult {
-    let lowered = parse_and_lower(contents);
-    syntax_pipeline_from_lowered(lowered, &mut Poller::default()).expect(NO_HOOK)
+    run_syntax_pipeline_on(&rnix::Root::parse(contents))
 }
 
 /// Like [`run_syntax_pipeline`], for an already-parsed tree.
-pub fn run_syntax_pipeline_on(root: rnix::Root) -> SyntaxResult {
-    try_pipeline(root, Poller::default()).expect(NO_HOOK)
+pub fn run_syntax_pipeline_on(parse: &rnix::Parse<rnix::Root>) -> SyntaxResult {
+    try_pipeline(parse, Poller::default()).expect(NO_HOOK)
 }
 
 /// Like [`run_syntax_pipeline_on`], stopping once `cancel` fires.
 pub fn try_syntax_pipeline_on(
-    root: rnix::Root,
+    parse: &rnix::Parse<rnix::Root>,
     cancel: CancelCheck,
 ) -> Result<SyntaxResult, Cancelled> {
-    try_pipeline(root, Poller::new(cancel))
+    try_pipeline(parse, Poller::new(cancel))
 }
 
 const NO_HOOK: &str = "only a cancel hook cancels";
 
-fn try_pipeline(root: rnix::Root, mut poller: Poller) -> Result<SyntaxResult, Cancelled> {
-    let lowered = lower_polled(root, &mut poller);
+fn try_pipeline(
+    parse: &rnix::Parse<rnix::Root>,
+    mut poller: Poller,
+) -> Result<SyntaxResult, Cancelled> {
+    let lowered = lower_polled(parse, &mut poller);
     poller.check()?;
-    syntax_pipeline_from_lowered(lowered, &mut poller)
+    syntax_pipeline_from_lowered(&parse.tree(), lowered, &mut poller)
 }
 
 fn syntax_pipeline_from_lowered(
+    root: &rnix::Root,
     (module, source_map): (Module, ModuleSourceMap),
     poller: &mut Poller,
 ) -> Result<SyntaxResult, Cancelled> {
@@ -188,6 +200,8 @@ fn syntax_pipeline_from_lowered(
     let grouped_defs = compute_group_def(&module, &name_res, &module_indices);
     poller.check()?;
 
+    let lints = lint::lints(root, &module, &source_map, &name_res);
+
     Ok(SyntaxResult {
         module,
         source_map,
@@ -195,6 +209,7 @@ fn syntax_pipeline_from_lowered(
         scopes,
         name_res,
         grouped_defs,
+        lints,
     })
 }
 
@@ -287,6 +302,10 @@ pub enum LowerDiagnostic {
         first: AstPtr,
         second: AstPtr,
     },
+    /// rnix failed to parse the source; the tree holds error recovery.
+    SyntaxError { message: String, range: TextRange },
+    /// A static lint finding.
+    Lint { lint: lint::Lint, range: TextRange },
 }
 
 pub type DocComment = String; // TODO: real type

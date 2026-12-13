@@ -12,10 +12,10 @@
 //   UPDATE_GOLDEN=1 cargo nextest run -p tix-lsp -E 'test(golden)'
 //
 // Per file: pulled diagnostics, document symbols, semantic tokens, inlay hints
-// and code actions over the whole file, document links and formatting. At
-// (deterministically sampled) identifier positions: hover, definition, type
-// definition, references, highlights, prepare rename, rename, signature help,
-// completion and selection range.
+// and code actions over the whole file, document links, folding ranges and
+// formatting. At (deterministically sampled) identifier positions: hover,
+// definition, type definition, references, highlights, prepare rename,
+// rename, signature help, completion and selection range.
 //
 // Responses are normalized so they don't depend on the checkout location or
 // on server-side ordering that carries no meaning (see `normalize`).
@@ -170,6 +170,7 @@ async fn record_file(h: &mut LspTestHarness, file: &str, max_positions: usize) -
         ("semanticTokens/full", td.clone()),
         ("inlayHint", with(&td, "range", whole.clone())),
         ("documentLink", td.clone()),
+        ("foldingRange", td.clone()),
         (
             "formatting",
             with(

@@ -250,6 +250,17 @@ pub fn formatting(
     })
 }
 
+pub fn folding_range(
+    db: &TixDatabase,
+    _: &Ctx,
+    params: FoldingRangeParams,
+) -> Deferred<Option<Vec<FoldingRange>>> {
+    let snap = snapshot(db, &params.text_document.uri, Need::Syntax);
+    defer(snap, |snap, root| {
+        Some(crate::folding_range::folding_ranges(snap, root))
+    })
+}
+
 pub fn selection_range(
     db: &TixDatabase,
     _: &Ctx,

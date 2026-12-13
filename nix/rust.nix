@@ -115,6 +115,9 @@ let
       ];
       cargoNextestExtraArgs = "-E 'not kind(test)' --failure-output immediate --success-output never";
       HEGEL_TEST_CASES = "10000";
+      # Read by `every_code_is_documented`. Kept out of `src` so editing the
+      # docs doesn't rebuild the binary (and the stubs built with it).
+      TIX_DIAGNOSTIC_DOCS = ../docs/src/diagnostics;
     }
   );
 
