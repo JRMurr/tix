@@ -147,6 +147,7 @@ enum Command {
     },
 
     /// Start the Language Server (LSP) on stdin/stdout
+    #[cfg(feature = "lsp")]
     Lsp {
         /// Inference RSS limit in MiB (default: min(2 GiB, 25% of RAM)).
         /// Set to 0 to disable. Overrides TIX_MEM_LIMIT env var.
@@ -376,13 +377,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         &args.command,
         Command::Inspect { timing: true, .. } | Command::Check { timing: true, .. }
     );
-    let skip_tracing = matches!(
-        &args.command,
-        Command::Lsp { .. }
-            | Command::Stubs {
-                command: StubsCommand::RunPipeline { .. }
-            }
-    );
+    let skip_tracing = match &args.command {
+        #[cfg(feature = "lsp")]
+        Command::Lsp { .. } => true,
+        Command::Stubs {
+            command: StubsCommand::RunPipeline { .. },
+        } => true,
+        _ => false,
+    };
     if !skip_tracing {
         timing::init_tracing(show_timing);
     }
@@ -415,6 +417,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             format,
         } => check::run_check_project(config_path, no_default_stubs, verbose, jobs, timing, format),
         Command::Stubs { command } => run_stubs_command(command),
+        #[cfg(feature = "lsp")]
         Command::Lsp {
             mem_limit,
             log_level,
