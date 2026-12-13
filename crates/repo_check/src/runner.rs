@@ -174,7 +174,7 @@ fn minimal_tix_toml() -> String {
 struct CheckPhaseResult {
     phase: PhaseResult,
     stats: Option<CheckStats>,
-    diagnostics: Vec<results::FileDiagnostics>,
+    diagnostics: Vec<tix_project::json::JsonFileResult>,
 }
 
 fn check_phase(

@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod gen_stubs;
+pub mod json;
 pub mod store_stubs;
 
 use lang_check::aliases::TypeAliasRegistry;

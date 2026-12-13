@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use tix_project::json::{JsonFileResult, JsonOutput};
 
 // ==============================================================================
 // Snapshot — the top-level result of a run
@@ -35,7 +36,7 @@ pub struct RepoResult {
     pub check_stats: Option<CheckStats>,
     /// Per-file diagnostics from the check phase (only files with diagnostics).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub diagnostics: Vec<FileDiagnostics>,
+    pub diagnostics: Vec<JsonFileResult>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -85,27 +86,6 @@ pub struct CheckStats {
 }
 
 // ==============================================================================
-// Per-file diagnostics (captured from tix JSON output)
-// ==============================================================================
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct FileDiagnostics {
-    pub file: String,
-    pub diagnostics: Vec<Diagnostic>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct Diagnostic {
-    pub severity: String,
-    pub code: String,
-    pub message: String,
-    pub line: u64,
-    pub column: u64,
-    pub end_line: u64,
-    pub end_column: u64,
-}
-
-// ==============================================================================
 // Summary
 // ==============================================================================
 
@@ -149,72 +129,29 @@ impl Summary {
 /// Parsed output from `tix --format json check`.
 pub struct CheckOutput {
     pub stats: CheckStats,
-    pub diagnostics: Vec<FileDiagnostics>,
+    pub diagnostics: Vec<JsonFileResult>,
 }
 
 /// Parse the JSON output from `tix --format json check` and extract stats + diagnostics.
 pub fn parse_check_json(json_str: &str) -> Option<CheckOutput> {
-    let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
-
-    let summary = val.get("summary")?;
-    let files_checked = summary.get("files_checked")?.as_u64()? as usize;
-    let errors = summary.get("errors")?.as_u64()? as usize;
-    let warnings = summary.get("warnings")?.as_u64()? as usize;
+    let output: JsonOutput = serde_json::from_str(json_str).ok()?;
 
     let mut error_codes: BTreeMap<String, usize> = BTreeMap::new();
-    let mut diagnostics: Vec<FileDiagnostics> = Vec::new();
-
-    if let Some(files) = val.get("files").and_then(|f| f.as_array()) {
-        for file in files {
-            let file_path = file
-                .get("file")
-                .and_then(|f| f.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            if let Some(diags) = file.get("diagnostics").and_then(|d| d.as_array()) {
-                let mut file_diags = Vec::new();
-                for diag in diags {
-                    if let Some(code) = diag.get("code").and_then(|c| c.as_str()) {
-                        *error_codes.entry(code.to_string()).or_default() += 1;
-                    }
-                    file_diags.push(Diagnostic {
-                        severity: diag
-                            .get("severity")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("unknown")
-                            .to_string(),
-                        code: diag
-                            .get("code")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        message: diag
-                            .get("message")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        line: diag.get("line").and_then(|n| n.as_u64()).unwrap_or(0),
-                        column: diag.get("column").and_then(|n| n.as_u64()).unwrap_or(0),
-                        end_line: diag.get("end_line").and_then(|n| n.as_u64()).unwrap_or(0),
-                        end_column: diag.get("end_column").and_then(|n| n.as_u64()).unwrap_or(0),
-                    });
-                }
-                if !file_diags.is_empty() {
-                    diagnostics.push(FileDiagnostics {
-                        file: file_path,
-                        diagnostics: file_diags,
-                    });
-                }
-            }
-        }
+    for diag in output.files.iter().flat_map(|f| &f.diagnostics) {
+        *error_codes.entry(diag.code.clone()).or_default() += 1;
     }
+
+    let diagnostics = output
+        .files
+        .into_iter()
+        .filter(|f| !f.diagnostics.is_empty())
+        .collect();
 
     Some(CheckOutput {
         stats: CheckStats {
-            files_checked,
-            errors,
-            warnings,
+            files_checked: output.summary.files_checked,
+            errors: output.summary.errors,
+            warnings: output.summary.warnings,
             error_codes,
         },
         diagnostics,

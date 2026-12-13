@@ -5,13 +5,12 @@
 // Machine-readable JSON output for diagnostics, bindings, and root types.
 // Used by `--format json` in both single-file and project (`tix check`) modes.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use lang_ast::ModuleSourceMap;
 use lang_check::diagnostic::{TixDiagnostic, TixDiagnosticKind};
 use rowan::ast::AstNode;
-use serde::Serialize;
+pub use tix_project::json::{JsonDiagnostic, JsonFileResult, JsonOutput, JsonSummary};
 
 // ==============================================================================
 // LineIndex — byte offset to 1-indexed (line, column)
@@ -48,46 +47,6 @@ impl LineIndex {
         let col_chars = text[line_start..byte_offset].chars().count();
         ((line_idx + 1) as u32, (col_chars + 1) as u32)
     }
-}
-
-// ==============================================================================
-// JSON Schema Types
-// ==============================================================================
-
-#[derive(Serialize)]
-pub struct JsonOutput {
-    pub version: u32,
-    pub files: Vec<JsonFileResult>,
-    pub summary: JsonSummary,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bindings: Option<BTreeMap<String, String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub root_type: Option<String>,
-}
-
-#[derive(Serialize)]
-pub struct JsonFileResult {
-    pub file: String,
-    pub diagnostics: Vec<JsonDiagnostic>,
-}
-
-#[derive(Serialize)]
-pub struct JsonDiagnostic {
-    pub severity: &'static str,
-    pub code: String,
-    pub message: String,
-    pub line: u32,
-    pub column: u32,
-    pub end_line: u32,
-    pub end_column: u32,
-    pub url: String,
-}
-
-#[derive(Serialize)]
-pub struct JsonSummary {
-    pub files_checked: usize,
-    pub errors: usize,
-    pub warnings: usize,
 }
 
 // ==============================================================================
@@ -140,7 +99,7 @@ pub fn diagnostics_to_json(
         let (end_line, end_column) = line_index.line_col(source_text, end_offset);
 
         json_diags.push(JsonDiagnostic {
-            severity: if is_warning { "warning" } else { "error" },
+            severity: if is_warning { "warning" } else { "error" }.to_string(),
             code: diag.kind.code().to_string(),
             message: diag.kind.to_string(),
             line,
@@ -173,6 +132,7 @@ pub fn write_json_output(output: &JsonOutput) -> Result<(), Box<dyn std::error::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn line_col_single_line() {
