@@ -12,9 +12,9 @@ pub use crate::arena::TyRef;
 // OutputTy — the canonical output representation of types
 // ==============================================================================
 //
-// During inference we use `Ty<TyId>` which has 5 variants (no unions/intersections).
-// After inference, canonicalization produces `OutputTy` which adds Union and Intersection.
-// This separation makes it impossible to accidentally construct a union during inference.
+// During inference we use `Ty<TyId>`, whose binary `Inter`/`Union` nodes and
+// type variables live in a bounds graph. Canonicalization produces `OutputTy`:
+// n-ary `Union`/`Intersection`, `Top`/`Bottom`, and imports as `Extern`.
 //
 // TyRef is now `la_arena::Idx<OutputTy>` — a 4-byte Copy index into a TypeArena.
 // All TyRef children are meaningless without their owning arena.
@@ -326,92 +326,21 @@ impl OutputTy {
     /// Apply `f` to every direct child TyRef, producing a new OutputTy with the
     /// same variant structure.
     pub(crate) fn map_children(&self, f: &mut impl FnMut(TyRef) -> TyRef) -> OutputTy {
-        match self {
-            OutputTy::TyVar(_)
-            | OutputTy::Primitive(_)
-            | OutputTy::StrLit(_)
-            | OutputTy::Bottom
-            | OutputTy::Top
-            | OutputTy::Extern(_) => self.clone(),
-            OutputTy::List(inner) => OutputTy::List(f(*inner)),
-            OutputTy::Lambda { param, body } => OutputTy::Lambda {
-                param: f(*param),
-                body: f(*body),
-            },
-            OutputTy::AttrSet(attr) => {
-                let fields = attr
-                    .fields
-                    .iter()
-                    .map(|(k, &v)| (k.clone(), f(v)))
-                    .collect();
-                let dyn_ty = attr.dyn_ty.map(&mut *f);
-                let defaults = attr.defaults().map(|(k, &v)| (k.clone(), f(v))).collect();
-                OutputTy::AttrSet(AttrSetTy {
-                    fields,
-                    dyn_ty,
-                    open: attr.open,
-                    extras: crate::Extras::new(attr.optional_fields().clone(), defaults),
-                })
-            }
-            OutputTy::Union(members) => {
-                OutputTy::Union(members.iter().copied().map(&mut *f).collect())
-            }
-            OutputTy::Intersection(members) => {
-                OutputTy::Intersection(members.iter().copied().map(&mut *f).collect())
-            }
-            OutputTy::Named(name, inner) => OutputTy::Named(name.clone(), f(*inner)),
-            OutputTy::Neg(inner) => OutputTy::Neg(f(*inner)),
-            OutputTy::Pred(inner) => OutputTy::Pred(f(*inner)),
-            OutputTy::Map { src, mapper, mods } => OutputTy::Map {
-                src: f(*src),
-                mapper: f(*mapper),
-                mods: *mods,
-            },
-            OutputTy::KeyOp(op) => OutputTy::KeyOp(op.map(|&arg| f(arg))),
-        }
+        let mut out = self.clone();
+        out.for_each_child_mut(&mut |child| *child = f(*child));
+        out
     }
 
     /// Visit every direct child TyRef for read-only inspection.
     pub fn for_each_child(&self, f: &mut impl FnMut(TyRef)) {
-        match self {
-            OutputTy::TyVar(_)
-            | OutputTy::Primitive(_)
-            | OutputTy::StrLit(_)
-            | OutputTy::Bottom
-            | OutputTy::Top
-            | OutputTy::Extern(_) => {}
-            OutputTy::List(inner) => f(*inner),
-            OutputTy::Lambda { param, body } => {
-                f(*param);
-                f(*body);
-            }
-            OutputTy::AttrSet(attr) => {
-                for &v in attr.fields.values() {
-                    f(v);
-                }
-                if let Some(dyn_ty) = attr.dyn_ty {
-                    f(dyn_ty);
-                }
-                for &v in attr.defaults().map(|(_, v)| v) {
-                    f(v);
-                }
-            }
-            OutputTy::Union(members) | OutputTy::Intersection(members) => {
-                for &m in members {
-                    f(m);
-                }
-            }
-            OutputTy::Named(_, inner) => f(*inner),
-            OutputTy::Neg(inner) | OutputTy::Pred(inner) => f(*inner),
-            OutputTy::Map { src, mapper, .. } => {
-                f(*src);
-                f(*mapper);
-            }
-            OutputTy::KeyOp(op) => op.args().for_each(|&arg| f(arg)),
-        }
+        let _ = self.try_for_each_child(&mut |child| {
+            f(child);
+            ControlFlow::Continue(())
+        });
     }
 
-    /// Like `for_each_child` but supports early exit via `ControlFlow`.
+    /// Visit every direct child TyRef, stopping at the first `Break`. Order:
+    /// param before body; fields, dyn field, then defaults; members in order.
     pub(crate) fn try_for_each_child(
         &self,
         f: &mut impl FnMut(TyRef) -> ControlFlow<()>,
@@ -423,36 +352,50 @@ impl OutputTy {
             | OutputTy::Bottom
             | OutputTy::Top
             | OutputTy::Extern(_) => ControlFlow::Continue(()),
-            OutputTy::List(inner) => f(*inner),
-            OutputTy::Lambda { param, body } => {
-                f(*param)?;
-                f(*body)
+            OutputTy::List(inner)
+            | OutputTy::Named(_, inner)
+            | OutputTy::Neg(inner)
+            | OutputTy::Pred(inner) => f(*inner),
+            OutputTy::Lambda { param: a, body: b }
+            | OutputTy::Map {
+                src: a, mapper: b, ..
+            } => {
+                f(*a)?;
+                f(*b)
             }
-            OutputTy::AttrSet(attr) => {
-                for &v in attr.fields.values() {
-                    f(v)?;
-                }
-                if let Some(dyn_ty) = attr.dyn_ty {
-                    f(dyn_ty)?;
-                }
-                for &v in attr.defaults().map(|(_, v)| v) {
-                    f(v)?;
-                }
-                ControlFlow::Continue(())
-            }
+            OutputTy::AttrSet(attr) => attr.try_for_each_child(&mut |&child, _| f(child)),
             OutputTy::Union(members) | OutputTy::Intersection(members) => {
-                for &m in members {
-                    f(m)?;
-                }
-                ControlFlow::Continue(())
-            }
-            OutputTy::Named(_, inner) => f(*inner),
-            OutputTy::Neg(inner) | OutputTy::Pred(inner) => f(*inner),
-            OutputTy::Map { src, mapper, .. } => {
-                f(*src)?;
-                f(*mapper)
+                members.iter().try_for_each(|&m| f(m))
             }
             OutputTy::KeyOp(op) => op.args().try_for_each(|&arg| f(arg)),
+        }
+    }
+
+    /// `try_for_each_child`, mutably.
+    fn for_each_child_mut(&mut self, f: &mut impl FnMut(&mut TyRef)) {
+        match self {
+            OutputTy::TyVar(_)
+            | OutputTy::Primitive(_)
+            | OutputTy::StrLit(_)
+            | OutputTy::Bottom
+            | OutputTy::Top
+            | OutputTy::Extern(_) => {}
+            OutputTy::List(inner)
+            | OutputTy::Named(_, inner)
+            | OutputTy::Neg(inner)
+            | OutputTy::Pred(inner) => f(inner),
+            OutputTy::Lambda { param: a, body: b }
+            | OutputTy::Map {
+                src: a, mapper: b, ..
+            } => {
+                f(a);
+                f(b);
+            }
+            OutputTy::AttrSet(attr) => attr.for_each_child_mut(&mut |child, _| f(child)),
+            OutputTy::Union(members) | OutputTy::Intersection(members) => {
+                members.iter_mut().for_each(f)
+            }
+            OutputTy::KeyOp(op) => op.args_mut().for_each(f),
         }
     }
 }

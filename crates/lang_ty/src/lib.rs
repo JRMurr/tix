@@ -1,6 +1,7 @@
 pub mod arc_ty;
 pub mod arena;
 mod attrset;
+mod children;
 pub mod disjoint;
 mod key_op;
 pub mod simplify;
@@ -16,6 +17,7 @@ pub use arena::{
     import_from_arena, import_node_from_arena, OwnedTy, Signature, TypeArena, TypeDisplay,
 };
 pub use attrset::{AttrSetTy, Extras, MapMods};
+pub use children::Variance;
 use derive_more::Debug;
 pub use key_op::{display_key_set, KeyOp, KeySet, RecordKeys};
 pub use primitive::PrimitiveTy;

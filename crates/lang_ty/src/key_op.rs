@@ -70,6 +70,15 @@ impl<R, K> KeyOp<R, K> {
         std::iter::once(first).chain(second)
     }
 
+    /// The type arguments, mutably, in written order.
+    pub fn args_mut(&mut self) -> impl Iterator<Item = &mut R> {
+        let (first, second) = match self {
+            KeyOp::Keys(src) | KeyOp::Pick(src, _) | KeyOp::Omit(src, _) => (src, None),
+            KeyOp::Record { keys, value } => (keys, Some(value)),
+        };
+        std::iter::once(first).chain(second)
+    }
+
     /// The key argument of `Pick`/`Omit`.
     pub fn key_set(&self) -> Option<&K> {
         match self {
