@@ -1265,18 +1265,46 @@ fn collect_references_inner(ty: &ParsedTy, depth: usize, refs: &mut Vec<(SmolStr
 /// returned `OutputTy` are valid indices into the same arena.
 ///
 /// A recursive alias is unfolded once: `OutputTy` has no back-reference
-/// form, so re-entering an alias yields `Named(name, TyVar(0))`, which
+/// form, so re-entering an alias yields `Named(name, <var>)`, which
 /// displays as the alias name. `depth` is a safety net against deep
-/// alias chains. Generic type variables and unresolved references become
-/// `OutputTy::TyVar(0)`.
+/// alias chains. Each generic name gets one var per scope (the type, or an
+/// alias body); unresolved references become fresh vars.
 pub fn parsed_ty_to_output_ty(
     ty: &ParsedTy,
     registry: &TypeAliasRegistry,
     arena: &mut TypeArena,
     depth: usize,
 ) -> lang_ty::OutputTy {
-    let mut in_progress = Vec::new();
-    parsed_ty_to_output_ty_inner(ty, registry, arena, depth, &mut in_progress)
+    let mut st = LowerState::default();
+    parsed_ty_to_output_ty_inner(ty, registry, arena, depth, &mut st)
+}
+
+/// Threaded through one `parsed_ty_to_output_ty` call.
+#[derive(Default)]
+struct LowerState {
+    /// Aliases being unfolded, to stop at back-references.
+    in_progress: Vec<SmolStr>,
+    /// Var ids of the generics in the current scope.
+    generics: HashMap<SmolStr, u32>,
+    next_var: u32,
+}
+
+impl LowerState {
+    fn fresh(&mut self) -> lang_ty::OutputTy {
+        let id = self.next_var;
+        self.next_var += 1;
+        lang_ty::OutputTy::TyVar(id)
+    }
+
+    fn generic(&mut self, name: &SmolStr) -> lang_ty::OutputTy {
+        if let Some(&id) = self.generics.get(name) {
+            return lang_ty::OutputTy::TyVar(id);
+        }
+        let id = self.next_var;
+        self.next_var += 1;
+        self.generics.insert(name.clone(), id);
+        lang_ty::OutputTy::TyVar(id)
+    }
 }
 
 fn parsed_ty_to_output_ty_inner(
@@ -1284,18 +1312,18 @@ fn parsed_ty_to_output_ty_inner(
     registry: &TypeAliasRegistry,
     arena: &mut TypeArena,
     depth: usize,
-    in_progress: &mut Vec<SmolStr>,
+    st: &mut LowerState,
 ) -> lang_ty::OutputTy {
     use comment_parser::TypeVarValue;
     use lang_ty::OutputTy;
 
     if depth > 20 {
-        return OutputTy::TyVar(0);
+        return st.fresh();
     }
 
     macro_rules! recurse {
         ($ty:expr) => {
-            parsed_ty_to_output_ty_inner($ty, registry, arena, depth + 1, in_progress)
+            parsed_ty_to_output_ty_inner($ty, registry, arena, depth + 1, st)
         };
     }
 
@@ -1303,26 +1331,32 @@ fn parsed_ty_to_output_ty_inner(
         ParsedTy::Primitive(p) => OutputTy::Primitive(*p),
         ParsedTy::StrLit(text) => OutputTy::StrLit(text.clone()),
         ParsedTy::TyVar(TypeVarValue::Reference(name)) => {
-            if in_progress.contains(name) {
-                let hole = arena.intern(OutputTy::TyVar(0));
+            if st.in_progress.contains(name) {
+                let hole = {
+                    let hole = st.fresh();
+                    arena.intern(hole)
+                };
                 return OutputTy::Named(name.clone(), hole);
             }
             let Some(alias_body) = registry.get(name) else {
-                return OutputTy::TyVar(0);
+                return st.fresh();
             };
             // A parameterized alias needs arguments.
             if !alias_body.alias_params().is_empty() {
-                return OutputTy::TyVar(0);
+                return st.fresh();
             }
 
-            in_progress.push(name.clone());
+            // The body's generics are its own.
+            st.in_progress.push(name.clone());
+            let outer = std::mem::take(&mut st.generics);
             let inner = recurse!(alias_body);
-            in_progress.pop();
+            st.generics = outer;
+            st.in_progress.pop();
 
             let inner_ref = arena.intern(inner);
             OutputTy::Named(name.clone(), inner_ref)
         }
-        ParsedTy::TyVar(TypeVarValue::Generic(_)) => OutputTy::TyVar(0),
+        ParsedTy::TyVar(TypeVarValue::Generic(name)) => st.generic(name),
         ParsedTy::List(inner) => {
             let inner_ty = recurse!(&inner.0);
             OutputTy::List(arena.intern(inner_ty))
@@ -1393,25 +1427,28 @@ fn parsed_ty_to_output_ty_inner(
         }
         ParsedTy::App { head, args } => {
             let ParsedTy::TyVar(TypeVarValue::Reference(name)) = &*head.0 else {
-                return OutputTy::TyVar(0);
+                return st.fresh();
             };
             let Some(expanded) = ty.expand_app(&|name| registry.get(name)) else {
-                return OutputTy::TyVar(0);
+                return st.fresh();
             };
             let display = applied_alias_name(name, args, registry);
 
             // Re-entering the alias: regular recursion shows its name, and
             // non-regular recursion (no finite unfolding) stops.
-            if in_progress.contains(name) {
+            if st.in_progress.contains(name) {
                 return match display {
-                    Some(display) => OutputTy::Named(display, arena.intern(OutputTy::TyVar(0))),
-                    None => OutputTy::TyVar(0),
+                    Some(display) => OutputTy::Named(display, {
+                        let hole = st.fresh();
+                        arena.intern(hole)
+                    }),
+                    None => st.fresh(),
                 };
             }
 
-            in_progress.push(name.clone());
+            st.in_progress.push(name.clone());
             let inner = recurse!(&expanded);
-            in_progress.pop();
+            st.in_progress.pop();
 
             match display {
                 Some(display) => OutputTy::Named(display, arena.intern(inner)),
@@ -1423,7 +1460,7 @@ fn parsed_ty_to_output_ty_inner(
         ParsedTy::KeyOp(op) => {
             let lookup = |name: &str| registry.get(name);
             let Some(op) = crate::key_ops::parsed_key_sets(op, &lookup) else {
-                return OutputTy::TyVar(0);
+                return st.fresh();
             };
             OutputTy::KeyOp(op.map(|arg| {
                 let arg = recurse!(&arg.0);
@@ -1439,7 +1476,7 @@ fn parsed_ty_to_output_ty_inner(
         | ParsedTy::ImportType(_, _)
         | ParsedTy::Param(_)
         | ParsedTy::Return(_)
-        | ParsedTy::FieldAccess(_, _) => OutputTy::TyVar(0),
+        | ParsedTy::FieldAccess(_, _) => st.fresh(),
     }
 }
 
@@ -1582,6 +1619,19 @@ mod tests {
         assert!(registry.is_file_independent(&reference("Rec")));
         assert!(!registry.is_file_independent(&reference("Local")));
         assert!(!registry.is_file_independent(&reference("Wraps")));
+    }
+
+    /// Each generic name gets its own var; repeats share it.
+    #[test]
+    fn parsed_ty_to_output_ty_distinct_generics() {
+        let file = parse_tix_file("val f :: a -> b -> a;").expect("parse error");
+        let mut registry = TypeAliasRegistry::new();
+        registry.load_tix_file(&file);
+        let mut arena = TypeArena::new();
+
+        let out = parsed_ty_to_output_ty(&registry.global_vals()["f"], &registry, &mut arena, 0);
+        let root = arena.intern(out);
+        assert_eq!(format!("{}", arena.display(root)), "a -> b -> a");
     }
 
     /// Re-entering a recursive alias stops at the first back-reference,
@@ -2537,8 +2587,7 @@ mod hegel_tests {
 
     /// Types the printer can express in `.tix` syntax: no negation (`~` has
     /// no grammar rule), no `Named` (prints only the alias name), no `Uri`
-    /// (no keyword), and no type variables (`parsed_ty_to_output_ty` maps
-    /// every generic to `TyVar(0)`, so identity is not preserved).
+    /// (no keyword), and no type variables (var ids are not preserved).
     fn printable(raw: &RawTy) -> bool {
         !raw.contains_neg() && !raw.contains_named() && raw.free_type_vars().is_empty()
     }

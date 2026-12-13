@@ -2632,6 +2632,61 @@ mod import_tests {
         );
     }
 
+    // Generics in `import <nixpkgs/lib>` stay distinct, as via `lib :: Lib`.
+    #[test]
+    fn import_nixpkgs_lib_keeps_generics_distinct() {
+        let mut aliases = TypeAliasRegistry::new();
+        let stubs =
+            "module lib { val const :: a -> b -> a; val flip :: (a -> b -> c) -> b -> a -> c; }";
+        aliases.load_tix_file(&comment_parser::parse_tix_file(stubs).expect("parse tix"));
+
+        let cases = [
+            (
+                "let lib = import <nixpkgs/lib>; in lib.const 1 \"s\"",
+                "int",
+            ),
+            (
+                "let lib = import <nixpkgs/lib>; in lib.flip",
+                "(a -> b -> c) -> b -> a -> c",
+            ),
+        ];
+        for (src, expected) in cases {
+            let (ty, _errors, _diags) =
+                check_multifile_with_aliases(&[("/main.nix", src)], &aliases);
+            assert_eq!(rename_vars(&format!("{ty}")), expected, "{src}");
+        }
+    }
+
+    /// Renames type vars by first appearance: imported types keep their
+    /// source arena's var ids.
+    fn rename_vars(display: &str) -> String {
+        let mut names: Vec<String> = Vec::new();
+        let mut out = String::new();
+        let mut chars = display.chars().peekable();
+        while let Some(c) = chars.next() {
+            if !c.is_ascii_lowercase() {
+                out.push(c);
+                continue;
+            }
+            let mut word = c.to_string();
+            while let Some(&next) = chars.peek().filter(|n| n.is_ascii_alphanumeric()) {
+                word.push(next);
+                chars.next();
+            }
+            let is_var = word[1..].chars().all(|d| d.is_ascii_digit());
+            if !is_var {
+                out.push_str(&word);
+                continue;
+            }
+            let idx = names.iter().position(|n| *n == word).unwrap_or_else(|| {
+                names.push(word.clone());
+                names.len() - 1
+            });
+            out.push((b'a' + idx as u8) as char);
+        }
+        out
+    }
+
     // Unknown angle bracket imports still produce E012.
     #[test]
     fn import_unknown_angle_bracket_still_warns() {
