@@ -12,8 +12,8 @@ use indoc::indoc;
 use lang_check::aliases::TypeAliasRegistry;
 
 use super::*;
-use crate::project_config::{ContextConfig, ProjectConfig};
 use crate::test_util::{parse_markers, TempProject, TestDb};
+use tix_project::config::{ContextConfig, ProjectConfig};
 
 type Handler<P, T> = fn(&TixDatabase, &Ctx, P) -> Deferred<T>;
 

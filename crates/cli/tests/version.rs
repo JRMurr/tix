@@ -9,5 +9,5 @@ fn version_names_tix() {
         .expect("failed to run tix");
 
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(stdout.trim(), format!("tix {}", tix_lsp::VERSION));
+    assert_eq!(stdout.trim(), format!("tix {}", tix_project::VERSION));
 }

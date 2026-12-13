@@ -1,9 +1,9 @@
 // ==============================================================================
-// tix.toml Project Configuration (for LSP)
+// tix.toml Project Configuration
 // ==============================================================================
 //
-// Mirrors the CLI's config module for discovering and loading `tix.toml` files.
-// Provides per-file context resolution for NixOS/Home Manager module typing.
+// Discovers and loads `tix.toml` files. Provides per-file context resolution
+// for NixOS/Home Manager module typing.
 
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -164,12 +164,22 @@ pub struct CustomSystem {
     pub context_args: Vec<String>,
 }
 
+/// Configurable severity level for optional diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiagnosticLevel {
+    Off,
+    Hint,
+    Warning,
+    Error,
+}
+
 /// The `[diagnostics]` section of `tix.toml`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct DiagnosticsProjectConfig {
     /// Severity for unknown-type (`?`) diagnostics: "off", "hint", "warning", "error".
     #[serde(default)]
-    pub unknown_type: Option<crate::config::DiagnosticLevel>,
+    pub unknown_type: Option<DiagnosticLevel>,
 
     /// Diagnostic codes (`E005`) or names (`unresolved-name`) to drop.
     #[serde(default)]

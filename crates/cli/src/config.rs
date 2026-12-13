@@ -2,7 +2,7 @@
 // tix.toml Configuration
 // ==============================================================================
 //
-// Re-exports shared tix.toml types from `tix_lsp::project_config` and adds
+// Re-exports shared tix.toml types from `tix_project::config` and adds
 // CLI-specific file discovery logic (used by `tix check`).
 //
 // Example tix.toml:
@@ -22,11 +22,11 @@
 use std::path::{Path, PathBuf};
 
 // Re-export shared types so the rest of the CLI can use `config::TixConfig`, etc.
-pub use tix_lsp::project_config::{find_config, load_config, resolve_context_for_file};
+pub use tix_project::config::{find_config, load_config, resolve_context_for_file};
 
 /// Type alias: the CLI historically called this `TixConfig` while the LSP
 /// uses `ProjectConfig`. Same struct — tix.toml representation.
-pub type TixConfig = tix_lsp::project_config::ProjectConfig;
+pub type TixConfig = tix_project::config::ProjectConfig;
 
 // ==============================================================================
 // File Discovery
@@ -48,7 +48,7 @@ pub fn discover_all_nix_files(root: &Path, config: &TixConfig) -> Vec<PathBuf> {
     // If [project] includes is specified, use those globs instead of walking
     // everything. This reduces checked files dramatically for projects that
     // only want a subset analyzed (e.g. 40 → 7 files).
-    let mut files = tix_lsp::project_config::resolve_include_globs(config, root);
+    let mut files = tix_project::config::resolve_include_globs(config, root);
     if files.is_empty() {
         return walk_nix_files(root, &exclude_set);
     }

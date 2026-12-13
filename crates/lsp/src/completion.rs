@@ -1580,10 +1580,10 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    use crate::project_config::{ContextConfig, ProjectConfig};
     use crate::test_util::{find_offset, parse_markers, TestAnalysis, TestDb};
     use indoc::indoc;
     use lang_check::aliases::TypeAliasRegistry;
+    use tix_project::config::{ContextConfig, ProjectConfig};
 
     /// Analyze source and get completions at a given byte offset.
     fn complete_at(src: &str, offset: u32) -> Vec<CompletionItem> {
@@ -4563,8 +4563,8 @@ mod tests {
             .expect("test/nixos_fixture fixture directory must exist");
 
         let config_path = fixture_dir.join("tix.toml");
-        let config = crate::project_config::load_config(&config_path)
-            .expect("fixture tix.toml should parse");
+        let config =
+            tix_project::config::load_config(&config_path).expect("fixture tix.toml should parse");
 
         let state = TestDb::with_project(TypeAliasRegistry::with_builtins(), &config, &fixture_dir);
 

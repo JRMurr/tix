@@ -37,9 +37,9 @@ use rustc_hash::FxHashMap as HashMap;
 use salsa::{Durability, Setter};
 
 use crate::config::DiagnosticsConfig;
-use crate::project_config::ProjectConfig;
 use crate::snapshot::CompleteCheck;
 use crate::state::SyntaxData;
+use tix_project::config::ProjectConfig;
 
 pub use diags::diagnostics;
 use infer::WeakCheckSlot;
@@ -351,7 +351,7 @@ impl TixDatabase {
         let contexts = match project {
             Some((cfg, dir)) => ProjectContexts {
                 config_dir: Some(dir.to_path_buf()),
-                contexts: crate::project_config::load_contexts(cfg, dir, &mut registry),
+                contexts: tix_project::config::load_contexts(cfg, dir, &mut registry),
             },
             None => ProjectContexts::default(),
         };

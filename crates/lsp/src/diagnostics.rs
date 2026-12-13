@@ -17,7 +17,7 @@ use rowan::ast::AstNode;
 
 use crate::config::{DiagnosticLevel, DiagnosticsConfig};
 use crate::convert::LineIndex;
-use crate::project_config::DiagnosticFilter;
+use tix_project::config::DiagnosticFilter;
 
 /// Syntax-side inputs for [`build_lsp_diagnostics`], all from one analysis.
 pub struct DiagnosticSource<'a> {
@@ -200,7 +200,7 @@ pub fn unknown_type_diagnostics(
     root: &rnix::Root,
     level: DiagnosticLevel,
 ) -> Vec<Diagnostic> {
-    let severity = match level.to_lsp_severity() {
+    let severity = match crate::config::lsp_severity(level) {
         Some(s) => s,
         None => return vec![], // Off — skip entirely
     };

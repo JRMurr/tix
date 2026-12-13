@@ -12,8 +12,8 @@ use super::inputs::{Config, SourceFile};
 use super::source::{line_index, parse, syntax};
 use super::Db;
 use crate::diagnostics::{build_lsp_diagnostics, suppressed, DiagnosticSource};
-use crate::project_config::DiagnosticFilter;
 use crate::snapshot::syntax_data;
+use tix_project::config::DiagnosticFilter;
 
 /// Compared by value, so an edit that leaves the diagnostics unchanged
 /// doesn't count as a change to them.

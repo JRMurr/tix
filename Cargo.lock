@@ -274,6 +274,7 @@ dependencies = [
  "thiserror 2.0.9",
  "tikv-jemallocator",
  "tix-lsp",
+ "tix_project",
  "toml",
  "tracing",
  "tracing-subscriber",
@@ -1999,9 +2000,7 @@ dependencies = [
  "comment_parser",
  "crossbeam-channel",
  "dashmap",
- "dirs",
  "env_logger",
- "globset",
  "hegeltest",
  "indexmap",
  "indoc",
@@ -2021,11 +2020,30 @@ dependencies = [
  "serde_json",
  "smol_str",
  "tempfile",
- "thiserror 2.0.9",
  "tix-lsp",
+ "tix_project",
  "tokio",
  "toml",
  "tracing",
+]
+
+[[package]]
+name = "tix_project"
+version = "0.2.0"
+dependencies = [
+ "comment_parser",
+ "dirs",
+ "globset",
+ "indexmap",
+ "lang_check",
+ "log",
+ "rustc-hash 2.1.0",
+ "serde",
+ "serde_json",
+ "smol_str",
+ "tempfile",
+ "thiserror 2.0.9",
+ "toml",
 ]
 
 [[package]]

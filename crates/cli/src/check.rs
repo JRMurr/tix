@@ -25,7 +25,7 @@ use lang_check::diagnostic::Severity;
 use lang_check::SyntaxBundle;
 use rayon::prelude::*;
 use rowan::ast::AstNode;
-use tix_lsp::project_config::DiagnosticFilter;
+use tix_project::config::DiagnosticFilter;
 
 use crate::config::{self, TixConfig};
 use crate::json_output;

@@ -274,7 +274,7 @@ pub fn context_args(db: &dyn Db, file: SourceFile) -> ContextArgs {
         return ContextArgs::default();
     };
 
-    crate::project_config::context_for_file(file.path(db), dir, &contexts.contexts)
+    tix_project::config::context_for_file(file.path(db), dir, &contexts.contexts)
         .map(|ctx| ContextArgs(Arc::clone(&ctx.args)))
         .unwrap_or_default()
 }

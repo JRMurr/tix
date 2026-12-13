@@ -1,6 +1,5 @@
 mod check;
 mod config;
-mod gen_stubs;
 mod init;
 pub mod json_output;
 mod timing;
@@ -38,6 +37,7 @@ use lang_check::imports::{import_errors_to_diagnostics, resolve_import_types_fro
 use lang_ty::{OutputTy, TypeArena};
 use miette::{LabeledSpan, NamedSource};
 use rowan::ast::AstNode;
+use tix_project::gen_stubs;
 
 #[cfg(feature = "dhat-heap")]
 #[global_allocator]
@@ -59,7 +59,7 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 //   - `tix lsp`     — start the language server
 
 #[derive(Parser, Debug)]
-#[command(name = "tix", author, version = tix_lsp::VERSION, about, long_about = None)]
+#[command(name = "tix", author, version = tix_project::VERSION, about, long_about = None)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -255,7 +255,7 @@ struct CommonGenStubsArgs {
     output: Option<PathBuf>,
 
     /// Maximum depth for recursive option tree walking
-    #[arg(long, default_value = "8")]
+    #[arg(long, default_value_t = gen_stubs::DEFAULT_MAX_DEPTH)]
     max_depth: u32,
 
     /// Include option descriptions as ## doc comments in the output
@@ -485,7 +485,7 @@ fn run_stubs_command(command: StubsCommand) -> Result<(), Box<dyn Error>> {
 }
 
 fn run_stubs_refresh() -> Result<(), Box<dyn Error>> {
-    match tix_lsp::store_stubs::clear_all_cache()? {
+    match tix_project::store_stubs::clear_all_cache()? {
         Some(stats) => {
             let n = stats.store_entries;
             println!(
@@ -521,7 +521,7 @@ fn run_generate_stubs(
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new(format!(
-            "warn,tix_lsp::store_stubs={log_level},lang_check={log_level},cli={log_level}"
+            "warn,tix_project::store_stubs={log_level},lang_check={log_level},cli={log_level}"
         ))
     });
     tracing_subscriber::fmt()
@@ -568,8 +568,12 @@ fn run_generate_stubs(
         eprintln!("home-manager source: {:?}", hm);
     }
 
-    match tix_lsp::store_stubs::generate_stubs_with_options(gen_config, &config_dir, None, no_cache)
-    {
+    match tix_project::store_stubs::generate_stubs_with_options(
+        gen_config,
+        &config_dir,
+        None,
+        no_cache,
+    ) {
         Ok(result) => {
             eprintln!("Generated stubs: {}", result.stubs_dir.display());
             for (id, root) in &result.source_roots {
@@ -1294,7 +1298,7 @@ fn run_check(
     // `# tix-nocheck` clears all diagnostics, `# tix-ignore` filters
     // diagnostics on the next line.
     if let (Some(cfg), Some(dir)) = (&toml_config, &config_dir) {
-        tix_lsp::project_config::DiagnosticFilter::from_project(cfg, dir)
+        tix_project::config::DiagnosticFilter::from_project(cfg, dir)
             .apply(&canonical_path, &mut result.diagnostics);
     }
     // Hints are for editors.
@@ -1571,7 +1575,7 @@ fn render_diagnostics(
 /// attempt runtime stub generation and set the registry's builtin stubs dir.
 fn maybe_generate_stubs(
     registry: &mut TypeAliasRegistry,
-    stubs_config: &tix_lsp::project_config::StubsConfig,
+    stubs_config: &tix_project::config::StubsConfig,
     config_dir: &std::path::Path,
 ) {
     // TIX_BUILTIN_STUBS takes priority — skip runtime generation.
@@ -1580,7 +1584,7 @@ fn maybe_generate_stubs(
     }
 
     if let Some(gen_config) = stubs_config.generate() {
-        match tix_lsp::store_stubs::generate_stubs(gen_config, config_dir) {
+        match tix_project::store_stubs::generate_stubs(gen_config, config_dir) {
             Ok(result) => {
                 eprintln!("Using generated stubs: {}", result.stubs_dir.display());
                 registry.set_builtin_stubs_dir(result.stubs_dir);
@@ -1630,7 +1634,7 @@ fn build_registry(
 /// If it's a directory, recursively find all .tix files and load them.
 /// Shared with the LSP — one implementation for loading `.tix` stubs from a
 /// file or directory tree.
-pub(crate) use tix_lsp::load_stubs;
+pub(crate) use tix_project::load_stubs;
 
 #[cfg(test)]
 mod tests {

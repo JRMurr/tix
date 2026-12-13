@@ -91,7 +91,7 @@ TIX_BUILTIN_STUBS="$(readlink result)" target/debug/tix inspect test/basic.nix
 
 ## Workspace Crates
 
-Six crates under `crates/`, listed in pipeline order:
+Crates under `crates/`, listed in pipeline order:
 
 | Crate | Role |
 |-------|------|
@@ -99,8 +99,10 @@ Six crates under `crates/`, listed in pipeline order:
 | `lang_ty` | Type representation: `Ty<R, VarType>` for inference, `OutputTy` with Union/Intersection for output |
 | `comment_parser` | Parse type annotations from doc comments (pest grammar) |
 | `lang_check` | SimpleSub type inference engine — the core of the project |
+| `project` (`tix_project`) | Shared by CLI and LSP: `tix.toml` config, context resolution, diagnostic filter, stub loading, stub generation (`gen_stubs`, `store_stubs`) |
 | `lsp` | LSP server: hover, completions, go-to-definition, references, rename, signature help, inlay hints, diagnostics, code actions, document symbols, workspace symbols, semantic tokens, selection range, document highlight, document links, formatting |
-| `cli` | Thin binary entry point |
+| `cli` | Binary entry point: `tix check`/`inspect`/`stubs`; depends on `lsp` only to run `tix lsp` |
+| `repo_check` | `tix-repo-check`: runs tix over pinned repos and diffs results |
 
 ## Architecture & Pipeline
 
