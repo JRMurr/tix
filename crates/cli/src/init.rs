@@ -802,7 +802,9 @@ fn detect_flake_inputs(project_root: &Path) -> Option<FlakeInputs> {
     for (input_name, node_key) in root_inputs {
         // The value in root.inputs can be a string (node key) or an array
         // (for inputs that follow another input). We only care about strings.
-        let node_key_str = node_key.as_str()?;
+        let Some(node_key_str) = node_key.as_str() else {
+            continue;
+        };
         let node = nodes.get(node_key_str)?;
         let original = node.get("original")?.as_object()?;
 
@@ -1611,6 +1613,31 @@ mod tests {
 
         let result = detect_flake_inputs(dir.path()).expect("should detect renamed nixpkgs");
         assert_eq!(result.nixpkgs_input, "nixpkgs-unstable");
+    }
+
+    #[test]
+    fn detect_flake_inputs_skips_follows_input() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // "a-follows" sorts before "nixpkgs" in any key order serde_json uses.
+        let lock = serde_json::json!({
+            "nodes": {
+                "root": { "inputs": {
+                    "a-follows": ["nixpkgs"],
+                    "nixpkgs": "nixpkgs",
+                } },
+                "nixpkgs": {
+                    "locked": { "type": "github" },
+                    "original": { "owner": "nixos", "repo": "nixpkgs", "type": "github" }
+                }
+            },
+            "root": "root",
+            "version": 7
+        });
+        std::fs::write(dir.path().join("flake.lock"), lock.to_string()).unwrap();
+
+        let result = detect_flake_inputs(dir.path()).expect("should skip follows input");
+        assert_eq!(result.nixpkgs_input, "nixpkgs");
     }
 
     #[test]
