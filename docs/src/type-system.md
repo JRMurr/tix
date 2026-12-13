@@ -235,7 +235,7 @@ Recognized functions:
 - `lib.optional` / `lib.lists.optional`
 - `lib.mkIf`
 
-The detection is name-based, so `lib.strings.optionalString`, `lib.optionalString`, and a bare `optionalString` from `with lib;` are all recognized.
+The detection is name-based, so `lib.strings.optionalString`, `lib.optionalString`, and a bare `optionalString` from `with lib;` or `inherit (lib) optionalString;` are all recognized. A function defined in the same file (`optionalString = c: s: s;`, or a field of an attrset literal) is not: its name proves nothing about what it does. The same holds for `lib.*.isString`-style predicates, which are otherwise matched by name; a local one narrows only through its inferred type.
 
 ## Row polymorphism (open attrsets)
 

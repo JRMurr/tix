@@ -377,7 +377,9 @@ fn analyze_condition_inner(
             // This handles nixpkgs patterns like `lib.types.isString`,
             // `lib.trivial.isFunction`, `lib.isAttrs` where the function
             // is a Select chain that doesn't resolve to a builtin.
-            if let Some((leaf, name)) = try_select_chain_predicate(module, name_res, *fun, *arg) {
+            if let Some((leaf, name)) =
+                try_select_chain_predicate(module, name_res, binding_exprs, *fun, *arg)
+            {
                 if let Some(info) = narrow_info_for_predicate(&leaf, name) {
                     return info;
                 }
@@ -534,7 +536,7 @@ pub fn predicate_shape(
                 let builtin = builtin_callee_name(module, name_res, binding_exprs, *fun, 0)
                     .filter(|name| is_predicate_name(name))
                     .or_else(|| {
-                        try_select_chain_predicate(module, name_res, *fun, *arg)
+                        try_select_chain_predicate(module, name_res, binding_exprs, *fun, *arg)
                             .map(|(leaf, _)| leaf)
                     })
                     .and_then(|name| narrow_info_for_predicate(&name, param));
@@ -599,7 +601,16 @@ fn exact_test(info: &NarrowInfo, param: NameId) -> Option<PredShape> {
 /// Detection uses the same leaf-name-of-Select approach as
 /// `try_select_chain_predicate`: we match on the last segment of a Select
 /// chain, or on a bare Reference name.
-pub fn detect_conditional_fn(module: &Mod, expr: ExprId) -> Option<ConditionalFn> {
+pub fn detect_conditional_fn(
+    module: &Mod,
+    name_res: &NameRes,
+    binding_exprs: &BindingExprs,
+    expr: ExprId,
+) -> Option<ConditionalFn> {
+    if origin(module, name_res, binding_exprs, expr, 0) == Origin::Local {
+        return None;
+    }
+
     let leaf_name: &str = match &module[expr] {
         // `lib.optionalString`, `lib.strings.optionalString`, etc.
         Expr::Select {
@@ -641,7 +652,7 @@ pub fn detect_conditional_apply_narrowing(
         return None;
     };
 
-    detect_conditional_fn(module, *inner_fn)?;
+    detect_conditional_fn(module, name_res, binding_exprs, *inner_fn)?;
 
     let info = analyze_condition(module, name_res, binding_exprs, *cond_expr);
     if info.then_branch.is_empty() {
@@ -791,9 +802,14 @@ fn try_hasattr_builtin_call(
 fn try_select_chain_predicate(
     module: &Mod,
     name_res: &NameRes,
+    binding_exprs: &BindingExprs,
     fun_expr: ExprId,
     arg_expr: ExprId,
 ) -> Option<(SmolStr, NameId)> {
+    if origin(module, name_res, binding_exprs, fun_expr, 0) == Origin::Local {
+        return None;
+    }
+
     let Expr::Select {
         set: _,
         attrpath,
@@ -811,6 +827,45 @@ fn try_select_chain_predicate(
 
     let name = expr_as_local_name(module, name_res, arg_expr)?;
     Some((leaf_name.clone(), name))
+}
+
+/// Where a callee is defined, as far as this file can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// Written in this file (a lambda or attrset literal): its name proves
+    /// nothing about what it does.
+    Local,
+    /// A builtin, a `with` scope, a parameter or an import: trusted to be
+    /// the nixpkgs function its name says.
+    Foreign,
+}
+
+/// Follow references and `Select` roots to where `expr` is defined.
+fn origin(
+    module: &Mod,
+    name_res: &NameRes,
+    binding_exprs: &BindingExprs,
+    expr: ExprId,
+    depth: u8,
+) -> Origin {
+    if depth > MAX_ALIAS_TRACE_DEPTH {
+        return Origin::Local;
+    }
+
+    match &module[expr] {
+        Expr::Lambda { .. } | Expr::AttrSet { .. } => Origin::Local,
+        Expr::Select { set, .. } => origin(module, name_res, binding_exprs, *set, depth + 1),
+        Expr::Reference(_) => {
+            let Some(ResolveResult::Definition(name)) = name_res.get(expr) else {
+                return Origin::Foreign;
+            };
+            match binding_exprs.get(name) {
+                Some(&value) => origin(module, name_res, binding_exprs, value, depth + 1),
+                None => Origin::Foreign,
+            }
+        }
+        _ => Origin::Foreign,
+    }
 }
 
 /// Whether `name` carries a `type:` doc-comment annotation.
@@ -917,10 +972,8 @@ fn builtin_callee_name(
             if attrpath.len() != 1 {
                 return None;
             }
-            let is_builtins_ref = matches!(
-                &module[*set],
-                Expr::Reference(name) if name == "builtins"
-            );
+            let is_builtins_ref =
+                matches!(name_res.get(*set), Some(ResolveResult::Builtin("builtins")));
             if !is_builtins_ref {
                 return None;
             }
@@ -996,10 +1049,8 @@ fn is_builtin_expr(
             if attrpath.len() != 1 {
                 return false;
             }
-            let is_builtins_ref = matches!(
-                &module[*set],
-                Expr::Reference(name) if name == "builtins"
-            );
+            let is_builtins_ref =
+                matches!(name_res.get(*set), Some(ResolveResult::Builtin("builtins")));
             if !is_builtins_ref {
                 return false;
             }
@@ -1577,6 +1628,23 @@ mod tests {
         );
     }
 
+    /// A user-defined `isString` decides nothing by its name: defer to its
+    /// type.
+    #[test]
+    fn local_select_chain_predicate_defers_to_type() {
+        let src = "x: let preds = { isString = v: true; }; in if preds.isString x then x else x";
+        let (info, _) = analyze(src);
+        assert!(defers_to_callee_type(&info), "got {info:?}");
+    }
+
+    #[test]
+    fn shadowed_builtins_predicate_defers_to_type() {
+        let src =
+            "x: let builtins = { isString = v: true; }; in if builtins.isString x then x else x";
+        let (info, _) = analyze(src);
+        assert!(defers_to_callee_type(&info), "got {info:?}");
+    }
+
     // ==================================================================
     // Group 12: builtins.hasAttr curried call
     // ==================================================================
@@ -1625,7 +1693,12 @@ mod tests {
         while let Expr::Lambda { body, .. } = &r.module[expr_id] {
             expr_id = *body;
         }
-        detect_conditional_fn(&r.module, expr_id)
+        detect_conditional_fn(
+            &r.module,
+            &r.name_res,
+            &r.module_indices.binding_expr,
+            expr_id,
+        )
     }
 
     #[test]
@@ -1713,6 +1786,30 @@ mod tests {
         assert!(
             result.is_none(),
             "should return None when condition produces no narrowing"
+        );
+    }
+
+    #[test]
+    fn conditional_apply_local_fn_none() {
+        let src = "let optionalString = c: s: s; in x: optionalString (x != null) x";
+        let (result, _) = detect_apply_narrowing(src);
+        assert!(result.is_none(), "local optionalString must not narrow");
+    }
+
+    #[test]
+    fn conditional_apply_local_attrset_fn_none() {
+        let src = "let lib = { mkIf = c: v: v; }; in x: lib.mkIf (x != null) x";
+        let (result, _) = detect_apply_narrowing(src);
+        assert!(result.is_none(), "local lib.mkIf must not narrow");
+    }
+
+    #[test]
+    fn conditional_apply_inherited_from_param() {
+        let src = "lib: let inherit (lib) optionalString; in x: optionalString (x != null) x";
+        let (result, _) = detect_apply_narrowing(src);
+        assert!(
+            result.is_some(),
+            "optionalString inherited from lib should narrow"
         );
     }
 

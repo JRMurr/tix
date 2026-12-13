@@ -6927,6 +6927,31 @@ fn narrow_mkif_null_guard() {
     let (_param, _body) = unwrap_lambda(&ty);
 }
 
+/// A local function named like a conditional one is not trusted: it may
+/// return its body argument regardless of the guard.
+#[test]
+fn narrow_local_conditional_fn_name_is_not_trusted() {
+    let nix = indoc! {"
+        let
+            optionalString = c: s: s;
+            f = x: optionalString (x != null) x;
+        in f null
+    "};
+    assert_eq!(get_inferred_root(nix).to_string(), "null");
+}
+
+/// A local `isString` is judged by its type, not its name.
+#[test]
+fn narrow_local_predicate_name_is_not_trusted() {
+    let nix = indoc! {"
+        let
+            preds = { isString = v: true; };
+            f = x: if preds.isString x then x else 1;
+        in f null
+    "};
+    assert_eq!(get_inferred_root(nix).to_string(), "int | null");
+}
+
 /// `lib.optionalString true "hello"` — no narrowing condition (true is not
 /// a recognized guard pattern), but the call should still work normally.
 #[test]
