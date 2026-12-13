@@ -1900,19 +1900,24 @@ fn merge_attrset_intersection(arena: &mut TypeArena, members: Vec<OutputTy>) -> 
 
     // A field is optional in the intersection only if it's optional in ALL
     // attrsets that contain it — intersection is the most restrictive.
-    let mut merged_optional: std::collections::BTreeSet<smol_str::SmolStr> =
-        std::collections::BTreeSet::new();
-    for key in merged_fields.keys() {
-        let optional_in_all = attrsets.iter().all(|attr| {
-            // If this attrset doesn't contain the field at all, it doesn't
-            // constrain its optionality — skip it.
-            if !attr.fields.contains_key(key) {
-                return true;
+    // One pass over the fields: a scan of every attrset per key is
+    // O(fields × attrsets).
+    let mut merged_optional: std::collections::BTreeSet<smol_str::SmolStr> = attrsets
+        .iter()
+        .flat_map(|attr| {
+            attr.optional_fields()
+                .iter()
+                .filter(|key| attr.fields.contains_key(*key))
+        })
+        .cloned()
+        .collect();
+    if !merged_optional.is_empty() {
+        for attr in &attrsets {
+            for key in attr.fields.keys() {
+                if !attr.is_optional(key) {
+                    merged_optional.remove(key);
+                }
             }
-            attr.is_optional(key)
-        });
-        if optional_in_all {
-            merged_optional.insert(key.clone());
         }
     }
 
@@ -3244,6 +3249,27 @@ mod tests {
             }
             other => panic!("expected AttrSet, got: {other:?}"),
         }
+    }
+
+    // An attrset without the field leaves its optionality alone.
+    #[test]
+    fn merge_inter_optional_ignores_absent() {
+        use lang_ty::AttrSetTy;
+        use std::collections::BTreeSet;
+        let mut ar = TypeArena::new();
+        let int_ref = arc_ty!(&mut ar, Int);
+        let mut with_x = AttrSetTy::<TyRef>::from_internal([("x", int_ref)], false);
+        with_x.set_optional_fields(BTreeSet::from([smol_str::SmolStr::from("x")]));
+        let with_y = AttrSetTy::<TyRef>::from_internal([("y", int_ref)], false);
+        let result = merge_attrset_intersection(
+            &mut ar,
+            vec![OutputTy::AttrSet(with_x), OutputTy::AttrSet(with_y)],
+        );
+        let OutputTy::AttrSet(attr) = &result[0] else {
+            panic!("expected AttrSet, got: {:?}", result[0]);
+        };
+        assert!(attr.is_optional("x"));
+        assert!(!attr.is_optional("y"));
     }
 
     // -- flatten_composite tests (via flatten_union) --------------------------
