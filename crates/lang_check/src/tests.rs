@@ -3969,6 +3969,52 @@ pub fn get_inferred_root_with_aliases_and_context(
     RootTy::new(ty, inference.arena.clone())
 }
 
+/// Inline aliases stay in their file: they shadow stub aliases there, and
+/// neither poison nor read the shared context cache of other files.
+#[test]
+fn inline_alias_scoped_to_its_file() {
+    let registry = Arc::new(registry_from_tix("type Port = { num: int };"));
+    let ctx: Arc<HashMap<SmolStr, ParsedTy>> = Arc::new(
+        [(
+            SmolStr::from("port"),
+            ParsedTy::TyVar(comment_parser::TypeVarValue::Reference("Port".into())),
+        )]
+        .into_iter()
+        .collect(),
+    );
+    let root = |src: &str| {
+        let module = lang_ast::run_syntax_pipeline(src).module;
+        let result = crate::CheckBuilder::from_source(
+            src,
+            Arc::clone(&registry),
+            HashMap::default(),
+            Arc::clone(&ctx),
+        )
+        .run();
+        let inference = result.inference.expect("inference should succeed");
+        let ty = inference.expr_ty_map[module.entry_expr];
+        format!("{}", RootTy::new(ty, inference.arena.clone()))
+    };
+
+    let stub = "{ port, ... }: port.num";
+    let shadowed = "# type Port = { name: string };\n{ port, ... }: port.name";
+    let local = indoc! {"
+        # type Host = string;
+        let
+            /** type: h :: Host */
+            h = \"a\";
+        in h
+    "};
+    let other = "let /** type: h :: Host */ h = 1; in h";
+
+    assert_eq!(root(stub), "{ port: Port, ... } -> int");
+    assert_eq!(root(shadowed), "{ port: Port, ... } -> string");
+    assert_eq!(root(stub), "{ port: Port, ... } -> int");
+    assert_eq!(root(local), "Host");
+    assert_eq!(root(other), "int");
+    assert_eq!(registry.get("Host"), None);
+}
+
 fn nixos_context_args() -> HashMap<SmolStr, ParsedTy> {
     let mut registry = TypeAliasRegistry::with_builtins();
     let arc = registry.load_context_by_name("nixos").unwrap().unwrap();
