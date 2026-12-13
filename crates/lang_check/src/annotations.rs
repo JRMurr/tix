@@ -379,9 +379,10 @@ impl CheckCtx<'_> {
         let lookup = |head: &ParsedTy| match head {
             ParsedTy::ImportType(path, name) => {
                 let exports = self
+                    .inputs
                     .file_base_dir
                     .as_ref()
-                    .and_then(|base| self.imported_type_exports.get(&base.join(path)));
+                    .and_then(|base| self.inputs.imported_type_exports.get(&base.join(path)));
                 match exports {
                     Some(exports) => exports
                         .get(name)
@@ -651,8 +652,9 @@ impl CheckCtx<'_> {
                 Some((AliasKey::Local(name.clone()), body))
             }
             ParsedTy::ImportType(path, name) => {
-                let resolved = self.file_base_dir.as_ref()?.join(path);
+                let resolved = self.inputs.file_base_dir.as_ref()?.join(path);
                 let body = self
+                    .inputs
                     .imported_type_exports
                     .get(&resolved)?
                     .get(name)?
@@ -973,9 +975,9 @@ impl CheckCtx<'_> {
 
             // import("./path.nix").TypeName — resolve from imported type exports.
             ParsedTy::ImportType(path, name) => {
-                if let Some(base) = &self.file_base_dir {
+                if let Some(base) = &self.inputs.file_base_dir {
                     let resolved = base.join(path);
-                    if let Some(exports) = self.imported_type_exports.get(&resolved) {
+                    if let Some(exports) = self.inputs.imported_type_exports.get(&resolved) {
                         if let Some(alias_body) = exports.get(name.as_str()).cloned() {
                             let key = AliasKey::Imported(resolved, name.clone());
                             return self.intern_alias_ref(key, &alias_body, st, memo);
@@ -990,9 +992,10 @@ impl CheckCtx<'_> {
             // typeof import("./path.nix") — resolve to the inferred root type
             // of another file.
             ParsedTy::TypeOfImport(path) => {
-                if let Some(base) = &self.file_base_dir {
+                if let Some(base) = &self.inputs.file_base_dir {
                     let resolved = base.join(path);
-                    if let Some(owned_ty) = self.typeof_import_types.get(&resolved).cloned() {
+                    if let Some(owned_ty) = self.inputs.typeof_import_types.get(&resolved).cloned()
+                    {
                         return self.intern_frozen_owned_ty(&owned_ty);
                     }
                 }

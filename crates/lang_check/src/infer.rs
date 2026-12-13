@@ -452,8 +452,8 @@ impl CheckCtx<'_> {
 
         // Determine effective context args: file-level context (tix.toml) or
         // doc comment context (/** context: nixos */) on the entry Lambda.
-        let effective_context = if !self.context_args.is_empty() {
-            Some(Arc::clone(&self.context_args))
+        let effective_context = if !self.inputs.context_args.is_empty() {
+            Some(Arc::clone(&self.inputs.context_args))
         } else {
             self.resolve_doc_comment_context(self.module.entry_expr)
         };
@@ -755,10 +755,11 @@ impl CheckCtx<'_> {
                 &self.types.storage,
                 root,
                 Polarity::Positive,
-                &mut self.early_equiv,
+                &mut self.display.early_equiv,
             );
             let simplified = simplify(&mut arena, ty);
-            self.early_canonical
+            self.display
+                .early_canonical
                 .insert(name_id, (Arc::new(arena), simplified));
         }
 
@@ -775,7 +776,7 @@ impl CheckCtx<'_> {
             let Expr::Lambda { pat: Some(pat), .. } = &expr else {
                 continue;
             };
-            let Some((func_arena, func_ty)) = self.early_canonical.get(def.name()) else {
+            let Some((func_arena, func_ty)) = self.display.early_canonical.get(def.name()) else {
                 continue;
             };
             let func_arena = Arc::clone(func_arena);
@@ -788,7 +789,8 @@ impl CheckCtx<'_> {
                 let Some(name_id) = opt_name else { continue };
                 let field_text = &self.module[name_id].text;
                 if let Some(&field_tyref) = field_types.get(field_text) {
-                    self.early_canonical
+                    self.display
+                        .early_canonical
                         .insert(name_id, (Arc::clone(&func_arena), field_tyref));
                 }
             }

@@ -151,7 +151,7 @@ impl CheckCtx<'_> {
             Expr::Apply { fun, arg } => {
                 // If this Apply is a resolved import, use the pre-computed type
                 // from the imported file instead of the generic `import :: a -> b`.
-                if let Some(import_ty) = self.import_types.get(&e).cloned() {
+                if let Some(import_ty) = self.inputs.import_types.get(&e).cloned() {
                     // Still infer fun and arg so their expr→type slots are populated
                     // (needed for LSP hover/goto-def on the `import` keyword and path).
                     self.infer_expr(fun)?;
@@ -212,8 +212,8 @@ impl CheckCtx<'_> {
                     // - File-level context (from tix.toml) applies only to the root lambda
                     // - Doc comment context (/** context: nixos */) applies to any lambda
                     let effective_context =
-                        if e == self.module.entry_expr && !self.context_args.is_empty() {
-                            Some(Arc::clone(&self.context_args))
+                        if e == self.module.entry_expr && !self.inputs.context_args.is_empty() {
+                            Some(Arc::clone(&self.inputs.context_args))
                         } else {
                             self.resolve_doc_comment_context(e)
                         };
@@ -558,12 +558,12 @@ impl CheckCtx<'_> {
     /// The type `name`'s skipped references display: a copy of its scheme
     /// made once and never constrained.
     fn scheme_shown(&mut self, name: NameId) -> TyId {
-        if let Some(&shown) = self.scheme_shown.get(&name) {
+        if let Some(&shown) = self.display.scheme_shown.get(&name) {
             return shown;
         }
         let scheme = self.poly_type_env[name];
         let shown = self.instantiate_scheme(scheme);
-        self.scheme_shown.insert(name, shown);
+        self.display.scheme_shown.insert(name, shown);
         shown
     }
 
@@ -605,7 +605,7 @@ impl CheckCtx<'_> {
 
         if self.inferred_exprs.insert(set) {
             let shown = self.scheme_shown(name);
-            self.scheme_refs.insert(set, shown);
+            self.display.scheme_refs.insert(set, shown);
         }
         for &attr in &attrpath[..depth] {
             self.infer_expr(attr)?;
@@ -640,7 +640,7 @@ impl CheckCtx<'_> {
             let shown = self
                 .builtins_shown(key, field)
                 .map_err(|err| self.locate_err(err))?;
-            self.scheme_refs.insert(set, shown);
+            self.display.scheme_refs.insert(set, shown);
         }
         self.infer_expr(attr)?;
         Ok(Some((field, 1)))
@@ -661,11 +661,11 @@ impl CheckCtx<'_> {
     /// The type a skipped `builtins` reference shows: one shared record of
     /// unconstrained builtins, with the selected `key` swapped for `field`.
     fn builtins_shown(&mut self, key: SmolStr, field: TyId) -> Result<TyId, crate::InferenceError> {
-        let mut record = match &self.builtins_shown {
+        let mut record = match &self.display.builtins_shown {
             Some(record) => record.clone(),
             None => {
                 let record = self.synth_builtins_record()?;
-                self.builtins_shown = Some(record.clone());
+                self.display.builtins_shown = Some(record.clone());
                 record
             }
         };

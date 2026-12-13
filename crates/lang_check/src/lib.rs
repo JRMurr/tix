@@ -1014,6 +1014,63 @@ pub struct DeferredConstraints {
     pub carried: FxHashMap<lang_ast::NameId, Vec<PendingOverload>>,
 }
 
+/// Inputs from outside the file: imported files' types and the context
+/// args from `tix.toml`.
+#[derive(Debug, Clone, Default)]
+struct FileInputs {
+    /// Pre-computed types for resolved import expressions. When an Apply ExprId
+    /// is in this map, its type comes from the imported file's root expression
+    /// rather than from the generic `import :: a -> b` builtin signature.
+    import_types: HashMap<ExprId, OwnedTy>,
+
+    /// Context argument types for the root lambda (from `tix.toml` context
+    /// configuration). Maps parameter names (e.g. "config", "lib", "pkgs") to
+    /// their declared types. Applied only to the module's entry expression
+    /// when it's a lambda with a pattern parameter.
+    context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
+
+    /// Type exports from other files, keyed by (canonical path, type name).
+    /// Populated by the coordinator for files that declare types via
+    /// `/** type Foo = ...; */` doc comments. Used to resolve
+    /// `import("./path.nix").TypeName` in type annotations.
+    imported_type_exports: ImportedTypeExports,
+
+    /// Base directory for resolving relative import paths in type annotations.
+    file_base_dir: Option<PathBuf>,
+
+    /// Inferred root types of other files, for resolving `typeof import("path")`.
+    /// Populated by the coordinator from FileSignature results.
+    typeof_import_types: HashMap<PathBuf, OwnedTy>,
+}
+
+/// Types recorded during inference for display only: they never feed back
+/// into inference.
+#[derive(Debug, Clone, Default)]
+struct DisplayRecord {
+    /// Early-canonicalized types for names, captured at generalization time
+    /// before use-site extrusions contaminate polymorphic variables with
+    /// concrete bounds.
+    /// Arc so lambda pattern fields can share the function's arena instead of
+    /// deep-copying it per field.
+    early_canonical: ArenaMap<NameId, (Arc<TypeArena>, TyRef)>,
+
+    /// DSU shared by the `early_canonical` snapshots, synced per use.
+    early_equiv: collect::EquivDsu,
+
+    /// References to generalized names that inference skipped because a
+    /// select copied only one field of the scheme, with the type they
+    /// display (hover, completion after `lib.`).
+    scheme_refs: FxHashMap<ExprId, TyId>,
+
+    /// Per generalized name, one unconstrained copy of its scheme, shown by
+    /// its `scheme_refs`. The scheme itself also carries every use's bounds.
+    scheme_shown: FxHashMap<NameId, TyId>,
+
+    /// One unconstrained `builtins` record, the base of what the
+    /// `builtins` references a select skipped show (see `scheme_refs`).
+    builtins_shown: Option<lang_ty::AttrSetTy<TyId>>,
+}
+
 /// Identity of an alias being interned: a registry alias by name, or an
 /// `import("./x.nix").T` export by file and name.
 
@@ -1064,15 +1121,8 @@ pub struct CheckCtx<'db> {
     /// types it has visited.
     escape_scratch: (Vec<TyId>, FxHashSet<TyId>),
 
-    /// Early-canonicalized types for names, captured at generalization time
-    /// before use-site extrusions contaminate polymorphic variables with
-    /// concrete bounds.
-    /// Arc so lambda pattern fields can share the function's arena instead of
-    /// deep-copying it per field.
-    early_canonical: ArenaMap<NameId, (Arc<TypeArena>, TyRef)>,
-
-    /// DSU shared by the `early_canonical` snapshots, synced per use.
-    early_equiv: collect::EquivDsu,
+    /// What hover and the collector show for names and skipped references.
+    display: DisplayRecord,
 
     /// How much the collector canonicalizes. `SignatureOnly` reads no
     /// `early_canonical`, so inference skips building it.
@@ -1084,16 +1134,8 @@ pub struct CheckCtx<'db> {
     /// (inline aliases or context loading).
     type_aliases: Arc<TypeAliasRegistry>,
 
-    /// Pre-computed types for resolved import expressions. When an Apply ExprId
-    /// is in this map, its type comes from the imported file's root expression
-    /// rather than from the generic `import :: a -> b` builtin signature.
-    import_types: HashMap<ExprId, OwnedTy>,
-
-    /// Context argument types for the root lambda (from `tix.toml` context
-    /// configuration). Maps parameter names (e.g. "config", "lib", "pkgs") to
-    /// their declared types. Applied only to the module's entry expression
-    /// when it's a lambda with a pattern parameter.
-    context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
+    /// What this file's inference knows of other files and its context.
+    inputs: FileInputs,
 
     /// Type narrowing overrides for the current branch scope.
     ///
@@ -1109,19 +1151,6 @@ pub struct CheckCtx<'db> {
     /// double-applying the annotation.
     pre_annotated_params: FxHashSet<NameId>,
 
-    /// References to generalized names that inference skipped because a
-    /// select copied only one field of the scheme, with the type they
-    /// display (hover, completion after `lib.`).
-    scheme_refs: FxHashMap<ExprId, TyId>,
-
-    /// Per generalized name, one unconstrained copy of its scheme, shown by
-    /// its `scheme_refs`. The scheme itself also carries every use's bounds.
-    scheme_shown: FxHashMap<NameId, TyId>,
-
-    /// One unconstrained `builtins` record, the base of what the
-    /// `builtins` references a select skipped show (see `scheme_refs`).
-    builtins_shown: Option<lang_ty::AttrSetTy<TyId>>,
-
     /// When inference gives up: RSS limit and cancellation.
     budget: Budget,
 
@@ -1129,19 +1158,6 @@ pub struct CheckCtx<'db> {
     /// re-evaluation of shared sub-expressions — e.g. `inherit (from) f1..fN`
     /// where `from` is referenced by N Select expressions.
     inferred_exprs: FxHashSet<ExprId>,
-
-    /// Type exports from other files, keyed by (canonical path, type name).
-    /// Populated by the coordinator for files that declare types via
-    /// `/** type Foo = ...; */` doc comments. Used to resolve
-    /// `import("./path.nix").TypeName` in type annotations.
-    imported_type_exports: ImportedTypeExports,
-
-    /// Base directory for resolving relative import paths in type annotations.
-    file_base_dir: Option<PathBuf>,
-
-    /// Inferred root types of other files, for resolving `typeof import("path")`.
-    /// Populated by the coordinator from FileSignature results.
-    typeof_import_types: HashMap<PathBuf, OwnedTy>,
 }
 
 /// Nixpkgs doc comments conventionally use uppercase primitive names
@@ -1180,45 +1196,41 @@ impl<'db> CheckCtx<'db> {
             deferred_errors: Vec::new(),
             types: TypeTable::with_capacity(module.names().len() + module.exprs().len()),
             poly_type_env: ArenaMap::new(),
+            display: DisplayRecord::default(),
             deferred: DeferredConstraints::default(),
             pending_defaults: Vec::new(),
             failed_defaults: FxHashSet::default(),
             extrude_scratch: FxHashMap::default(),
             escape_scratch: Default::default(),
-            early_canonical: ArenaMap::new(),
-            early_equiv: Default::default(),
             mode: InferenceMode::Full,
             type_aliases,
-            import_types,
-            context_args,
+            inputs: FileInputs {
+                import_types,
+                context_args,
+                ..Default::default()
+            },
             narrow_overrides: FxHashMap::default(),
             pre_annotated_params: FxHashSet::default(),
-            scheme_refs: FxHashMap::default(),
-            scheme_shown: FxHashMap::default(),
-            builtins_shown: None,
             budget: Budget::default(),
             inferred_exprs: FxHashSet::default(),
-            imported_type_exports: HashMap::default(),
-            file_base_dir: None,
-            typeof_import_types: HashMap::default(),
         }
     }
 
     /// Set imported type exports for cross-file type import resolution.
     pub fn with_imported_type_exports(mut self, exports: ImportedTypeExports) -> Self {
-        self.imported_type_exports = exports;
+        self.inputs.imported_type_exports = exports;
         self
     }
 
     /// Set the base directory for resolving relative paths in type imports.
     pub fn with_file_base_dir(mut self, dir: PathBuf) -> Self {
-        self.file_base_dir = Some(dir);
+        self.inputs.file_base_dir = Some(dir);
         self
     }
 
     /// Set inferred file types for resolving `typeof import("path")`.
     pub fn with_typeof_import_types(mut self, types: HashMap<PathBuf, OwnedTy>) -> Self {
-        self.typeof_import_types = types;
+        self.inputs.typeof_import_types = types;
         self
     }
 

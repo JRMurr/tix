@@ -2016,38 +2016,39 @@ impl<'db> Collector<'db> {
         for (name, ty) in name_tys {
             // Prefer the early-canonicalized type (captured before use-site
             // extrusion contaminated the bounds) over late canonicalization.
-            let tyref = if let Some((early_arena, early_ty)) = self.ctx.early_canonical.get(name) {
-                if matches!(early_arena[*early_ty], OutputTy::TyVar(_)) {
-                    // The early snapshot captured no type information (bare variable),
-                    // likely because enclosing lambda parameter annotations hadn't
-                    // propagated yet. Fall back to late canonicalization which sees
-                    // the fully-constrained bounds — unless we bailed out, in which
-                    // case use a degraded unconstrained type to avoid expensive
-                    // canonicalization on degenerate type graphs.
-                    if bailed_out {
-                        canon.arena.intern(OutputTy::TyVar(0))
+            let tyref =
+                if let Some((early_arena, early_ty)) = self.ctx.display.early_canonical.get(name) {
+                    if matches!(early_arena[*early_ty], OutputTy::TyVar(_)) {
+                        // The early snapshot captured no type information (bare variable),
+                        // likely because enclosing lambda parameter annotations hadn't
+                        // propagated yet. Fall back to late canonicalization which sees
+                        // the fully-constrained bounds — unless we bailed out, in which
+                        // case use a degraded unconstrained type to avoid expensive
+                        // canonicalization on degenerate type graphs.
+                        if bailed_out {
+                            canon.arena.intern(OutputTy::TyVar(0))
+                        } else {
+                            late_canon_count += 1;
+                            canon.canonicalize_child(ty, Positive)
+                        }
                     } else {
-                        late_canon_count += 1;
-                        canon.canonicalize_child(ty, Positive)
+                        // Import the early-canonicalized type into the final arena.
+                        let mut cache = FxHashMap::default();
+                        import_from_arena(&mut canon.arena, early_arena, *early_ty, &mut cache)
                     }
+                } else if bailed_out {
+                    // When bailed out, use a degraded unconstrained type for names
+                    // without an early-canonical snapshot. Late canonicalization can
+                    // be very expensive on degenerate type graphs from partial inference.
+                    canon.arena.intern(OutputTy::TyVar(0))
                 } else {
-                    // Import the early-canonicalized type into the final arena.
-                    let mut cache = FxHashMap::default();
-                    import_from_arena(&mut canon.arena, early_arena, *early_ty, &mut cache)
-                }
-            } else if bailed_out {
-                // When bailed out, use a degraded unconstrained type for names
-                // without an early-canonical snapshot. Late canonicalization can
-                // be very expensive on degenerate type graphs from partial inference.
-                canon.arena.intern(OutputTy::TyVar(0))
-            } else {
-                late_canon_count += 1;
-                match self.ctx.module[name].kind {
-                    // A param shows what it must be when nothing flows in.
-                    NameKind::Param | NameKind::PatField => canon.canonicalize_required(ty),
-                    _ => canon.canonicalize_child(ty, Positive),
-                }
-            };
+                    late_canon_count += 1;
+                    match self.ctx.module[name].kind {
+                        // A param shows what it must be when nothing flows in.
+                        NameKind::Param | NameKind::PatField => canon.canonicalize_required(ty),
+                        _ => canon.canonicalize_child(ty, Positive),
+                    }
+                };
             name_ty_map.insert(name, tyref);
         }
         let names_elapsed = t_names.elapsed();
@@ -2075,7 +2076,7 @@ impl<'db> Collector<'db> {
                 .module
                 .exprs()
                 .map(|(expr, _)| {
-                    let ty = match self.ctx.scheme_refs.get(&expr) {
+                    let ty = match self.ctx.display.scheme_refs.get(&expr) {
                         Some(&scheme) => scheme,
                         None => self.ctx.ty_for_expr(expr),
                     };
