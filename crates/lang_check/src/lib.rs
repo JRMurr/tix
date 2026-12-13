@@ -480,6 +480,14 @@ impl Polarity {
     pub fn is_positive(self) -> bool {
         matches!(self, Polarity::Positive)
     }
+
+    /// The polarity of a child with `variance` under this position.
+    pub fn of_child(self, variance: lang_ty::Variance) -> Self {
+        match variance {
+            lang_ty::Variance::Covariant => self,
+            lang_ty::Variance::Contravariant => self.flip(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Copy, Hash)]

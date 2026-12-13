@@ -39,7 +39,7 @@ use crate::storage::TypeEntry;
 use lang_ast::nameres::{DependentGroup, GroupedDefs};
 use lang_ast::Expr;
 use lang_ty::simplify::simplify;
-use lang_ty::{AttrSetTy, OutputTy, PrimitiveTy, Ty, TyRef, TypeArena};
+use lang_ty::{OutputTy, PrimitiveTy, Ty, TyRef, TypeArena};
 
 /// Read current process RSS from /proc/self/statm (Linux). Returns MB, or 0
 /// on non-Linux platforms.
@@ -1137,227 +1137,64 @@ impl CheckCtx<'_> {
                     // Non-polymorphic variables are handled by the fast path above.
                     unreachable!()
                 }
-                TypeEntry::Concrete(ty) => {
-                    // Short-circuit optimisation: after recursing into children,
-                    // if every child TyId is unchanged we reuse the original
-                    // node instead of allocating a copy. Concrete types are
-                    // immutable in TypeStorage so sharing is safe — only type
-                    // *variables* need fresh copies for polymorphism.
-                    //
-                    // Macros for the two mechanical patterns that repeat across
-                    // most Ty variant arms:
-                    //
-                    //   extrude_single!(child, polarity, rebuild) — List, Neg, Named
-                    //   extrude_binary!(a, b, rebuild)            — Inter, Union
+                TypeEntry::Concrete(mut ty) => {
+                    // Lambda, AttrSet and Named can close a cycle (compaction
+                    // pins variables of recursive types, e.g. `let self = {
+                    // pkgs = self // { ... }; }` or a recursive alias's
+                    // placeholder): a placeholder in the cache breaks it.
+                    let placeholder =
+                        matches!(ty, Ty::Lambda { .. } | Ty::AttrSet(_) | Ty::Named(..)).then(
+                            || {
+                                let placeholder = self.new_var();
+                                cache.insert(ty_id, placeholder);
+                                placeholder
+                            },
+                        );
 
-                    /// Extrude a single-child type. If the child is unchanged,
-                    /// reuse the original node; otherwise rebuild with the new child.
-                    macro_rules! extrude_single {
-                        ($child:expr, $pol:expr, |$e:ident| $rebuild:expr) => {{
-                            let $e = self.extrude_inner($child, $pol, cache);
-                            if $e == $child {
-                                return self.extrude_reuse(ty_id, cache);
-                            }
-                            self.alloc_concrete($rebuild)
-                        }};
+                    // A default that failed its definition check is dropped
+                    // (see `failed_defaults`).
+                    let mut changed = false;
+                    if let Ty::AttrSet(attr) = &mut ty {
+                        if attr
+                            .defaults()
+                            .any(|(_, d)| self.failed_defaults.contains(d))
+                        {
+                            attr.extras = attr
+                                .extras
+                                .filter_map(|&d| d, |d| !self.failed_defaults.contains(d));
+                            changed = true;
+                        }
                     }
 
-                    /// Extrude a two-child type (both covariant). If both children
-                    /// are unchanged, reuse the original; otherwise rebuild.
-                    macro_rules! extrude_binary {
-                        ($a:expr, $b:expr, |$ea:ident, $eb:ident| $rebuild:expr) => {{
-                            let $ea = self.extrude_inner($a, polarity, cache);
-                            let $eb = self.extrude_inner($b, polarity, cache);
-                            if $ea == $a && $eb == $b {
-                                return self.extrude_reuse(ty_id, cache);
-                            }
-                            self.alloc_concrete($rebuild)
-                        }};
+                    // Children are copied in place. Inter/Union keep the
+                    // polarity, which is what makes narrowing survive
+                    // generalization: Inter(α, ¬T) extrudes to Inter(α', ¬T').
+                    ty.for_each_child_mut(|child, variance| {
+                        let copy = self.extrude_inner(*child, polarity.of_child(variance), cache);
+                        changed |= copy != *child;
+                        *child = copy;
+                    });
+
+                    // Short-circuit: with every child unchanged, reuse the
+                    // original node. Concrete types are immutable in
+                    // TypeStorage, so sharing is safe; only type *variables*
+                    // need fresh copies for polymorphism.
+                    if !changed {
+                        return self.extrude_reuse(ty_id, cache);
                     }
+                    let result = self.alloc_concrete(ty);
 
-                    let result = match ty {
-                        Ty::Lambda { param, body } => {
-                            // Insert a placeholder to handle recursive types.
-                            let placeholder = self.new_var();
-                            cache.insert(ty_id, placeholder);
-
-                            let p = self.extrude_inner(param, polarity.flip(), cache);
-                            let b = self.extrude_inner(body, polarity, cache);
-
-                            if p == param && b == body {
-                                // Nothing changed — reuse original. Overwrite
-                                // the placeholder so later cache hits return
-                                // the original, and remove the orphaned var.
-                                return self.extrude_reuse(ty_id, cache);
-                            }
-
-                            let result = self.alloc_concrete(Ty::Lambda { param: p, body: b });
-
-                            // Link placeholder to result. Cannot fail:
-                            // both sides are freshly allocated in the same
-                            // extrusion pass, so no type mismatch is possible.
-                            // Propagating Result would require changing
-                            // extrude_inner's signature (and all callers) from
-                            // TyId to Result<TyId, _>.
-                            self.constrain(result, placeholder).expect(
-                                "extrude placeholder link: fresh lambda and placeholder cannot conflict",
-                            );
-                            self.constrain(placeholder, result).expect(
-                                "extrude placeholder link: fresh lambda and placeholder cannot conflict",
-                            );
-
-                            result
-                        }
-                        Ty::List(elem) => {
-                            extrude_single!(elem, polarity, |e| Ty::List(e))
-                        }
-                        Ty::AttrSet(attr) => {
-                            // Insert a placeholder to handle self-referential
-                            // attrsets. After compact_scc_graph pins a variable
-                            // that appeared in a recursive `let self = { pkgs =
-                            // self // { ... }; }` pattern, the concrete type
-                            // references itself. Without a placeholder, extrusion
-                            // would infinite-loop. Same approach as Lambda above.
-                            let placeholder = self.new_var();
-                            cache.insert(ty_id, placeholder);
-
-                            let mut changed = false;
-                            let new_fields: std::collections::BTreeMap<smol_str::SmolStr, TyId> =
-                                attr.fields
-                                    .iter()
-                                    .map(|(k, &v)| {
-                                        let e = self.extrude_inner(v, polarity, cache);
-                                        if e != v {
-                                            changed = true;
-                                        }
-                                        (k.clone(), e)
-                                    })
-                                    .collect();
-                            let new_dyn = attr.dyn_ty.map(|d| {
-                                let e = self.extrude_inner(d, polarity, cache);
-                                if e != d {
-                                    changed = true;
-                                }
-                                e
-                            });
-                            // A default flows into its field: opposite polarity
-                            // to the record, like a lambda param. One that
-                            // failed its definition check is dropped (see
-                            // `failed_defaults`).
-                            let kept: Vec<_> = attr
-                                .defaults()
-                                .filter(|(_, v)| !self.failed_defaults.contains(v))
-                                .map(|(k, &v)| (k.clone(), v))
-                                .collect();
-                            changed |= kept.len() != attr.defaults().count();
-                            let new_defaults: std::collections::BTreeMap<smol_str::SmolStr, TyId> =
-                                kept.into_iter()
-                                    .map(|(k, v)| {
-                                        let e = self.extrude_inner(v, polarity.flip(), cache);
-                                        if e != v {
-                                            changed = true;
-                                        }
-                                        (k, e)
-                                    })
-                                    .collect();
-                            if !changed {
-                                return self.extrude_reuse(ty_id, cache);
-                            }
-                            let result = self.alloc_concrete(Ty::AttrSet(AttrSetTy {
-                                fields: new_fields,
-                                dyn_ty: new_dyn,
-                                open: attr.open,
-                                extras: lang_ty::Extras::new(
-                                    attr.optional_fields().clone(),
-                                    new_defaults,
-                                ),
-                            }));
-
-                            // Link placeholder to result so any recursive
-                            // references through the placeholder resolve to
-                            // the actual extruded attrset. Cannot fail: both
-                            // sides are freshly allocated in the same extrusion
-                            // pass, so no type mismatch is possible. Propagating
-                            // Result would require changing extrude_inner's
-                            // signature (and all callers) from TyId to
-                            // Result<TyId, _>.
-                            self.constrain(result, placeholder).expect(
-                                "extrude placeholder link: fresh attrset and placeholder cannot conflict",
-                            );
-                            self.constrain(placeholder, result).expect(
-                                "extrude placeholder link: fresh attrset and placeholder cannot conflict",
-                            );
-
-                            result
-                        }
-                        // Primitives and TyVar are handled by the fast path above.
-                        Ty::Primitive(_) | Ty::StrLit(_) | Ty::TyVar(_) => unreachable!(),
-                        // Negation flips polarity, same as Lambda param.
-                        Ty::Neg(inner) => {
-                            extrude_single!(inner, polarity.flip(), |e| Ty::Neg(e))
-                        }
-                        // The asserted type is copied at the predicate's own
-                        // polarity; each instantiation gets its own field vars.
-                        Ty::Pred(asserted) => {
-                            extrude_single!(asserted, polarity, |e| Ty::Pred(e))
-                        }
-                        // Intersection and Union: covariant — polarity preserved.
-                        // This is what makes narrowing survive generalization:
-                        // Inter(α, ¬T) extrudes to Inter(α', ¬T') where α' is
-                        // the fresh call-site copy.
-                        Ty::Inter(a, b) => {
-                            extrude_binary!(a, b, |ea, eb| Ty::Inter(ea, eb))
-                        }
-                        Ty::Union(a, b) => {
-                            extrude_binary!(a, b, |ea, eb| Ty::Union(ea, eb))
-                        }
-                        // `src` is covariant; the mapper is applied like a
-                        // function at the Map's own polarity.
-                        Ty::Map { src, mapper, mods } => {
-                            extrude_binary!(src, mapper, |es, em| Ty::Map {
-                                src: es,
-                                mapper: em,
-                                mods
-                            })
-                        }
-                        // Arguments at the operator's polarity, like Map.
-                        Ty::KeyOp(op) => {
-                            let extruded = op.map(|&arg| self.extrude_inner(arg, polarity, cache));
-                            if extruded == op {
-                                return self.extrude_reuse(ty_id, cache);
-                            }
-                            self.alloc_concrete(Ty::KeyOp(extruded))
-                        }
-                        Ty::Named(name, inner) => {
-                            // Every recursive-alias cycle passes through a
-                            // Named node (see `intern_alias_ref`). Once
-                            // compaction pins the knot-tying placeholder, a
-                            // cycle like `[ IntTree | int ]` has no lambda or
-                            // attrset to break it, so Named needs its own
-                            // placeholder.
-                            let placeholder = self.new_var();
-                            cache.insert(ty_id, placeholder);
-
-                            let e = self.extrude_inner(inner, polarity, cache);
-                            if e == inner {
-                                return self.extrude_reuse(ty_id, cache);
-                            }
-
-                            let result = self.alloc_concrete(Ty::Named(name, e));
-                            self.constrain(result, placeholder).expect(
-                                "extrude placeholder link: fresh named and placeholder cannot conflict",
-                            );
-                            self.constrain(placeholder, result).expect(
-                                "extrude placeholder link: fresh named and placeholder cannot conflict",
-                            );
-                            result
-                        }
-                        // Frozen types are ground (no variables) — handled by the
-                        // fast path above.
-                        Ty::Frozen(_) => {
-                            unreachable!("Frozen should be caught by variable_free fast path")
-                        }
-                    };
+                    // Link the placeholder to the result, so recursive
+                    // references through it resolve to the copy. Cannot fail:
+                    // both are fresh in this extrusion pass.
+                    if let Some(placeholder) = placeholder {
+                        self.constrain(result, placeholder).expect(
+                            "extrude placeholder link: fresh copy and placeholder cannot conflict",
+                        );
+                        self.constrain(placeholder, result).expect(
+                            "extrude placeholder link: fresh copy and placeholder cannot conflict",
+                        );
+                    }
 
                     // A copy of a default value is still a default value.
                     if self.types.storage.is_default_value(ty_id) {
@@ -1998,24 +1835,7 @@ impl CheckCtx<'_> {
             let TypeEntry::Concrete(concrete) = self.types.storage.get(ty) else {
                 continue;
             };
-            match concrete {
-                Ty::Lambda { param, body } => stack.extend([*param, *body]),
-                Ty::List(inner) | Ty::Neg(inner) | Ty::Pred(inner) | Ty::Named(_, inner) => {
-                    stack.push(*inner)
-                }
-                Ty::AttrSet(attr) => {
-                    stack.extend(attr.fields.values().copied());
-                    stack.extend(attr.dyn_ty);
-                    stack.extend(attr.defaults().map(|(_, v)| v).copied());
-                }
-                Ty::Union(a, b)
-                | Ty::Inter(a, b)
-                | Ty::Map {
-                    src: a, mapper: b, ..
-                } => stack.extend([*a, *b]),
-                Ty::KeyOp(op) => stack.extend(op.args().copied()),
-                Ty::Primitive(_) | Ty::StrLit(_) | Ty::TyVar(_) | Ty::Frozen(_) => {}
-            }
+            concrete.for_each_child(|child, _| stack.push(child));
         }
 
         seen.clear();
@@ -2074,46 +1894,7 @@ impl CheckCtx<'_> {
         // Concrete type — clone and recurse into children.
         let entry = self.types.storage.get(ty_id).clone();
         if let TypeEntry::Concrete(ty) = entry {
-            match ty {
-                Ty::Lambda { param, body } => {
-                    self.lift_reachable_vars_inner(param, visited);
-                    self.lift_reachable_vars_inner(body, visited);
-                }
-                Ty::List(elem) => {
-                    self.lift_reachable_vars_inner(elem, visited);
-                }
-                Ty::AttrSet(ref attr) => {
-                    for &field_ty in attr.fields.values() {
-                        self.lift_reachable_vars_inner(field_ty, visited);
-                    }
-                    if let Some(dyn_ty) = attr.dyn_ty {
-                        self.lift_reachable_vars_inner(dyn_ty, visited);
-                    }
-                    for &default in attr.defaults().map(|(_, v)| v) {
-                        self.lift_reachable_vars_inner(default, visited);
-                    }
-                }
-                Ty::Union(a, b)
-                | Ty::Inter(a, b)
-                | Ty::Map {
-                    src: a, mapper: b, ..
-                } => {
-                    self.lift_reachable_vars_inner(a, visited);
-                    self.lift_reachable_vars_inner(b, visited);
-                }
-                Ty::Neg(inner) | Ty::Pred(inner) => {
-                    self.lift_reachable_vars_inner(inner, visited);
-                }
-                Ty::KeyOp(ref op) => {
-                    for &arg in op.args() {
-                        self.lift_reachable_vars_inner(arg, visited);
-                    }
-                }
-                Ty::Named(_, inner) => {
-                    self.lift_reachable_vars_inner(inner, visited);
-                }
-                Ty::Primitive(_) | Ty::StrLit(_) | Ty::TyVar(_) | Ty::Frozen(_) => {}
-            }
+            ty.for_each_child(|child, _| self.lift_reachable_vars_inner(child, visited));
         }
     }
 
