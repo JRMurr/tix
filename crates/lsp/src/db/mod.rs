@@ -351,7 +351,9 @@ impl TixDatabase {
         let contexts = match project {
             Some((cfg, dir)) => ProjectContexts {
                 config_dir: Some(dir.to_path_buf()),
-                contexts: tix_project::config::load_contexts(cfg, dir, &mut registry),
+                contexts: tix_project::config::load_contexts(cfg, dir, &mut registry, &mut |w| {
+                    log::warn!("{w}")
+                }),
             },
             None => ProjectContexts::default(),
         };

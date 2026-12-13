@@ -1152,17 +1152,22 @@ fn run_check(
         std::process::exit(1);
     }
 
-    // Resolve context args for this file based on tix.toml context definitions.
-    let context_args = if let (Some(ref cfg), Some(ref dir)) = (&toml_config, &config_dir) {
-        config::resolve_context_for_file(&canonical_path, cfg, dir, &mut registry).unwrap_or_else(
-            |e| {
-                eprintln!("Warning: failed to resolve context: {e}");
-                Arc::default()
-            },
-        )
-    } else {
-        Arc::default()
+    // Load tix.toml contexts once; each file (root and imports) picks its own.
+    let contexts = match (&toml_config, &config_dir) {
+        (Some(cfg), Some(dir)) => {
+            tix_project::config::load_contexts(cfg, dir, &mut registry, &mut |w| {
+                eprintln!("Warning: {w}")
+            })
+        }
+        _ => Vec::new(),
     };
+    let context_args_for = |path: &std::path::Path| match &config_dir {
+        Some(dir) => tix_project::config::context_for_file(path, dir, &contexts)
+            .map(|ctx| Arc::clone(&ctx.args))
+            .unwrap_or_default(),
+        None => Arc::default(),
+    };
+    let context_args = context_args_for(&canonical_path);
 
     let source_text = std::fs::read_to_string(&file_path)?;
     let lang_ast::SyntaxResult {
@@ -1183,32 +1188,20 @@ fn run_check(
     let registry = Arc::new(registry);
     let coordinator = lang_check::coordinator::InferenceCoordinator::new();
 
-    // Build a syntax provider for transitive imports. Unlike the root file
-    // (whose context_args are resolved above), transitive imports need
-    // per-file context resolution from tix.toml so each file gets the
-    // correct parameter typing (e.g. NixOS modules vs home-manager files).
-    struct SingleFileSyntaxProvider {
-        registry: parking_lot::Mutex<Arc<lang_check::aliases::TypeAliasRegistry>>,
-        /// tix.toml config + directory, used to resolve per-file context_args.
-        config: Option<(config::TixConfig, std::path::PathBuf)>,
+    // Build a syntax provider for transitive imports. Each import gets its
+    // own tix.toml context (e.g. NixOS module vs home-manager file), not the
+    // root's.
+    struct SingleFileSyntaxProvider<F> {
+        registry: Arc<lang_check::aliases::TypeAliasRegistry>,
+        context_args_for: F,
     }
-    impl lang_check::coordinator::SyntaxProvider for SingleFileSyntaxProvider {
+    impl<F> lang_check::coordinator::SyntaxProvider for SingleFileSyntaxProvider<F>
+    where
+        F: Fn(&std::path::Path) -> lang_check::aliases::ContextArgs + Send + Sync,
+    {
         fn syntax_for_file(&self, path: &std::path::Path) -> Option<lang_check::SyntaxBundle> {
             let contents = std::fs::read_to_string(path).ok()?;
             let r = lang_ast::run_syntax_pipeline_for_file(path, &contents);
-
-            // Resolve context_args from tix.toml for this specific file,
-            // so transitive imports get their own context (not the root's).
-            let (context_args, registry) = {
-                let mut reg = self.registry.lock();
-                let context_args = if let Some((ref cfg, ref dir)) = self.config {
-                    config::resolve_context_for_file(path, cfg, dir, Arc::make_mut(&mut reg))
-                        .unwrap_or_default()
-                } else {
-                    Arc::default()
-                };
-                (context_args, Arc::clone(&reg))
-            };
 
             Some(lang_check::SyntaxBundle {
                 path: path.to_path_buf(),
@@ -1216,18 +1209,15 @@ fn run_check(
                 module_indices: r.module_indices,
                 name_res: r.name_res,
                 grouped_defs: r.grouped_defs,
-                registry,
-                context_args,
+                registry: Arc::clone(&self.registry),
+                context_args: (self.context_args_for)(path),
             })
         }
     }
 
     let syntax_provider = SingleFileSyntaxProvider {
-        registry: parking_lot::Mutex::new(Arc::clone(&registry)),
-        config: toml_config
-            .as_ref()
-            .zip(config_dir.as_ref())
-            .map(|(cfg, dir)| (cfg.clone(), dir.clone())),
+        registry: Arc::clone(&registry),
+        context_args_for,
     };
 
     // Resolve imports using the coordinator (demand-driven).

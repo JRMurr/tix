@@ -378,111 +378,102 @@ fn warn_empty_context_once(entry: &str) -> bool {
     set.insert(entry.into())
 }
 
-/// Resolve context args for a file based on `tix.toml` context definitions.
-///
-/// When a context has a single stub entry, the returned `Arc` shares the
-/// cached allocation from the registry — no deep clone of potentially large
-/// context maps (e.g. 24K entries for pkgs.tix).
-pub fn resolve_context_for_file(
-    file_path: &Path,
-    config: &ProjectConfig,
-    config_dir: &Path,
-    registry: &mut TypeAliasRegistry,
-) -> Result<Arc<HashMap<SmolStr, ParsedTy>>, Box<dyn std::error::Error>> {
-    let relative = file_path.strip_prefix(config_dir).unwrap_or(file_path);
+/// A `[context.*]` entry's compiled globs.
+#[derive(Debug)]
+pub struct ContextMatcher {
+    pub name: String,
+    includes: globset::GlobSet,
+    excludes: globset::GlobSet,
+}
 
-    for ctx in config.context.values() {
-        let matched = ctx.includes.iter().any(|pattern| {
-            globset::GlobBuilder::new(pattern)
-                .literal_separator(true)
-                .build()
-                .ok()
-                .and_then(|g| g.compile_matcher().is_match(relative).then_some(()))
-                .is_some()
-        });
-
-        let excluded = matched
-            && ctx.excludes.iter().any(|pattern| {
-                globset::GlobBuilder::new(pattern)
-                    .literal_separator(true)
-                    .build()
-                    .ok()
-                    .and_then(|g| g.compile_matcher().is_match(relative).then_some(()))
-                    .is_some()
-            });
-
-        if matched && !excluded {
-            // Fast path: single stub entry — return the Arc directly without
-            // allocating a merge HashMap.
-            if ctx.stubs.len() == 1 {
-                return load_stub_entry(&ctx.stubs[0], config_dir, registry);
-            }
-
-            // Multi-stub: merge all entries into a new HashMap. Later
-            // entries override earlier ones on name collisions — users
-            // rely on this to refine opaque types from a generated stub
-            // (e.g. `["@flake-parts", "./extras.tix"]` to give precise
-            // types to args the generator doesn't know about).
-            let mut merged = HashMap::default();
-            for stub_entry in &ctx.stubs {
-                match load_stub_entry(stub_entry, config_dir, registry) {
-                    Ok(args) => merged.extend(args.iter().map(|(k, v)| (k.clone(), v.clone()))),
-                    Err(e) => log::warn!("Failed to load context stub '{stub_entry}': {e}"),
-                }
-            }
-            return Ok(Arc::new(merged));
-        }
+impl ContextMatcher {
+    /// Compile every context's globs, in declaration order.
+    pub fn compile(config: &ProjectConfig) -> Vec<Self> {
+        config
+            .context
+            .iter()
+            .map(|(name, ctx)| Self {
+                name: name.clone(),
+                includes: glob_set(&ctx.includes),
+                excludes: glob_set(&ctx.excludes),
+            })
+            .collect()
     }
 
-    Ok(Arc::default())
+    /// Whether `file_path` (absolute or relative to `config_dir`) belongs to
+    /// this context.
+    pub fn matches(&self, file_path: &Path, config_dir: &Path) -> bool {
+        let relative = file_path.strip_prefix(config_dir).unwrap_or(file_path);
+        self.includes.is_match(relative) && !self.excludes.is_match(relative)
+    }
+}
+
+/// The first context matching `file_path`: when several match, the first
+/// declared wins.
+pub fn matcher_for_file<'a>(
+    file_path: &Path,
+    config_dir: &Path,
+    matchers: &'a [ContextMatcher],
+) -> Option<&'a ContextMatcher> {
+    matchers.iter().find(|m| m.matches(file_path, config_dir))
 }
 
 /// A `[context.*]` entry with its stubs loaded and its globs compiled, so
 /// matching a file against it needs no registry mutation.
 #[derive(Debug)]
 pub struct LoadedContext {
-    includes: globset::GlobSet,
-    excludes: globset::GlobSet,
+    pub matcher: ContextMatcher,
     pub args: Arc<HashMap<SmolStr, ParsedTy>>,
 }
 
-/// Load every context's stubs up front. Mirrors the per-file stub loading of
-/// [`resolve_context_for_file`]: a failing single-stub context yields no args,
-/// a failing entry of a multi-stub context is skipped.
+/// Load every context's stubs up front. A failing single-stub context yields
+/// no args; a failing entry of a multi-stub context is skipped. Failures go
+/// to `warn`.
+///
+/// A single-stub context shares the registry's cached map; a multi-stub one
+/// merges its entries, later overriding earlier on name collisions: users
+/// rely on this to refine opaque types from a generated stub (e.g.
+/// `["@flake-parts", "./extras.tix"]`).
 pub fn load_contexts(
     config: &ProjectConfig,
     config_dir: &Path,
     registry: &mut TypeAliasRegistry,
+    warn: &mut dyn FnMut(String),
 ) -> Vec<LoadedContext> {
+    let matchers = ContextMatcher::compile(config);
     config
         .context
-        .iter()
-        .map(|(name, ctx)| {
-            let mut merged = HashMap::default();
-            for entry in &ctx.stubs {
-                match load_stub_entry(entry, config_dir, registry) {
-                    Ok(args) if ctx.stubs.len() == 1 => {
-                        return context_globs(ctx, args);
-                    }
-                    Ok(args) => merged.extend(args.iter().map(|(k, v)| (k.clone(), v.clone()))),
-                    Err(e) => log::warn!("Failed to load context '{name}' stub '{entry}': {e}"),
-                }
-            }
-            context_globs(ctx, Arc::new(merged))
+        .values()
+        .zip(matchers)
+        .map(|(ctx, matcher)| {
+            let args = load_context_args(&matcher.name, ctx, config_dir, registry, warn);
+            LoadedContext { matcher, args }
         })
         .collect()
 }
 
-fn context_globs(ctx: &ContextConfig, args: Arc<HashMap<SmolStr, ParsedTy>>) -> LoadedContext {
-    LoadedContext {
-        includes: glob_set(&ctx.includes),
-        excludes: glob_set(&ctx.excludes),
-        args,
+fn load_context_args(
+    name: &str,
+    ctx: &ContextConfig,
+    config_dir: &Path,
+    registry: &mut TypeAliasRegistry,
+    warn: &mut dyn FnMut(String),
+) -> Arc<HashMap<SmolStr, ParsedTy>> {
+    let mut merged = HashMap::default();
+    for entry in &ctx.stubs {
+        match load_stub_entry(entry, config_dir, registry) {
+            Ok(args) if ctx.stubs.len() == 1 => return args,
+            Ok(args) => merged.extend(args.iter().map(|(k, v)| (k.clone(), v.clone()))),
+            Err(e) => warn(format!(
+                "Failed to load context '{name}' stub '{entry}': {e}"
+            )),
+        }
     }
+    Arc::new(merged)
 }
 
-/// Compile patterns, skipping invalid ones (as `resolve_context_for_file` does).
-fn glob_set(patterns: &[String]) -> globset::GlobSet {
+/// Compile patterns, skipping invalid ones. `*` does not cross `/`.
+pub fn glob_set(patterns: &[String]) -> globset::GlobSet {
     let mut builder = globset::GlobSetBuilder::new();
     for pattern in patterns {
         if let Ok(glob) = globset::GlobBuilder::new(pattern)
@@ -497,17 +488,15 @@ fn glob_set(patterns: &[String]) -> globset::GlobSet {
         .unwrap_or_else(|_| globset::GlobSet::empty())
 }
 
-/// The first loaded context whose globs match `file_path`. Pure: same order
-/// and matching rules as [`resolve_context_for_file`].
+/// The first loaded context whose globs match `file_path`.
 pub fn context_for_file<'a>(
     file_path: &Path,
     config_dir: &Path,
     contexts: &'a [LoadedContext],
 ) -> Option<&'a LoadedContext> {
-    let relative = file_path.strip_prefix(config_dir).unwrap_or(file_path);
     contexts
         .iter()
-        .find(|ctx| ctx.includes.is_match(relative) && !ctx.excludes.is_match(relative))
+        .find(|ctx| ctx.matcher.matches(file_path, config_dir))
 }
 
 /// Expand the `[project] includes` glob patterns into concrete file paths.
@@ -927,12 +916,13 @@ mod tests {
             stubs = ["@home-manager"]
         "#;
         let config: ProjectConfig = toml::from_str(toml_str).expect("parse error");
-        let mut registry = lang_check::aliases::TypeAliasRegistry::with_builtins();
+        let contexts = load_test_contexts(&config);
 
         // A file in common/ should match nixos context.
         let direct = Path::new("common/programs.nix");
-        let args = resolve_context_for_file(direct, &config, Path::new("."), &mut registry)
-            .expect("resolve error");
+        let args = &context_for_file(direct, Path::new("."), &contexts)
+            .expect("should match")
+            .args;
         assert!(
             args.contains_key("modulesPath"),
             "common/programs.nix should match nixos context, got keys: {:?}",
@@ -942,13 +932,21 @@ mod tests {
         // A file in common/homemanager/ should NOT match nixos (excluded),
         // but should fall through to the home-manager context.
         let nested = Path::new("common/homemanager/default.nix");
-        let args = resolve_context_for_file(nested, &config, Path::new("."), &mut registry)
-            .expect("resolve error");
+        let args = &context_for_file(nested, Path::new("."), &contexts)
+            .expect("should match")
+            .args;
         assert!(
             args.contains_key("osConfig"),
             "common/homemanager/default.nix should match home-manager context (has osConfig), got keys: {:?}",
             args.keys().collect::<Vec<_>>()
         );
+    }
+
+    fn load_test_contexts(config: &ProjectConfig) -> Vec<LoadedContext> {
+        let mut registry = lang_check::aliases::TypeAliasRegistry::with_builtins();
+        load_contexts(config, Path::new("."), &mut registry, &mut |w| {
+            panic!("unexpected warning: {w}")
+        })
     }
 
     /// tix.toml with several contexts matching every file: the first declared
@@ -986,22 +984,15 @@ mod tests {
     #[test]
     fn context_first_declared_wins() {
         let config: ProjectConfig = toml::from_str(OVERLAPPING_CONTEXTS_TOML).expect("parse error");
-        let mut registry = lang_check::aliases::TypeAliasRegistry::with_builtins();
         let file = Path::new("modules/foo.nix");
         let root = Path::new(".");
 
         let names: Vec<_> = config.context.keys().map(String::as_str).collect();
         assert_eq!(names, ["zeta", "a0", "a1", "a2", "a3", "a4", "a5"]);
 
-        let args =
-            resolve_context_for_file(file, &config, root, &mut registry).expect("resolve error");
-        assert!(
-            args.contains_key("osConfig"),
-            "resolve picked a non-first context"
-        );
-
-        let contexts = load_contexts(&config, root, &mut registry);
+        let contexts = load_test_contexts(&config);
         let ctx = context_for_file(file, root, &contexts).expect("should match");
+        assert_eq!(ctx.matcher.name, "zeta");
         assert!(
             ctx.args.contains_key("osConfig"),
             "context_for_file picked a non-first context"

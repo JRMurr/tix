@@ -262,7 +262,6 @@ dependencies = [
  "lang_ty",
  "memory-stats",
  "miette",
- "parking_lot 0.12.3",
  "rayon",
  "rnix",
  "rowan",
