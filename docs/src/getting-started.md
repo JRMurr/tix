@@ -122,7 +122,7 @@ This prints the inferred type of each top-level binding and the root expression.
 tix inspect my-file.nix --stubs ./my-stubs/
 ```
 
-`--stubs` accepts file paths or directories (recursively finds `.tix` files). Can be passed multiple times. The built-in nixpkgs stubs are loaded by default — use `--no-default-stubs` to disable.
+`--stubs` accepts file paths or directories (recursively finds `.tix` files, loaded in path order; a later file overrides an earlier declaration of the same name). Can be passed multiple times. The built-in nixpkgs stubs are loaded by default — use `--no-default-stubs` to disable.
 
 ### Initialize a project
 

@@ -236,6 +236,29 @@ mod tests {
     }
 
     #[test]
+    fn compiled_contexts_first_declared_wins() {
+        let toml_str = r#"
+            [context.zeta]
+            includes = ["**/*.nix"]
+            [context.a0]
+            includes = ["**/*.nix"]
+            [context.a1]
+            includes = ["**/*.nix"]
+            [context.a2]
+            includes = ["**/*.nix"]
+            [context.a3]
+            includes = ["**/*.nix"]
+            [context.a4]
+            includes = ["**/*.nix"]
+        "#;
+        let config: TixConfig = toml::from_str(toml_str).expect("parse error");
+        let contexts = CompiledContexts::new(&config);
+
+        let name = contexts.find_matching(Path::new("modules/foo.nix"), Path::new("."));
+        assert_eq!(name, Some("zeta"));
+    }
+
+    #[test]
     fn parse_empty_config() {
         let config: TixConfig = toml::from_str("").expect("parse error");
         assert!(config.stubs.is_empty());

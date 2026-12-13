@@ -39,6 +39,8 @@ stubs = ["@home-manager"]
 
 `tix init` generates `excludes` patterns automatically when it detects mixed-kind directories.
 
+A file gets one context: when several match, the first declared in `tix.toml` wins.
+
 ### What contexts do
 
 When a file matches a context, tix automatically types the module's function parameters. A NixOS module like:

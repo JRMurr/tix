@@ -10,7 +10,6 @@ use std::path::PathBuf;
 
 use indoc::indoc;
 use lang_check::aliases::TypeAliasRegistry;
-use rustc_hash::FxHashMap as HashMap;
 
 use super::*;
 use crate::project_config::{ContextConfig, ProjectConfig};
@@ -88,7 +87,7 @@ impl Fixture {
         let mut registry = TypeAliasRegistry::new();
         registry.set_source_root("nixpkgs", root.clone());
 
-        let mut context = HashMap::default();
+        let mut context = indexmap::IndexMap::default();
         if let Some(stubs) = context_stubs {
             project.write_file("context.tix", stubs);
             context.insert(
