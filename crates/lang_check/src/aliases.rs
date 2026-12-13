@@ -9,10 +9,10 @@
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use comment_parser::{ParsedTy, ParsedTyRef, SourceLocation, TixDeclFile, TixDeclaration};
-use lang_ty::{AttrSetTy, TypeArena};
+use lang_ty::{AttrSetTy, OwnedTy, TypeArena};
 use smol_str::SmolStr;
 
 const BUILTIN_STUBS: &str = include_str!("../../../stubs/lib.tix");
@@ -145,6 +145,9 @@ pub struct TypeAliasRegistry {
     /// re-parsing multi-MB context stubs (e.g. nixos.tix at 3.9MB) on every
     /// call when `tix check` processes many files with the same context.
     cached_context_args: HashMap<SmolStr, Arc<HashMap<SmolStr, ParsedTy>>>,
+
+    /// Context arg types canonicalized for freezing; see `frozen_context`.
+    frozen_contexts: Arc<Mutex<HashMap<ParsedTy, OwnedTy>>>,
 
     /// Source locations for declarations (type aliases, modules, vals) loaded
     /// from disk-based `.tix` files. Multiple locations per name when it
@@ -378,7 +381,7 @@ impl TypeAliasRegistry {
                 TixDeclaration::TypeAlias {
                     name, body, doc, ..
                 } => {
-                    self.aliases.insert(name.clone(), body.clone());
+                    self.insert_alias(name.clone(), body.clone());
                     if let Some(doc) = doc {
                         Arc::make_mut(&mut self.docs).insert_decl_doc(name.clone(), doc.clone());
                     }
@@ -418,7 +421,7 @@ impl TypeAliasRegistry {
                         }
                         _ => new_attrset,
                     };
-                    self.aliases.insert(alias_name.clone(), merged);
+                    self.insert_alias(alias_name.clone(), merged);
 
                     if let Some(doc) = doc {
                         Arc::make_mut(&mut self.docs)
@@ -449,7 +452,7 @@ impl TypeAliasRegistry {
                 TixDeclaration::TypeAlias {
                     name, body, doc, ..
                 } => {
-                    self.aliases.insert(name.clone(), body.clone());
+                    self.insert_alias(name.clone(), body.clone());
                     if let Some(doc) = doc {
                         Arc::make_mut(&mut self.docs).insert_decl_doc(name.clone(), doc.clone());
                     }
@@ -563,7 +566,7 @@ impl TypeAliasRegistry {
     /// Register a single inline type alias (from a doc comment in a .nix file).
     /// Inline aliases shadow any existing alias with the same name.
     pub fn load_inline_alias(&mut self, name: SmolStr, body: ParsedTy) {
-        self.aliases.insert(name, body);
+        self.insert_alias(name, body);
     }
 
     /// Look up a type alias by name.
@@ -577,6 +580,78 @@ impl TypeAliasRegistry {
     }
 
     /// Get the global val declarations map.
+    /// Add or replace an alias. Context args may name it, so their
+    /// canonical forms are rebuilt; clones made earlier keep theirs.
+    fn insert_alias(&mut self, name: SmolStr, body: ParsedTy) {
+        self.aliases.insert(name, body);
+        self.frozen_contexts = Arc::default();
+    }
+
+    /// The canonical form of context arg type `ty`, from `build` on the
+    /// first request. Cleared when aliases change, since `ty` may name them.
+    pub fn frozen_context(&self, ty: &ParsedTy, build: impl FnOnce() -> OwnedTy) -> OwnedTy {
+        let cached = self.frozen_contexts.lock().unwrap().get(ty).cloned();
+        if let Some(owned) = cached {
+            return owned;
+        }
+
+        // Built unlocked: a concurrent miss builds an equal copy.
+        let owned = build();
+        if self.is_file_independent(ty) {
+            self.frozen_contexts
+                .lock()
+                .unwrap()
+                .insert(ty.clone(), owned.clone());
+        }
+        owned
+    }
+
+    /// Whether `ty` means the same in every file: through its aliases it
+    /// reaches no `typeof` or `import(...)`, which resolve per file.
+    fn is_file_independent(&self, ty: &ParsedTy) -> bool {
+        self.file_independent(ty, &mut HashSet::default())
+    }
+
+    fn file_independent(&self, ty: &ParsedTy, seen: &mut HashSet<SmolStr>) -> bool {
+        let mut all = |tys: &mut dyn Iterator<Item = &ParsedTyRef>| {
+            for ty in tys {
+                if !self.file_independent(&ty.0, seen) {
+                    return false;
+                }
+            }
+            true
+        };
+        match ty {
+            ParsedTy::TypeOf(_) | ParsedTy::TypeOfImport(_) | ParsedTy::ImportType(..) => false,
+            ParsedTy::TyVar(comment_parser::TypeVarValue::Reference(name)) => {
+                if !seen.insert(name.clone()) {
+                    return true;
+                }
+                self.aliases
+                    .get(name)
+                    .is_none_or(|body| self.file_independent(body, seen))
+            }
+            ParsedTy::TyVar(comment_parser::TypeVarValue::Generic(_))
+            | ParsedTy::Primitive(_)
+            | ParsedTy::StrLit(_)
+            | ParsedTy::Top
+            | ParsedTy::Bottom => true,
+            ParsedTy::List(inner)
+            | ParsedTy::Pred(inner)
+            | ParsedTy::Neg(inner)
+            | ParsedTy::Param(inner)
+            | ParsedTy::Return(inner)
+            | ParsedTy::FieldAccess(inner, _)
+            | ParsedTy::Abs { body: inner, .. } => all(&mut std::iter::once(inner)),
+            ParsedTy::Lambda { param, body } => all(&mut [param, body].into_iter()),
+            ParsedTy::Map { src, mapper, .. } => all(&mut [src, mapper].into_iter()),
+            ParsedTy::AttrSet(attr) => all(&mut attr.fields.values().chain(&attr.dyn_ty)),
+            ParsedTy::Union(members) | ParsedTy::Intersection(members) => all(&mut members.iter()),
+            ParsedTy::App { head, args } => all(&mut std::iter::once(head).chain(args)),
+            ParsedTy::KeyOp(op) => all(&mut op.args().chain(op.key_set())),
+        }
+    }
+
     pub fn global_vals(&self) -> &HashMap<SmolStr, ParsedTy> {
         &self.global_vals
     }
@@ -1491,6 +1566,22 @@ mod tests {
         registry.load_tix_file(&file);
 
         assert!(registry.validate().is_err());
+    }
+
+    /// A context type is shared across files only if no alias it reaches
+    /// resolves against the file being checked.
+    #[test]
+    fn file_independence_follows_aliases() {
+        let stubs = "type Rec = { next: Rec, n: int }; \
+                     type Local = { x: typeof foo }; \
+                     type Wraps = { inner: Local };";
+        let mut registry = TypeAliasRegistry::new();
+        registry.load_tix_file(&parse_tix_file(stubs).expect("parse error"));
+        let reference = |name: &str| ParsedTy::TyVar(TypeVarValue::Reference(name.into()));
+
+        assert!(registry.is_file_independent(&reference("Rec")));
+        assert!(!registry.is_file_independent(&reference("Local")));
+        assert!(!registry.is_file_independent(&reference("Wraps")));
     }
 
     /// Re-entering a recursive alias stops at the first back-reference,
