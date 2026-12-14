@@ -11488,6 +11488,27 @@ fn renamed_lib_is_attrs_narrows() {
     result.expect("`isSet x` should narrow like `lib.isAttrs x`");
 }
 
+/// Fetchers take `tag` in place of `rev`.
+#[test]
+fn shipped_fetchers_accept_tag() {
+    let registry = registry_from_tix(include_str!("../../../stubs/lib.tix"));
+    let (_, result) = check_str_with_aliases(
+        indoc! {r#"
+            let
+              /** type: pkgs :: Pkgs */
+              pkgs = import ./pkgs.nix;
+            in [
+              (pkgs.fetchFromGitHub { owner = "o"; repo = "r"; tag = "v1"; hash = ""; })
+              (pkgs.fetchFromGitLab { owner = "o"; repo = "r"; tag = "v1"; hash = ""; })
+              (pkgs.fetchgit { url = "u"; tag = "v1"; hash = ""; })
+              (pkgs.fetchFromGitHub { owner = "o"; repo = "r"; rev = "abc"; hash = ""; })
+            ]
+        "#},
+        &registry,
+    );
+    result.expect("fetchers should accept `tag` or `rev`");
+}
+
 // ------------------------------------------------------------------------------
 // Same-file predicates that call a typed predicate
 // ------------------------------------------------------------------------------
