@@ -10,6 +10,7 @@ rustc-hash = { workspace = true }
 la-arena = { workspace = true }
 stacker = { workspace = true }
 hashbrown = "0.17"
+serde = { workspace = true, optional = true }
 
 hegeltest = { workspace = true, optional = true }
 
@@ -19,3 +20,4 @@ hegeltest = { workspace = true }
 
 [features]
 hegel_support = ["dep:hegeltest"]
+serde = ["dep:serde", "smol_str/serde"]

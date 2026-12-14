@@ -2,6 +2,7 @@ mod alias_app;
 pub use alias_app::{AppError, HeadLookup, MAPPER_ALIAS_PARAMS};
 mod collect;
 mod collect_shared;
+pub mod compiled;
 pub mod tix_collect;
 pub mod tix_parser;
 mod type_expr_collect;
@@ -177,7 +178,7 @@ pub fn parse_context_annotation(doc: &str) -> Option<SmolStr> {
 // .tix declaration file types and parsing
 // =============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct TixDeclFile {
     pub declarations: Vec<TixDeclaration>,
     /// Field-level doc comments collected during parsing, with dotted paths
@@ -190,7 +191,7 @@ pub struct TixDeclFile {
 }
 
 /// A doc comment attached to a field inside a type alias body.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct FieldDoc {
     /// Path from the root type alias to the field (e.g. `["NixosConfig", "services", "enable"]`).
     pub path: Vec<SmolStr>,
@@ -198,7 +199,7 @@ pub struct FieldDoc {
 }
 
 /// An `@source` annotation attached to a field inside a type alias body.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct FieldSource {
     /// Path from the root type alias to the field (e.g. `["NixosConfig", "services", "enable"]`).
     pub path: Vec<SmolStr>,
@@ -207,7 +208,7 @@ pub struct FieldSource {
 
 /// Original source location of a declaration, extracted from `@source` annotations.
 /// Resolved to an absolute path at jump time using configured source roots.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct SourceLocation {
     /// Source identifier, e.g. `"nixpkgs"` or `"home-manager"`.
     pub source_id: SmolStr,
@@ -217,7 +218,7 @@ pub struct SourceLocation {
     pub column: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum TixDeclaration {
     TypeAlias {
         name: SmolStr,
@@ -297,10 +298,10 @@ pub use lang_ty::PRED_ANON_SUBJECT;
 // conceptually but uses TypeVarValue for type variables (named generics and
 // references) instead of numeric IDs.
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ParsedTyRef(pub Arc<ParsedTy>);
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ParsedTy {
     TyVar(TypeVarValue),
     #[debug("{_0:?}")]
@@ -382,7 +383,7 @@ pub enum ParsedTy {
     KeyOp(KeyOp<ParsedTyRef, ParsedTyRef>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TypeVarValue {
     Generic(SmolStr),   // A generic with a given identifier
     Reference(SmolStr), // A reference to a different Type, should be resolved during checking

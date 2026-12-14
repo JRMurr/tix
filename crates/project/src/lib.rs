@@ -43,14 +43,14 @@ pub fn load_stubs(
                 load_stubs(registry, &entry_path)?;
             } else if entry_path.extension().is_some_and(|ext| ext == "tix") {
                 let source = std::fs::read_to_string(&entry_path)?;
-                let file = comment_parser::parse_tix_file(&source)
+                let file = comment_parser::compiled::parse_tix_path(&entry_path, &source)
                     .map_err(|e| format!("Error parsing {}: {e}", entry_path.display()))?;
                 registry.load_tix_file_with_path(&file, &entry_path);
             }
         }
     } else {
         let source = std::fs::read_to_string(path)?;
-        let file = comment_parser::parse_tix_file(&source)
+        let file = comment_parser::compiled::parse_tix_path(path, &source)
             .map_err(|e| format!("Error parsing {}: {e}", path.display()))?;
         registry.load_tix_file_with_path(&file, path);
     }

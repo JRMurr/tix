@@ -6,7 +6,10 @@ mod timing;
 
 use rustc_hash::FxHashMap as HashMap;
 use std::sync::Arc;
-use std::{error::Error, path::PathBuf};
+use std::{
+    error::Error,
+    path::{Path, PathBuf},
+};
 
 /// Maximum number of diagnostics to render before truncating.
 /// Rendering thousands of miette reports against a large source file is
@@ -167,6 +170,16 @@ enum StubsCommand {
     Generate {
         #[command(subcommand)]
         source: GenStubsSource,
+    },
+
+    /// Write a parse cache (.tixb) beside each .tix file
+    ///
+    /// Loading a large stub file reads its cache when that matches the text
+    /// and this tix build, and parses the .tix otherwise.
+    Compile {
+        /// .tix files, or directories whose .tix files to compile
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
     },
 
     /// Verify that a .tix stub matches the inferred type of a Nix file
@@ -435,6 +448,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn run_stubs_command(command: StubsCommand) -> Result<(), Box<dyn Error>> {
     match command {
         StubsCommand::Generate { source } => run_gen_stubs(source),
+        StubsCommand::Compile { paths } => run_compile_stubs(&paths),
         StubsCommand::Infer {
             file_path,
             stub_paths,
@@ -486,6 +500,34 @@ fn run_stubs_command(command: StubsCommand) -> Result<(), Box<dyn Error>> {
         } => run_generate_stubs(config_path, log_level, no_cache),
         StubsCommand::Refresh => run_stubs_refresh(),
     }
+}
+
+fn run_compile_stubs(paths: &[PathBuf]) -> Result<(), Box<dyn Error>> {
+    for path in paths {
+        if !path.is_dir() {
+            compile_stub(path)?;
+            continue;
+        }
+
+        let mut entries = std::fs::read_dir(path)?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        entries.sort();
+        for entry in entries
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "tix"))
+        {
+            compile_stub(entry)?;
+        }
+    }
+    Ok(())
+}
+
+fn compile_stub(path: &Path) -> Result<(), Box<dyn Error>> {
+    let out =
+        comment_parser::compiled::compile(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    eprintln!("wrote {}", out.display());
+    Ok(())
 }
 
 fn run_stubs_refresh() -> Result<(), Box<dyn Error>> {

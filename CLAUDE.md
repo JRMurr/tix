@@ -239,6 +239,7 @@ mkDerivation { name = "my-package"; src = ./.; }
 - `stubs/lib.tix` — shipped nixpkgs lib stubs
 - `comment_parser/src/tix_decl.pest` — `.tix` file grammar
 - `comment_parser/src/tix_parser.rs` / `tix_collect.rs` — parser and collection
+- `comment_parser/src/compiled.rs` — `.tixb` parse caches beside `.tix` files (`tix stubs compile`); used only when keyed to the same text and parser sources
 - `lang_check/src/aliases.rs` — `TypeAliasRegistry` (loads stubs, resolves aliases)
 
 ### Type expression syntax (shared by doc comments and `.tix` files)

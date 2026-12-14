@@ -7,11 +7,16 @@ edition = "2021"
 [dependencies]
 pest = "2"
 pest_derive = "2"
-smol_str = { workspace = true }
-lang_ty = { path = "../lang_ty" }
-derive_more = { workspace = true, features = ["debug"] }
+smol_str = { workspace = true, features = ["serde"] }
+lang_ty = { path = "../lang_ty", features = ["serde"] }
+derive_more = { workspace = true, features = ["debug", "display", "from"] }
+serde = { workspace = true, features = ["rc"] }
+postcard = { version = "1", features = ["use-std"] }
+rustc-hash = { workspace = true }
+log = { workspace = true }
 # la-arena = { workspace = true }
 
 [dev-dependencies]
+tempfile = "3"
 indoc = { workspace = true }
 hegeltest = { workspace = true }
