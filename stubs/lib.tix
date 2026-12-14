@@ -161,11 +161,11 @@ module lib {
     val or :: bool -> bool -> bool;
     ## Pipes a value through a list of functions, left to right.
     @source nixpkgs:lib/trivial.nix:152:3
-    val pipe :: a -> [(a -> b)] -> b;
+    val pipe :: a -> [any] -> b;
     ## Attempts to return the the current revision of nixpkgs and returns the
     ## supplied default value otherwise.
     @source nixpkgs:lib/trivial.nix:535:5
-    val revisionWithDefault :: string -> string;
+    val revisionWithDefault :: a -> (string | a);
     ## Split type into two subtypes by predicate p, take all elements of the
     ## first subtype to be less than all the elements of the second subtype,
     ## compare elements of a single subtype with yes and no resp...
@@ -238,7 +238,7 @@ module lib {
     val attrsToList :: { _: a, ... } -> [{ name: string, value: a }];
     ## Return the cartesian product of attribute set value combinations.
     @source nixpkgs:lib/attrsets.nix:906:5
-    val cartesianProduct :: { _: [a], ... } -> [{ _: a, ... }];
+    val cartesianProduct :: (r & { _: [a], ... }) -> [Map(r, k -> [e] -> e)];
     ## Collect each attribute named attr from a list of attribute sets. Sets
     ## that don't contain the named attribute are ignored.
     @source nixpkgs:lib/attrsets.nix:624:3
@@ -499,11 +499,11 @@ module lib {
     val findFirstIndex :: (a -> bool) -> b -> [a] -> (int | b);
     ## Find the sole element in the list matching the specified predicate.
     @source nixpkgs:lib/lists.nix:525:5
-    val findSingle :: (a -> bool) -> a -> a -> [a] -> a;
+    val findSingle :: (a -> bool) -> b -> c -> [a] -> (a | b | c);
     ## Flatten the argument into a single list; that is, nested lists are
     ## spliced into the top-level lists.
     @source nixpkgs:lib/lists.nix:444:13
-    val flatten :: [[a]] -> [a];
+    val flatten :: a -> [b];
     ## “left fold”, like foldr, but from the left:
     @source nixpkgs:lib/lists.nix:192:5
     val foldl :: (b -> a -> b) -> b -> [a] -> b;
@@ -734,7 +734,7 @@ module lib {
     ## Quote all arguments that have special characters to be safely passed to
     ## the Bourne shell.
     @source nixpkgs:lib/strings.nix:283:13
-    val escapeShellArgs :: [string] -> string;
+    val escapeShellArgs :: [a] -> string;
     ## Escape the string so it can be safely placed inside a URL query.
     @source nixpkgs:lib/strings.nix:1148:3
     val escapeURL :: string -> string;
@@ -744,7 +744,7 @@ module lib {
     val escapeXML :: string -> string;
     ## Read the contents of a file removing the trailing \n
     @source nixpkgs:lib/strings.nix:2931:5
-    val fileContents :: path -> string;
+    val fileContents :: (path | string) -> string;
     ## Format a number adding leading zeroes up to fixed width.
     @source nixpkgs:lib/strings.nix:2618:22
     val fixedWidthNumber :: int -> int -> string;
@@ -816,7 +816,7 @@ module lib {
     ## Construct a Unix-style, colon-separated search path consisting of the
     ## given subDir appended to each of the given paths.
     @source nixpkgs:lib/strings.nix:596:5
-    val makeSearchPath :: string -> [string] -> string;
+    val makeSearchPath :: string -> [a] -> string;
     ## Construct a Unix-style search path by appending the given subDir to the
     ## specified output of each of the packages.
     @source nixpkgs:lib/strings.nix:641:5
@@ -994,7 +994,7 @@ module lib {
     ## Creates an option declaration with a default value of false, and can be
     ## defined to true.
     @source nixpkgs:lib/options.nix:188:5
-    val mkEnableOption :: string -> { ... };
+    val mkEnableOption :: (string | null) -> { ... };
     ## Creates an Option declaration for use with the module system.
     @source nixpkgs:lib/options.nix:141:5
     val mkOption :: { ... } -> { ... };
@@ -1038,7 +1038,7 @@ module lib {
     @source nixpkgs:lib/modules.nix:2230:5
     val mkChangedOptionModule :: [string] -> [string] -> (a -> b) -> { ... };
     @source nixpkgs:lib/modules.nix:1803:26
-    val mkDefault :: a -> a;
+    val mkDefault :: a -> { _type: string, priority: int, content: a };
     ## mkDerivedConfig : Option a -> (a -> Definition b) -> Definition b
     @source nixpkgs:lib/modules.nix:2287:21
     val mkDerivedConfig :: { ... } -> (a -> b) -> b;
@@ -1046,12 +1046,12 @@ module lib {
     @source nixpkgs:lib/trivial.nix:63:8
     val mkFixStrictness :: a -> a;
     @source nixpkgs:lib/modules.nix:1803:26
-    val mkForce :: a -> a;
+    val mkForce :: a -> { _type: string, priority: int, content: a };
     ## Properties.
     @source nixpkgs:lib/modules.nix:1746:10
     val mkIf :: bool -> a -> a;
     @source nixpkgs:lib/modules.nix:1803:26
-    val mkImageMediaOverride :: a -> a;
+    val mkImageMediaOverride :: a -> { _type: string, priority: int, content: a };
     @source nixpkgs:lib/modules.nix:1755:13
     val mkMerge :: [a] -> a;
     ## Returns a module that causes a warning to be shown if any of the "from"
@@ -1060,14 +1060,14 @@ module lib {
     @source nixpkgs:lib/modules.nix:2157:5
     val mkMergedOptionModule :: [[string]] -> [string] -> ([a] -> b) -> { ... };
     @source nixpkgs:lib/modules.nix:1803:26
-    val mkOptionDefault :: a -> a;
+    val mkOptionDefault :: a -> { _type: string, priority: int, content: a };
     @source nixpkgs:lib/modules.nix:1838:13
     val mkOrder :: int -> a -> a;
     ## Labels a definition with a priority. See the documentation of
     ## filterOverrides for the interpretation of the priority value. Nesting
     ## this function usually leads to an invalid definition. mkDefault, ...
     @source nixpkgs:lib/modules.nix:1803:16
-    val mkOverride :: int -> a -> a;
+    val mkOverride :: int -> a -> { _type: string, priority: int, content: a };
     ## Returns a module that causes a warning to be shown if the specified
     ## option is defined. For example,
     @source nixpkgs:lib/modules.nix:2023:5
@@ -1078,7 +1078,7 @@ module lib {
     @source nixpkgs:lib/modules.nix:2082:5
     val mkRenamedOptionModule :: [string] -> [string] -> { ... };
     @source nixpkgs:lib/modules.nix:1803:26
-    val mkVMOverride :: a -> a;
+    val mkVMOverride :: a -> { _type: string, priority: int, content: a };
   }
 
   module customisation {
@@ -1628,7 +1628,7 @@ module lib {
   val boolToYesNo :: bool -> string;
   val callPackageWith :: { ... } -> (({ ... } -> a) | path) -> { ... } -> a;
   val callPackagesWith :: { ... } -> (({ ... } -> { ... }) | path) -> { ... } -> { ... };
-  val cartesianProduct :: { _: [a], ... } -> [{ _: a, ... }];
+  val cartesianProduct :: (r & { _: [a], ... }) -> [Map(r, k -> [e] -> e)];
   val catAttrs :: string -> [{ _: a, ... }] -> [a];
   val checkListOfEnum :: string -> [a] -> [a] -> ((b -> b) | Never);
   val chooseDevOutputs :: [Derivation] -> [Derivation];
@@ -1665,22 +1665,22 @@ module lib {
   val escape :: [string] -> string -> string;
   val escapeRegex :: string -> string;
   val escapeShellArg :: a -> string;
-  val escapeShellArgs :: [string] -> string;
+  val escapeShellArgs :: [a] -> string;
   val escapeURL :: string -> string;
   val escapeXML :: string -> string;
   val evalModules :: { ... } -> { ... };
   val extendDerivation :: bool -> Any -> Derivation -> Derivation;
-  val fileContents :: path -> string;
+  val fileContents :: (path | string) -> string;
   val filter :: (a -> bool) -> [a] -> [a];
   val filterAttrs :: (string -> a -> bool) -> (r & { _: a, ... }) -> Partial(r);
   val filterAttrsRecursive :: (string -> Any -> bool) -> { ... } -> { ... };
   val findFirst :: (a -> bool) -> b -> [a] -> (a | b);
-  val findSingle :: (a -> bool) -> a -> a -> [a] -> a;
+  val findSingle :: (a -> bool) -> b -> c -> [a] -> (a | b | c);
   val fix :: (a -> a) -> a;
   val fix' :: (a -> a) -> a;
   val fixedWidthNumber :: int -> int -> string;
   val fixedWidthString :: int -> string -> string -> string;
-  val flatten :: [[a]] -> [a];
+  val flatten :: a -> [b];
   val flip :: (a -> b -> c) -> (b -> a -> c);
   val foldAttrs :: (a -> b -> b) -> b -> [{ _: a, ... }] -> { _: b, ... };
   val foldl :: (b -> a -> b) -> b -> [a] -> b;
@@ -1747,7 +1747,7 @@ module lib {
   val makeLibraryPath :: [Derivation] -> string;
   val makeOverridable :: ({ ... } -> a) -> { ... } -> a;
   val makeScope :: ({ ... } -> (({ ... } -> a) | path) -> { ... } -> a) -> ({ ... } -> { ... }) -> Scope;
-  val makeSearchPath :: string -> [string] -> string;
+  val makeSearchPath :: string -> [a] -> string;
   val makeSearchPathOutput :: string -> string -> [Derivation] -> string;
   val map :: (a -> b) -> [a] -> [b];
   val mapAttrs :: (string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b);
@@ -1771,17 +1771,17 @@ module lib {
   val mkAfter :: a -> a;
   val mkAliasOptionModule :: [string] -> [string] -> { ... };
   val mkBefore :: a -> a;
-  val mkDefault :: a -> a;
+  val mkDefault :: a -> { _type: string, priority: int, content: a };
   val mkEUI64Suffix :: string -> string;
-  val mkEnableOption :: string -> { ... };
+  val mkEnableOption :: (string | null) -> { ... };
   val mkFixStrictness :: a -> a;
-  val mkForce :: a -> a;
+  val mkForce :: a -> { _type: string, priority: int, content: a };
   val mkIf :: bool -> a -> a;
   val mkMerge :: [a] -> a;
   val mkOption :: { ... } -> { ... };
-  val mkOptionDefault :: a -> a;
+  val mkOptionDefault :: a -> { _type: string, priority: int, content: a };
   val mkOrder :: int -> a -> a;
-  val mkOverride :: int -> a -> a;
+  val mkOverride :: int -> a -> { _type: string, priority: int, content: a };
   val mkPackageOption :: { ... } -> (string | [string]) -> { ... } -> { ... };
   val mkRemovedOptionModule :: [string] -> string -> { ... };
   val mkRenamedOptionModule :: [string] -> [string] -> { ... };
@@ -1801,7 +1801,7 @@ module lib {
   val pathIsDirectory :: path -> bool;
   val pathIsRegularFile :: path -> bool;
   val pathType :: path -> string;
-  val pipe :: a -> [(a -> b)] -> b;
+  val pipe :: a -> [any] -> b;
   val range :: int -> int -> [int];
   val readFileType :: path -> string;
   val recurseIntoAttrs :: { ... } -> { ... };

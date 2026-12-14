@@ -52,9 +52,9 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     ("lists", "tail"): "[a] -> [a]",
     ("lists", "length"): "[a] -> int",
     ("lists", "elem"): "a -> [a] -> bool",
-    # flatten actually handles any nesting depth, but [[a]] -> [a] is the best
-    # approximation in a non-recursive type system (covers the common 1-level case).
-    ("lists", "flatten"): "[[a]] -> [a]",
+    # flatten takes any value: lists flatten to any depth, anything else is
+    # an element. Element types would need recursion, so they're dropped.
+    ("lists", "flatten"): "a -> [b]",
     ("lists", "groupBy"): "(a -> string) -> [a] -> { _: [a], ... }",
     ("lists", "concatLists"): "[[a]] -> [a]",
     ("lists", "naturalSort"): "[string] -> [string]",
@@ -91,7 +91,7 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     (None, "tail"): "[a] -> [a]",
     (None, "length"): "[a] -> int",
     (None, "elem"): "a -> [a] -> bool",
-    (None, "flatten"): "[[a]] -> [a]",
+    (None, "flatten"): "a -> [b]",
     (None, "groupBy"): "(a -> string) -> [a] -> { _: [a], ... }",
     (None, "concatLists"): "[[a]] -> [a]",
     (None, "attrNames"): "(r & { ... }) -> [Keys(r)]",
@@ -106,13 +106,33 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     (None, "naturalSort"): "[string] -> [string]",
     (None, "subtractLists"): "[a] -> [a] -> [a]",
     (None, "intersectLists"): "[a] -> [a] -> [a]",
+    # The default and the multiple-match value are usually null or a throw.
+    ("lists", "findSingle"): "(a -> bool) -> b -> c -> [a] -> (a | b | c)",
+    (None, "findSingle"): "(a -> bool) -> b -> c -> [a] -> (a | b | c)",
+    # Each field keeps its own element type.
+    ("attrsets", "cartesianProduct"): "(r & { _: [a], ... }) -> [Map(r, k -> [e] -> e)]",
+    (None, "cartesianProduct"): "(r & { _: [a], ... }) -> [Map(r, k -> [e] -> e)]",
+    # escapeShellArg calls toString, so any element works.
+    ("strings", "escapeShellArgs"): "[a] -> string",
+    (None, "escapeShellArgs"): "[a] -> string",
+    # Usually derivations; nulls are filtered out.
+    ("strings", "makeSearchPath"): "string -> [a] -> string",
+    (None, "makeSearchPath"): "string -> [a] -> string",
+    # readFile takes a string path too.
+    ("strings", "fileContents"): "(path | string) -> string",
+    (None, "fileContents"): "(path | string) -> string",
+    # The default is returned as is when there's no git revision.
+    ("trivial", "revisionWithDefault"): "a -> (string | a)",
     # ---- lib.trivial ----
     # pipe's noogle signature uses pseudo-syntax that our grammar can't parse.
-    ("trivial", "pipe"): "a -> [(a -> b)] -> b",
-    (None, "pipe"): "a -> [(a -> b)] -> b",
+    # Each stage may change the type, and a list has one element type, so the
+    # stages and the result go untyped.
+    ("trivial", "pipe"): "a -> [any] -> b",
+    (None, "pipe"): "a -> [any] -> b",
     # ---- lib.options (NixOS module system) ----
     ("options", "mkOption"): "{ ... } -> { ... }",
-    ("options", "mkEnableOption"): "string -> { ... }",
+    # `mkEnableOption null // { description = ...; }` is common.
+    ("options", "mkEnableOption"): "(string | null) -> { ... }",
     ("options", "mkPackageOption"): "{ ... } -> (string | [string]) -> { ... } -> { ... }",
     ("options", "mkSinkUndeclaredOptions"): "{ ... } -> { ... }",
     ("options", "literalExpression"): "string -> { ... }",
@@ -127,12 +147,14 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     # ---- lib.modules (NixOS module system) ----
     ("modules", "mkIf"): "bool -> a -> a",
     ("modules", "mkMerge"): "[a] -> a",
-    ("modules", "mkOverride"): "int -> a -> a",
-    ("modules", "mkDefault"): "a -> a",
-    ("modules", "mkForce"): "a -> a",
-    ("modules", "mkOptionDefault"): "a -> a",
-    ("modules", "mkImageMediaOverride"): "a -> a",
-    ("modules", "mkVMOverride"): "a -> a",
+    # Overrides are `{ _type = "override"; priority; content; }`: modules
+    # read `(mkDefault { }).priority`.
+    ("modules", "mkOverride"): "int -> a -> { _type: string, priority: int, content: a }",
+    ("modules", "mkDefault"): "a -> { _type: string, priority: int, content: a }",
+    ("modules", "mkForce"): "a -> { _type: string, priority: int, content: a }",
+    ("modules", "mkOptionDefault"): "a -> { _type: string, priority: int, content: a }",
+    ("modules", "mkImageMediaOverride"): "a -> { _type: string, priority: int, content: a }",
+    ("modules", "mkVMOverride"): "a -> { _type: string, priority: int, content: a }",
     ("modules", "mkOrder"): "int -> a -> a",
     ("modules", "mkBefore"): "a -> a",
     ("modules", "mkAfter"): "a -> a",
@@ -147,15 +169,15 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     # ---- top-level re-exports of NixOS module system functions ----
     (None, "mkIf"): "bool -> a -> a",
     (None, "mkMerge"): "[a] -> a",
-    (None, "mkOverride"): "int -> a -> a",
-    (None, "mkDefault"): "a -> a",
-    (None, "mkForce"): "a -> a",
-    (None, "mkOptionDefault"): "a -> a",
+    (None, "mkOverride"): "int -> a -> { _type: string, priority: int, content: a }",
+    (None, "mkDefault"): "a -> { _type: string, priority: int, content: a }",
+    (None, "mkForce"): "a -> { _type: string, priority: int, content: a }",
+    (None, "mkOptionDefault"): "a -> { _type: string, priority: int, content: a }",
     (None, "mkOrder"): "int -> a -> a",
     (None, "mkBefore"): "a -> a",
     (None, "mkAfter"): "a -> a",
     (None, "mkOption"): "{ ... } -> { ... }",
-    (None, "mkEnableOption"): "string -> { ... }",
+    (None, "mkEnableOption"): "(string | null) -> { ... }",
     (None, "mkPackageOption"): "{ ... } -> (string | [string]) -> { ... } -> { ... }",
     (None, "mkSinkUndeclaredOptions"): "{ ... } -> { ... }",
     (None, "literalExpression"): "string -> { ... }",
