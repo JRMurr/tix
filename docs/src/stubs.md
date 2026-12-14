@@ -210,6 +210,20 @@ stubs = ["@callpackage"]
 
 Once generated, point your `tix.toml` at them. See [Configuration](./configuration.md).
 
+### Parse caches for large stubs
+
+Parsing a multi-megabyte stub file takes most of a small project's check time.
+`tix stubs compile` writes a parse cache (`.tixb`) beside each `.tix`:
+
+```bash
+tix stubs compile generated-pkgs.tix   # or a directory of .tix files
+```
+
+tix reads the cache when it matches the `.tix` text and the running tix build,
+and parses the `.tix` otherwise, so a stale cache is ignored rather than
+trusted. The `.tix` stays the file to read and edit; go-to-definition opens it.
+The built-in generated stubs ship with caches.
+
 ## Custom module systems (flake-parts, devenv, nix-darwin, ...)
 
 For any module system that ships its own `evalModules`-style API, you

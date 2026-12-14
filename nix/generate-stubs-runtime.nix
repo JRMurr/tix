@@ -276,4 +276,6 @@ pkgs.runCommand "tix-stubs"
     ./tix stubs generate pkgs --from-json ${pkgsJsonFile} \
       --source-root ${nixpkgsSourceRoot} -o $out/pkgs.tix
     cp ${lib-tix-path} $out/lib.tix
+    # Parse caches: loading the big stubs reads these instead of parsing.
+    ./tix stubs compile $out
   ''

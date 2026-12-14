@@ -221,7 +221,7 @@ impl TypeAliasRegistry {
         let lib_path = dir.join("lib.tix");
         if lib_path.is_file() {
             match std::fs::read_to_string(&lib_path) {
-                Ok(source) => match comment_parser::parse_tix_file(&source) {
+                Ok(source) => match comment_parser::compiled::parse_tix_path(&lib_path, &source) {
                     Ok(file) => self.load_tix_file_with_path(&file, &lib_path),
                     Err(e) => log::warn!("Failed to parse {}: {e}", lib_path.display()),
                 },
@@ -720,7 +720,7 @@ impl TypeAliasRegistry {
         source: &str,
         path: &Path,
     ) -> Result<HashMap<SmolStr, ParsedTy>, Box<dyn std::error::Error>> {
-        let file = comment_parser::parse_tix_file(source)?;
+        let file = comment_parser::compiled::parse_tix_path(path, source)?;
         let args = self.load_context_decls(&file);
         self.record_decl_locations(&file.declarations, path);
         Ok(args)
@@ -862,7 +862,8 @@ impl TypeAliasRegistry {
             let module_name = alias_name.to_ascii_lowercase();
             let module_path = dir.join(format!("{module_name}.tix"));
             match std::fs::read_to_string(&module_path) {
-                Ok(source) => match comment_parser::parse_tix_file(&source) {
+                Ok(source) => match comment_parser::compiled::parse_tix_path(&module_path, &source)
+                {
                     Ok(file) => {
                         self.load_tix_file_with_path(&file, &module_path);
                         self.loaded_module_stubs.insert(alias_name.clone());

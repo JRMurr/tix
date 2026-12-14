@@ -911,11 +911,11 @@ module pkgs {
     val targetPlatform :: { system: string, isLinux: bool, isDarwin: bool, ... };
   }
 
-  # Fetchers — use open attrsets so both `hash` and `sha256` work
+  # Fetchers — open attrsets so both `hash` and `sha256` work; `tag` or `rev`
   val fetchurl :: { url: string, ... } -> Derivation;
-  val fetchFromGitHub :: { owner: string, repo: string, rev: string, ... } -> Derivation;
-  val fetchFromGitLab :: { owner: string, repo: string, rev: string, ... } -> Derivation;
-  val fetchgit :: { url: string, rev: string, ... } -> Derivation;
+  val fetchFromGitHub :: { owner: string, repo: string, rev?: string, tag?: string, ... } -> Derivation;
+  val fetchFromGitLab :: { owner: string, repo: string, rev?: string, tag?: string, ... } -> Derivation;
+  val fetchgit :: { url: string, rev?: string, tag?: string, ... } -> Derivation;
   val fetchzip :: { url: string, ... } -> Derivation;
   val fetchpatch :: { url: string, ... } -> Derivation;
 

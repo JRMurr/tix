@@ -2,6 +2,9 @@
 #
 # Run: cargo run --bin tix-repo-check -- run
 # List: cargo run --bin tix-repo-check -- list
+#
+# Revs are pinned so snapshot diffs show tix changes, not upstream ones.
+# Bump them together and record a fresh baseline.
 
 [settings]
 cache_dir = ".repo-check-cache"
@@ -12,63 +15,75 @@ timeout_secs = 120
 [[repo]]
 name = "flake-utils"
 url = "https://github.com/numtide/flake-utils"
+rev = "cd489559845d81f673a12885576016c65cbe9363"
 
 [[repo]]
 name = "nix-colors"
 url = "https://github.com/Misterio77/nix-colors"
+rev = "b01f024090d2c4fc3152cd0cf12027a7b8453ba1"
 
 # -- Small repos --
 
 [[repo]]
 name = "sops-nix"
 url = "https://github.com/Mic92/sops-nix"
+rev = "c60841d57ffe90c58b845298e873b63cca15afdd"
 
 [[repo]]
 name = "disko"
 url = "https://github.com/nix-community/disko"
+rev = "e1bafa5eb173b5449fd61e5cb39ec175418fb15e"
 
 # -- Medium repos --
 
 [[repo]]
 name = "nix-darwin"
 url = "https://github.com/LnL7/nix-darwin"
+rev = "d49c4bc6b6e59b49a0096e8b3c53346c9d9af18a"
 
 [[repo]]
 name = "nixos-hardware"
 url = "https://github.com/NixOS/nixos-hardware"
+rev = "30df15cf202a5afb53eb10139ae6b8dc7ab2c920"
 
 [[repo]]
 name = "stylix"
 url = "https://github.com/danth/stylix"
+rev = "e58bc9045048a20e8e69198b698924c3eac045e5"
 
 [[repo]]
 name = "devenv"
 url = "https://github.com/cachix/devenv"
+rev = "228d42243057648c20f75ce14b8b73ec2368f96c"
 
 # -- Large repos --
 
 [[repo]]
 name = "home-manager"
 url = "https://github.com/nix-community/home-manager"
+rev = "e07373d2912055ee814b53067971ab098ac153d6"
 
 [[repo]]
 name = "nixvim"
 url = "https://github.com/nix-community/nixvim"
+rev = "7a670a66c735f4d27b61975625582d535ae85644"
 
 [[repo]]
 name = "dream2nix"
 url = "https://github.com/nix-community/dream2nix"
+rev = "dd8a3ebbbfcfafc139dba1323a6c443ec034c9f5"
 
 [[repo]]
 name = "llm-agents-nix"
 url = "https://github.com/numtide/llm-agents.nix"
+rev = "92ed3c3ffc6ce4331415c5167b7f84068b9a4d46"
 
 # -- nixpkgs lib (subdir only) --
 
 [[repo]]
 name = "nixpkgs-lib"
 url = "https://github.com/NixOS/nixpkgs"
-rev = "nixos-unstable"
+rev = "a349d4b3ce421fa2a68b233bf13609665ebf0884"
 subdir = "lib"
 skip_init = true
 tix_toml = """

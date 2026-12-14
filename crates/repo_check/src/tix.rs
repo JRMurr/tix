@@ -14,10 +14,9 @@ pub fn resolve_tix(
     release: bool,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     if let Some(p) = explicit_path {
-        if !p.exists() {
-            return Err(format!("tix binary not found at {}", p.display()).into());
-        }
-        return Ok(p.to_path_buf());
+        // Absolute: tix runs from inside each repo.
+        return std::fs::canonicalize(p)
+            .map_err(|e| format!("tix binary not found at {}: {e}", p.display()).into());
     }
 
     if let Ok(p) = std::env::var("TIX_PATH") {
@@ -92,31 +91,21 @@ pub fn run_tix(
         .spawn()
         .map_err(|e| format!("failed to spawn tix: {e}"))?;
 
+    // Drain while tix runs: a full pipe would block it until the timeout.
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+
     // Poll until complete or timeout. Print elapsed time every 30s so it
     // doesn't look stuck on slow repos.
     let mut last_tick = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let duration = start.elapsed();
-                let mut stdout = String::new();
-                let mut stderr = String::new();
-                if let Some(out) = child.stdout.take() {
-                    let _ = out
-                        .take(MAX_OUTPUT_BYTES as u64)
-                        .read_to_string(&mut stdout);
-                }
-                if let Some(err) = child.stderr.take() {
-                    let _ = err
-                        .take(MAX_OUTPUT_BYTES as u64)
-                        .read_to_string(&mut stderr);
-                }
-
                 return Ok(TixOutput {
                     exit_code: status.code().unwrap_or(-1),
-                    stdout,
-                    stderr,
-                    duration,
+                    stdout: stdout.join().unwrap_or_default(),
+                    stderr: stderr.join().unwrap_or_default(),
+                    duration: start.elapsed(),
                     timed_out: false,
                 });
             }
@@ -142,5 +131,43 @@ pub fn run_tix(
             }
             Err(e) => return Err(format!("error waiting for tix: {e}")),
         }
+    }
+}
+
+/// Read `pipe` to a string on a background thread, capped at `MAX_OUTPUT_BYTES`.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let Some(pipe) = pipe else {
+            return text;
+        };
+
+        let mut capped = pipe.take(MAX_OUTPUT_BYTES as u64);
+        let _ = capped.read_to_string(&mut text);
+        // Keep reading past the cap so the child never blocks on a full pipe.
+        let _ = std::io::copy(&mut capped.into_inner(), &mut std::io::sink());
+        text
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Output larger than a pipe buffer must not stall the child.
+    #[test]
+    fn large_output_does_not_block() {
+        let script = "head -c 1000000 /dev/zero; head -c 1000000 /dev/zero >&2";
+        let out = run_tix(
+            Path::new("sh"),
+            &["-c", script],
+            Path::new("."),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+
+        assert!(!out.timed_out);
+        assert_eq!(out.stdout.len(), 1_000_000);
+        assert_eq!(out.stderr.len(), 1_000_000);
     }
 }

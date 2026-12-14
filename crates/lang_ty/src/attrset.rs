@@ -6,6 +6,7 @@ use smol_str::SmolStr;
 
 use crate::arc_ty::TyRef;
 
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 pub struct AttrSetTy<RefType> {
     pub fields: BTreeMap<SmolStr, RefType>,
@@ -28,9 +29,11 @@ pub struct AttrSetTy<RefType> {
 ///
 /// Empty is always `None`, so the derived comparisons and hash see equal
 /// contents as equal.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Extras<RefType>(Option<Box<ExtrasInner<RefType>>>);
 
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct ExtrasInner<RefType> {
     /// Fields that may be omitted by the caller because they have default values.
@@ -202,6 +205,7 @@ impl<RefType> AttrSetTy<RefType> {
 }
 
 /// Field optionality a mapped type imposes on its source's named fields.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MapMods {
     /// As in the source: `Map(R, M)`.

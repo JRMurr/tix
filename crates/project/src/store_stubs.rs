@@ -191,7 +191,11 @@ fn populate_merged_stubs_dir(
     for entry in entries {
         let entry = entry.map_err(|e| Error::Cache(format!("reading dir entry: {e}")))?;
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("tix") {
+        let is_stub = matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("tix" | comment_parser::compiled::EXTENSION)
+        );
+        if !is_stub {
             continue;
         }
         let Some(file_name) = path.file_name() else {
@@ -851,11 +855,12 @@ mod tests {
     #[test]
     fn populate_merged_stubs_dir_copies_builtins() {
         // Given a built-in dir with some .tix files, the merged dir
-        // should contain only the .tix files (not other extensions).
+        // should contain only the .tix files and their parse caches.
         let built_in = tempfile::tempdir().unwrap();
         std::fs::write(built_in.path().join("nixos.tix"), "# nixos\n").unwrap();
         std::fs::write(built_in.path().join("lib.tix"), "# lib\n").unwrap();
-        // Non-.tix files should be skipped.
+        std::fs::write(built_in.path().join("nixos.tixb"), "cache").unwrap();
+        // Non-stub files should be skipped.
         std::fs::write(built_in.path().join("manifest.json"), "{}").unwrap();
 
         let merged_root = tempfile::tempdir().unwrap();
@@ -866,6 +871,10 @@ mod tests {
 
         assert!(merged.join("nixos.tix").exists());
         assert!(merged.join("lib.tix").exists());
+        assert!(
+            merged.join("nixos.tixb").exists(),
+            "parse caches come along"
+        );
         assert!(!merged.join("manifest.json").exists());
 
         // Contents preserved.

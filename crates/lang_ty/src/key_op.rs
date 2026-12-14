@@ -30,6 +30,7 @@ pub type KeySet = BTreeSet<SmolStr>;
 
 /// A key operator over arguments `R`; `K` is the key argument of
 /// `Pick`/`Omit` (a `KeySet` once interned, a type while parsed).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum KeyOp<R, K = KeySet> {
     /// `Keys(R)`: the keys of `R`.
