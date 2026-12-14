@@ -150,17 +150,19 @@ async fn nixos_stubs_module() {
     )
     .await;
 
-    // Diagnostics: valid config is clean.
+    // Diagnostics: valid config has no errors or warnings. Its unused
+    // formals still get hints.
     h.open("module.nix").await;
     let diags = h
         .wait_for_diagnostics("module.nix", STUBS_TIMEOUT)
         .await
         .expect("diagnostics for module.nix");
-    assert!(
-        diags.diagnostics.is_empty(),
-        "valid config: {:?}",
-        diags.diagnostics
-    );
+    let problems: Vec<_> = diags
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity != Some(DiagnosticSeverity::HINT))
+        .collect();
+    assert!(problems.is_empty(), "valid config: {problems:?}");
 
     let enable = h.markers("module.nix")[&1];
 
