@@ -1978,6 +1978,7 @@ impl<'db> Collector<'db> {
 
         let name_tys: Vec<_> = self
             .ctx
+            .syntax
             .module
             .names()
             .map(|(name, _)| {
@@ -1986,8 +1987,8 @@ impl<'db> Collector<'db> {
             })
             .collect();
 
-        let name_cnt = self.ctx.module.names().len();
-        let expr_cnt = self.ctx.module.exprs().len();
+        let name_cnt = self.ctx.syntax.module.names().len();
+        let expr_cnt = self.ctx.syntax.module.exprs().len();
         let mut name_ty_map = ArenaMap::with_capacity(name_cnt);
         let mut expr_ty_map = ArenaMap::with_capacity(expr_cnt);
 
@@ -2043,7 +2044,7 @@ impl<'db> Collector<'db> {
                     canon.arena.intern(OutputTy::TyVar(0))
                 } else {
                     late_canon_count += 1;
-                    match self.ctx.module[name].kind {
+                    match self.ctx.syntax.module[name].kind {
                         // A param shows what it must be when nothing flows in.
                         NameKind::Param | NameKind::PatField => canon.canonicalize_required(ty),
                         _ => canon.canonicalize_child(ty, Positive),
@@ -2073,6 +2074,7 @@ impl<'db> Collector<'db> {
             let t_exprs = std::time::Instant::now();
             let expr_tys: Vec<_> = self
                 .ctx
+                .syntax
                 .module
                 .exprs()
                 .map(|(expr, _)| {
@@ -2088,7 +2090,7 @@ impl<'db> Collector<'db> {
                 // A lambda's display links its param to its body through
                 // co-occurring vars, which the shared single-pass
                 // canonicalizer drops (`x: f x` would read `a -> b`).
-                let tyref = if matches!(self.ctx.module[expr], Expr::Lambda { .. }) {
+                let tyref = if matches!(self.ctx.syntax.module[expr], Expr::Lambda { .. }) {
                     self.canonicalize_linked(
                         &mut canon.arena,
                         ty,
@@ -2127,9 +2129,9 @@ impl<'db> Collector<'db> {
         }
 
         // Normalize vars for the entry expression.
-        if let Some(entry_ref) = expr_ty_map.get(self.ctx.module.entry_expr) {
+        if let Some(entry_ref) = expr_ty_map.get(self.ctx.syntax.module.entry_expr) {
             let normalized = arena.normalize_vars(*entry_ref);
-            expr_ty_map.insert(self.ctx.module.entry_expr, normalized);
+            expr_ty_map.insert(self.ctx.syntax.module.entry_expr, normalized);
         }
 
         // Compute a co-occurring-aware type for the entry expression,
@@ -2190,7 +2192,7 @@ impl<'db> Collector<'db> {
     /// into `arena`. Uses the standalone two-pass canonicalization which
     /// detects co-occurring variables within this specific type graph.
     fn file_sig_ty(&self, arena: &mut TypeArena, deadline: Option<Instant>) -> TyRef {
-        let entry_ty = self.ctx.ty_for_expr(self.ctx.module.entry_expr);
+        let entry_ty = self.ctx.ty_for_expr(self.ctx.syntax.module.entry_expr);
         let linked = self.canonicalize_linked(arena, entry_ty, deadline, Linked::Raw);
         arena.normalize_vars(linked)
     }

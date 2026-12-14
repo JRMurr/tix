@@ -1071,11 +1071,10 @@ struct DisplayRecord {
     builtins_shown: Option<lang_ty::AttrSetTy<TyId>>,
 }
 
-/// Identity of an alias being interned: a registry alias by name, or an
-/// `import("./x.nix").T` export by file and name.
-
-#[derive(Debug, Clone)]
-pub struct CheckCtx<'db> {
+/// Read-only view of the file being checked. Borrowed apart from the
+/// mutable inference state.
+#[derive(Debug, Clone, Copy)]
+struct Syntax<'db> {
     module: &'db Module,
     name_res: &'db NameResolution,
 
@@ -1084,12 +1083,11 @@ pub struct CheckCtx<'db> {
     /// through local aliases to recognize builtin calls like
     /// `let isString = builtins.isString`.
     binding_exprs: &'db HashMap<NameId, ExprId>,
+}
 
-    /// The expression currently being inferred. Updated at the top of
-    /// `infer_expr` so that errors from `constrain()` or sub-calls are
-    /// attributed to the correct source location.
-    current_expr: ExprId,
-
+/// Diagnostics produced during inference besides the error it aborts with.
+#[derive(Debug, Clone, Default)]
+struct Diagnostics {
     /// Warnings accumulated during inference (e.g. unresolved names).
     warnings: Vec<LocatedWarning>,
 
@@ -1097,6 +1095,44 @@ pub struct CheckCtx<'db> {
     /// with a best-effort type rather than abort. Collected alongside the
     /// normal errors at the end of inference.
     deferred_errors: Vec<LocatedError>,
+}
+
+/// Pattern defaults (`{ x ? d }`) and their definition-site checks.
+#[derive(Debug, Clone, Default)]
+struct Defaults {
+    /// Pattern defaults to check against their field once the lambda body
+    /// is inferred (see `check_defaults`).
+    pending: Vec<PendingDefault>,
+
+    /// Defaults whose definition-site check failed. Call sites omitting the
+    /// field skip them: the error is the definition's, already reported.
+    failed: FxHashSet<TyId>,
+}
+
+/// Reusable buffers, cleared per use and kept allocated.
+#[derive(Debug, Clone, Default)]
+struct Scratch {
+    /// For `extrude`: original var to its copy.
+    extrude: FxHashMap<TyId, TyId>,
+
+    /// For `lower_escaped`: its work stack and the concrete types it has
+    /// visited.
+    escape: (Vec<TyId>, FxHashSet<TyId>),
+}
+
+/// Identity of an alias being interned: a registry alias by name, or an
+/// `import("./x.nix").T` export by file and name.
+
+#[derive(Debug, Clone)]
+pub struct CheckCtx<'db> {
+    syntax: Syntax<'db>,
+
+    /// The expression currently being inferred. Updated at the top of
+    /// `infer_expr` so that errors from `constrain()` or sub-calls are
+    /// attributed to the correct source location.
+    current_expr: ExprId,
+
+    diags: Diagnostics,
 
     types: TypeTable,
 
@@ -1106,20 +1142,9 @@ pub struct CheckCtx<'db> {
     /// Constraints whose resolution is deferred until operand types are known.
     deferred: DeferredConstraints,
 
-    /// Pattern defaults to check against their field once the lambda body
-    /// is inferred (see `check_defaults`).
-    pending_defaults: Vec<PendingDefault>,
+    defaults: Defaults,
 
-    /// Defaults whose definition-site check failed. Call sites omitting the
-    /// field skip them: the error is the definition's, already reported.
-    failed_defaults: FxHashSet<TyId>,
-
-    /// Reusable scratch map for `extrude` — cleared per call, kept allocated.
-    extrude_scratch: FxHashMap<TyId, TyId>,
-
-    /// Reusable scratch for `lower_escaped`: its work stack and the concrete
-    /// types it has visited.
-    escape_scratch: (Vec<TyId>, FxHashSet<TyId>),
+    scratch: Scratch,
 
     /// What hover and the collector show for names and skipped references.
     display: DisplayRecord,
@@ -1188,20 +1213,19 @@ impl<'db> CheckCtx<'db> {
         context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
     ) -> Self {
         Self {
-            module,
-            name_res,
-            binding_exprs,
+            syntax: Syntax {
+                module,
+                name_res,
+                binding_exprs,
+            },
             current_expr: module.entry_expr,
-            warnings: Vec::new(),
-            deferred_errors: Vec::new(),
+            diags: Diagnostics::default(),
             types: TypeTable::with_capacity(module.names().len() + module.exprs().len()),
             poly_type_env: ArenaMap::new(),
             display: DisplayRecord::default(),
             deferred: DeferredConstraints::default(),
-            pending_defaults: Vec::new(),
-            failed_defaults: FxHashSet::default(),
-            extrude_scratch: FxHashMap::default(),
-            escape_scratch: Default::default(),
+            defaults: Defaults::default(),
+            scratch: Scratch::default(),
             mode: InferenceMode::Full,
             type_aliases,
             inputs: FileInputs {
@@ -1329,7 +1353,7 @@ impl<'db> CheckCtx<'db> {
     /// Count the number of visible nested lambda parameters in an expression.
     /// For `x: y: body`, this returns 2. For a non-lambda, returns 0.
     fn expr_lambda_arity(&self, expr: ExprId) -> usize {
-        match &self.module[expr] {
+        match &self.syntax.module[expr] {
             Expr::Lambda { body, .. } => {
                 lang_ast::stack::with_stack(|| 1 + self.expr_lambda_arity(*body))
             }
@@ -1351,7 +1375,7 @@ impl<'db> CheckCtx<'db> {
 
     /// Get the pre-allocated TyId for an expression.
     fn ty_for_expr(&self, i: ExprId) -> TyId {
-        let idx = self.module.names().len() as u32 + u32::from(i.into_raw());
+        let idx = self.syntax.module.names().len() as u32 + u32::from(i.into_raw());
         let id: TyId = idx.into();
         debug_assert!(
             usize::from(id) < self.types.storage.len(),
@@ -1363,7 +1387,7 @@ impl<'db> CheckCtx<'db> {
 
     /// True iff `ty` is a name or expression slot of this module.
     fn is_module_slot(&self, ty: TyId) -> bool {
-        let slots = self.module.names().len() + self.module.exprs().len();
+        let slots = self.syntax.module.names().len() + self.syntax.module.exprs().len();
         usize::from(ty) < slots
     }
 
@@ -1372,8 +1396,8 @@ impl<'db> CheckCtx<'db> {
     /// (i.e. it's a name slot or a dynamically created type).
     fn expr_for_ty(&self, ty: TyId) -> Option<ExprId> {
         let raw = ty.0;
-        let names_len = self.module.names().len() as u32;
-        let exprs_len = self.module.exprs().len() as u32;
+        let names_len = self.syntax.module.names().len() as u32;
+        let exprs_len = self.syntax.module.exprs().len() as u32;
         if raw >= names_len && raw < names_len + exprs_len {
             Some(ExprId::from_raw((raw - names_len).into()))
         } else {
@@ -1391,7 +1415,7 @@ impl<'db> CheckCtx<'db> {
 
     /// Record a warning at the current expression.
     fn emit_warning(&mut self, warning: Warning) {
-        self.warnings.push(Located {
+        self.diags.warnings.push(Located {
             payload: warning,
             at_expr: self.current_expr,
         });

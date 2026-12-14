@@ -151,9 +151,9 @@ impl CheckCtx<'_> {
     /// `param`; `None` for any other body.
     pub(crate) fn synthesize_pred(&mut self, body: ExprId, param: NameId) -> Option<TyId> {
         let shape = lang_ast::narrow::predicate_shape(
-            self.module,
-            self.name_res,
-            self.binding_exprs,
+            self.syntax.module,
+            self.syntax.name_res,
+            self.syntax.binding_exprs,
             body,
             param,
         )?;
@@ -278,8 +278,8 @@ impl CheckCtx<'_> {
     // have no type until the enclosing lambda is inferred, so let-bindings
     // nested under such a guard are not narrowed.
     fn peek_callee_ty(&mut self, fun: ExprId) -> Option<TyId> {
-        match self.module[fun].clone() {
-            Expr::Reference(name) => match self.name_res.get(fun) {
+        match self.syntax.module[fun].clone() {
+            Expr::Reference(name) => match self.syntax.name_res.get(fun) {
                 Some(&ResolveResult::Definition(def)) => self.poly_type_env.get(def).map(|p| p.ty),
                 Some(_) => None,
                 None => {
@@ -294,7 +294,7 @@ impl CheckCtx<'_> {
             } => {
                 let mut ty = self.peek_callee_ty(set)?;
                 for key in attrpath.iter() {
-                    let Expr::Literal(Literal::String(key)) = &self.module[*key] else {
+                    let Expr::Literal(Literal::String(key)) = &self.syntax.module[*key] else {
                         return None;
                     };
                     let key = key.clone();

@@ -177,7 +177,7 @@ impl CheckCtx<'_> {
 
         // Pre-allocate TyIds for all names and expressions so they can be
         // referenced before they are inferred (needed for recursive definitions).
-        let len = self.module.names().len() + self.module.exprs().len();
+        let len = self.syntax.module.names().len() + self.syntax.module.exprs().len();
         for _ in 0..len {
             self.new_var();
         }
@@ -209,7 +209,7 @@ impl CheckCtx<'_> {
             }
             let group_names: Vec<_> = group
                 .iter()
-                .map(|d| self.module[d.name()].text.as_str().to_owned())
+                .map(|d| self.syntax.module[d.name()].text.as_str().to_owned())
                 .collect();
             let group_errors =
                 log_if_slow!(50, self.infer_scc_group(group), |elapsed| log::debug!(
@@ -250,10 +250,10 @@ impl CheckCtx<'_> {
         // Convert internal errors and warnings to display-ready diagnostics
         // while we still have access to the TypeStorage for canonicalization.
         // Include deferred errors from lambda error recovery.
-        errors.extend(std::mem::take(&mut self.deferred_errors));
-        let warnings = std::mem::take(&mut self.warnings);
+        errors.extend(std::mem::take(&mut self.diags.deferred_errors));
+        let warnings = std::mem::take(&mut self.diags.warnings);
         let mut diagnostics =
-            diagnostic::errors_to_diagnostics(&errors, &self.types.storage, self.module);
+            diagnostic::errors_to_diagnostics(&errors, &self.types.storage, self.syntax.module);
         diagnostics.extend(diagnostic::warnings_to_diagnostics(&warnings));
         diagnostics.extend(interpolation_diagnostics);
 
@@ -303,14 +303,18 @@ impl CheckCtx<'_> {
     /// types for `typeof` references in type exports without running full
     /// file inference.
     fn infer_root(&mut self) -> Result<(), LocatedError> {
-        let expr_result = log_if_slow!(50, self.infer_expr(self.module.entry_expr), |elapsed| {
-            log::info!(
-                "infer_root: infer_expr {:.1}ms (cache: {}, slots: {})",
-                elapsed.as_secs_f64() * 1000.0,
-                self.types.constrain_cache.len(),
-                self.types.storage.len(),
-            );
-        });
+        let expr_result = log_if_slow!(
+            50,
+            self.infer_expr(self.syntax.module.entry_expr),
+            |elapsed| {
+                log::info!(
+                    "infer_root: infer_expr {:.1}ms (cache: {}, slots: {})",
+                    elapsed.as_secs_f64() * 1000.0,
+                    self.types.constrain_cache.len(),
+                    self.types.storage.len(),
+                );
+            }
+        );
         expr_result?;
         log_if_slow!(50, self.resolve_pending()?, |elapsed| log::info!(
             "infer_root: resolve_pending {:.1}ms (cache: {}, slots: {})",
@@ -332,7 +336,7 @@ impl CheckCtx<'_> {
     /// on the copy, resolved here and then dropped.
     /// Checks the defaults pushed from `start` on: the current lambda's.
     pub(crate) fn check_defaults(&mut self, start: usize) {
-        let pending: Vec<_> = self.pending_defaults.drain(start..).collect();
+        let pending: Vec<_> = self.defaults.pending.drain(start..).collect();
         if pending.is_empty() {
             return;
         }
@@ -360,8 +364,8 @@ impl CheckCtx<'_> {
 
             let saved = std::mem::replace(&mut self.current_expr, pending.at);
             if let Err(err) = self.constrain_at(pending.default, copy) {
-                self.deferred_errors.push(err);
-                self.failed_defaults.insert(pending.default);
+                self.diags.deferred_errors.push(err);
+                self.defaults.failed.insert(pending.default);
             }
             self.current_expr = saved;
         }
@@ -375,7 +379,7 @@ impl CheckCtx<'_> {
             .collect();
         let saved = std::mem::replace(&mut self.deferred.active, copies);
         if let Err(err) = self.resolve_pending() {
-            self.deferred_errors.push(err);
+            self.diags.deferred_errors.push(err);
         }
         self.deferred.active = saved;
     }
@@ -445,7 +449,8 @@ impl CheckCtx<'_> {
     /// via plain `constrain` rather than `extrude`, causing all call sites to
     /// share the same type variables.
     fn pre_apply_entry_lambda_annotations(&mut self) -> Option<LocatedError> {
-        let Expr::Lambda { pat: Some(pat), .. } = self.module[self.module.entry_expr].clone()
+        let Expr::Lambda { pat: Some(pat), .. } =
+            self.syntax.module[self.syntax.module.entry_expr].clone()
         else {
             return None;
         };
@@ -455,7 +460,7 @@ impl CheckCtx<'_> {
         let effective_context = if !self.inputs.context_args.is_empty() {
             Some(Arc::clone(&self.inputs.context_args))
         } else {
-            self.resolve_doc_comment_context(self.module.entry_expr)
+            self.resolve_doc_comment_context(self.syntax.module.entry_expr)
         };
 
         for &(name, _default_expr) in pat.fields.iter() {
@@ -493,7 +498,7 @@ impl CheckCtx<'_> {
         let Some(ctx_args) = effective_context else {
             return Ok(());
         };
-        let field_text = self.module[name].text.clone();
+        let field_text = self.syntax.module[name].text.clone();
         let Some(ctx_ty) = ctx_args.get(&field_text).cloned() else {
             return Ok(());
         };
@@ -772,7 +777,7 @@ impl CheckCtx<'_> {
         // polarities within the function type, triggering co-occurring variable
         // detection.
         for def in group {
-            let expr = self.module[def.expr()].clone();
+            let expr = self.syntax.module[def.expr()].clone();
             let Expr::Lambda { pat: Some(pat), .. } = &expr else {
                 continue;
             };
@@ -787,7 +792,7 @@ impl CheckCtx<'_> {
             };
             for &(opt_name, _default) in pat.fields.iter() {
                 let Some(name_id) = opt_name else { continue };
-                let field_text = &self.module[name_id].text;
+                let field_text = &self.syntax.module[name_id].text;
                 if let Some(&field_tyref) = field_types.get(field_text) {
                     self.display
                         .early_canonical
@@ -838,7 +843,7 @@ impl CheckCtx<'_> {
             let name_id = def.name();
             log::trace!(
                 "  def '{}': infer_expr {:.1}ms",
-                self.module[name_id].text,
+                self.syntax.module[name_id].text,
                 def_start.elapsed().as_secs_f64() * 1000.0,
             );
 
@@ -963,7 +968,7 @@ impl CheckCtx<'_> {
     fn begin_extrusion(&mut self, floor: u32, end: usize, mode: ExtrudeMode) -> Extrusion {
         // Reuse one scratch map across calls — extrude runs per reference,
         // and a fresh 64-slot map each time showed up in profiles.
-        let mut cache = std::mem::take(&mut self.extrude_scratch);
+        let mut cache = std::mem::take(&mut self.scratch.extrude);
         cache.clear();
         Extrusion {
             floor,
@@ -974,7 +979,7 @@ impl CheckCtx<'_> {
     }
 
     fn end_extrusion(&mut self, ex: Extrusion) {
-        self.extrude_scratch = ex.cache;
+        self.scratch.extrude = ex.cache;
     }
 
     fn extrude_inner(&mut self, ty_id: TyId, ex: &mut Extrusion) -> TyId {
@@ -1046,11 +1051,11 @@ impl CheckCtx<'_> {
                     if let Ty::AttrSet(attr) = &mut ty {
                         if attr
                             .defaults()
-                            .any(|(_, d)| self.failed_defaults.contains(d))
+                            .any(|(_, d)| self.defaults.failed.contains(d))
                         {
                             attr.extras = attr
                                 .extras
-                                .filter_map(|&d| d, |d| !self.failed_defaults.contains(d));
+                                .filter_map(|&d| d, |d| !self.defaults.failed.contains(d));
                             changed = true;
                         }
                     }
@@ -1660,7 +1665,7 @@ impl CheckCtx<'_> {
             self.raise_slot(self.ty_for_expr(expr));
 
             let mut names = Vec::new();
-            match &self.module[expr] {
+            match &self.syntax.module[expr] {
                 Expr::Lambda { param, pat, .. } => {
                     names.extend(*param);
                     let fields = pat.iter().flat_map(|p| p.fields.iter());
@@ -1677,7 +1682,7 @@ impl CheckCtx<'_> {
 
             // Collect child ExprIds (all Copy) to avoid cloning the full Expr.
             let mut children = Vec::new();
-            self.module[expr].walk_child_exprs(|child| children.push(child));
+            self.syntax.module[expr].walk_child_exprs(|child| children.push(child));
             for child in children {
                 self.lift_expr_slots(child);
             }
@@ -1739,7 +1744,7 @@ impl CheckCtx<'_> {
     /// Lower to `level` the variables above it reachable from `roots`
     /// through bounds and type structure.
     fn lower_escaped(&mut self, roots: impl IntoIterator<Item = TyId>, level: u32) {
-        let (mut stack, mut seen) = std::mem::take(&mut self.escape_scratch);
+        let (stack, seen) = &mut self.scratch.escape;
         stack.extend(roots);
 
         while let Some(ty) = stack.pop() {
@@ -1762,7 +1767,6 @@ impl CheckCtx<'_> {
         }
 
         seen.clear();
-        self.escape_scratch = (stack, seen);
     }
 
     /// Walk the type graph reachable from `ty_id` and lift any variables
@@ -1835,7 +1839,7 @@ impl CheckCtx<'_> {
 
         let mut diagnostics = Vec::new();
 
-        for (_, expr) in self.module.exprs() {
+        for (_, expr) in self.syntax.module.exprs() {
             let parts = match expr {
                 Expr::StringInterpolation(parts) | Expr::PathInterpolation(parts) => parts,
                 _ => continue,

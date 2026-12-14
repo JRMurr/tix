@@ -232,8 +232,13 @@ impl CheckCtx<'_> {
     ) -> Result<Option<TyId>, LocatedError> {
         // Extract doc strings without borrowing self mutably so we can
         // emit diagnostics for parse errors afterwards.
-        let docs = self.module.type_dec_map.docs_for_name(name_id).cloned();
-        let name_str = self.module[name_id].text.clone();
+        let docs = self
+            .syntax
+            .module
+            .type_dec_map
+            .docs_for_name(name_id)
+            .cloned();
+        let name_str = self.syntax.module[name_id].text.clone();
 
         let type_annotation = docs.and_then(|docs| {
             let mut all_decls = Vec::new();
@@ -277,7 +282,7 @@ impl CheckCtx<'_> {
                 self.types.storage.add_lower_bound(name_slot, annotation_ty);
                 self.propagate_annotation_bounds(annotation_ty, name_id);
                 self.emit_warning(Warning::AnnotationUnchecked {
-                    name: self.module[name_id].text.clone(),
+                    name: self.syntax.module[name_id].text.clone(),
                     reason: "intersection-of-function annotations are accepted as declared types \
                              but not verified against the body"
                         .into(),
@@ -298,13 +303,14 @@ impl CheckCtx<'_> {
             // where the body returns `string -> string`.
             let annot_arity = known_ty.arity_resolving(&|name| self.type_aliases.get(name));
             let expr_arity = self
+                .syntax
                 .binding_exprs
                 .get(&name_id)
                 .map(|&e| self.expr_lambda_arity(e))
                 .unwrap_or(0);
             if annot_arity < expr_arity && expr_arity > 0 {
                 self.emit_warning(Warning::AnnotationArityMismatch {
-                    name: self.module[name_id].text.clone(),
+                    name: self.syntax.module[name_id].text.clone(),
                     annotation_arity: annot_arity,
                     expression_arity: expr_arity,
                 });
@@ -330,9 +336,10 @@ impl CheckCtx<'_> {
             // body type-guards a field access, which narrowing can't follow.
             let lookup = |name: &str| self.type_aliases.get(name);
             let guards_field = || {
-                self.binding_exprs
+                self.syntax
+                    .binding_exprs
                     .get(&name_id)
-                    .is_some_and(|&e| lang_ast::narrow::guards_field_access(self.module, e))
+                    .is_some_and(|&e| lang_ast::narrow::guards_field_access(self.syntax.module, e))
             };
             let has_union = known_ty.has_branchable_union(&lookup)
                 || (known_ty.contains_union_resolving(&lookup) && guards_field());
@@ -412,7 +419,7 @@ impl CheckCtx<'_> {
     /// param (which may be `Named`) as a lower bound of the inferred param
     /// so that canonicalization shows "BwrapArg" instead of the expanded type.
     pub(crate) fn propagate_annotation_bounds(&mut self, annotation_ty: TyId, name_id: NameId) {
-        let Some(&expr_id) = self.binding_exprs.get(&name_id) else {
+        let Some(&expr_id) = self.syntax.binding_exprs.get(&name_id) else {
             return;
         };
         self.propagate_annotation_bounds_inner(annotation_ty, expr_id);
@@ -434,7 +441,7 @@ impl CheckCtx<'_> {
         };
 
         // Get the expression structure.
-        let expr = self.module[expr_id].clone();
+        let expr = self.syntax.module[expr_id].clone();
         let (param_name, body_expr) = match expr {
             Expr::Lambda { param, body, .. } => (param, body),
             _ => return,
@@ -932,6 +939,7 @@ impl CheckCtx<'_> {
             ParsedTy::TypeOf(name) => {
                 // Find the NameId for this binding name.
                 let name_id = self
+                    .syntax
                     .module
                     .names()
                     .find(|(_, n)| n.text.as_str() == name.as_str())
@@ -1137,7 +1145,7 @@ impl CheckCtx<'_> {
         &mut self,
         expr_id: ExprId,
     ) -> Option<Arc<HashMap<smol_str::SmolStr, ParsedTy>>> {
-        let docs = self.module.type_dec_map.docs_for_expr(expr_id)?;
+        let docs = self.syntax.module.type_dec_map.docs_for_expr(expr_id)?;
         for doc in docs {
             if let Some(context_name) = parse_context_annotation(doc) {
                 // Arc::make_mut triggers a clone only when the refcount > 1

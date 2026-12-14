@@ -926,7 +926,7 @@ impl CheckCtx<'_> {
                     // The argument may omit the field: a pattern default
                     // then takes its place.
                     if let Some(&default) = sup_attr.default_of(key) {
-                        if !self.failed_defaults.contains(&default) {
+                        if !self.defaults.failed.contains(&default) {
                             pairs.push((default, sup_field));
                         }
                     }
@@ -1023,7 +1023,7 @@ impl CheckCtx<'_> {
                         }
                         None => {
                             if let Some(&default) = sup_attr.default_of(key) {
-                                if !self.failed_defaults.contains(&default) {
+                                if !self.defaults.failed.contains(&default) {
                                     self.constrain(default, *sup_field)?;
                                 }
                             }
