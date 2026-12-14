@@ -7,7 +7,7 @@
 //
 // LSP spec defines Position.character as UTF-16 code units. We store the
 // source text so we can iterate chars and count UTF-16 widths accurately.
-// For pure-ASCII text (the common case for Nix), this degrades to a simple
+// On pure-ASCII lines (the common case for Nix) this degrades to a simple
 // subtraction since every ASCII char is 1 UTF-16 code unit.
 
 use std::sync::Arc;
@@ -22,6 +22,8 @@ pub struct LineIndex {
     text: Arc<str>,
     /// Byte offset of the start of each line (line 0 starts at offset 0).
     line_starts: Vec<u32>,
+    /// Per line: whether it is pure ASCII, so columns equal byte offsets.
+    ascii_lines: Vec<bool>,
     /// Total length of the source text in bytes.
     len: u32,
 }
@@ -36,9 +38,18 @@ impl LineIndex {
             }
         }
         let len = text.len() as u32;
+        let ascii_lines = line_starts
+            .iter()
+            .enumerate()
+            .map(|(line, &start)| {
+                let end = line_starts.get(line + 1).map_or(len, |&next| next);
+                text.as_bytes()[start as usize..end as usize].is_ascii()
+            })
+            .collect();
         LineIndex {
             text,
             line_starts,
+            ascii_lines,
             len,
         }
     }
@@ -54,6 +65,9 @@ impl LineIndex {
         };
         let line_start = self.line_starts[line] as usize;
         let target = offset as usize;
+        if self.ascii_lines[line] {
+            return Position::new(line as u32, (target - line_start) as u32);
+        }
 
         // Count UTF-16 code units from line start to the target byte offset.
         let line_slice = &self.text[line_start..target];
@@ -71,6 +85,15 @@ impl LineIndex {
             // Position beyond end of file — clamp to end of file.
             return self.len;
         };
+
+        if self.ascii_lines[line] {
+            // Clamp to the line's end, before its `\n`.
+            let line_end = match self.line_starts.get(line + 1) {
+                Some(&next) => next as usize - 1,
+                None => self.len as usize,
+            };
+            return (line_start + pos.character as usize).min(line_end) as u32;
+        }
 
         // Walk chars from line start, counting UTF-16 code units until we've
         // consumed `pos.character` units (or hit end-of-line/file).

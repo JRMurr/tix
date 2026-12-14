@@ -1114,6 +1114,47 @@ test_case!(
     { "a": Int, "b": String }
 );
 
+// Each `builtins.f` use gets its own copy of `f`'s type vars.
+test_case!(
+    builtin_select_polymorphic,
+    "{ a = builtins.head [1]; b = builtins.head [''x'']; }",
+    { "a": Int, "b": String }
+);
+#[test]
+fn builtin_select_default() {
+    let ty = get_inferred_root("builtins.length or null");
+    assert_eq!(ty.to_string(), "([a] -> int) | null");
+}
+test_case!(builtin_select_unknown, "builtins.notABuiltin", (# 0));
+test_case!(
+    builtin_select_shadowed,
+    "let builtins = { length = 1; }; in builtins.length",
+    Int
+);
+
+/// Slots `src` allocates during inference.
+fn type_slots(src: &str) -> usize {
+    let (_, result) = check_str(src);
+    result.expect("inference should succeed").type_slots
+}
+
+// Regression: every `builtins` reference synthesized the whole builtins
+// record (~250 slots); `builtins.f` only needs `f`.
+#[test]
+fn builtin_select_synthesizes_one_field() {
+    let per_use = |call: &str| {
+        let once = type_slots(&format!("[ ({call} 1) ]"));
+        let twice = type_slots(&format!("[ ({call} 1) ({call} 2) ]"));
+        twice - once
+    };
+    let qualified = per_use("builtins.toString");
+    let bare = per_use("toString");
+    assert!(
+        qualified < bare + 10,
+        "builtins.toString used {qualified} slots per use, bare toString {bare}"
+    );
+}
+
 // ==============================================================================
 // Number-based partial resolution for arithmetic ops
 // ==============================================================================
@@ -2632,6 +2673,61 @@ mod import_tests {
         );
     }
 
+    // Generics in `import <nixpkgs/lib>` stay distinct, as via `lib :: Lib`.
+    #[test]
+    fn import_nixpkgs_lib_keeps_generics_distinct() {
+        let mut aliases = TypeAliasRegistry::new();
+        let stubs =
+            "module lib { val const :: a -> b -> a; val flip :: (a -> b -> c) -> b -> a -> c; }";
+        aliases.load_tix_file(&comment_parser::parse_tix_file(stubs).expect("parse tix"));
+
+        let cases = [
+            (
+                "let lib = import <nixpkgs/lib>; in lib.const 1 \"s\"",
+                "int",
+            ),
+            (
+                "let lib = import <nixpkgs/lib>; in lib.flip",
+                "(a -> b -> c) -> b -> a -> c",
+            ),
+        ];
+        for (src, expected) in cases {
+            let (ty, _errors, _diags) =
+                check_multifile_with_aliases(&[("/main.nix", src)], &aliases);
+            assert_eq!(rename_vars(&format!("{ty}")), expected, "{src}");
+        }
+    }
+
+    /// Renames type vars by first appearance: imported types keep their
+    /// source arena's var ids.
+    fn rename_vars(display: &str) -> String {
+        let mut names: Vec<String> = Vec::new();
+        let mut out = String::new();
+        let mut chars = display.chars().peekable();
+        while let Some(c) = chars.next() {
+            if !c.is_ascii_lowercase() {
+                out.push(c);
+                continue;
+            }
+            let mut word = c.to_string();
+            while let Some(&next) = chars.peek().filter(|n| n.is_ascii_alphanumeric()) {
+                word.push(next);
+                chars.next();
+            }
+            let is_var = word[1..].chars().all(|d| d.is_ascii_digit());
+            if !is_var {
+                out.push_str(&word);
+                continue;
+            }
+            let idx = names.iter().position(|n| *n == word).unwrap_or_else(|| {
+                names.push(word.clone());
+                names.len() - 1
+            });
+            out.push((b'a' + idx as u8) as char);
+        }
+        out
+    }
+
     // Unknown angle bracket imports still produce E012.
     #[test]
     fn import_unknown_angle_bracket_still_warns() {
@@ -3912,6 +4008,52 @@ pub fn get_inferred_root_with_aliases_and_context(
         .get(module.entry_expr)
         .expect("root expr should have a type");
     RootTy::new(ty, inference.arena.clone())
+}
+
+/// Inline aliases stay in their file: they shadow stub aliases there, and
+/// neither poison nor read the shared context cache of other files.
+#[test]
+fn inline_alias_scoped_to_its_file() {
+    let registry = Arc::new(registry_from_tix("type Port = { num: int };"));
+    let ctx: Arc<HashMap<SmolStr, ParsedTy>> = Arc::new(
+        [(
+            SmolStr::from("port"),
+            ParsedTy::TyVar(comment_parser::TypeVarValue::Reference("Port".into())),
+        )]
+        .into_iter()
+        .collect(),
+    );
+    let root = |src: &str| {
+        let module = lang_ast::run_syntax_pipeline(src).module;
+        let result = crate::CheckBuilder::from_source(
+            src,
+            Arc::clone(&registry),
+            HashMap::default(),
+            Arc::clone(&ctx),
+        )
+        .run();
+        let inference = result.inference.expect("inference should succeed");
+        let ty = inference.expr_ty_map[module.entry_expr];
+        format!("{}", RootTy::new(ty, inference.arena.clone()))
+    };
+
+    let stub = "{ port, ... }: port.num";
+    let shadowed = "# type Port = { name: string };\n{ port, ... }: port.name";
+    let local = indoc! {"
+        # type Host = string;
+        let
+            /** type: h :: Host */
+            h = \"a\";
+        in h
+    "};
+    let other = "let /** type: h :: Host */ h = 1; in h";
+
+    assert_eq!(root(stub), "{ port: Port, ... } -> int");
+    assert_eq!(root(shadowed), "{ port: Port, ... } -> string");
+    assert_eq!(root(stub), "{ port: Port, ... } -> int");
+    assert_eq!(root(local), "Host");
+    assert_eq!(root(other), "int");
+    assert_eq!(registry.get("Host"), None);
 }
 
 fn nixos_context_args() -> HashMap<SmolStr, ParsedTy> {
@@ -6927,6 +7069,31 @@ fn narrow_mkif_null_guard() {
     let (_param, _body) = unwrap_lambda(&ty);
 }
 
+/// A local function named like a conditional one is not trusted: it may
+/// return its body argument regardless of the guard.
+#[test]
+fn narrow_local_conditional_fn_name_is_not_trusted() {
+    let nix = indoc! {"
+        let
+            optionalString = c: s: s;
+            f = x: optionalString (x != null) x;
+        in f null
+    "};
+    assert_eq!(get_inferred_root(nix).to_string(), "null");
+}
+
+/// A local `isString` is judged by its type, not its name.
+#[test]
+fn narrow_local_predicate_name_is_not_trusted() {
+    let nix = indoc! {"
+        let
+            preds = { isString = v: true; };
+            f = x: if preds.isString x then x else 1;
+        in f null
+    "};
+    assert_eq!(get_inferred_root(nix).to_string(), "int | null");
+}
+
 /// `lib.optionalString true "hello"` — no narrowing condition (true is not
 /// a recognized guard pattern), but the call should still work normally.
 #[test]
@@ -9787,7 +9954,7 @@ fn import_type_constrains() {
     exports.insert(smol_str::SmolStr::from("Config"), config_ty);
 
     let mut imported_exports = rustc_hash::FxHashMap::default();
-    imported_exports.insert(PathBuf::from("/a.nix"), exports);
+    imported_exports.insert(PathBuf::from("/a.nix"), Arc::new(exports));
 
     // File B: annotate x with import("/a.nix").Config, but x = "hello" (string)
     let nix = indoc! {r#"
@@ -9834,7 +10001,7 @@ fn import_type_basic() {
     exports.insert(smol_str::SmolStr::from("MyInt"), config_ty);
 
     let mut imported_exports = rustc_hash::FxHashMap::default();
-    imported_exports.insert(PathBuf::from("/a.nix"), exports);
+    imported_exports.insert(PathBuf::from("/a.nix"), Arc::new(exports));
 
     let nix = indoc! {r#"
         let

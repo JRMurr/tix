@@ -68,7 +68,10 @@ pub fn semantic_tokens(analysis: &FileSnapshot, root: &rnix::Root) -> Vec<Semant
             range.end.character - range.start.character
         } else {
             let text = token.text();
-            text.find('\n').unwrap_or(text.len()) as u32
+            let newline = text.find('\n').unwrap_or(text.len()) as u32;
+            let start: u32 = token.text_range().start().into();
+            let line_end = analysis.syntax.line_index.position(start + newline);
+            line_end.character - range.start.character
         };
 
         raw_tokens.push(RawToken {
@@ -409,6 +412,18 @@ mod tests {
             comment.2, 11,
             "multi-line comment length should be chars to first newline: {tokens:?}"
         );
+    }
+
+    #[test]
+    fn multiline_comment_length_is_utf16() {
+        // Bytes to the newline: 3 + 6 + 4 = 13; UTF-16 units: 3 + 5 + 2 = 10.
+        let src = "/* héllo😀\n */ 42";
+        let tokens = get_tokens(src);
+        let comment = tokens
+            .iter()
+            .find(|t| t.3 == 7)
+            .expect("should have a COMMENT token");
+        assert_eq!(comment.2, 10, "length in UTF-16 units: {tokens:?}");
     }
 
     #[test]

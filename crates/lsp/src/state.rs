@@ -37,8 +37,11 @@ pub struct SyntaxData {
     pub scopes: Arc<ModuleScopes>,
     pub import_targets: HashMap<ExprId, PathBuf>,
     pub name_to_import: HashMap<NameId, PathBuf>,
-    pub context_arg_types: HashMap<SmolStr, OwnedTy>,
+    pub context_arg_types: ContextArgTypes,
 }
+
+/// Context arg (tix.toml) types by name, shared across a file's edits.
+pub type ContextArgTypes = Arc<HashMap<SmolStr, OwnedTy>>;
 
 /// Type inference results from a completed analysis pass.
 #[derive(Clone)]

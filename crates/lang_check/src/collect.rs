@@ -69,20 +69,30 @@ const CANON_DEADLINE_CHECK_INTERVAL: u32 = 512;
 /// `OutputTy::TyVar` emissions. Without this, let-bridged param/body slots
 /// (`{ x ? null }: let r = x; in r`) export as distinct free vars and
 /// cross-file callers lose the polymorphic link.
-struct EquivDsu {
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EquivDsu {
     parent: Vec<u32>,
+    /// How many of `equiv_pairs` are unioned in.
+    synced_pairs: usize,
 }
 
 impl EquivDsu {
     fn from_storage(table: &TypeStorage) -> Self {
-        let n = table.len();
-        let mut dsu = Self {
-            parent: (0..n as u32).collect(),
-        };
-        for &(a, b) in &table.equiv_pairs {
-            dsu.union(a, b);
-        }
+        let mut dsu = Self::default();
+        dsu.sync(table);
         dsu
+    }
+
+    /// Catch up with slots and pairs `table` added since the last sync.
+    /// Storage only grows and pairs only append, so the classes and their
+    /// roots match a fresh `from_storage`.
+    fn sync(&mut self, table: &TypeStorage) {
+        let synced = self.parent.len() as u32;
+        self.parent.extend(synced..table.len() as u32);
+        for &(a, b) in &table.equiv_pairs[self.synced_pairs..] {
+            self.union(a, b);
+        }
+        self.synced_pairs = table.equiv_pairs.len();
     }
 
     fn find(&mut self, id: TyId) -> TyId {
@@ -945,6 +955,30 @@ fn canonicalize_two_pass(
     let equiv = EquivDsu::from_storage(table);
     let (arena, ty, _) =
         canonicalize_two_pass_with(table, ty_id, polarity, deadline, cancel, value_lits, equiv);
+    (arena, ty)
+}
+
+/// `canonicalize_standalone` reusing `equiv` across calls while inference
+/// still grows `table`: a fresh DSU per call is O(storage), quadratic over
+/// many names.
+pub(crate) fn canonicalize_standalone_shared(
+    table: &TypeStorage,
+    ty_id: TyId,
+    polarity: Polarity,
+    equiv: &mut EquivDsu,
+) -> (TypeArena, TyRef) {
+    let mut shared = std::mem::take(equiv);
+    shared.sync(table);
+    let (arena, ty, shared) = canonicalize_two_pass_with(
+        table,
+        ty_id,
+        polarity,
+        None,
+        None,
+        ValueLits::Widened,
+        shared,
+    );
+    *equiv = shared;
     (arena, ty)
 }
 
@@ -1866,19 +1900,24 @@ fn merge_attrset_intersection(arena: &mut TypeArena, members: Vec<OutputTy>) -> 
 
     // A field is optional in the intersection only if it's optional in ALL
     // attrsets that contain it — intersection is the most restrictive.
-    let mut merged_optional: std::collections::BTreeSet<smol_str::SmolStr> =
-        std::collections::BTreeSet::new();
-    for key in merged_fields.keys() {
-        let optional_in_all = attrsets.iter().all(|attr| {
-            // If this attrset doesn't contain the field at all, it doesn't
-            // constrain its optionality — skip it.
-            if !attr.fields.contains_key(key) {
-                return true;
+    // One pass over the fields: a scan of every attrset per key is
+    // O(fields × attrsets).
+    let mut merged_optional: std::collections::BTreeSet<smol_str::SmolStr> = attrsets
+        .iter()
+        .flat_map(|attr| {
+            attr.optional_fields()
+                .iter()
+                .filter(|key| attr.fields.contains_key(*key))
+        })
+        .cloned()
+        .collect();
+    if !merged_optional.is_empty() {
+        for attr in &attrsets {
+            for key in attr.fields.keys() {
+                if !attr.is_optional(key) {
+                    merged_optional.remove(key);
+                }
             }
-            attr.is_optional(key)
-        });
-        if optional_in_all {
-            merged_optional.insert(key.clone());
         }
     }
 
@@ -3210,6 +3249,27 @@ mod tests {
             }
             other => panic!("expected AttrSet, got: {other:?}"),
         }
+    }
+
+    // An attrset without the field leaves its optionality alone.
+    #[test]
+    fn merge_inter_optional_ignores_absent() {
+        use lang_ty::AttrSetTy;
+        use std::collections::BTreeSet;
+        let mut ar = TypeArena::new();
+        let int_ref = arc_ty!(&mut ar, Int);
+        let mut with_x = AttrSetTy::<TyRef>::from_internal([("x", int_ref)], false);
+        with_x.set_optional_fields(BTreeSet::from([smol_str::SmolStr::from("x")]));
+        let with_y = AttrSetTy::<TyRef>::from_internal([("y", int_ref)], false);
+        let result = merge_attrset_intersection(
+            &mut ar,
+            vec![OutputTy::AttrSet(with_x), OutputTy::AttrSet(with_y)],
+        );
+        let OutputTy::AttrSet(attr) = &result[0] else {
+            panic!("expected AttrSet, got: {:?}", result[0]);
+        };
+        assert!(attr.is_optional("x"));
+        assert!(!attr.is_optional("y"));
     }
 
     // -- flatten_composite tests (via flatten_union) --------------------------

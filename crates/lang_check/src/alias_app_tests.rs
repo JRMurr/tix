@@ -341,7 +341,9 @@ fn applied_alias_crosses_files() {
 fn imported_alias_application() {
     let lib = lang_ast::run_syntax_pipeline("/** type Box(t) = { value: t }; */ 1");
     let exports = crate::extract_type_exports(&lib.module);
-    let imported = [(PathBuf::from("/lib.nix"), exports)].into_iter().collect();
+    let imported = [(PathBuf::from("/lib.nix"), Arc::new(exports))]
+        .into_iter()
+        .collect();
 
     let nix = indoc! {r#"
         let

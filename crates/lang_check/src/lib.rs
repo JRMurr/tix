@@ -719,6 +719,11 @@ pub enum InferenceMode {
 // InferenceInputs: precomputed data for running inference
 // ==============================================================================
 
+/// Type exports of other files by canonical path, shared with the files'
+/// own export maps.
+pub type ImportedTypeExports =
+    HashMap<std::path::PathBuf, Arc<HashMap<smol_str::SmolStr, ParsedTy>>>;
+
 /// Everything needed to run type inference after the syntax phase (parse, lower,
 /// nameres, SCC grouping). This bundle is `Send + Sync` so inference can run on
 /// a thread pool.
@@ -747,7 +752,7 @@ pub struct InferenceInputs {
     pub file_path: Option<std::path::PathBuf>,
     /// Type exports from other files, keyed by canonical path → name → ParsedTy.
     /// Populated by the coordinator when cross-file type imports are detected.
-    pub imported_type_exports: HashMap<std::path::PathBuf, HashMap<smol_str::SmolStr, ParsedTy>>,
+    pub imported_type_exports: ImportedTypeExports,
     /// Inferred root types of other files for `typeof import("path")`.
     pub typeof_import_types: HashMap<std::path::PathBuf, OwnedTy>,
     /// Base directory for resolving relative paths in type annotations.
@@ -839,7 +844,7 @@ pub struct CheckBuilder {
     context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
     rss_limit_mb: Option<f64>,
     cancel_check: Option<CancelCheck>,
-    imported_type_exports: HashMap<PathBuf, HashMap<smol_str::SmolStr, ParsedTy>>,
+    imported_type_exports: ImportedTypeExports,
     typeof_import_types: HashMap<PathBuf, OwnedTy>,
     file_base_dir: Option<PathBuf>,
     mode: InferenceMode,
@@ -1075,6 +1080,13 @@ pub struct CheckCtx<'db> {
     /// deep-copying it per field.
     early_canonical: ArenaMap<NameId, (Arc<TypeArena>, TyRef)>,
 
+    /// DSU shared by the `early_canonical` snapshots, synced per use.
+    early_equiv: collect::EquivDsu,
+
+    /// How much the collector canonicalizes. `SignatureOnly` reads no
+    /// `early_canonical`, so inference skips building it.
+    mode: InferenceMode,
+
     /// Type alias registry loaded from .tix declaration files.
     /// Wrapped in Arc for copy-on-write: most files share the registry
     /// without cloning; Arc::make_mut clones only when mutation is needed
@@ -1115,6 +1127,10 @@ pub struct CheckCtx<'db> {
     /// its `scheme_refs`. The scheme itself also carries every use's bounds.
     scheme_shown: FxHashMap<NameId, TyId>,
 
+    /// One unconstrained `builtins` record, the base of what the
+    /// `builtins` references a select skipped show (see `scheme_refs`).
+    builtins_shown: Option<lang_ty::AttrSetTy<TyId>>,
+
     /// Operation counter for periodic RSS checks. Incremented in
     /// constrain() (the main hotspot for cascading work). Checked every
     /// RSS_CHECK_INTERVAL operations to avoid excessive procfs reads.
@@ -1147,7 +1163,7 @@ pub struct CheckCtx<'db> {
     /// Populated by the coordinator for files that declare types via
     /// `/** type Foo = ...; */` doc comments. Used to resolve
     /// `import("./path.nix").TypeName` in type annotations.
-    imported_type_exports: HashMap<PathBuf, HashMap<smol_str::SmolStr, ParsedTy>>,
+    imported_type_exports: ImportedTypeExports,
 
     /// Base directory for resolving relative import paths in type annotations.
     file_base_dir: Option<PathBuf>,
@@ -1202,6 +1218,8 @@ impl<'db> CheckCtx<'db> {
             extrude_upper_only: false,
             escape_scratch: Default::default(),
             early_canonical: ArenaMap::new(),
+            early_equiv: Default::default(),
+            mode: InferenceMode::Full,
             type_aliases,
             import_types,
             context_args,
@@ -1209,6 +1227,7 @@ impl<'db> CheckCtx<'db> {
             pre_annotated_params: FxHashSet::default(),
             scheme_refs: FxHashMap::default(),
             scheme_shown: FxHashMap::default(),
+            builtins_shown: None,
             op_counter: 0,
             bailed_out: false,
             rss_limit_mb: None,
@@ -1222,10 +1241,7 @@ impl<'db> CheckCtx<'db> {
     }
 
     /// Set imported type exports for cross-file type import resolution.
-    pub fn with_imported_type_exports(
-        mut self,
-        exports: HashMap<PathBuf, HashMap<smol_str::SmolStr, ParsedTy>>,
-    ) -> Self {
+    pub fn with_imported_type_exports(mut self, exports: ImportedTypeExports) -> Self {
         self.imported_type_exports = exports;
         self
     }

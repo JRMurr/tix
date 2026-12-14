@@ -13,14 +13,11 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::RecvTimeoutError;
 use lang_check::CheckResult;
-use lang_ty::OwnedTy;
-use rustc_hash::FxHashMap as HashMap;
-use smol_str::SmolStr;
 
 use crate::convert::LineIndex;
 use crate::db::{self, Config, Db, SourceFile, TixDatabase};
 use crate::import_nav::SyntaxSource;
-use crate::state::{FileSnapshot, InferenceData, SyntaxData};
+use crate::state::{ContextArgTypes, FileSnapshot, InferenceData, SyntaxData};
 
 /// What a handler needs from a file.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,11 +52,16 @@ fn snapshot_of(db: &TixDatabase, file: SourceFile, need: Need) -> FileSnapshot {
 /// request.
 #[salsa::tracked(returns(clone), no_eq, lru = 32)]
 pub(crate) fn syntax_data(db: &dyn Db, file: SourceFile) -> Arc<SyntaxData> {
+    Arc::new(build_syntax(db, file, context_arg_types(db, file)))
+}
+
+/// A file's context arg types. Its inputs (config, registry) don't change
+/// with the file's text, so edits reuse it.
+#[salsa::tracked(returns(clone), no_eq, lru = 32)]
+fn context_arg_types(db: &dyn Db, file: SourceFile) -> ContextArgTypes {
     let registry = Config::get(db).registry(db);
     let context = db::context_args(db, file);
-    let context_arg_types = crate::ty_nav::convert_context_args(&context.0, &registry);
-
-    Arc::new(build_syntax(db, file, context_arg_types))
+    Arc::new(crate::ty_nav::convert_context_args(&context.0, &registry))
 }
 
 /// Syntax of another file, for cross-file navigation. Context arg types are
@@ -68,7 +70,7 @@ pub(crate) fn syntax_data(db: &dyn Db, file: SourceFile) -> Arc<SyntaxData> {
 /// visit every importer, and memoized syntax would stay resident.
 fn cross_file_syntax(db: &dyn Db, file: SourceFile) -> Arc<SyntaxData> {
     if file.open(db) {
-        return Arc::new(build_syntax(db, file, HashMap::default()));
+        return Arc::new(build_syntax(db, file, ContextArgTypes::default()));
     }
 
     let text = file.text(db).unwrap_or_default();
@@ -86,15 +88,11 @@ fn cross_file_syntax(db: &dyn Db, file: SourceFile) -> Arc<SyntaxData> {
         scopes: module.scopes,
         import_targets: imports.targets.clone(),
         name_to_import: imports.name_to_import.clone(),
-        context_arg_types: HashMap::default(),
+        context_arg_types: ContextArgTypes::default(),
     })
 }
 
-fn build_syntax(
-    db: &dyn Db,
-    file: SourceFile,
-    context_arg_types: HashMap<SmolStr, OwnedTy>,
-) -> SyntaxData {
+fn build_syntax(db: &dyn Db, file: SourceFile, context_arg_types: ContextArgTypes) -> SyntaxData {
     let syntax = db::syntax(db, file);
     let data = syntax.module(db);
     let imports = db::imports(db, file);
@@ -279,5 +277,20 @@ mod tests {
             .filter(|s| ["parse", "syntax", "line_index"].contains(&s.name) && s.count > 0)
             .collect();
         assert!(memoized.is_empty(), "{memoized:?}");
+    }
+
+    /// Regression: every edit re-expanded all context arg types.
+    #[test]
+    fn context_arg_types_survive_edits() {
+        use crate::test_util::ContextTestSetup;
+
+        let mut ctx = ContextTestSetup::new("{ cfg, ... }: 1", "val cfg :: { x: int };");
+        let before = ctx.snapshot();
+        ctx.state
+            .update_file(ctx.nix_path.clone(), "{ cfg, ... }: 2".into());
+        let after = ctx.snapshot();
+
+        let arena = |snap: &FileSnapshot| Arc::clone(&snap.syntax.context_arg_types["cfg"].arena);
+        assert!(Arc::ptr_eq(&arena(&before), &arena(&after)));
     }
 }

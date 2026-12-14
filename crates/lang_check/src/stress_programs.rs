@@ -118,6 +118,22 @@ pub const SCENARIOS: &[Scenario] = &[
             )
         },
     },
+    Scenario {
+        name: "many_let_names",
+        base: CHEAP_BASE,
+        build: |n| {
+            let bindings: String = (0..n).map(|i| format!("x{i} = {i}; ")).collect();
+            format!("let {bindings}in {}", list(n, |i| format!("x{i}")))
+        },
+    },
+    Scenario {
+        name: "wide_param_selects",
+        base: CHEAP_BASE,
+        build: |n| {
+            let fields: String = (0..n).map(|i| format!("f{i} = lib.x{i}; ")).collect();
+            format!("{{ lib }}: {{ {fields}}}")
+        },
+    },
 ];
 
 /// `{ f0 = 1; ... }` with `n` fields.

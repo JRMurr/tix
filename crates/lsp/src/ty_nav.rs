@@ -41,6 +41,88 @@ pub(crate) fn structural(ty: &OwnedTy) -> OwnedTy {
     ty
 }
 
+/// How a binding's type variables display.
+#[derive(Clone, Copy)]
+pub(crate) enum VarNames {
+    /// As inferred: parameters are genuinely polymorphic.
+    Keep,
+    /// Renumbered from `a`; a bare variable shows as `?` (unknown).
+    Normalize,
+}
+
+impl VarNames {
+    pub(crate) fn of(kind: lang_ast::NameKind) -> Self {
+        match kind {
+            lang_ast::NameKind::Param | lang_ast::NameKind::PatField => Self::Keep,
+            _ => Self::Normalize,
+        }
+    }
+}
+
+/// Where `display_binding` normalizes. Reuse one across a request: subtrees
+/// shared between bindings are imported once.
+pub(crate) struct DisplayScratch {
+    arena: TypeArena,
+    /// Import cache per source arena: an `Extern` root switches arenas. Keyed
+    /// by address; every source arena outlives the request.
+    imports: HashMap<*const TypeArena, HashMap<TyRef, TyRef>>,
+    /// Normalized displays by source root. Bindings from one frozen context
+    /// type share a handful of roots.
+    shown: HashMap<(*const TypeArena, TyRef), String>,
+    #[cfg(test)]
+    normalized: usize,
+}
+
+impl DisplayScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            arena: TypeArena::new(),
+            imports: HashMap::default(),
+            shown: HashMap::default(),
+            #[cfg(test)]
+            normalized: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn normalized(&self) -> usize {
+        self.normalized
+    }
+}
+
+/// Display `ty` (in `arena`) as hover and inlay hints show bindings.
+pub(crate) fn display_binding(
+    arena: &Arc<TypeArena>,
+    ty: TyRef,
+    names: VarNames,
+    dc: &lang_ty::DisplayConfig,
+    scratch: &mut DisplayScratch,
+) -> String {
+    // An `Extern` root stands for a node of a frozen arena.
+    let src = ty_at(arena, ty).through_externs();
+    if matches!(names, VarNames::Keep) || !src.arena.needs_var_normalization(src.root) {
+        return arena.display_truncated(ty, dc);
+    }
+
+    let key = (Arc::as_ptr(&src.arena), src.root);
+    if let Some(shown) = scratch.shown.get(&key) {
+        return shown.clone();
+    }
+
+    // Normalizing interns nodes: import only the displayed subtree into the
+    // scratch arena, O(subtree) instead of cloning the whole arena.
+    let cache = scratch.imports.entry(key.0).or_default();
+    let local = lang_ty::import_from_arena(&mut scratch.arena, &src.arena, src.root, cache);
+    let normalized = scratch.arena.normalize_replacing_unknown(local);
+    #[cfg(test)]
+    {
+        scratch.normalized += 1;
+    }
+    let shown = scratch.arena.display_truncated(normalized, dc);
+    scratch.shown.insert(key, shown.clone());
+    shown
+}
+
 /// Extract a plain string literal from an rnix Str node (no interpolation).
 pub(crate) fn get_str_literal(s: &rnix::ast::Str) -> Option<SmolStr> {
     // normalized_parts() returns InterpolPart<String> with escape sequences resolved.

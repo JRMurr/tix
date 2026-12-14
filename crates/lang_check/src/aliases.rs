@@ -120,11 +120,15 @@ pub const SOURCE_ROOTS_FILE: &str = "source-roots.txt";
 
 #[derive(Debug, Clone, Default)]
 pub struct TypeAliasRegistry {
-    /// Type alias name -> body (e.g. `Derivation` -> `{ name: string, ... }`)
-    aliases: HashMap<SmolStr, ParsedTy>,
+    /// Type alias name -> body (e.g. `Derivation` -> `{ name: string, ... }`).
+    /// The large maps are `Arc`s so a per-file clone is cheap.
+    aliases: Arc<HashMap<SmolStr, ParsedTy>>,
+
+    /// One file's inline aliases (`# type X = ...;`), shadowing `aliases`.
+    local_aliases: HashMap<SmolStr, ParsedTy>,
 
     /// Top-level val declarations (e.g. `mkDerivation` -> `{ name: string, ... } -> Derivation`)
-    global_vals: HashMap<SmolStr, ParsedTy>,
+    global_vals: Arc<HashMap<SmolStr, ParsedTy>>,
 
     /// Documentation extracted from .tix stub files. Arc so LSP handlers can
     /// snapshot it per request without deep-cloning the maps.
@@ -153,13 +157,13 @@ pub struct TypeAliasRegistry {
     /// from disk-based `.tix` files. Multiple locations per name when it
     /// appears in several stub files. Populated by `load_tix_file_with_path`
     /// — compiled-in stubs (via `load_tix_file`) intentionally have no locations.
-    decl_locations: HashMap<SmolStr, Vec<DeclLocation>>,
+    decl_locations: Arc<HashMap<SmolStr, Vec<DeclLocation>>>,
 
     /// Source locations for fields within type aliases, from `@source` annotations
     /// on attrset fields. Key: alias name, Value: field path → SourceLocation.
     /// Used for go-to-definition on NixOS config fields and similar context-provided
     /// attrset keys.
-    field_source_locations: HashMap<SmolStr, HashMap<Vec<SmolStr>, SourceLocation>>,
+    field_source_locations: Arc<HashMap<SmolStr, HashMap<Vec<SmolStr>, SourceLocation>>>,
 
     /// Maps source identifiers to root paths for resolving `@source` annotations.
     /// e.g. `"nixpkgs"` → `/nix/store/...-source`, `"home-manager"` → `/nix/store/...-hm`.
@@ -282,7 +286,7 @@ impl TypeAliasRegistry {
                 TixDeclaration::TypeAlias {
                     name, span, source, ..
                 } => {
-                    self.decl_locations
+                    Arc::make_mut(&mut self.decl_locations)
                         .entry(name.clone())
                         .or_default()
                         .push(DeclLocation {
@@ -306,7 +310,7 @@ impl TypeAliasRegistry {
                     // Modules generate a capitalized alias (e.g. "lib" -> "Lib")
                     // used for type alias lookups.
                     let alias_name = capitalize(name);
-                    self.decl_locations
+                    Arc::make_mut(&mut self.decl_locations)
                         .entry(alias_name.clone())
                         .or_default()
                         .push(decl_loc.clone());
@@ -314,7 +318,7 @@ impl TypeAliasRegistry {
                     // goto-definition on Select field names (e.g. `strings` in
                     // `lib.strings.toLower`) resolves correctly.
                     if alias_name.as_str() != name.as_str() {
-                        self.decl_locations
+                        Arc::make_mut(&mut self.decl_locations)
                             .entry(name.clone())
                             .or_default()
                             .push(decl_loc);
@@ -325,7 +329,7 @@ impl TypeAliasRegistry {
                 TixDeclaration::ValDecl {
                     name, span, source, ..
                 } => {
-                    self.decl_locations
+                    Arc::make_mut(&mut self.decl_locations)
                         .entry(name.clone())
                         .or_default()
                         .push(DeclLocation {
@@ -389,7 +393,7 @@ impl TypeAliasRegistry {
                 TixDeclaration::ValDecl { name, ty, doc, .. } => {
                     match val_target {
                         ValTarget::GlobalVals => {
-                            self.global_vals.insert(name.clone(), ty.clone());
+                            Arc::make_mut(&mut self.global_vals).insert(name.clone(), ty.clone());
                         }
                         ValTarget::ContextMap(ref mut map) => {
                             map.insert(name.clone(), ty.clone());
@@ -487,7 +491,7 @@ impl TypeAliasRegistry {
             if fs.path.len() >= 2 {
                 let alias = fs.path[0].clone();
                 let field_path = fs.path[1..].to_vec();
-                self.field_source_locations
+                Arc::make_mut(&mut self.field_source_locations)
                     .entry(alias)
                     .or_default()
                     .insert(field_path, fs.source.clone());
@@ -554,7 +558,7 @@ impl TypeAliasRegistry {
                 let alias_name = capitalize(name);
                 // Only register if not already present — don't overwrite
                 // explicitly declared top-level aliases.
-                self.aliases
+                Arc::make_mut(&mut self.aliases)
                     .entry(alias_name)
                     .or_insert_with(|| module_to_attrset(nested));
                 // Recurse into deeper nesting.
@@ -564,14 +568,18 @@ impl TypeAliasRegistry {
     }
 
     /// Register a single inline type alias (from a doc comment in a .nix file).
-    /// Inline aliases shadow any existing alias with the same name.
+    /// Inline aliases shadow any existing alias with the same name. Kept
+    /// apart from the stub aliases, so the shared maps and context cache
+    /// are untouched.
     pub fn load_inline_alias(&mut self, name: SmolStr, body: ParsedTy) {
-        self.insert_alias(name, body);
+        self.local_aliases.insert(name, body);
     }
 
     /// Look up a type alias by name.
     pub fn get(&self, name: &str) -> Option<&ParsedTy> {
-        self.aliases.get(name)
+        self.local_aliases
+            .get(name)
+            .or_else(|| self.aliases.get(name))
     }
 
     /// Number of registered type aliases.
@@ -583,13 +591,18 @@ impl TypeAliasRegistry {
     /// Add or replace an alias. Context args may name it, so their
     /// canonical forms are rebuilt; clones made earlier keep theirs.
     fn insert_alias(&mut self, name: SmolStr, body: ParsedTy) {
-        self.aliases.insert(name, body);
+        Arc::make_mut(&mut self.aliases).insert(name, body);
         self.frozen_contexts = Arc::default();
     }
 
     /// The canonical form of context arg type `ty`, from `build` on the
     /// first request. Cleared when aliases change, since `ty` may name them.
+    /// Types reaching an inline alias are built per call.
     pub fn frozen_context(&self, ty: &ParsedTy, build: impl FnOnce() -> OwnedTy) -> OwnedTy {
+        if !self.local_aliases.is_empty() && !self.is_file_independent(ty) {
+            return build();
+        }
+
         let cached = self.frozen_contexts.lock().unwrap().get(ty).cloned();
         if let Some(owned) = cached {
             return owned;
@@ -607,7 +620,8 @@ impl TypeAliasRegistry {
     }
 
     /// Whether `ty` means the same in every file: through its aliases it
-    /// reaches no `typeof` or `import(...)`, which resolve per file.
+    /// reaches no `typeof`, `import(...)` or inline alias, which resolve
+    /// per file.
     fn is_file_independent(&self, ty: &ParsedTy) -> bool {
         self.file_independent(ty, &mut HashSet::default())
     }
@@ -626,6 +640,9 @@ impl TypeAliasRegistry {
             ParsedTy::TyVar(comment_parser::TypeVarValue::Reference(name)) => {
                 if !seen.insert(name.clone()) {
                     return true;
+                }
+                if self.local_aliases.contains_key(name) {
+                    return false;
                 }
                 self.aliases
                     .get(name)
@@ -904,7 +921,7 @@ impl TypeAliasRegistry {
         }
 
         let lookup = |head: &ParsedTy| self.lookup_head(head);
-        let decls = self.aliases.iter().chain(&self.global_vals);
+        let decls = self.aliases.iter().chain(self.global_vals.iter());
         for (decl, ty) in decls {
             for error in ty.app_errors(&lookup) {
                 errors.push(AliasError::App {
@@ -914,7 +931,7 @@ impl TypeAliasRegistry {
             }
         }
 
-        for (alias, body) in &self.aliases {
+        for (alias, body) in self.aliases.iter() {
             if let Some(usage) = non_regular_use(alias, body) {
                 errors.push(AliasError::NonRegular {
                     alias: alias.clone(),
@@ -935,7 +952,7 @@ impl TypeAliasRegistry {
     pub fn lookup_head(&self, head: &ParsedTy) -> comment_parser::HeadLookup<'_> {
         use comment_parser::{HeadLookup, TypeVarValue};
         match head {
-            ParsedTy::TyVar(TypeVarValue::Reference(name)) => match self.aliases.get(name) {
+            ParsedTy::TyVar(TypeVarValue::Reference(name)) => match self.get(name) {
                 Some(body) => HeadLookup::Alias(body),
                 None => HeadLookup::Unknown,
             },
@@ -969,9 +986,9 @@ impl TypeAliasRegistry {
             },
         );
 
-        if let Some(body) = self.aliases.get(name) {
+        if let Some(body) = self.get(name) {
             for (ref_name, ref_depth) in collect_references_with_depth(body) {
-                if self.aliases.contains_key(ref_name.as_str())
+                if self.get(ref_name.as_str()).is_some()
                     && self.has_unguarded_cycle(&ref_name, guard_depth + ref_depth, visited)
                 {
                     return true;
@@ -1265,18 +1282,46 @@ fn collect_references_inner(ty: &ParsedTy, depth: usize, refs: &mut Vec<(SmolStr
 /// returned `OutputTy` are valid indices into the same arena.
 ///
 /// A recursive alias is unfolded once: `OutputTy` has no back-reference
-/// form, so re-entering an alias yields `Named(name, TyVar(0))`, which
+/// form, so re-entering an alias yields `Named(name, <var>)`, which
 /// displays as the alias name. `depth` is a safety net against deep
-/// alias chains. Generic type variables and unresolved references become
-/// `OutputTy::TyVar(0)`.
+/// alias chains. Each generic name gets one var per scope (the type, or an
+/// alias body); unresolved references become fresh vars.
 pub fn parsed_ty_to_output_ty(
     ty: &ParsedTy,
     registry: &TypeAliasRegistry,
     arena: &mut TypeArena,
     depth: usize,
 ) -> lang_ty::OutputTy {
-    let mut in_progress = Vec::new();
-    parsed_ty_to_output_ty_inner(ty, registry, arena, depth, &mut in_progress)
+    let mut st = LowerState::default();
+    parsed_ty_to_output_ty_inner(ty, registry, arena, depth, &mut st)
+}
+
+/// Threaded through one `parsed_ty_to_output_ty` call.
+#[derive(Default)]
+struct LowerState {
+    /// Aliases being unfolded, to stop at back-references.
+    in_progress: Vec<SmolStr>,
+    /// Var ids of the generics in the current scope.
+    generics: HashMap<SmolStr, u32>,
+    next_var: u32,
+}
+
+impl LowerState {
+    fn fresh(&mut self) -> lang_ty::OutputTy {
+        let id = self.next_var;
+        self.next_var += 1;
+        lang_ty::OutputTy::TyVar(id)
+    }
+
+    fn generic(&mut self, name: &SmolStr) -> lang_ty::OutputTy {
+        if let Some(&id) = self.generics.get(name) {
+            return lang_ty::OutputTy::TyVar(id);
+        }
+        let id = self.next_var;
+        self.next_var += 1;
+        self.generics.insert(name.clone(), id);
+        lang_ty::OutputTy::TyVar(id)
+    }
 }
 
 fn parsed_ty_to_output_ty_inner(
@@ -1284,18 +1329,18 @@ fn parsed_ty_to_output_ty_inner(
     registry: &TypeAliasRegistry,
     arena: &mut TypeArena,
     depth: usize,
-    in_progress: &mut Vec<SmolStr>,
+    st: &mut LowerState,
 ) -> lang_ty::OutputTy {
     use comment_parser::TypeVarValue;
     use lang_ty::OutputTy;
 
     if depth > 20 {
-        return OutputTy::TyVar(0);
+        return st.fresh();
     }
 
     macro_rules! recurse {
         ($ty:expr) => {
-            parsed_ty_to_output_ty_inner($ty, registry, arena, depth + 1, in_progress)
+            parsed_ty_to_output_ty_inner($ty, registry, arena, depth + 1, st)
         };
     }
 
@@ -1303,26 +1348,32 @@ fn parsed_ty_to_output_ty_inner(
         ParsedTy::Primitive(p) => OutputTy::Primitive(*p),
         ParsedTy::StrLit(text) => OutputTy::StrLit(text.clone()),
         ParsedTy::TyVar(TypeVarValue::Reference(name)) => {
-            if in_progress.contains(name) {
-                let hole = arena.intern(OutputTy::TyVar(0));
+            if st.in_progress.contains(name) {
+                let hole = {
+                    let hole = st.fresh();
+                    arena.intern(hole)
+                };
                 return OutputTy::Named(name.clone(), hole);
             }
             let Some(alias_body) = registry.get(name) else {
-                return OutputTy::TyVar(0);
+                return st.fresh();
             };
             // A parameterized alias needs arguments.
             if !alias_body.alias_params().is_empty() {
-                return OutputTy::TyVar(0);
+                return st.fresh();
             }
 
-            in_progress.push(name.clone());
+            // The body's generics are its own.
+            st.in_progress.push(name.clone());
+            let outer = std::mem::take(&mut st.generics);
             let inner = recurse!(alias_body);
-            in_progress.pop();
+            st.generics = outer;
+            st.in_progress.pop();
 
             let inner_ref = arena.intern(inner);
             OutputTy::Named(name.clone(), inner_ref)
         }
-        ParsedTy::TyVar(TypeVarValue::Generic(_)) => OutputTy::TyVar(0),
+        ParsedTy::TyVar(TypeVarValue::Generic(name)) => st.generic(name),
         ParsedTy::List(inner) => {
             let inner_ty = recurse!(&inner.0);
             OutputTy::List(arena.intern(inner_ty))
@@ -1393,25 +1444,28 @@ fn parsed_ty_to_output_ty_inner(
         }
         ParsedTy::App { head, args } => {
             let ParsedTy::TyVar(TypeVarValue::Reference(name)) = &*head.0 else {
-                return OutputTy::TyVar(0);
+                return st.fresh();
             };
             let Some(expanded) = ty.expand_app(&|name| registry.get(name)) else {
-                return OutputTy::TyVar(0);
+                return st.fresh();
             };
             let display = applied_alias_name(name, args, registry);
 
             // Re-entering the alias: regular recursion shows its name, and
             // non-regular recursion (no finite unfolding) stops.
-            if in_progress.contains(name) {
+            if st.in_progress.contains(name) {
                 return match display {
-                    Some(display) => OutputTy::Named(display, arena.intern(OutputTy::TyVar(0))),
-                    None => OutputTy::TyVar(0),
+                    Some(display) => OutputTy::Named(display, {
+                        let hole = st.fresh();
+                        arena.intern(hole)
+                    }),
+                    None => st.fresh(),
                 };
             }
 
-            in_progress.push(name.clone());
+            st.in_progress.push(name.clone());
             let inner = recurse!(&expanded);
-            in_progress.pop();
+            st.in_progress.pop();
 
             match display {
                 Some(display) => OutputTy::Named(display, arena.intern(inner)),
@@ -1423,7 +1477,7 @@ fn parsed_ty_to_output_ty_inner(
         ParsedTy::KeyOp(op) => {
             let lookup = |name: &str| registry.get(name);
             let Some(op) = crate::key_ops::parsed_key_sets(op, &lookup) else {
-                return OutputTy::TyVar(0);
+                return st.fresh();
             };
             OutputTy::KeyOp(op.map(|arg| {
                 let arg = recurse!(&arg.0);
@@ -1439,7 +1493,7 @@ fn parsed_ty_to_output_ty_inner(
         | ParsedTy::ImportType(_, _)
         | ParsedTy::Param(_)
         | ParsedTy::Return(_)
-        | ParsedTy::FieldAccess(_, _) => OutputTy::TyVar(0),
+        | ParsedTy::FieldAccess(_, _) => st.fresh(),
     }
 }
 
@@ -1582,6 +1636,19 @@ mod tests {
         assert!(registry.is_file_independent(&reference("Rec")));
         assert!(!registry.is_file_independent(&reference("Local")));
         assert!(!registry.is_file_independent(&reference("Wraps")));
+    }
+
+    /// Each generic name gets its own var; repeats share it.
+    #[test]
+    fn parsed_ty_to_output_ty_distinct_generics() {
+        let file = parse_tix_file("val f :: a -> b -> a;").expect("parse error");
+        let mut registry = TypeAliasRegistry::new();
+        registry.load_tix_file(&file);
+        let mut arena = TypeArena::new();
+
+        let out = parsed_ty_to_output_ty(&registry.global_vals()["f"], &registry, &mut arena, 0);
+        let root = arena.intern(out);
+        assert_eq!(format!("{}", arena.display(root)), "a -> b -> a");
     }
 
     /// Re-entering a recursive alias stops at the first back-reference,
@@ -2537,8 +2604,7 @@ mod hegel_tests {
 
     /// Types the printer can express in `.tix` syntax: no negation (`~` has
     /// no grammar rule), no `Named` (prints only the alias name), no `Uri`
-    /// (no keyword), and no type variables (`parsed_ty_to_output_ty` maps
-    /// every generic to `TyVar(0)`, so identity is not preserved).
+    /// (no keyword), and no type variables (var ids are not preserved).
     fn printable(raw: &RawTy) -> bool {
         !raw.contains_neg() && !raw.contains_named() && raw.free_type_vars().is_empty()
     }

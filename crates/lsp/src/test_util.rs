@@ -259,7 +259,7 @@ mod internal {
             let nix_path = temp_dir.join("test.nix");
 
             // Configure project context: all .nix files get our test context stubs.
-            let mut context = rustc_hash::FxHashMap::default();
+            let mut context = indexmap::IndexMap::default();
             context.insert(
                 "test".to_string(),
                 ContextConfig {

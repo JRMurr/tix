@@ -158,6 +158,19 @@ struct OpenFile {
     /// The client's URI, echoed back when publishing.
     uri: Url,
     version: i32,
+    /// Generation of the last open or change; orders diagnostics.
+    changed: u64,
+}
+
+/// Open files with their versions, most recently changed first, so the
+/// file being edited gets its diagnostics first.
+fn by_recency(open: &HashMap<PathBuf, OpenFile>) -> Vec<(PathBuf, i32)> {
+    let mut files: Vec<_> = open.iter().collect();
+    files.sort_unstable_by_key(|(_, open)| std::cmp::Reverse(open.changed));
+    files
+        .into_iter()
+        .map(|(path, open)| (path.clone(), open.version))
+        .collect()
 }
 
 struct Project {
@@ -514,6 +527,7 @@ impl Server {
             OpenFile {
                 uri: doc.uri,
                 version: doc.version,
+                changed: self.generation,
             },
         );
         self.inputs_changed(Scope::Document);
@@ -531,6 +545,7 @@ impl Server {
         self.db.change(&path, change.text.into());
         if let Some(open) = self.open.get_mut(&path) {
             open.version = doc.version;
+            open.changed = self.generation;
         }
         self.inputs_changed(Scope::Document);
     }
@@ -956,11 +971,7 @@ impl Server {
         }
 
         let generation = self.generation;
-        let files: Vec<(PathBuf, i32)> = self
-            .open
-            .iter()
-            .map(|(path, open)| (path.clone(), open.version))
-            .collect();
+        let files = by_recency(&self.open);
         if files.is_empty() {
             return;
         }
@@ -1118,5 +1129,35 @@ fn capabilities() -> ServerCapabilities {
             work_done_progress_options: Default::default(),
         }),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_order_by_recency() {
+        let file = |name: &str, changed| {
+            let path = PathBuf::from(format!("/p/{name}"));
+            let uri = Url::from_file_path(&path).unwrap();
+            let open = OpenFile {
+                uri,
+                version: 0,
+                changed,
+            };
+            (path, open)
+        };
+        let open: HashMap<_, _> = [file("a.nix", 3), file("b.nix", 7), file("c.nix", 5)]
+            .into_iter()
+            .collect();
+
+        let order: Vec<_> = by_recency(&open).into_iter().map(|(p, _)| p).collect();
+
+        let expected: Vec<_> = ["b.nix", "c.nix", "a.nix"]
+            .iter()
+            .map(|n| PathBuf::from(format!("/p/{n}")))
+            .collect();
+        assert_eq!(order, expected);
     }
 }

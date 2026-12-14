@@ -5,6 +5,7 @@
 // Mirrors the CLI's config module for discovering and loading `tix.toml` files.
 // Provides per-file context resolution for NixOS/Home Manager module typing.
 
+use indexmap::IndexMap;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -22,9 +23,10 @@ pub struct ProjectConfig {
     #[serde(default)]
     pub stubs: StubsConfig,
 
-    /// Named contexts mapping file globs to module arg types.
+    /// Named contexts mapping file globs to module arg types, in declaration
+    /// order: when several match a file, the first wins.
     #[serde(default)]
-    pub context: HashMap<String, ContextConfig>,
+    pub context: IndexMap<String, ContextConfig>,
 
     /// Project-wide analysis configuration.
     #[serde(default)]
@@ -936,6 +938,63 @@ mod tests {
             args.contains_key("osConfig"),
             "common/homemanager/default.nix should match home-manager context (has osConfig), got keys: {:?}",
             args.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// tix.toml with several contexts matching every file: the first declared
+    /// (`zeta`, home-manager) must win regardless of name or hash order.
+    const OVERLAPPING_CONTEXTS_TOML: &str = r#"
+        [context.zeta]
+        includes = ["**/*.nix"]
+        stubs = ["@home-manager"]
+
+        [context.a0]
+        includes = ["**/*.nix"]
+        stubs = ["@nixos"]
+
+        [context.a1]
+        includes = ["**/*.nix"]
+        stubs = ["@nixos"]
+
+        [context.a2]
+        includes = ["**/*.nix"]
+        stubs = ["@nixos"]
+
+        [context.a3]
+        includes = ["**/*.nix"]
+        stubs = ["@nixos"]
+
+        [context.a4]
+        includes = ["**/*.nix"]
+        stubs = ["@nixos"]
+
+        [context.a5]
+        includes = ["**/*.nix"]
+        stubs = ["@nixos"]
+    "#;
+
+    #[test]
+    fn context_first_declared_wins() {
+        let config: ProjectConfig = toml::from_str(OVERLAPPING_CONTEXTS_TOML).expect("parse error");
+        let mut registry = lang_check::aliases::TypeAliasRegistry::with_builtins();
+        let file = Path::new("modules/foo.nix");
+        let root = Path::new(".");
+
+        let names: Vec<_> = config.context.keys().map(String::as_str).collect();
+        assert_eq!(names, ["zeta", "a0", "a1", "a2", "a3", "a4", "a5"]);
+
+        let args =
+            resolve_context_for_file(file, &config, root, &mut registry).expect("resolve error");
+        assert!(
+            args.contains_key("osConfig"),
+            "resolve picked a non-first context"
+        );
+
+        let contexts = load_contexts(&config, root, &mut registry);
+        let ctx = context_for_file(file, root, &contexts).expect("should match");
+        assert!(
+            ctx.args.contains_key("osConfig"),
+            "context_for_file picked a non-first context"
         );
     }
 
