@@ -1026,19 +1026,19 @@ module lib {
     @source nixpkgs:lib/modules.nix:2446:5
     val importApply :: path -> a -> { ... };
     @source nixpkgs:lib/modules.nix:1838:23
-    val mkAfter :: a -> a;
+    val mkAfter :: a -> { _type: "order", priority: int, content: a };
     ## Like ‘mkRenamedOptionModule’, but doesn't show a warning.
     @source nixpkgs:lib/modules.nix:2247:5
     val mkAliasOptionModule :: [string] -> [string] -> { ... };
     @source nixpkgs:lib/modules.nix:1838:23
-    val mkBefore :: a -> a;
+    val mkBefore :: a -> { _type: "order", priority: int, content: a };
     ## Single "from" version of mkMergedOptionModule. Returns a module that
     ## causes a warning to be shown if the "from" option is defined; the
     ## defined value can be used in the "mergeFn" to set the "to" val...
     @source nixpkgs:lib/modules.nix:2230:5
     val mkChangedOptionModule :: [string] -> [string] -> (a -> b) -> { ... };
     @source nixpkgs:lib/modules.nix:1803:26
-    val mkDefault :: a -> { _type: string, priority: int, content: a };
+    val mkDefault :: a -> { _type: "override", priority: int, content: a };
     ## mkDerivedConfig : Option a -> (a -> Definition b) -> Definition b
     @source nixpkgs:lib/modules.nix:2287:21
     val mkDerivedConfig :: { ... } -> (a -> b) -> b;
@@ -1046,28 +1046,28 @@ module lib {
     @source nixpkgs:lib/trivial.nix:63:8
     val mkFixStrictness :: a -> a;
     @source nixpkgs:lib/modules.nix:1803:26
-    val mkForce :: a -> { _type: string, priority: int, content: a };
+    val mkForce :: a -> { _type: "override", priority: int, content: a };
     ## Properties.
     @source nixpkgs:lib/modules.nix:1746:10
-    val mkIf :: bool -> a -> a;
+    val mkIf :: bool -> a -> { _type: "if", condition: bool, content: a };
     @source nixpkgs:lib/modules.nix:1803:26
-    val mkImageMediaOverride :: a -> { _type: string, priority: int, content: a };
+    val mkImageMediaOverride :: a -> { _type: "override", priority: int, content: a };
     @source nixpkgs:lib/modules.nix:1755:13
-    val mkMerge :: [a] -> a;
+    val mkMerge :: [a] -> { _type: "merge", contents: [a] };
     ## Returns a module that causes a warning to be shown if any of the "from"
     ## option is defined; the defined values can be used in the "mergeFn" to
     ## set the "to" value. This function can be used to merge ...
     @source nixpkgs:lib/modules.nix:2157:5
     val mkMergedOptionModule :: [[string]] -> [string] -> ([a] -> b) -> { ... };
     @source nixpkgs:lib/modules.nix:1803:26
-    val mkOptionDefault :: a -> { _type: string, priority: int, content: a };
+    val mkOptionDefault :: a -> { _type: "override", priority: int, content: a };
     @source nixpkgs:lib/modules.nix:1838:13
-    val mkOrder :: int -> a -> a;
+    val mkOrder :: int -> a -> { _type: "order", priority: int, content: a };
     ## Labels a definition with a priority. See the documentation of
     ## filterOverrides for the interpretation of the priority value. Nesting
     ## this function usually leads to an invalid definition. mkDefault, ...
     @source nixpkgs:lib/modules.nix:1803:16
-    val mkOverride :: int -> a -> { _type: string, priority: int, content: a };
+    val mkOverride :: int -> a -> { _type: "override", priority: int, content: a };
     ## Returns a module that causes a warning to be shown if the specified
     ## option is defined. For example,
     @source nixpkgs:lib/modules.nix:2023:5
@@ -1078,7 +1078,7 @@ module lib {
     @source nixpkgs:lib/modules.nix:2082:5
     val mkRenamedOptionModule :: [string] -> [string] -> { ... };
     @source nixpkgs:lib/modules.nix:1803:26
-    val mkVMOverride :: a -> { _type: string, priority: int, content: a };
+    val mkVMOverride :: a -> { _type: "override", priority: int, content: a };
   }
 
   module customisation {
@@ -1768,20 +1768,20 @@ module lib {
   val mesonOption :: string -> string -> string;
   val min :: int | float -> int | float -> int | float;
   val mirrorFunctionArgs :: (a -> b) -> (a -> c) -> (a -> c);
-  val mkAfter :: a -> a;
+  val mkAfter :: a -> { _type: "order", priority: int, content: a };
   val mkAliasOptionModule :: [string] -> [string] -> { ... };
-  val mkBefore :: a -> a;
-  val mkDefault :: a -> { _type: string, priority: int, content: a };
+  val mkBefore :: a -> { _type: "order", priority: int, content: a };
+  val mkDefault :: a -> { _type: "override", priority: int, content: a };
   val mkEUI64Suffix :: string -> string;
   val mkEnableOption :: (string | null) -> { ... };
   val mkFixStrictness :: a -> a;
-  val mkForce :: a -> { _type: string, priority: int, content: a };
-  val mkIf :: bool -> a -> a;
-  val mkMerge :: [a] -> a;
+  val mkForce :: a -> { _type: "override", priority: int, content: a };
+  val mkIf :: bool -> a -> { _type: "if", condition: bool, content: a };
+  val mkMerge :: [a] -> { _type: "merge", contents: [a] };
   val mkOption :: { ... } -> { ... };
-  val mkOptionDefault :: a -> { _type: string, priority: int, content: a };
-  val mkOrder :: int -> a -> a;
-  val mkOverride :: int -> a -> { _type: string, priority: int, content: a };
+  val mkOptionDefault :: a -> { _type: "override", priority: int, content: a };
+  val mkOrder :: int -> a -> { _type: "order", priority: int, content: a };
+  val mkOverride :: int -> a -> { _type: "override", priority: int, content: a };
   val mkPackageOption :: { ... } -> (string | [string]) -> { ... } -> { ... };
   val mkRemovedOptionModule :: [string] -> string -> { ... };
   val mkRenamedOptionModule :: [string] -> [string] -> { ... };

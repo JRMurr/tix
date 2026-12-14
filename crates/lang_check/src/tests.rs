@@ -11527,6 +11527,27 @@ fn shipped_lib_stubs_accept_common_idioms() {
     .expect("lib stubs should accept these calls");
 }
 
+/// Module-system wrappers are the tagged records nixpkgs builds.
+#[test]
+fn shipped_module_wrappers_are_tagged_records() {
+    check_with_shipped_lib(indoc! {r#"
+        let
+          cond = lib.mkIf true { a = 1; };
+          merged = lib.mkMerge [ { a = 1; } ];
+          before = lib.mkBefore [ "x" ];
+          forced = lib.mkForce 5;
+        in [
+          (cond.content.a + forced.content + forced.priority + before.priority)
+          cond.condition
+          (builtins.head merged.contents).a
+          (builtins.head before.content)
+        ]
+    "#})
+    .expect("wrapper fields are readable");
+
+    check_with_shipped_lib("(lib.mkIf true { a = 1; }).a").expect_err("`mkIf` wraps its content");
+}
+
 /// `cartesianProduct` keeps each field's element type.
 #[test]
 fn shipped_cartesian_product_field_types() {
