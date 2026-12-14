@@ -134,19 +134,21 @@ impl CheckCtx<'_> {
     }
 
     fn infer_expr_inner(&mut self, e: ExprId) -> Result<TyId, LocatedError> {
-        let expr = &self.syntax.module[e];
-        match expr.clone() {
+        // Borrows `'db`, not `self`, so arms can call `&mut self` methods
+        // without cloning the expression.
+        let module = self.syntax.module;
+        match module[e] {
             Expr::Missing => Ok(self.new_var()),
 
-            Expr::Literal(Literal::String(text)) => {
-                Ok(self.types.alloc_str_lit(text, LitOrigin::Value))
+            Expr::Literal(Literal::String(ref text)) => {
+                Ok(self.types.alloc_str_lit(text.clone(), LitOrigin::Value))
             }
-            Expr::Literal(lit) => {
-                let prim = literal_prim(&lit);
+            Expr::Literal(ref lit) => {
+                let prim = literal_prim(lit);
                 Ok(self.alloc_prim(prim))
             }
 
-            Expr::Reference(var_name) => self.infer_reference(e, &var_name),
+            Expr::Reference(ref var_name) => self.infer_reference(e, var_name),
 
             Expr::Apply { fun, arg } => {
                 // If this Apply is a resolved import, use the pre-computed type
@@ -186,7 +188,11 @@ impl CheckCtx<'_> {
                 Ok(ret_ty)
             }
 
-            Expr::Lambda { param, pat, body } => {
+            Expr::Lambda {
+                param,
+                ref pat,
+                body,
+            } => {
                 // Use the pre-allocated name slot directly as the Lambda's param type,
                 // and lift it to the current level. This ensures:
                 // 1. The Lambda param is the same TyId the body references via name resolution
@@ -207,7 +213,7 @@ impl CheckCtx<'_> {
                 let mut lambda_error: Option<LocatedError> = None;
                 let defaults_start = self.defaults.pending.len();
 
-                if let Some(pat) = &pat {
+                if let Some(pat) = pat {
                     // Determine context args for this lambda. Two sources:
                     // - File-level context (from tix.toml) applies only to the root lambda
                     // - Doc comment context (/** context: nixos */) applies to any lambda
@@ -295,7 +301,7 @@ impl CheckCtx<'_> {
 
                 // `v: isAttrs v && v ? f` — a body that is exactly a test on
                 // the param makes the lambda a predicate: `a -> a is T`.
-                let body_ty = match (param, &pat) {
+                let body_ty = match (param, pat) {
                     (Some(param), None) => self.synthesize_pred(body, param).unwrap_or(body_ty),
                     _ => body_ty,
                 };
@@ -315,7 +321,7 @@ impl CheckCtx<'_> {
                 Ok(lambda_ty)
             }
 
-            Expr::BinOp { lhs, rhs, op } => {
+            Expr::BinOp { lhs, rhs, ref op } => {
                 // Short-circuit narrowing for `&&` and `||`:
                 //
                 // `a && b` — b only evaluates when a is true, so b gets
@@ -330,7 +336,7 @@ impl CheckCtx<'_> {
                     BinOP::Normal(NormalBinOp::Bool(BoolBinOp::Or)) => {
                         self.infer_bool_short_circuit(lhs, rhs, false)
                     }
-                    _ => self.infer_bin_op(lhs, rhs, &op),
+                    _ => self.infer_bin_op(lhs, rhs, op),
                 }
             }
 
@@ -363,27 +369,27 @@ impl CheckCtx<'_> {
                 Ok(result)
             }
 
-            Expr::LetIn { bindings, body } => {
-                self.infer_bindings(&bindings)?;
+            Expr::LetIn { ref bindings, body } => {
+                self.infer_bindings(bindings)?;
                 self.infer_expr(body)
             }
 
             Expr::AttrSet {
                 is_rec: _,
-                bindings,
+                ref bindings,
             } => {
-                let attr_ty = self.infer_bindings_to_attrset(&bindings)?;
+                let attr_ty = self.infer_bindings_to_attrset(bindings)?;
                 Ok(self.alloc_concrete(Ty::AttrSet(attr_ty)))
             }
 
             Expr::Select {
                 set,
-                attrpath,
+                ref attrpath,
                 default_expr,
             } => {
-                let field = match self.select_scheme_field(set, &attrpath)? {
+                let field = match self.select_scheme_field(set, attrpath)? {
                     Some(field) => Some(field),
-                    None => self.select_builtins_field(set, &attrpath)?,
+                    None => self.select_builtins_field(set, attrpath)?,
                 };
                 let (set_ty, attrpath) = match field {
                     Some((field, depth)) => (field, &attrpath[depth..]),
@@ -463,11 +469,11 @@ impl CheckCtx<'_> {
                 }
             }
 
-            Expr::List(inner) => {
+            Expr::List(ref inner) => {
                 // All elements flow into a single element variable.
                 // Heterogeneous lists naturally produce union types.
                 let elem_ty = self.new_var();
-                for elem_expr in &inner {
+                for elem_expr in inner.iter() {
                     let et = self.infer_expr(*elem_expr)?;
                     self.constrain_at(et, elem_ty)?;
                 }
@@ -493,7 +499,7 @@ impl CheckCtx<'_> {
                 }
             }
 
-            Expr::HasAttr { set, attrpath } => {
+            Expr::HasAttr { set, ref attrpath } => {
                 self.infer_expr(set)?;
 
                 // Infer attrpath elements so their expr→type slots are
@@ -529,7 +535,7 @@ impl CheckCtx<'_> {
                 self.infer_expr(env)?;
                 self.infer_expr(body)
             }
-            Expr::StringInterpolation(parts) | Expr::PathInterpolation(parts) => {
+            Expr::StringInterpolation(ref parts) | Expr::PathInterpolation(ref parts) => {
                 // Nix implicitly coerces interpolated sub-expressions via toString,
                 // so we infer each sub-expression (to populate ty_for_expr) but don't
                 // constrain its type. The overall expression is string or path.
@@ -538,7 +544,7 @@ impl CheckCtx<'_> {
                         self.infer_expr(*expr_id)?;
                     }
                 }
-                let prim = match expr {
+                let prim = match module[e] {
                     Expr::PathInterpolation(_) => PrimitiveTy::Path,
                     _ => PrimitiveTy::String,
                 };

@@ -441,8 +441,7 @@ impl CheckCtx<'_> {
         };
 
         // Get the expression structure.
-        let expr = self.syntax.module[expr_id].clone();
-        let (param_name, body_expr) = match expr {
+        let (param_name, body_expr) = match self.syntax.module[expr_id] {
             Expr::Lambda { param, body, .. } => (param, body),
             _ => return,
         };

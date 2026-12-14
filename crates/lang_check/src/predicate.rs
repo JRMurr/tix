@@ -278,27 +278,27 @@ impl CheckCtx<'_> {
     // have no type until the enclosing lambda is inferred, so let-bindings
     // nested under such a guard are not narrowed.
     fn peek_callee_ty(&mut self, fun: ExprId) -> Option<TyId> {
-        match self.syntax.module[fun].clone() {
-            Expr::Reference(name) => match self.syntax.name_res.get(fun) {
+        let module = self.syntax.module;
+        match module[fun] {
+            Expr::Reference(ref name) => match self.syntax.name_res.get(fun) {
                 Some(&ResolveResult::Definition(def)) => self.poly_type_env.get(def).map(|p| p.ty),
                 Some(_) => None,
                 None => {
-                    let declared = self.type_aliases.global_vals().get(&name).cloned()?;
+                    let declared = self.type_aliases.global_vals().get(name).cloned()?;
                     Some(self.intern_fresh_ty(declared))
                 }
             },
             Expr::Select {
                 set,
-                attrpath,
+                ref attrpath,
                 default_expr: None,
             } => {
                 let mut ty = self.peek_callee_ty(set)?;
                 for key in attrpath.iter() {
-                    let Expr::Literal(Literal::String(key)) = &self.syntax.module[*key] else {
+                    let Expr::Literal(Literal::String(key)) = &module[*key] else {
                         return None;
                     };
-                    let key = key.clone();
-                    ty = self.field_ty(ty, &key)?;
+                    ty = self.field_ty(ty, key)?;
                 }
                 Some(ty)
             }

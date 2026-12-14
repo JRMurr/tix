@@ -449,9 +449,8 @@ impl CheckCtx<'_> {
     /// via plain `constrain` rather than `extrude`, causing all call sites to
     /// share the same type variables.
     fn pre_apply_entry_lambda_annotations(&mut self) -> Option<LocatedError> {
-        let Expr::Lambda { pat: Some(pat), .. } =
-            self.syntax.module[self.syntax.module.entry_expr].clone()
-        else {
+        let module = self.syntax.module;
+        let Expr::Lambda { pat: Some(pat), .. } = &module[module.entry_expr] else {
             return None;
         };
 
@@ -777,8 +776,8 @@ impl CheckCtx<'_> {
         // polarities within the function type, triggering co-occurring variable
         // detection.
         for def in group {
-            let expr = self.syntax.module[def.expr()].clone();
-            let Expr::Lambda { pat: Some(pat), .. } = &expr else {
+            let module = self.syntax.module;
+            let Expr::Lambda { pat: Some(pat), .. } = &module[def.expr()] else {
                 continue;
             };
             let Some((func_arena, func_ty)) = self.display.early_canonical.get(def.name()) else {
