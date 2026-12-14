@@ -15,7 +15,7 @@ use lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position, Range
 use rowan::ast::AstNode;
 
 use crate::state::FileSnapshot;
-use crate::ty_nav::{display_binding, ty_at, VarNames};
+use crate::ty_nav::{display_binding, ty_at, DisplayScratch, VarNames};
 
 /// Whether this name kind represents a parameter (genuine polymorphism).
 /// Param/PatField keep letter names; all others use `?` for unknowns.
@@ -65,7 +65,13 @@ pub fn hover(
                 let is_unknown =
                     !is_param_kind(kind) && matches!(inference.arena[ty_ref], OutputTy::TyVar(_));
                 let dc = lang_ty::DisplayConfig::hover();
-                let ty_str = display_binding(&inference.arena, ty_ref, VarNames::of(kind), &dc);
+                let ty_str = display_binding(
+                    &inference.arena,
+                    ty_ref,
+                    VarNames::of(kind),
+                    &dc,
+                    &mut DisplayScratch::new(),
+                );
 
                 // When the type is `?`, append an actionable explanation.
                 let combined_doc = if is_unknown {

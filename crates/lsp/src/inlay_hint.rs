@@ -12,7 +12,7 @@ use lsp_types::*;
 use rowan::ast::AstNode;
 
 use crate::state::FileSnapshot;
-use crate::ty_nav::{display_binding, VarNames};
+use crate::ty_nav::{display_binding, DisplayScratch, VarNames};
 
 pub fn inlay_hints(analysis: &FileSnapshot, range: Range, root: &rnix::Root) -> Vec<InlayHint> {
     let inference = match analysis.inference_result() {
@@ -21,6 +21,7 @@ pub fn inlay_hints(analysis: &FileSnapshot, range: Range, root: &rnix::Root) -> 
     };
 
     let mut hints = Vec::new();
+    let mut scratch = DisplayScratch::new();
 
     for (name_id, name) in analysis.syntax.module.names() {
         // Skip inherit-style attrset keys where there's no binding value to
@@ -68,7 +69,13 @@ pub fn inlay_hints(analysis: &FileSnapshot, range: Range, root: &rnix::Root) -> 
         // Param/PatField: keep letter names (genuine polymorphism).
         // All other bindings: replace single-occurrence TyVars with `?`.
         let dc = lang_ty::DisplayConfig::inlay();
-        let ty_str = display_binding(&inference.arena, *ty, VarNames::of(name.kind), &dc);
+        let ty_str = display_binding(
+            &inference.arena,
+            *ty,
+            VarNames::of(name.kind),
+            &dc,
+            &mut scratch,
+        );
 
         hints.push(InlayHint {
             position,
@@ -320,5 +327,44 @@ mod tests {
                 "hint for {name} should be `{ty}`, got: {labels:?}"
             );
         }
+    }
+
+    /// Bindings typed from one frozen context type share an `Extern` root:
+    /// a request normalizes it once, not once per binding.
+    #[test]
+    fn shared_extern_root_normalized_once() {
+        use crate::test_util::ContextTestSetup;
+        use crate::ty_nav::display_binding;
+
+        let stubs = "val cfg :: { x: c, ... };";
+        let src = "{ cfg, ... }: let g = cfg.x; h = cfg.x; in [g h]";
+        let ctx = ContextTestSetup::new(src, stubs);
+        let analysis = ctx.snapshot();
+        let inference = analysis.inference_result().unwrap();
+        let ty_of = |wanted: &str| {
+            let (id, _) = analysis
+                .syntax
+                .module
+                .names()
+                .find(|(_, name)| name.text == wanted)
+                .unwrap();
+            *inference.name_ty_map.get(id).unwrap()
+        };
+
+        let dc = lang_ty::DisplayConfig::inlay();
+        let mut scratch = DisplayScratch::new();
+        let show = |name, scratch: &mut DisplayScratch| {
+            display_binding(
+                &inference.arena,
+                ty_of(name),
+                VarNames::Normalize,
+                &dc,
+                scratch,
+            )
+        };
+
+        assert_eq!(show("g", &mut scratch), "?");
+        assert_eq!(show("h", &mut scratch), "?");
+        assert_eq!(scratch.normalized(), 1);
     }
 }
