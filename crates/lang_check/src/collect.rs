@@ -1970,7 +1970,7 @@ impl<'db> Collector<'db> {
 
     #[tracing::instrument(level = "info", skip_all, name = "canonicalize")]
     pub fn finalize_inference(&mut self, mode: InferenceMode) -> InferenceResult {
-        let bailed_out = self.ctx.bailed_out;
+        let bailed_out = self.ctx.budget.bailed_out();
 
         if mode == InferenceMode::SignatureOnly {
             return self.finalize_signature_only();
@@ -1978,6 +1978,7 @@ impl<'db> Collector<'db> {
 
         let name_tys: Vec<_> = self
             .ctx
+            .syntax
             .module
             .names()
             .map(|(name, _)| {
@@ -1986,8 +1987,8 @@ impl<'db> Collector<'db> {
             })
             .collect();
 
-        let name_cnt = self.ctx.module.names().len();
-        let expr_cnt = self.ctx.module.exprs().len();
+        let name_cnt = self.ctx.syntax.module.names().len();
+        let expr_cnt = self.ctx.syntax.module.exprs().len();
         let mut name_ty_map = ArenaMap::with_capacity(name_cnt);
         let mut expr_ty_map = ArenaMap::with_capacity(expr_cnt);
 
@@ -2005,8 +2006,8 @@ impl<'db> Collector<'db> {
         // vars are detected per-standalone call; the shared canonicalizer here
         // uses normal expansion (names prefer early canonical, and expressions
         // are call-site results that don't need co-occurring preservation).
-        let mut canon =
-            Canonicalizer::new(&self.ctx.types.storage).with_cancel(self.ctx.cancel_check.clone());
+        let mut canon = Canonicalizer::new(&self.ctx.types.storage)
+            .with_cancel(self.ctx.budget.cancel_check().cloned());
         if let Some(d) = canon_deadline {
             canon = canon.with_deadline(d);
         }
@@ -2016,38 +2017,39 @@ impl<'db> Collector<'db> {
         for (name, ty) in name_tys {
             // Prefer the early-canonicalized type (captured before use-site
             // extrusion contaminated the bounds) over late canonicalization.
-            let tyref = if let Some((early_arena, early_ty)) = self.ctx.early_canonical.get(name) {
-                if matches!(early_arena[*early_ty], OutputTy::TyVar(_)) {
-                    // The early snapshot captured no type information (bare variable),
-                    // likely because enclosing lambda parameter annotations hadn't
-                    // propagated yet. Fall back to late canonicalization which sees
-                    // the fully-constrained bounds — unless we bailed out, in which
-                    // case use a degraded unconstrained type to avoid expensive
-                    // canonicalization on degenerate type graphs.
-                    if bailed_out {
-                        canon.arena.intern(OutputTy::TyVar(0))
+            let tyref =
+                if let Some((early_arena, early_ty)) = self.ctx.display.early_canonical.get(name) {
+                    if matches!(early_arena[*early_ty], OutputTy::TyVar(_)) {
+                        // The early snapshot captured no type information (bare variable),
+                        // likely because enclosing lambda parameter annotations hadn't
+                        // propagated yet. Fall back to late canonicalization which sees
+                        // the fully-constrained bounds — unless we bailed out, in which
+                        // case use a degraded unconstrained type to avoid expensive
+                        // canonicalization on degenerate type graphs.
+                        if bailed_out {
+                            canon.arena.intern(OutputTy::TyVar(0))
+                        } else {
+                            late_canon_count += 1;
+                            canon.canonicalize_child(ty, Positive)
+                        }
                     } else {
-                        late_canon_count += 1;
-                        canon.canonicalize_child(ty, Positive)
+                        // Import the early-canonicalized type into the final arena.
+                        let mut cache = FxHashMap::default();
+                        import_from_arena(&mut canon.arena, early_arena, *early_ty, &mut cache)
                     }
+                } else if bailed_out {
+                    // When bailed out, use a degraded unconstrained type for names
+                    // without an early-canonical snapshot. Late canonicalization can
+                    // be very expensive on degenerate type graphs from partial inference.
+                    canon.arena.intern(OutputTy::TyVar(0))
                 } else {
-                    // Import the early-canonicalized type into the final arena.
-                    let mut cache = FxHashMap::default();
-                    import_from_arena(&mut canon.arena, early_arena, *early_ty, &mut cache)
-                }
-            } else if bailed_out {
-                // When bailed out, use a degraded unconstrained type for names
-                // without an early-canonical snapshot. Late canonicalization can
-                // be very expensive on degenerate type graphs from partial inference.
-                canon.arena.intern(OutputTy::TyVar(0))
-            } else {
-                late_canon_count += 1;
-                match self.ctx.module[name].kind {
-                    // A param shows what it must be when nothing flows in.
-                    NameKind::Param | NameKind::PatField => canon.canonicalize_required(ty),
-                    _ => canon.canonicalize_child(ty, Positive),
-                }
-            };
+                    late_canon_count += 1;
+                    match self.ctx.syntax.module[name].kind {
+                        // A param shows what it must be when nothing flows in.
+                        NameKind::Param | NameKind::PatField => canon.canonicalize_required(ty),
+                        _ => canon.canonicalize_child(ty, Positive),
+                    }
+                };
             name_ty_map.insert(name, tyref);
         }
         let names_elapsed = t_names.elapsed();
@@ -2072,10 +2074,11 @@ impl<'db> Collector<'db> {
             let t_exprs = std::time::Instant::now();
             let expr_tys: Vec<_> = self
                 .ctx
+                .syntax
                 .module
                 .exprs()
                 .map(|(expr, _)| {
-                    let ty = match self.ctx.scheme_refs.get(&expr) {
+                    let ty = match self.ctx.display.scheme_refs.get(&expr) {
                         Some(&scheme) => scheme,
                         None => self.ctx.ty_for_expr(expr),
                     };
@@ -2087,7 +2090,7 @@ impl<'db> Collector<'db> {
                 // A lambda's display links its param to its body through
                 // co-occurring vars, which the shared single-pass
                 // canonicalizer drops (`x: f x` would read `a -> b`).
-                let tyref = if matches!(self.ctx.module[expr], Expr::Lambda { .. }) {
+                let tyref = if matches!(self.ctx.syntax.module[expr], Expr::Lambda { .. }) {
                     self.canonicalize_linked(
                         &mut canon.arena,
                         ty,
@@ -2126,9 +2129,9 @@ impl<'db> Collector<'db> {
         }
 
         // Normalize vars for the entry expression.
-        if let Some(entry_ref) = expr_ty_map.get(self.ctx.module.entry_expr) {
+        if let Some(entry_ref) = expr_ty_map.get(self.ctx.syntax.module.entry_expr) {
             let normalized = arena.normalize_vars(*entry_ref);
-            expr_ty_map.insert(self.ctx.module.entry_expr, normalized);
+            expr_ty_map.insert(self.ctx.syntax.module.entry_expr, normalized);
         }
 
         // Compute a co-occurring-aware type for the entry expression,
@@ -2143,7 +2146,7 @@ impl<'db> Collector<'db> {
 
         // The signature pass degrades silently when cancelled; re-poll so a
         // degraded signature is never returned as complete.
-        let cancel = self.ctx.cancel_check.as_ref();
+        let cancel = self.ctx.budget.cancel_check();
         if cancel.is_some_and(CancelCheck::is_cancelled) {
             self.cancelled = true;
             return InferenceResult::empty();
@@ -2162,7 +2165,7 @@ impl<'db> Collector<'db> {
     /// When bailed out there is no signature, matching `Full`.
     fn finalize_signature_only(&mut self) -> InferenceResult {
         let mut arena = TypeArena::new();
-        let file_sig_ty = if self.ctx.bailed_out {
+        let file_sig_ty = if self.ctx.budget.bailed_out() {
             None
         } else {
             Some(self.file_sig_ty(&mut arena, None))
@@ -2170,7 +2173,7 @@ impl<'db> Collector<'db> {
 
         // Same re-poll as `finalize_inference`: never return a signature
         // degraded by cancellation.
-        let cancel = self.ctx.cancel_check.as_ref();
+        let cancel = self.ctx.budget.cancel_check();
         if cancel.is_some_and(CancelCheck::is_cancelled) {
             self.cancelled = true;
             return InferenceResult::empty();
@@ -2189,7 +2192,7 @@ impl<'db> Collector<'db> {
     /// into `arena`. Uses the standalone two-pass canonicalization which
     /// detects co-occurring variables within this specific type graph.
     fn file_sig_ty(&self, arena: &mut TypeArena, deadline: Option<Instant>) -> TyRef {
-        let entry_ty = self.ctx.ty_for_expr(self.ctx.module.entry_expr);
+        let entry_ty = self.ctx.ty_for_expr(self.ctx.syntax.module.entry_expr);
         let linked = self.canonicalize_linked(arena, entry_ty, deadline, Linked::Raw);
         arena.normalize_vars(linked)
     }
@@ -2213,7 +2216,7 @@ impl<'db> Collector<'db> {
             ty,
             Positive,
             deadline,
-            self.ctx.cancel_check.clone(),
+            self.ctx.budget.cancel_check().cloned(),
             ValueLits::Widened,
             equiv,
         );

@@ -10624,8 +10624,6 @@ fn ignore_lines_populated() {
 
 #[test]
 fn filter_ignored_diagnostics_suppresses_target_line() {
-    use rowan::ast::AstNode;
-
     // `.foo` on an int produces a type mismatch. The `# tix-ignore` on the
     // line before should suppress it.
     let nix = indoc! {"
@@ -10656,13 +10654,13 @@ fn filter_ignored_diagnostics_suppresses_target_line() {
         result.diagnostics.len()
     );
 
-    let root = rnix::Root::parse(nix).tree();
-    let filtered = crate::diagnostic::filter_ignored_diagnostics(
-        result.diagnostics,
+    let line_index = lang_ast::LineIndex::new(nix);
+    let mut filtered = result.diagnostics;
+    crate::diagnostic::filter_ignored_diagnostics(
+        &mut filtered,
         &module.ignore_lines,
         &source_map,
-        root.syntax(),
-        nix,
+        |offset| line_index.line(offset),
     );
 
     // Only the `.bar` diagnostic should remain (`.foo` is on the ignored line).

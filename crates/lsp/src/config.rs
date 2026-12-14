@@ -26,25 +26,15 @@ impl Default for InlayHintsConfig {
     }
 }
 
-/// Configurable severity level for optional diagnostics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DiagnosticLevel {
-    Off,
-    Hint,
-    Warning,
-    Error,
-}
+pub use tix_project::config::DiagnosticLevel;
 
-impl DiagnosticLevel {
-    /// Convert to an LSP DiagnosticSeverity. Returns `None` for `Off`.
-    pub fn to_lsp_severity(self) -> Option<DiagnosticSeverity> {
-        match self {
-            DiagnosticLevel::Off => None,
-            DiagnosticLevel::Hint => Some(DiagnosticSeverity::HINT),
-            DiagnosticLevel::Warning => Some(DiagnosticSeverity::WARNING),
-            DiagnosticLevel::Error => Some(DiagnosticSeverity::ERROR),
-        }
+/// The LSP severity of `level`; `None` for `Off`.
+pub fn lsp_severity(level: DiagnosticLevel) -> Option<DiagnosticSeverity> {
+    match level {
+        DiagnosticLevel::Off => None,
+        DiagnosticLevel::Hint => Some(DiagnosticSeverity::HINT),
+        DiagnosticLevel::Warning => Some(DiagnosticSeverity::WARNING),
+        DiagnosticLevel::Error => Some(DiagnosticSeverity::ERROR),
     }
 }
 
@@ -126,17 +116,17 @@ mod tests {
 
     #[test]
     fn diagnostic_level_to_lsp_severity() {
-        assert!(DiagnosticLevel::Off.to_lsp_severity().is_none());
+        assert!(lsp_severity(DiagnosticLevel::Off).is_none());
         assert_eq!(
-            DiagnosticLevel::Hint.to_lsp_severity(),
+            lsp_severity(DiagnosticLevel::Hint),
             Some(DiagnosticSeverity::HINT)
         );
         assert_eq!(
-            DiagnosticLevel::Warning.to_lsp_severity(),
+            lsp_severity(DiagnosticLevel::Warning),
             Some(DiagnosticSeverity::WARNING)
         );
         assert_eq!(
-            DiagnosticLevel::Error.to_lsp_severity(),
+            lsp_severity(DiagnosticLevel::Error),
             Some(DiagnosticSeverity::ERROR)
         );
     }

@@ -24,7 +24,7 @@ use salsa::{Durability, Setter};
 use super::inputs::SourceFile;
 use super::source::imports;
 use super::{Db, TixDatabase};
-use crate::project_config::{ProjectConfig, ProjectMatcher};
+use tix_project::config::{ProjectConfig, ProjectMatcher};
 
 /// Project scope and open files. Created with the database.
 #[salsa::input(singleton)]

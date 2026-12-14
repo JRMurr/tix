@@ -10,7 +10,7 @@ use lang_check::aliases::TypeAliasRegistry;
 use salsa::Durability;
 
 use crate::config::DiagnosticsConfig;
-use crate::project_config::LoadedContext;
+use tix_project::config::LoadedContext;
 
 /// One file, keyed by its normalized path (see [`normalize_path`]). Created
 /// on demand by [`Vfs::file`], so import targets need no pre-registration.

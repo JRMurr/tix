@@ -151,9 +151,9 @@ impl CheckCtx<'_> {
     /// `param`; `None` for any other body.
     pub(crate) fn synthesize_pred(&mut self, body: ExprId, param: NameId) -> Option<TyId> {
         let shape = lang_ast::narrow::predicate_shape(
-            self.module,
-            self.name_res,
-            self.binding_exprs,
+            self.syntax.module,
+            self.syntax.name_res,
+            self.syntax.binding_exprs,
             body,
             param,
         )?;
@@ -205,7 +205,7 @@ impl CheckCtx<'_> {
         // generalized binding (a same-file predicate inlined at this call),
         // or be a generalized type from `peek_callee_ty`. For a callee in
         // the condition itself there is nothing to copy.
-        Some(self.extrude(asserted, super::Polarity::Positive, None))
+        Some(self.extrude(asserted))
     }
 
     /// Whether inference has reached the expression owning `slot`.
@@ -278,27 +278,27 @@ impl CheckCtx<'_> {
     // have no type until the enclosing lambda is inferred, so let-bindings
     // nested under such a guard are not narrowed.
     fn peek_callee_ty(&mut self, fun: ExprId) -> Option<TyId> {
-        match self.module[fun].clone() {
-            Expr::Reference(name) => match self.name_res.get(fun) {
+        let module = self.syntax.module;
+        match module[fun] {
+            Expr::Reference(ref name) => match self.syntax.name_res.get(fun) {
                 Some(&ResolveResult::Definition(def)) => self.poly_type_env.get(def).map(|p| p.ty),
                 Some(_) => None,
                 None => {
-                    let declared = self.type_aliases.global_vals().get(&name).cloned()?;
+                    let declared = self.type_aliases.global_vals().get(name).cloned()?;
                     Some(self.intern_fresh_ty(declared))
                 }
             },
             Expr::Select {
                 set,
-                attrpath,
+                ref attrpath,
                 default_expr: None,
             } => {
                 let mut ty = self.peek_callee_ty(set)?;
                 for key in attrpath.iter() {
-                    let Expr::Literal(Literal::String(key)) = &self.module[*key] else {
+                    let Expr::Literal(Literal::String(key)) = &module[*key] else {
                         return None;
                     };
-                    let key = key.clone();
-                    ty = self.field_ty(ty, &key)?;
+                    ty = self.field_ty(ty, key)?;
                 }
                 Some(ty)
             }

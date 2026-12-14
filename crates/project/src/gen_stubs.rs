@@ -658,6 +658,9 @@ pub fn generate_tix_file_with_docs(
 //   1. Nixpkgs mode: evaluate `(import <nixpkgs/nixos> {}).options`
 //   2. Flake mode: evaluate a specific nixosConfiguration from a flake
 
+/// Default for [`CommonOptions::max_depth`].
+pub const DEFAULT_MAX_DEPTH: u32 = 8;
+
 /// Shared options for all `gen-stubs` subcommands.
 pub struct CommonOptions {
     pub nixpkgs: Option<PathBuf>,

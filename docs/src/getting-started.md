@@ -100,6 +100,8 @@ cargo build --release
 # Binary at target/release/tix
 ```
 
+`tix lsp` is behind the default `lsp` feature. For a smaller batch-only binary (`check`, `inspect`, `stubs`, `init`), build with `cargo build --release -p cli --no-default-features`.
+
 Or with nix:
 
 ```bash

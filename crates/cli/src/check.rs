@@ -19,13 +19,13 @@ use std::sync::Arc;
 
 use dashmap::DashMap;
 use lang_ast::classify::{classify_nix_file, NixFileKind};
+use lang_ast::LineIndex;
 use lang_ast::ModuleSourceMap;
 use lang_check::coordinator::{InferenceCoordinator, SyntaxProvider};
-use lang_check::diagnostic::Severity;
 use lang_check::SyntaxBundle;
 use rayon::prelude::*;
-use rowan::ast::AstNode;
-use tix_lsp::project_config::DiagnosticFilter;
+use tix_project::config::{context_for_file, load_contexts, DiagnosticFilter, LoadedContext};
+use tix_project::diagnostics::{finalize_diagnostics, DiagnosticSite, Hints};
 
 use crate::config::{self, TixConfig};
 use crate::json_output;
@@ -171,7 +171,6 @@ pub fn run_check_project(
 
     // Step 1: Find and load tix.toml.
     let (toml_config, config_dir) = find_and_load_config(config_path)?;
-    let compiled_contexts = config::CompiledContexts::new(&toml_config);
 
     // Step 2: Build shared TypeAliasRegistry.
     let mut registry = build_registry(no_default_stubs, &[])?;
@@ -196,6 +195,10 @@ pub fn run_check_project(
         }
         std::process::exit(1);
     }
+
+    let contexts = load_contexts(&toml_config, &config_dir, &mut registry, &mut |w| {
+        eprintln!("warning: {w}")
+    });
     timer.mark("registry+stubs");
 
     // Step 3: Discover all .nix files.
@@ -297,29 +300,15 @@ pub fn run_check_project(
         }
 
         // Config validation: compare classification vs tix.toml context.
-        if let Some(warning) = validate_classification(
-            &pf.original_path,
-            &classification,
-            &compiled_contexts,
-            &config_dir,
-        ) {
+        if let Some(warning) =
+            validate_classification(&pf.original_path, &classification, &contexts, &config_dir)
+        {
             config_warnings.push(warning);
         }
 
-        // Resolve context args from tix.toml (may mutate registry).
-        let context_args = config::resolve_context_for_file(
-            &pf.original_path,
-            &toml_config,
-            &config_dir,
-            &mut registry,
-        )
-        .unwrap_or_else(|e| {
-            eprintln!(
-                "warning: failed to resolve context for {}: {e}",
-                relative.display()
-            );
-            Arc::default()
-        });
+        let context_args = context_for_file(&pf.original_path, &config_dir, &contexts)
+            .map(|ctx| Arc::clone(&ctx.args))
+            .unwrap_or_default();
 
         // Scan imports for the file-level dependency graph (Phase 1.5).
         let base_dir = pf
@@ -680,32 +669,26 @@ pub fn run_check_project(
 
     // Apply suppression directives before rendering.
     let filter = DiagnosticFilter::from_project(&toml_config, &config_dir);
-    let results: Vec<RenderableResult> = results
+    let results: Vec<(RenderableResult, LineIndex)> = results
         .into_iter()
         .map(|mut r| {
-            filter.apply(&r.file_path, &mut r.diagnostics);
-            // Hints are for editors.
-            r.diagnostics
-                .retain(|d| d.kind.severity() != Severity::Hint);
-            if r.nocheck {
-                r.diagnostics.clear();
-            } else if !r.ignore_lines.is_empty() {
-                let root = rnix::Root::parse(&r.source_text).tree();
-                r.diagnostics = lang_check::diagnostic::filter_ignored_diagnostics(
-                    r.diagnostics,
-                    &r.ignore_lines,
-                    &r.source_map,
-                    root.syntax(),
-                    &r.source_text,
-                );
-            }
-            r
+            let line_index = LineIndex::new(&r.source_text);
+            let site = DiagnosticSite {
+                path: &r.file_path,
+                source_map: &r.source_map,
+                nocheck: r.nocheck,
+                ignore_lines: &r.ignore_lines,
+            };
+            finalize_diagnostics(&mut r.diagnostics, &site, &filter, Hints::Drop, |offset| {
+                line_index.line(offset)
+            });
+            (r, line_index)
         })
         .collect();
 
     match format {
         OutputFormat::Human => {
-            for result in &results {
+            for (result, _) in &results {
                 if !result.diagnostics.is_empty() {
                     let (errors, warnings) = render_diagnostics(
                         &result.file_path,
@@ -742,19 +725,18 @@ pub fn run_check_project(
         OutputFormat::Json => {
             let mut json_files = Vec::with_capacity(results.len());
 
-            for result in &results {
+            // Only include files that have diagnostics.
+            for (result, line_index) in results.iter().filter(|(r, _)| !r.diagnostics.is_empty()) {
                 let (file_result, errors, warnings) = json_output::diagnostics_to_json(
                     &result.file_path,
                     &result.source_text,
+                    line_index,
                     &result.diagnostics,
                     &result.source_map,
                 );
                 total_errors += errors;
                 total_warnings += warnings;
-                // Only include files that have diagnostics.
-                if !file_result.diagnostics.is_empty() {
-                    json_files.push(file_result);
-                }
+                json_files.push(file_result);
             }
 
             let output = json_output::JsonOutput {
@@ -842,7 +824,7 @@ fn expected_context_name(kind: NixFileKind) -> Option<&'static str> {
 fn validate_classification(
     file_path: &std::path::Path,
     classification: &lang_ast::classify::Classification,
-    compiled_contexts: &config::CompiledContexts,
+    contexts: &[LoadedContext],
     config_dir: &std::path::Path,
 ) -> Option<String> {
     // Skip low-confidence classifications.
@@ -853,7 +835,8 @@ fn validate_classification(
     let relative = file_path.strip_prefix(config_dir).unwrap_or(file_path);
 
     let expected = expected_context_name(classification.kind);
-    let actual = compiled_contexts.find_matching(file_path, config_dir);
+    let actual =
+        context_for_file(file_path, config_dir, contexts).map(|ctx| ctx.matcher.name.as_str());
 
     match (expected, actual) {
         // File needs a context but doesn't have one in config.

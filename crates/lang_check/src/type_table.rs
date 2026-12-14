@@ -260,32 +260,11 @@ impl TypeTable {
     /// variable-free, mark `ty_id` as variable-free too. No-op for variables.
     /// Called after extrusion short-circuits to populate the cache bottom-up.
     pub(crate) fn try_mark_variable_free(&mut self, ty_id: TyId) {
-        let children_vf = match self.storage.get(ty_id) {
-            TypeEntry::Variable(_) => return,
-            TypeEntry::Concrete(ty) => match ty {
-                Ty::Primitive(_) | Ty::StrLit(_) | Ty::TyVar(_) => true,
-                Ty::List(e) => self.variable_free.contains(e),
-                Ty::Lambda { param, body } => {
-                    self.variable_free.contains(param) && self.variable_free.contains(body)
-                }
-                Ty::AttrSet(a) => {
-                    a.fields.values().all(|v| self.variable_free.contains(v))
-                        && a.dyn_ty.is_none_or(|d| self.variable_free.contains(&d))
-                        && a.defaults()
-                            .map(|(_, v)| v)
-                            .all(|v| self.variable_free.contains(v))
-                }
-                Ty::Union(a, b) | Ty::Inter(a, b) => {
-                    self.variable_free.contains(a) && self.variable_free.contains(b)
-                }
-                Ty::Map { src, mapper, .. } => {
-                    self.variable_free.contains(src) && self.variable_free.contains(mapper)
-                }
-                Ty::KeyOp(op) => op.args().all(|arg| self.variable_free.contains(arg)),
-                Ty::Neg(i) | Ty::Named(_, i) | Ty::Pred(i) => self.variable_free.contains(i),
-                Ty::Frozen(_) => true, // always variable-free (no TyIds)
-            },
+        let TypeEntry::Concrete(ty) = self.storage.get(ty_id) else {
+            return;
         };
+        // Leaves (and frozen imports, which hold no TyIds) have no children.
+        let children_vf = ty.all_children(|child| self.variable_free.contains(&child));
         if children_vf {
             self.variable_free.insert(ty_id);
         }
@@ -549,9 +528,13 @@ impl TypeTable {
     /// (Lambda, List, AttrSet) may contain distinct sub-allocations that need
     /// proper extrusion, even if the outer constructors match.
     pub fn find_pinned_concrete(&self, v: &TypeVariable) -> Option<Ty<TyId>> {
+        self.pinned_prim(&v.lower_bounds, &v.upper_bounds)
+    }
+
+    /// [`Self::find_pinned_concrete`] over the given bound lists.
+    pub fn pinned_prim(&self, lower: &[TyId], upper: &[TyId]) -> Option<Ty<TyId>> {
         // Collect primitive types from direct lower bounds.
-        let lower_prims: Vec<_> = v
-            .lower_bounds
+        let lower_prims: Vec<_> = lower
             .iter()
             .filter_map(|&lb| {
                 if let TypeEntry::Concrete(ty @ Ty::Primitive(_)) = self.storage.get(lb) {
@@ -561,9 +544,12 @@ impl TypeTable {
                 }
             })
             .collect();
+        if lower_prims.is_empty() {
+            return None;
+        }
 
         // Check if any of those also appear as a direct upper bound.
-        for &ub in &v.upper_bounds {
+        for &ub in upper {
             if let TypeEntry::Concrete(ub_ty @ Ty::Primitive(_)) = self.storage.get(ub) {
                 if lower_prims.contains(ub_ty) {
                     return Some(ub_ty.clone());

@@ -17,7 +17,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::project_config::{CustomSystem, ModuleSource, NixSource, StubsGenerateConfig};
+use crate::config::{CustomSystem, ModuleSource, NixSource, StubsGenerateConfig};
+use crate::gen_stubs;
 
 /// Result of successful stub generation: the stubs directory plus the resolved
 /// source roots for `@source` annotation resolution.
@@ -231,46 +232,30 @@ fn custom_stubs_cache_dir() -> Option<PathBuf> {
     dirs::cache_dir().map(|d| d.join("tix/custom-stubs"))
 }
 
-/// Generate a single custom system by invoking the current tix binary
-/// as a subprocess with `stubs generate module`. Subprocess invocation
-/// mirrors the CLI workflow documented in the stubs guide — users can
-/// run the same command themselves to iterate.
+/// Generate a single custom system in-process, as `tix stubs generate
+/// module` does: users can run that command themselves to iterate.
 fn generate_custom_system(name: &str, sys: &CustomSystem, out_dir: &Path) -> Result<(), Error> {
-    let tix_exe = std::env::current_exe()
-        .map_err(|e| Error::NixCommand(format!("cannot locate current tix binary: {e}")))?;
-
-    // Log the spawned binary path once per session so users can spot
-    // mismatches between the LSP's tix and their shell's tix.
-    static LOG_TIX_EXE: std::sync::Once = std::sync::Once::new();
-    LOG_TIX_EXE.call_once(|| {
-        log::info!(
-            "custom-system generation uses tix binary: {}",
-            tix_exe.display()
-        );
-    });
-
     let out_file = out_dir.join(format!("{name}.tix"));
-    let mut cmd = Command::new(&tix_exe);
-    cmd.args(["stubs", "generate", "module", "--name", name])
-        .args(["--options-expr", &sys.options_expr])
-        .args(["-o"])
-        .arg(&out_file);
-
-    // `run_module` normalizes empty → `["config"]`, so we can pass the
-    // user's context_args through unchanged (including an empty list).
-    for arg in &sys.context_args {
-        cmd.args(["--context-arg", arg]);
-    }
-
-    let output = cmd
-        .output()
-        .map_err(|e| Error::NixCommand(format!("failed to spawn tix: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::NixCommand(format!(
-            "tix stubs generate module --name {name} failed:\n{stderr}"
-        )));
-    }
+    let opts = gen_stubs::ModuleOptions {
+        common: gen_stubs::CommonOptions {
+            nixpkgs: None,
+            flake: None,
+            from_json: None,
+            output: Some(out_file.clone()),
+            max_depth: gen_stubs::DEFAULT_MAX_DEPTH,
+            descriptions: false,
+            source_roots: Vec::new(),
+        },
+        name: name.to_string(),
+        options_expr: Some(sys.options_expr.clone()),
+        // `run_module` normalizes empty → `["config"]`.
+        context_args: sys.context_args.clone(),
+    };
+    gen_stubs::run_module(opts).map_err(|e| {
+        Error::NixCommand(format!(
+            "tix stubs generate module --name {name} failed:\n{e}"
+        ))
+    })?;
 
     log::debug!("generated custom system stub: {}", out_file.display());
     Ok(())
@@ -795,9 +780,7 @@ mod tests {
         std::fs::write(&module_path, "{ }").unwrap();
 
         let got = build_module_list(
-            &[crate::project_config::ModuleSource::Path(
-                "modules/foo.nix".into(),
-            )],
+            &[crate::config::ModuleSource::Path("modules/foo.nix".into())],
             dir.path(),
         )
         .unwrap();
@@ -812,7 +795,7 @@ mod tests {
     fn build_module_list_expr_wraps_in_parens() {
         let dir = tempfile::tempdir().unwrap();
         let got = build_module_list(
-            &[crate::project_config::ModuleSource::Expr {
+            &[crate::config::ModuleSource::Expr {
                 expr: "inputs.foo.nixosModules.bar".into(),
             }],
             dir.path(),
@@ -829,8 +812,8 @@ mod tests {
 
         let got = build_module_list(
             &[
-                crate::project_config::ModuleSource::Path("a.nix".into()),
-                crate::project_config::ModuleSource::Expr { expr: "x.y".into() },
+                crate::config::ModuleSource::Path("a.nix".into()),
+                crate::config::ModuleSource::Expr { expr: "x.y".into() },
             ],
             dir.path(),
         )
@@ -844,7 +827,7 @@ mod tests {
     fn build_module_list_missing_path_errors() {
         let dir = tempfile::tempdir().unwrap();
         let err = build_module_list(
-            &[crate::project_config::ModuleSource::Path("nope.nix".into())],
+            &[crate::config::ModuleSource::Path("nope.nix".into())],
             dir.path(),
         );
         assert!(err.is_err(), "expected error for missing path");

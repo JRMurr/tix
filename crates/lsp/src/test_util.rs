@@ -153,10 +153,10 @@ mod internal {
     use salsa::Setter;
 
     use crate::db::{Config, TixDatabase};
-    use crate::project_config::{ContextConfig, ProjectConfig};
     use crate::snapshot::{file_snapshot, Need};
     use crate::state::FileSnapshot;
     use lang_check::aliases::{DocIndex, TypeAliasRegistry};
+    use tix_project::config::{ContextConfig, ProjectConfig};
 
     use super::temp_path;
 

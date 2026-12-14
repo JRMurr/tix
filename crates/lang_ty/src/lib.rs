@@ -1,6 +1,7 @@
 pub mod arc_ty;
 pub mod arena;
 mod attrset;
+mod children;
 pub mod disjoint;
 mod key_op;
 pub mod simplify;

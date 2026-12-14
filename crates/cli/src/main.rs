@@ -1,6 +1,5 @@
 mod check;
 mod config;
-mod gen_stubs;
 mod init;
 pub mod json_output;
 mod timing;
@@ -37,7 +36,9 @@ use lang_check::diagnostic::{TixDiagnostic, TixDiagnosticKind};
 use lang_check::imports::{import_errors_to_diagnostics, resolve_import_types_from_stubs};
 use lang_ty::{OutputTy, TypeArena};
 use miette::{LabeledSpan, NamedSource};
-use rowan::ast::AstNode;
+use tix_project::config::DiagnosticFilter;
+use tix_project::diagnostics::{finalize_diagnostics, DiagnosticSite, Hints};
+use tix_project::gen_stubs;
 
 #[cfg(feature = "dhat-heap")]
 #[global_allocator]
@@ -59,7 +60,7 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 //   - `tix lsp`     — start the language server
 
 #[derive(Parser, Debug)]
-#[command(name = "tix", author, version = tix_lsp::VERSION, about, long_about = None)]
+#[command(name = "tix", author, version = tix_project::VERSION, about, long_about = None)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -146,6 +147,7 @@ enum Command {
     },
 
     /// Start the Language Server (LSP) on stdin/stdout
+    #[cfg(feature = "lsp")]
     Lsp {
         /// Inference RSS limit in MiB (default: min(2 GiB, 25% of RAM)).
         /// Set to 0 to disable. Overrides TIX_MEM_LIMIT env var.
@@ -255,7 +257,7 @@ struct CommonGenStubsArgs {
     output: Option<PathBuf>,
 
     /// Maximum depth for recursive option tree walking
-    #[arg(long, default_value = "8")]
+    #[arg(long, default_value_t = gen_stubs::DEFAULT_MAX_DEPTH)]
     max_depth: u32,
 
     /// Include option descriptions as ## doc comments in the output
@@ -375,13 +377,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         &args.command,
         Command::Inspect { timing: true, .. } | Command::Check { timing: true, .. }
     );
-    let skip_tracing = matches!(
-        &args.command,
-        Command::Lsp { .. }
-            | Command::Stubs {
-                command: StubsCommand::RunPipeline { .. }
-            }
-    );
+    let skip_tracing = match &args.command {
+        #[cfg(feature = "lsp")]
+        Command::Lsp { .. } => true,
+        Command::Stubs {
+            command: StubsCommand::RunPipeline { .. },
+        } => true,
+        _ => false,
+    };
     if !skip_tracing {
         timing::init_tracing(show_timing);
     }
@@ -414,6 +417,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             format,
         } => check::run_check_project(config_path, no_default_stubs, verbose, jobs, timing, format),
         Command::Stubs { command } => run_stubs_command(command),
+        #[cfg(feature = "lsp")]
         Command::Lsp {
             mem_limit,
             log_level,
@@ -485,7 +489,7 @@ fn run_stubs_command(command: StubsCommand) -> Result<(), Box<dyn Error>> {
 }
 
 fn run_stubs_refresh() -> Result<(), Box<dyn Error>> {
-    match tix_lsp::store_stubs::clear_all_cache()? {
+    match tix_project::store_stubs::clear_all_cache()? {
         Some(stats) => {
             let n = stats.store_entries;
             println!(
@@ -521,7 +525,7 @@ fn run_generate_stubs(
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new(format!(
-            "warn,tix_lsp::store_stubs={log_level},lang_check={log_level},cli={log_level}"
+            "warn,tix_project::store_stubs={log_level},lang_check={log_level},cli={log_level}"
         ))
     });
     tracing_subscriber::fmt()
@@ -568,8 +572,12 @@ fn run_generate_stubs(
         eprintln!("home-manager source: {:?}", hm);
     }
 
-    match tix_lsp::store_stubs::generate_stubs_with_options(gen_config, &config_dir, None, no_cache)
-    {
+    match tix_project::store_stubs::generate_stubs_with_options(
+        gen_config,
+        &config_dir,
+        None,
+        no_cache,
+    ) {
         Ok(result) => {
             eprintln!("Generated stubs: {}", result.stubs_dir.display());
             for (id, root) in &result.source_roots {
@@ -1148,17 +1156,22 @@ fn run_check(
         std::process::exit(1);
     }
 
-    // Resolve context args for this file based on tix.toml context definitions.
-    let context_args = if let (Some(ref cfg), Some(ref dir)) = (&toml_config, &config_dir) {
-        config::resolve_context_for_file(&canonical_path, cfg, dir, &mut registry).unwrap_or_else(
-            |e| {
-                eprintln!("Warning: failed to resolve context: {e}");
-                Arc::default()
-            },
-        )
-    } else {
-        Arc::default()
+    // Load tix.toml contexts once; each file (root and imports) picks its own.
+    let contexts = match (&toml_config, &config_dir) {
+        (Some(cfg), Some(dir)) => {
+            tix_project::config::load_contexts(cfg, dir, &mut registry, &mut |w| {
+                eprintln!("Warning: {w}")
+            })
+        }
+        _ => Vec::new(),
     };
+    let context_args_for = |path: &std::path::Path| match &config_dir {
+        Some(dir) => tix_project::config::context_for_file(path, dir, &contexts)
+            .map(|ctx| Arc::clone(&ctx.args))
+            .unwrap_or_default(),
+        None => Arc::default(),
+    };
+    let context_args = context_args_for(&canonical_path);
 
     let source_text = std::fs::read_to_string(&file_path)?;
     let lang_ast::SyntaxResult {
@@ -1179,32 +1192,20 @@ fn run_check(
     let registry = Arc::new(registry);
     let coordinator = lang_check::coordinator::InferenceCoordinator::new();
 
-    // Build a syntax provider for transitive imports. Unlike the root file
-    // (whose context_args are resolved above), transitive imports need
-    // per-file context resolution from tix.toml so each file gets the
-    // correct parameter typing (e.g. NixOS modules vs home-manager files).
-    struct SingleFileSyntaxProvider {
-        registry: parking_lot::Mutex<Arc<lang_check::aliases::TypeAliasRegistry>>,
-        /// tix.toml config + directory, used to resolve per-file context_args.
-        config: Option<(config::TixConfig, std::path::PathBuf)>,
+    // Build a syntax provider for transitive imports. Each import gets its
+    // own tix.toml context (e.g. NixOS module vs home-manager file), not the
+    // root's.
+    struct SingleFileSyntaxProvider<F> {
+        registry: Arc<lang_check::aliases::TypeAliasRegistry>,
+        context_args_for: F,
     }
-    impl lang_check::coordinator::SyntaxProvider for SingleFileSyntaxProvider {
+    impl<F> lang_check::coordinator::SyntaxProvider for SingleFileSyntaxProvider<F>
+    where
+        F: Fn(&std::path::Path) -> lang_check::aliases::ContextArgs + Send + Sync,
+    {
         fn syntax_for_file(&self, path: &std::path::Path) -> Option<lang_check::SyntaxBundle> {
             let contents = std::fs::read_to_string(path).ok()?;
             let r = lang_ast::run_syntax_pipeline_for_file(path, &contents);
-
-            // Resolve context_args from tix.toml for this specific file,
-            // so transitive imports get their own context (not the root's).
-            let (context_args, registry) = {
-                let mut reg = self.registry.lock();
-                let context_args = if let Some((ref cfg, ref dir)) = self.config {
-                    config::resolve_context_for_file(path, cfg, dir, Arc::make_mut(&mut reg))
-                        .unwrap_or_default()
-                } else {
-                    Arc::default()
-                };
-                (context_args, Arc::clone(&reg))
-            };
 
             Some(lang_check::SyntaxBundle {
                 path: path.to_path_buf(),
@@ -1212,18 +1213,15 @@ fn run_check(
                 module_indices: r.module_indices,
                 name_res: r.name_res,
                 grouped_defs: r.grouped_defs,
-                registry,
-                context_args,
+                registry: Arc::clone(&self.registry),
+                context_args: (self.context_args_for)(path),
             })
         }
     }
 
     let syntax_provider = SingleFileSyntaxProvider {
-        registry: parking_lot::Mutex::new(Arc::clone(&registry)),
-        config: toml_config
-            .as_ref()
-            .zip(config_dir.as_ref())
-            .map(|(cfg, dir)| (cfg.clone(), dir.clone())),
+        registry: Arc::clone(&registry),
+        context_args_for,
     };
 
     // Resolve imports using the coordinator (demand-driven).
@@ -1290,29 +1288,24 @@ fn run_check(
         });
     }
 
-    // Apply suppression directives: tix.toml's `[diagnostics]`,
-    // `# tix-nocheck` clears all diagnostics, `# tix-ignore` filters
-    // diagnostics on the next line.
-    if let (Some(cfg), Some(dir)) = (&toml_config, &config_dir) {
-        tix_lsp::project_config::DiagnosticFilter::from_project(cfg, dir)
-            .apply(&canonical_path, &mut result.diagnostics);
-    }
-    // Hints are for editors.
-    result
-        .diagnostics
-        .retain(|d| d.kind.severity() != lang_check::diagnostic::Severity::Hint);
-    if module.nocheck {
-        result.diagnostics.clear();
-    } else if !module.ignore_lines.is_empty() {
-        let root = rnix::Root::parse(&source_text).tree();
-        result.diagnostics = lang_check::diagnostic::filter_ignored_diagnostics(
-            result.diagnostics,
-            &module.ignore_lines,
-            &source_map,
-            root.syntax(),
-            &source_text,
-        );
-    }
+    let filter = match (&toml_config, &config_dir) {
+        (Some(cfg), Some(dir)) => DiagnosticFilter::from_project(cfg, dir),
+        _ => DiagnosticFilter::new(&[], &[]),
+    };
+    let line_index = lang_ast::LineIndex::new(&source_text);
+    let site = DiagnosticSite {
+        path: &canonical_path,
+        source_map: &source_map,
+        nocheck: module.nocheck,
+        ignore_lines: &module.ignore_lines,
+    };
+    finalize_diagnostics(
+        &mut result.diagnostics,
+        &site,
+        &filter,
+        Hints::Drop,
+        |offset| line_index.line(offset),
+    );
 
     // Collect binding types and root type (shared by both output modes).
     let display_config = if full_types {
@@ -1353,6 +1346,7 @@ fn run_check(
             let (file_result, error_count, warning_count) = json_output::diagnostics_to_json(
                 &file_path,
                 &source_text,
+                &line_index,
                 &result.diagnostics,
                 &source_map,
             );
@@ -1465,7 +1459,6 @@ fn render_diagnostics(
     source_map: &lang_ast::ModuleSourceMap,
 ) -> (usize, usize) {
     let filename = file_path.display().to_string();
-    let root = rnix::Root::parse(source_text).tree();
     let mut error_count = 0;
     let mut warning_count = 0;
 
@@ -1491,37 +1484,16 @@ fn render_diagnostics(
         }
         rendered += 1;
 
-        // DuplicateKey, SyntaxError and Lint carry their own spans; other
-        // diagnostics resolve ExprId → source span via the ModuleSourceMap.
-        let labels = if let Some(range) = diag.kind.own_range() {
-            vec![LabeledSpan::at(
-                range.start().into()..range.end().into(),
-                "here",
-            )]
-        } else if let TixDiagnosticKind::DuplicateKey { first, second, .. } = &diag.kind {
-            let to_span = |ptr: &lang_ast::AstPtr| {
-                let node = ptr.to_node(root.syntax());
-                let range = node.text_range();
-                let start: usize = range.start().into();
-                let len: usize = range.len().into();
-                (start, len)
-            };
-            let (s1, l1) = to_span(first);
-            let (s2, l2) = to_span(second);
-            vec![
-                LabeledSpan::at(s1..s1 + l1, "first defined here"),
-                LabeledSpan::at(s2..s2 + l2, "duplicate defined here"),
-            ]
-        } else {
-            let span = source_map.node_for_expr(diag.at_expr).map(|ptr| {
-                let node = ptr.to_node(root.syntax());
-                let range = node.text_range();
-                let start: usize = range.start().into();
-                let len: usize = range.len().into();
-                (start, len)
-            });
-            span.map(|(offset, len)| vec![LabeledSpan::at(offset..offset + len, "here")])
-                .unwrap_or_default()
+        let span = |range: rnix::TextRange| range.start().into()..range.end().into();
+        let labels = match &diag.kind {
+            TixDiagnosticKind::DuplicateKey { first, second, .. } => vec![
+                LabeledSpan::at(span(first.text_range()), "first defined here"),
+                LabeledSpan::at(span(second.text_range()), "duplicate defined here"),
+            ],
+            _ => diag
+                .range(source_map)
+                .map(|range| vec![LabeledSpan::at(span(range), "here")])
+                .unwrap_or_default(),
         };
 
         // Build help text for MissingField suggestions.
@@ -1571,7 +1543,7 @@ fn render_diagnostics(
 /// attempt runtime stub generation and set the registry's builtin stubs dir.
 fn maybe_generate_stubs(
     registry: &mut TypeAliasRegistry,
-    stubs_config: &tix_lsp::project_config::StubsConfig,
+    stubs_config: &tix_project::config::StubsConfig,
     config_dir: &std::path::Path,
 ) {
     // TIX_BUILTIN_STUBS takes priority — skip runtime generation.
@@ -1580,7 +1552,7 @@ fn maybe_generate_stubs(
     }
 
     if let Some(gen_config) = stubs_config.generate() {
-        match tix_lsp::store_stubs::generate_stubs(gen_config, config_dir) {
+        match tix_project::store_stubs::generate_stubs(gen_config, config_dir) {
             Ok(result) => {
                 eprintln!("Using generated stubs: {}", result.stubs_dir.display());
                 registry.set_builtin_stubs_dir(result.stubs_dir);
@@ -1630,7 +1602,7 @@ fn build_registry(
 /// If it's a directory, recursively find all .tix files and load them.
 /// Shared with the LSP — one implementation for loading `.tix` stubs from a
 /// file or directory tree.
-pub(crate) use tix_lsp::load_stubs;
+pub(crate) use tix_project::load_stubs;
 
 #[cfg(test)]
 mod tests {

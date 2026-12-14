@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 
 use derive_more::Debug;
 use smol_str::SmolStr;
@@ -79,6 +80,11 @@ impl<RefType> Extras<RefType> {
         self.0.as_ref().map(|e| &e.defaults)
     }
 
+    /// Each default, mutably. Emptiness can't change, so it stays normalized.
+    pub fn defaults_mut(&mut self) -> impl Iterator<Item = &mut RefType> {
+        self.0.iter_mut().flat_map(|e| e.defaults.values_mut())
+    }
+
     /// Both parts, owned.
     pub fn into_parts(self) -> (BTreeSet<SmolStr>, BTreeMap<SmolStr, RefType>) {
         match self.0 {
@@ -155,6 +161,30 @@ impl<RefType> AttrSetTy<RefType> {
     /// All `(field, default)` pairs.
     pub fn defaults(&self) -> impl Iterator<Item = (&SmolStr, &RefType)> {
         self.extras.defaults().into_iter().flatten()
+    }
+
+    /// Visit each child: fields, the dyn field, then defaults.
+    pub fn try_for_each_child<B>(
+        &self,
+        f: &mut impl FnMut(&RefType) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        for field in self.fields.values().chain(&self.dyn_ty) {
+            f(field)?;
+        }
+        for (_, default) in self.defaults() {
+            f(default)?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// `try_for_each_child`, mutably.
+    pub fn for_each_child_mut(&mut self, f: &mut impl FnMut(&mut RefType)) {
+        for field in self.fields.values_mut().chain(&mut self.dyn_ty) {
+            f(field);
+        }
+        for default in self.extras.defaults_mut() {
+            f(default);
+        }
     }
 
     /// Replace the optional fields, keeping the defaults.

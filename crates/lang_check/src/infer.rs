@@ -39,7 +39,39 @@ use crate::storage::TypeEntry;
 use lang_ast::nameres::{DependentGroup, GroupedDefs};
 use lang_ast::Expr;
 use lang_ty::simplify::simplify;
-use lang_ty::{AttrSetTy, OutputTy, PrimitiveTy, Ty, TyRef, TypeArena};
+use lang_ty::{OutputTy, PrimitiveTy, Ty, TyRef, TypeArena};
+
+/// What an extrusion does with the variables it copies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtrudeMode {
+    /// An instance: copies take both bound sets and are linked to their
+    /// originals (see `freshen_var`).
+    Instance,
+    /// A probe of what a type requires: copies take upper bounds only,
+    /// unlinked (see `check_defaults`).
+    Requirements,
+}
+
+/// One running extrusion: which variables it copies, and the copies so far.
+struct Extrusion {
+    /// Variables at or above this level are copied.
+    floor: u32,
+    /// Upper bounds allocated at or after this slot are links, not copied.
+    end: usize,
+    mode: ExtrudeMode,
+    /// Original → copy, for variables and concrete types (identity when
+    /// unchanged).
+    cache: FxHashMap<TyId, TyId>,
+}
+
+/// Whether an overload copy that still shares a variable operand with the
+/// original is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SharedOperand {
+    Keep,
+    /// Resolving it against a default alone would pin the shared variable.
+    Skip,
+}
 
 /// Read current process RSS from /proc/self/statm (Linux). Returns MB, or 0
 /// on non-Linux platforms.
@@ -145,7 +177,7 @@ impl CheckCtx<'_> {
 
         // Pre-allocate TyIds for all names and expressions so they can be
         // referenced before they are inferred (needed for recursive definitions).
-        let len = self.module.names().len() + self.module.exprs().len();
+        let len = self.syntax.module.names().len() + self.syntax.module.exprs().len();
         for _ in 0..len {
             self.new_var();
         }
@@ -171,13 +203,13 @@ impl CheckCtx<'_> {
             }
             // Check memory pressure / cancellation before each SCC group.
             // Partial results (types inferred so far) are still returned.
-            if self.should_bail() {
+            if self.budget.should_bail() {
                 log::warn!("inference bailed out after {i}/{n_groups} SCC groups");
                 break;
             }
             let group_names: Vec<_> = group
                 .iter()
-                .map(|d| self.module[d.name()].text.as_str().to_owned())
+                .map(|d| self.syntax.module[d.name()].text.as_str().to_owned())
                 .collect();
             let group_errors =
                 log_if_slow!(50, self.infer_scc_group(group), |elapsed| log::debug!(
@@ -194,7 +226,7 @@ impl CheckCtx<'_> {
             // Partial inference: only name-level types up to the stop group
             // are needed — no root inference or interpolation validation.
             Vec::new()
-        } else if !self.should_bail() {
+        } else if !self.budget.should_bail() {
             let root_err = log_if_slow!(10, self.infer_root(), |elapsed| log::debug!(
                 "infer_root took {:.1}ms (cache: {}, slots: {}, RSS: {:.0}MB)",
                 elapsed.as_secs_f64() * 1000.0,
@@ -218,44 +250,28 @@ impl CheckCtx<'_> {
         // Convert internal errors and warnings to display-ready diagnostics
         // while we still have access to the TypeStorage for canonicalization.
         // Include deferred errors from lambda error recovery.
-        errors.extend(std::mem::take(&mut self.deferred_errors));
-        let warnings = std::mem::take(&mut self.warnings);
+        errors.extend(std::mem::take(&mut self.diags.deferred_errors));
+        let warnings = std::mem::take(&mut self.diags.warnings);
         let mut diagnostics =
-            diagnostic::errors_to_diagnostics(&errors, &self.types.storage, self.module);
+            diagnostic::errors_to_diagnostics(&errors, &self.types.storage, self.syntax.module);
         diagnostics.extend(diagnostic::warnings_to_diagnostics(&warnings));
         diagnostics.extend(interpolation_diagnostics);
 
-        // Check memory pressure before canonicalization. Canonicalization can
-        // easily double RSS (it creates OutputTy for every expression), so if
-        // we're already using a large fraction of the memory budget, force the
-        // bailed_out path which skips expr-level canonicalization and degrades
-        // name-level types to cheap fallbacks.
-        if !self.bailed_out {
-            if let Some(limit) = self.rss_limit_mb {
-                let rss = rss_mb();
-                if rss > limit {
-                    log::warn!(
-                        "memory pressure before canonicalization: {:.0}MB RSS > {:.0}MB limit, \
-                         skipping expr canonicalization",
-                        rss,
-                        limit,
-                    );
-                    self.bailed_out = true;
-                }
-            }
-        }
+        // Over the memory budget, the bailed-out path skips expr-level
+        // canonicalization and degrades name-level types to cheap fallbacks.
+        self.budget.check_rss_before_canonicalization();
 
         if stop_after_group.is_some() {
             // Force bailed_out so finalize_inference skips expr
             // canonicalization and file_sig_ty computation.
-            self.bailed_out = true;
+            self.budget.force_bail();
         }
 
         // Capture before self is moved into Collector.
-        let bailed_out = self.should_bail();
+        let bailed_out = self.budget.should_bail();
 
         // Cancelled results are discarded; skip canonicalization.
-        if self.cancelled {
+        if self.budget.cancelled() {
             return (
                 InferenceResult::empty(),
                 diagnostics,
@@ -287,14 +303,18 @@ impl CheckCtx<'_> {
     /// types for `typeof` references in type exports without running full
     /// file inference.
     fn infer_root(&mut self) -> Result<(), LocatedError> {
-        let expr_result = log_if_slow!(50, self.infer_expr(self.module.entry_expr), |elapsed| {
-            log::info!(
-                "infer_root: infer_expr {:.1}ms (cache: {}, slots: {})",
-                elapsed.as_secs_f64() * 1000.0,
-                self.types.constrain_cache.len(),
-                self.types.storage.len(),
-            );
-        });
+        let expr_result = log_if_slow!(
+            50,
+            self.infer_expr(self.syntax.module.entry_expr),
+            |elapsed| {
+                log::info!(
+                    "infer_root: infer_expr {:.1}ms (cache: {}, slots: {})",
+                    elapsed.as_secs_f64() * 1000.0,
+                    self.types.constrain_cache.len(),
+                    self.types.storage.len(),
+                );
+            }
+        );
         expr_result?;
         log_if_slow!(50, self.resolve_pending()?, |elapsed| log::info!(
             "infer_root: resolve_pending {:.1}ms (cache: {}, slots: {})",
@@ -316,7 +336,7 @@ impl CheckCtx<'_> {
     /// on the copy, resolved here and then dropped.
     /// Checks the defaults pushed from `start` on: the current lambda's.
     pub(crate) fn check_defaults(&mut self, start: usize) {
-        let pending: Vec<_> = self.pending_defaults.drain(start..).collect();
+        let pending: Vec<_> = self.defaults.pending.drain(start..).collect();
         if pending.is_empty() {
             return;
         }
@@ -337,24 +357,15 @@ impl CheckCtx<'_> {
                 continue;
             };
 
-            let mut cache = std::mem::take(&mut self.extrude_scratch);
-            cache.clear();
-            let saved_floor = std::mem::replace(&mut self.extrude_floor, level);
-            let saved_end = std::mem::replace(&mut self.extrude_end, usize::MAX);
-            self.extrude_upper_only = true;
-
-            let copy = self.extrude_inner(pending.field, Polarity::Negative, &mut cache);
-            overload_copies.extend(self.copy_overloads(&overloads, &mut cache));
-
-            self.extrude_upper_only = false;
-            self.extrude_floor = saved_floor;
-            self.extrude_end = saved_end;
-            self.extrude_scratch = cache;
+            let mut ex = self.begin_extrusion(level, usize::MAX, ExtrudeMode::Requirements);
+            let copy = self.extrude_inner(pending.field, &mut ex);
+            overload_copies.extend(self.copy_overloads(&overloads, &mut ex, SharedOperand::Skip));
+            self.end_extrusion(ex);
 
             let saved = std::mem::replace(&mut self.current_expr, pending.at);
             if let Err(err) = self.constrain_at(pending.default, copy) {
-                self.deferred_errors.push(err);
-                self.failed_defaults.insert(pending.default);
+                self.diags.deferred_errors.push(err);
+                self.defaults.failed.insert(pending.default);
             }
             self.current_expr = saved;
         }
@@ -368,18 +379,20 @@ impl CheckCtx<'_> {
             .collect();
         let saved = std::mem::replace(&mut self.deferred.active, copies);
         if let Err(err) = self.resolve_pending() {
-            self.deferred_errors.push(err);
+            self.diags.deferred_errors.push(err);
         }
         self.deferred.active = saved;
     }
 
-    /// Instances of `overloads` on the copies in `cache`: one per overload
+    /// Instances of `overloads` on the copies made by `ex`: one per overload
     /// with an operand copied, its other operands copied too. A fixed point,
-    /// since copying one overload's operands can bring in another's.
+    /// since copying one overload's operands can bring in another's (chains
+    /// sharing intermediate results, like `(a + b) + (c + d)`).
     fn copy_overloads(
         &mut self,
         overloads: &[PendingOverload],
-        cache: &mut FxHashMap<TyId, TyId>,
+        ex: &mut Extrusion,
+        on_shared: SharedOperand,
     ) -> Vec<PendingOverload> {
         let mut copies = Vec::new();
         let mut done = vec![false; overloads.len()];
@@ -392,25 +405,19 @@ impl CheckCtx<'_> {
                     ret,
                     at_expr,
                 } = ov.constraint;
-                if *done || ![lhs, rhs, ret].iter().any(|id| cache.contains_key(id)) {
+                if *done || ![lhs, rhs, ret].iter().any(|id| ex.cache.contains_key(id)) {
                     continue;
                 }
 
-                let mut copy = |id: TyId, this: &mut Self| match cache.get(&id) {
-                    Some(&fresh) => fresh,
-                    None => this.extrude_inner(id, Polarity::Positive, cache),
-                };
                 let constraint = BinConstraint {
-                    lhs: copy(lhs, self),
-                    rhs: copy(rhs, self),
-                    ret: copy(ret, self),
+                    lhs: self.extrude_inner(lhs, ex),
+                    rhs: self.extrude_inner(rhs, ex),
+                    ret: self.extrude_inner(ret, ex),
                     at_expr,
                 };
                 *done = true;
                 progress = true;
 
-                // An operand left shared (an enclosing scope's var) would
-                // be pinned by resolving against the default alone.
                 let shared = [
                     (lhs, constraint.lhs),
                     (rhs, constraint.rhs),
@@ -418,12 +425,13 @@ impl CheckCtx<'_> {
                 ]
                 .iter()
                 .any(|&(original, copied)| original == copied && self.types.is_var(original));
-                if !shared {
-                    copies.push(PendingOverload {
-                        op: ov.op,
-                        constraint,
-                    });
+                if shared && on_shared == SharedOperand::Skip {
+                    continue;
                 }
+                copies.push(PendingOverload {
+                    op: ov.op,
+                    constraint,
+                });
             }
             if !progress {
                 return copies;
@@ -441,17 +449,17 @@ impl CheckCtx<'_> {
     /// via plain `constrain` rather than `extrude`, causing all call sites to
     /// share the same type variables.
     fn pre_apply_entry_lambda_annotations(&mut self) -> Option<LocatedError> {
-        let Expr::Lambda { pat: Some(pat), .. } = self.module[self.module.entry_expr].clone()
-        else {
+        let module = self.syntax.module;
+        let Expr::Lambda { pat: Some(pat), .. } = &module[module.entry_expr] else {
             return None;
         };
 
         // Determine effective context args: file-level context (tix.toml) or
         // doc comment context (/** context: nixos */) on the entry Lambda.
-        let effective_context = if !self.context_args.is_empty() {
-            Some(Arc::clone(&self.context_args))
+        let effective_context = if !self.inputs.context_args.is_empty() {
+            Some(Arc::clone(&self.inputs.context_args))
         } else {
-            self.resolve_doc_comment_context(self.module.entry_expr)
+            self.resolve_doc_comment_context(self.syntax.module.entry_expr)
         };
 
         for &(name, _default_expr) in pat.fields.iter() {
@@ -489,7 +497,7 @@ impl CheckCtx<'_> {
         let Some(ctx_args) = effective_context else {
             return Ok(());
         };
-        let field_text = self.module[name].text.clone();
+        let field_text = self.syntax.module[name].text.clone();
         let Some(ctx_ty) = ctx_args.get(&field_text).cloned() else {
             return Ok(());
         };
@@ -528,13 +536,7 @@ impl CheckCtx<'_> {
 
     /// A fresh instance of `scheme`.
     pub(crate) fn instantiate_scheme(&mut self, scheme: PolyTy) -> TyId {
-        self.extrude_above(
-            scheme.ty,
-            scheme.level,
-            scheme.end,
-            Polarity::Positive,
-            None,
-        )
+        self.extrude_above(scheme.ty, scheme.level, scheme.end, None)
     }
 
     /// Bind `name` to its inferred value: link the name slot and apply its
@@ -757,10 +759,11 @@ impl CheckCtx<'_> {
                 &self.types.storage,
                 root,
                 Polarity::Positive,
-                &mut self.early_equiv,
+                &mut self.display.early_equiv,
             );
             let simplified = simplify(&mut arena, ty);
-            self.early_canonical
+            self.display
+                .early_canonical
                 .insert(name_id, (Arc::new(arena), simplified));
         }
 
@@ -773,11 +776,11 @@ impl CheckCtx<'_> {
         // polarities within the function type, triggering co-occurring variable
         // detection.
         for def in group {
-            let expr = self.module[def.expr()].clone();
-            let Expr::Lambda { pat: Some(pat), .. } = &expr else {
+            let module = self.syntax.module;
+            let Expr::Lambda { pat: Some(pat), .. } = &module[def.expr()] else {
                 continue;
             };
-            let Some((func_arena, func_ty)) = self.early_canonical.get(def.name()) else {
+            let Some((func_arena, func_ty)) = self.display.early_canonical.get(def.name()) else {
                 continue;
             };
             let func_arena = Arc::clone(func_arena);
@@ -788,9 +791,10 @@ impl CheckCtx<'_> {
             };
             for &(opt_name, _default) in pat.fields.iter() {
                 let Some(name_id) = opt_name else { continue };
-                let field_text = &self.module[name_id].text;
+                let field_text = &self.syntax.module[name_id].text;
                 if let Some(&field_tyref) = field_types.get(field_text) {
-                    self.early_canonical
+                    self.display
+                        .early_canonical
                         .insert(name_id, (Arc::clone(&func_arena), field_tyref));
                 }
             }
@@ -816,7 +820,7 @@ impl CheckCtx<'_> {
         let infer_start = std::time::Instant::now();
 
         for def in group {
-            if self.should_bail() {
+            if self.budget.should_bail() {
                 break;
             }
 
@@ -838,7 +842,7 @@ impl CheckCtx<'_> {
             let name_id = def.name();
             log::trace!(
                 "  def '{}': infer_expr {:.1}ms",
-                self.module[name_id].text,
+                self.syntax.module[name_id].text,
                 def_start.elapsed().as_secs_f64() * 1000.0,
             );
 
@@ -875,30 +879,17 @@ impl CheckCtx<'_> {
     // When referencing a polymorphic name, we "extrude" its type to the current
     // level. Variables at a deeper level get fresh copies at the current level,
     // with appropriate subtyping constraints linking them to the original.
-    // The `polarity` parameter tracks variance: positive = output/covariant,
-    // negative = input/contravariant.
 
-    pub fn extrude(
-        &mut self,
-        ty_id: TyId,
-        polarity: Polarity,
-        name: Option<lang_ast::NameId>,
-    ) -> TyId {
+    pub fn extrude(&mut self, ty_id: TyId) -> TyId {
         let floor = self.types.storage.current_level;
-        self.extrude_above(ty_id, floor, usize::MAX, polarity, name)
+        self.extrude_above(ty_id, floor, usize::MAX, None)
     }
 
     /// Instantiate a generalized name: a copy of its scheme's quantified
     /// variables. `None` if the name is not generalized yet.
     pub(crate) fn instantiate_name(&mut self, name: lang_ast::NameId) -> Option<TyId> {
         let poly = *self.poly_type_env.get(name)?;
-        Some(self.extrude_above(
-            poly.ty,
-            poly.level,
-            poly.end,
-            Polarity::Positive,
-            Some(name),
-        ))
+        Some(self.extrude_above(poly.ty, poly.level, poly.end, Some(name)))
     }
 
     /// A copy of the field at `keys` in `name`'s scheme, and how many keys it
@@ -928,7 +919,7 @@ impl CheckCtx<'_> {
             return None;
         }
 
-        let copy = self.extrude_above(field, poly.level, poly.end, Polarity::Positive, None);
+        let copy = self.extrude_above(field, poly.level, poly.end, None);
         Some((copy, depth))
     }
 
@@ -944,136 +935,61 @@ impl CheckCtx<'_> {
     }
 
     /// Extrude copying the variables at or above `floor`, and of their upper
-    /// bounds those allocated before `end`.
+    /// bounds those allocated before `end`. Instantiating `name` also copies
+    /// the overloads carried under it that the copy reaches: only those, so
+    /// growth stays O(N) instead of O(3^N) when many groups carry overloads.
     fn extrude_above(
         &mut self,
         ty_id: TyId,
         floor: u32,
         end: usize,
-        polarity: Polarity,
         name: Option<lang_ast::NameId>,
     ) -> TyId {
-        // Reuse one scratch map across calls — extrude runs per reference,
-        // and a fresh 64-slot map each time showed up in profiles.
-        let mut cache = std::mem::take(&mut self.extrude_scratch);
-        cache.clear();
-        let saved_floor = std::mem::replace(&mut self.extrude_floor, floor);
-        let saved_end = std::mem::replace(&mut self.extrude_end, end);
-        let result = self.extrude_with_cache(ty_id, polarity, name, &mut cache);
-        self.extrude_floor = saved_floor;
-        self.extrude_end = saved_end;
-        self.extrude_scratch = cache;
-        result
-    }
+        let mut ex = self.begin_extrusion(floor, end, ExtrudeMode::Instance);
+        let result = self.extrude_inner(ty_id, &mut ex);
 
-    fn extrude_with_cache(
-        &mut self,
-        ty_id: TyId,
-        polarity: Polarity,
-        name: Option<lang_ast::NameId>,
-        cache: &mut FxHashMap<TyId, TyId>,
-    ) -> TyId {
-        let result = self.extrude_inner(ty_id, polarity, cache);
-
-        // Re-instantiate deferred overloads for the name being instantiated.
-        // Only overloads carried under this name are scanned — this keeps
-        // growth O(N) instead of O(3^N) when many SCC groups carry overloads.
-        //
-        // When at least one operand of a deferred overload was extruded, we need
-        // a fresh copy of the entire overload for this call site. For operand
-        // vars already in the extrude cache (at either polarity), we use the
-        // cached fresh copy. For operand vars NOT in the cache (e.g. Select
-        // result vars connected only via bounds, not via structural type), we
-        // extrude them explicitly to create per-call-site copies.
-        //
-        // We use a fixed-point loop because extruding one overload's operands
-        // may add new entries to the cache, which then makes other overloads
-        // eligible for re-instantiation (e.g. when overload chains share
-        // intermediate result vars like `(a + b) + (c + d)`).
-        let Some(name_id) = name else {
-            return result;
-        };
-        let Some(carried) = self.deferred.carried.get(&name_id) else {
-            return result;
-        };
-        let num_carried = carried.len();
-        let mut processed = vec![false; num_carried];
-        loop {
-            let mut made_progress = false;
-
-            for (i, done) in processed.iter_mut().enumerate() {
-                if *done {
-                    continue;
-                }
-
-                // Extract fields by index to avoid holding a borrow on self.deferred
-                // while calling &mut self methods below.
-                let carried = &self.deferred.carried[&name_id];
-                let ov_lhs = carried[i].constraint.lhs;
-                let ov_rhs = carried[i].constraint.rhs;
-                let ov_ret = carried[i].constraint.ret;
-                let ov_op = carried[i].op;
-                let ov_at = carried[i].constraint.at_expr;
-
-                let any_extruded = cache.contains_key(&ov_lhs)
-                    || cache.contains_key(&ov_rhs)
-                    || cache.contains_key(&ov_ret);
-
-                if any_extruded {
-                    // For each operand, use the cached fresh var if available,
-                    // otherwise extrude it now in positive polarity.
-                    let get_or_extrude =
-                        |id: TyId, this: &mut Self, cache: &mut FxHashMap<TyId, TyId>| -> TyId {
-                            if let Some(&fresh) = cache.get(&id) {
-                                fresh
-                            } else {
-                                this.extrude_inner(id, Polarity::Positive, cache)
-                            }
-                        };
-
-                    let new_lhs = get_or_extrude(ov_lhs, self, cache);
-                    let new_rhs = get_or_extrude(ov_rhs, self, cache);
-                    let new_ret = get_or_extrude(ov_ret, self, cache);
-
-                    self.deferred
-                        .active
-                        .push(super::PendingConstraint::Overload(PendingOverload {
-                            op: ov_op,
-                            constraint: BinConstraint {
-                                lhs: new_lhs,
-                                rhs: new_rhs,
-                                ret: new_ret,
-                                at_expr: ov_at,
-                            },
-                        }));
-
-                    *done = true;
-                    made_progress = true;
-                }
-            }
-
-            if !made_progress {
-                break;
-            }
+        // Taken out while copying, which needs `&mut self`.
+        let carried = name.and_then(|name| {
+            let overloads = std::mem::take(self.deferred.carried.get_mut(&name)?);
+            Some((name, overloads))
+        });
+        if let Some((name, overloads)) = carried {
+            let copies = self.copy_overloads(&overloads, &mut ex, SharedOperand::Keep);
+            self.deferred.carried.insert(name, overloads);
+            let copies = copies.into_iter().map(super::PendingConstraint::Overload);
+            self.deferred.active.extend(copies);
         }
 
+        self.end_extrusion(ex);
         result
     }
 
-    fn extrude_inner(
-        &mut self,
-        ty_id: TyId,
-        polarity: Polarity,
-        cache: &mut FxHashMap<TyId, TyId>,
-    ) -> TyId {
-        if let Some(&cached) = cache.get(&ty_id) {
+    fn begin_extrusion(&mut self, floor: u32, end: usize, mode: ExtrudeMode) -> Extrusion {
+        // Reuse one scratch map across calls — extrude runs per reference,
+        // and a fresh 64-slot map each time showed up in profiles.
+        let mut cache = std::mem::take(&mut self.scratch.extrude);
+        cache.clear();
+        Extrusion {
+            floor,
+            end,
+            mode,
+            cache,
+        }
+    }
+
+    fn end_extrusion(&mut self, ex: Extrusion) {
+        self.scratch.extrude = ex.cache;
+    }
+
+    fn extrude_inner(&mut self, ty_id: TyId, ex: &mut Extrusion) -> TyId {
+        if let Some(&cached) = ex.cache.get(&ty_id) {
             return cached;
         }
 
         // Bail out early if memory pressure was detected. Return the original
         // type as-is — extrusion results will be incomplete but we avoid
         // spending unbounded time in the bounds-copying loop.
-        if self.bailed_out {
+        if self.budget.bailed_out() {
             return ty_id;
         }
 
@@ -1081,14 +997,14 @@ impl CheckCtx<'_> {
         // types / primitives, no type variables), it can never change during
         // extrusion regardless of level. Skip it in O(1).
         if self.types.variable_free.contains(&ty_id) {
-            cache.insert(ty_id, ty_id);
+            ex.cache.insert(ty_id, ty_id);
             return ty_id;
         }
 
         // Fast path: non-polymorphic variables (at or below current level) and
         // primitive/TyVar concrete types are returned as-is without cloning.
         match self.types.storage.get(ty_id) {
-            TypeEntry::Variable(v) if v.level < self.extrude_floor => {
+            TypeEntry::Variable(v) if v.level < ex.floor => {
                 return ty_id;
             }
             TypeEntry::Concrete(
@@ -1103,261 +1019,75 @@ impl CheckCtx<'_> {
 
         // Guard against stack overflow on deeply nested type graphs.
         lang_ast::stack::with_stack(|| {
-            // For polymorphic variables and structural concrete types, clone to
-            // release the borrow on storage before calling &mut self methods.
+            // Polymorphic variables: the fast path above returned the rest.
+            if self.types.storage.get_var(ty_id).is_some() {
+                return self.extrude_var(ty_id, ex);
+            }
+
+            // Clone to release the borrow on storage before calling &mut
+            // self methods.
             let entry = self.types.storage.get(ty_id).clone();
 
             match entry {
-                TypeEntry::Variable(ref v) if v.level >= self.extrude_floor => {
-                    // This variable was bound at a deeper level — it's polymorphic.
-                    // However, if it has been pinned to a concrete type (has the same
-                    // concrete type as both a direct lower and upper bound), it was
-                    // fully resolved by e.g. overload resolution. Extrude the concrete
-                    // type instead of creating a fresh variable, to avoid losing the
-                    // resolved type information.
-                    if let Some(pinned) = self.types.find_pinned_concrete(v) {
-                        // Insert into cache so deferred overload re-instantiation
-                        // can find this var was extruded.
-                        let concrete_id = self.alloc_concrete(pinned);
-                        let result = self.extrude_inner(concrete_id, polarity, cache);
-                        cache.insert(ty_id, result);
-                        return result;
+                TypeEntry::Variable(_) => unreachable!("handled above"),
+                TypeEntry::Concrete(mut ty) => {
+                    // Lambda, AttrSet and Named can close a cycle (compaction
+                    // pins variables of recursive types, e.g. `let self = {
+                    // pkgs = self // { ... }; }` or a recursive alias's
+                    // placeholder): a placeholder in the cache breaks it.
+                    let placeholder =
+                        matches!(ty, Ty::Lambda { .. } | Ty::AttrSet(_) | Ty::Named(..)).then(
+                            || {
+                                let placeholder = self.new_var();
+                                ex.cache.insert(ty_id, placeholder);
+                                placeholder
+                            },
+                        );
+
+                    // A default that failed its definition check is dropped
+                    // (see `failed_defaults`).
+                    let mut changed = false;
+                    if let Ty::AttrSet(attr) = &mut ty {
+                        if attr
+                            .defaults()
+                            .any(|(_, d)| self.defaults.failed.contains(d))
+                        {
+                            attr.extras = attr
+                                .extras
+                                .filter_map(|&d| d, |d| !self.defaults.failed.contains(d));
+                            changed = true;
+                        }
                     }
 
-                    // Truly polymorphic — create a fresh variable at the current level.
-                    let lower = v.lower_bounds.clone();
-                    let upper = v.upper_bounds.clone();
-                    let fresh = self.new_var();
-                    cache.insert(ty_id, fresh);
-                    self.freshen_var(ty_id, fresh, lower, upper, cache);
+                    // Children are copied in place. Copying through Inter
+                    // is what makes narrowing survive generalization:
+                    // Inter(α, ¬T) extrudes to Inter(α', ¬T').
+                    ty.for_each_child_mut(|child| {
+                        let copy = self.extrude_inner(*child, ex);
+                        changed |= copy != *child;
+                        *child = copy;
+                    });
 
-                    fresh
-                }
-                TypeEntry::Variable(_) => {
-                    // Non-polymorphic variables are handled by the fast path above.
-                    unreachable!()
-                }
-                TypeEntry::Concrete(ty) => {
-                    // Short-circuit optimisation: after recursing into children,
-                    // if every child TyId is unchanged we reuse the original
-                    // node instead of allocating a copy. Concrete types are
-                    // immutable in TypeStorage so sharing is safe — only type
-                    // *variables* need fresh copies for polymorphism.
-                    //
-                    // Macros for the two mechanical patterns that repeat across
-                    // most Ty variant arms:
-                    //
-                    //   extrude_single!(child, polarity, rebuild) — List, Neg, Named
-                    //   extrude_binary!(a, b, rebuild)            — Inter, Union
-
-                    /// Extrude a single-child type. If the child is unchanged,
-                    /// reuse the original node; otherwise rebuild with the new child.
-                    macro_rules! extrude_single {
-                        ($child:expr, $pol:expr, |$e:ident| $rebuild:expr) => {{
-                            let $e = self.extrude_inner($child, $pol, cache);
-                            if $e == $child {
-                                return self.extrude_reuse(ty_id, cache);
-                            }
-                            self.alloc_concrete($rebuild)
-                        }};
+                    // Short-circuit: with every child unchanged, reuse the
+                    // original node. Concrete types are immutable in
+                    // TypeStorage, so sharing is safe; only type *variables*
+                    // need fresh copies for polymorphism.
+                    if !changed {
+                        return self.extrude_reuse(ty_id, &mut ex.cache);
                     }
+                    let result = self.alloc_concrete(ty);
 
-                    /// Extrude a two-child type (both covariant). If both children
-                    /// are unchanged, reuse the original; otherwise rebuild.
-                    macro_rules! extrude_binary {
-                        ($a:expr, $b:expr, |$ea:ident, $eb:ident| $rebuild:expr) => {{
-                            let $ea = self.extrude_inner($a, polarity, cache);
-                            let $eb = self.extrude_inner($b, polarity, cache);
-                            if $ea == $a && $eb == $b {
-                                return self.extrude_reuse(ty_id, cache);
-                            }
-                            self.alloc_concrete($rebuild)
-                        }};
+                    // Link the placeholder to the result, so recursive
+                    // references through it resolve to the copy. Cannot fail:
+                    // both are fresh in this extrusion pass.
+                    if let Some(placeholder) = placeholder {
+                        self.constrain(result, placeholder).expect(
+                            "extrude placeholder link: fresh copy and placeholder cannot conflict",
+                        );
+                        self.constrain(placeholder, result).expect(
+                            "extrude placeholder link: fresh copy and placeholder cannot conflict",
+                        );
                     }
-
-                    let result = match ty {
-                        Ty::Lambda { param, body } => {
-                            // Insert a placeholder to handle recursive types.
-                            let placeholder = self.new_var();
-                            cache.insert(ty_id, placeholder);
-
-                            let p = self.extrude_inner(param, polarity.flip(), cache);
-                            let b = self.extrude_inner(body, polarity, cache);
-
-                            if p == param && b == body {
-                                // Nothing changed — reuse original. Overwrite
-                                // the placeholder so later cache hits return
-                                // the original, and remove the orphaned var.
-                                return self.extrude_reuse(ty_id, cache);
-                            }
-
-                            let result = self.alloc_concrete(Ty::Lambda { param: p, body: b });
-
-                            // Link placeholder to result. Cannot fail:
-                            // both sides are freshly allocated in the same
-                            // extrusion pass, so no type mismatch is possible.
-                            // Propagating Result would require changing
-                            // extrude_inner's signature (and all callers) from
-                            // TyId to Result<TyId, _>.
-                            self.constrain(result, placeholder).expect(
-                                "extrude placeholder link: fresh lambda and placeholder cannot conflict",
-                            );
-                            self.constrain(placeholder, result).expect(
-                                "extrude placeholder link: fresh lambda and placeholder cannot conflict",
-                            );
-
-                            result
-                        }
-                        Ty::List(elem) => {
-                            extrude_single!(elem, polarity, |e| Ty::List(e))
-                        }
-                        Ty::AttrSet(attr) => {
-                            // Insert a placeholder to handle self-referential
-                            // attrsets. After compact_scc_graph pins a variable
-                            // that appeared in a recursive `let self = { pkgs =
-                            // self // { ... }; }` pattern, the concrete type
-                            // references itself. Without a placeholder, extrusion
-                            // would infinite-loop. Same approach as Lambda above.
-                            let placeholder = self.new_var();
-                            cache.insert(ty_id, placeholder);
-
-                            let mut changed = false;
-                            let new_fields: std::collections::BTreeMap<smol_str::SmolStr, TyId> =
-                                attr.fields
-                                    .iter()
-                                    .map(|(k, &v)| {
-                                        let e = self.extrude_inner(v, polarity, cache);
-                                        if e != v {
-                                            changed = true;
-                                        }
-                                        (k.clone(), e)
-                                    })
-                                    .collect();
-                            let new_dyn = attr.dyn_ty.map(|d| {
-                                let e = self.extrude_inner(d, polarity, cache);
-                                if e != d {
-                                    changed = true;
-                                }
-                                e
-                            });
-                            // A default flows into its field: opposite polarity
-                            // to the record, like a lambda param. One that
-                            // failed its definition check is dropped (see
-                            // `failed_defaults`).
-                            let kept: Vec<_> = attr
-                                .defaults()
-                                .filter(|(_, v)| !self.failed_defaults.contains(v))
-                                .map(|(k, &v)| (k.clone(), v))
-                                .collect();
-                            changed |= kept.len() != attr.defaults().count();
-                            let new_defaults: std::collections::BTreeMap<smol_str::SmolStr, TyId> =
-                                kept.into_iter()
-                                    .map(|(k, v)| {
-                                        let e = self.extrude_inner(v, polarity.flip(), cache);
-                                        if e != v {
-                                            changed = true;
-                                        }
-                                        (k, e)
-                                    })
-                                    .collect();
-                            if !changed {
-                                return self.extrude_reuse(ty_id, cache);
-                            }
-                            let result = self.alloc_concrete(Ty::AttrSet(AttrSetTy {
-                                fields: new_fields,
-                                dyn_ty: new_dyn,
-                                open: attr.open,
-                                extras: lang_ty::Extras::new(
-                                    attr.optional_fields().clone(),
-                                    new_defaults,
-                                ),
-                            }));
-
-                            // Link placeholder to result so any recursive
-                            // references through the placeholder resolve to
-                            // the actual extruded attrset. Cannot fail: both
-                            // sides are freshly allocated in the same extrusion
-                            // pass, so no type mismatch is possible. Propagating
-                            // Result would require changing extrude_inner's
-                            // signature (and all callers) from TyId to
-                            // Result<TyId, _>.
-                            self.constrain(result, placeholder).expect(
-                                "extrude placeholder link: fresh attrset and placeholder cannot conflict",
-                            );
-                            self.constrain(placeholder, result).expect(
-                                "extrude placeholder link: fresh attrset and placeholder cannot conflict",
-                            );
-
-                            result
-                        }
-                        // Primitives and TyVar are handled by the fast path above.
-                        Ty::Primitive(_) | Ty::StrLit(_) | Ty::TyVar(_) => unreachable!(),
-                        // Negation flips polarity, same as Lambda param.
-                        Ty::Neg(inner) => {
-                            extrude_single!(inner, polarity.flip(), |e| Ty::Neg(e))
-                        }
-                        // The asserted type is copied at the predicate's own
-                        // polarity; each instantiation gets its own field vars.
-                        Ty::Pred(asserted) => {
-                            extrude_single!(asserted, polarity, |e| Ty::Pred(e))
-                        }
-                        // Intersection and Union: covariant — polarity preserved.
-                        // This is what makes narrowing survive generalization:
-                        // Inter(α, ¬T) extrudes to Inter(α', ¬T') where α' is
-                        // the fresh call-site copy.
-                        Ty::Inter(a, b) => {
-                            extrude_binary!(a, b, |ea, eb| Ty::Inter(ea, eb))
-                        }
-                        Ty::Union(a, b) => {
-                            extrude_binary!(a, b, |ea, eb| Ty::Union(ea, eb))
-                        }
-                        // `src` is covariant; the mapper is applied like a
-                        // function at the Map's own polarity.
-                        Ty::Map { src, mapper, mods } => {
-                            extrude_binary!(src, mapper, |es, em| Ty::Map {
-                                src: es,
-                                mapper: em,
-                                mods
-                            })
-                        }
-                        // Arguments at the operator's polarity, like Map.
-                        Ty::KeyOp(op) => {
-                            let extruded = op.map(|&arg| self.extrude_inner(arg, polarity, cache));
-                            if extruded == op {
-                                return self.extrude_reuse(ty_id, cache);
-                            }
-                            self.alloc_concrete(Ty::KeyOp(extruded))
-                        }
-                        Ty::Named(name, inner) => {
-                            // Every recursive-alias cycle passes through a
-                            // Named node (see `intern_alias_ref`). Once
-                            // compaction pins the knot-tying placeholder, a
-                            // cycle like `[ IntTree | int ]` has no lambda or
-                            // attrset to break it, so Named needs its own
-                            // placeholder.
-                            let placeholder = self.new_var();
-                            cache.insert(ty_id, placeholder);
-
-                            let e = self.extrude_inner(inner, polarity, cache);
-                            if e == inner {
-                                return self.extrude_reuse(ty_id, cache);
-                            }
-
-                            let result = self.alloc_concrete(Ty::Named(name, e));
-                            self.constrain(result, placeholder).expect(
-                                "extrude placeholder link: fresh named and placeholder cannot conflict",
-                            );
-                            self.constrain(placeholder, result).expect(
-                                "extrude placeholder link: fresh named and placeholder cannot conflict",
-                            );
-                            result
-                        }
-                        // Frozen types are ground (no variables) — handled by the
-                        // fast path above.
-                        Ty::Frozen(_) => {
-                            unreachable!("Frozen should be caught by variable_free fast path")
-                        }
-                    };
 
                     // A copy of a default value is still a default value.
                     if self.types.storage.is_default_value(ty_id) {
@@ -1367,12 +1097,44 @@ impl CheckCtx<'_> {
                     // Cache changed concrete types so repeated visits to the
                     // same TyId (from structural sharing) don't re-traverse
                     // the whole subtree. Safe because extrude_inner is
-                    // deterministic for a given (ty_id, polarity, cache) triple.
-                    cache.insert(ty_id, result);
+                    // deterministic for a given (ty_id, cache) pair.
+                    ex.cache.insert(ty_id, result);
                     result
                 }
             }
         })
+    }
+
+    /// Extrude a polymorphic variable: a fresh copy of it, or the type it
+    /// is pinned to.
+    fn extrude_var(&mut self, ty_id: TyId, ex: &mut Extrusion) -> TyId {
+        let TypeEntry::Variable(v) = self.types.storage.get(ty_id) else {
+            unreachable!("extrude_var called on a concrete type")
+        };
+        // Links to this scheme's earlier copies don't count (see
+        // `freshen_var`).
+        let upper = self.types.storage.upper_bounds_below(ty_id, ex.end);
+
+        // If it has been pinned to a concrete type (has the same concrete
+        // type as both a direct lower and upper bound), it was fully resolved
+        // by e.g. overload resolution. Extrude the concrete type instead of
+        // creating a fresh variable, to avoid losing the resolved type.
+        if let Some(pinned) = self.types.pinned_prim(&v.lower_bounds, upper) {
+            // Insert into cache so deferred overload re-instantiation
+            // can find this var was extruded.
+            let concrete_id = self.alloc_concrete(pinned);
+            let result = self.extrude_inner(concrete_id, ex);
+            ex.cache.insert(ty_id, result);
+            return result;
+        }
+
+        // Truly polymorphic — create a fresh variable at the current level.
+        let lower = v.lower_bounds.clone();
+        let upper = upper.into();
+        let fresh = self.new_var();
+        ex.cache.insert(ty_id, fresh);
+        self.freshen_var(ty_id, fresh, lower, upper, ex);
+        fresh
     }
 
     /// Mark a concrete type as unchanged during extrusion: cache it as
@@ -1399,32 +1161,34 @@ impl CheckCtx<'_> {
     /// `x <: original` is recorded only on `x`'s side. Links are not copied
     /// into later copies, which would make each use site feed the others.
     /// Once a scheme's group is done, constraints only add lower bounds to
-    /// its variables, so the upper bounds allocated after it are links.
+    /// its variables, so the upper bounds allocated after it are links. The
+    /// caller leaves those out up front (`upper_bounds_below`), so n uses
+    /// don't each rescan the links of all earlier ones.
     fn freshen_var(
         &mut self,
         original: TyId,
         fresh: TyId,
         lower: smallvec::SmallVec<[TyId; 4]>,
         upper: smallvec::SmallVec<[TyId; 4]>,
-        cache: &mut FxHashMap<TyId, TyId>,
+        ex: &mut Extrusion,
     ) {
-        if !self.extrude_upper_only {
+        if ex.mode == ExtrudeMode::Instance {
             for bound in lower {
-                let extruded = self.extrude_inner(bound, Polarity::Positive, cache);
+                let extruded = self.extrude_inner(bound, ex);
                 self.types.storage.add_lower_bound(fresh, extruded);
             }
         }
 
         for bound in upper {
-            if usize::from(bound) >= self.extrude_end {
+            if usize::from(bound) >= ex.end {
                 continue;
             }
-            let extruded = self.extrude_inner(bound, Polarity::Negative, cache);
+            let extruded = self.extrude_inner(bound, ex);
             self.types.storage.add_upper_bound(fresh, extruded);
         }
 
-        if !self.extrude_upper_only {
-            self.types.storage.add_upper_bound(original, fresh);
+        if ex.mode == ExtrudeMode::Instance {
+            self.types.storage.add_link(original, fresh);
         }
     }
 
@@ -1445,7 +1209,7 @@ impl CheckCtx<'_> {
         // Fixed-point loop: keep trying until no more progress.
         let mut iterations = 0;
         loop {
-            if self.should_bail() {
+            if self.budget.should_bail() {
                 break;
             }
 
@@ -1900,7 +1664,7 @@ impl CheckCtx<'_> {
             self.raise_slot(self.ty_for_expr(expr));
 
             let mut names = Vec::new();
-            match &self.module[expr] {
+            match &self.syntax.module[expr] {
                 Expr::Lambda { param, pat, .. } => {
                     names.extend(*param);
                     let fields = pat.iter().flat_map(|p| p.fields.iter());
@@ -1917,7 +1681,7 @@ impl CheckCtx<'_> {
 
             // Collect child ExprIds (all Copy) to avoid cloning the full Expr.
             let mut children = Vec::new();
-            self.module[expr].walk_child_exprs(|child| children.push(child));
+            self.syntax.module[expr].walk_child_exprs(|child| children.push(child));
             for child in children {
                 self.lift_expr_slots(child);
             }
@@ -1979,7 +1743,7 @@ impl CheckCtx<'_> {
     /// Lower to `level` the variables above it reachable from `roots`
     /// through bounds and type structure.
     fn lower_escaped(&mut self, roots: impl IntoIterator<Item = TyId>, level: u32) {
-        let (mut stack, mut seen) = std::mem::take(&mut self.escape_scratch);
+        let (stack, seen) = &mut self.scratch.escape;
         stack.extend(roots);
 
         while let Some(ty) = stack.pop() {
@@ -1998,28 +1762,10 @@ impl CheckCtx<'_> {
             let TypeEntry::Concrete(concrete) = self.types.storage.get(ty) else {
                 continue;
             };
-            match concrete {
-                Ty::Lambda { param, body } => stack.extend([*param, *body]),
-                Ty::List(inner) | Ty::Neg(inner) | Ty::Pred(inner) | Ty::Named(_, inner) => {
-                    stack.push(*inner)
-                }
-                Ty::AttrSet(attr) => {
-                    stack.extend(attr.fields.values().copied());
-                    stack.extend(attr.dyn_ty);
-                    stack.extend(attr.defaults().map(|(_, v)| v).copied());
-                }
-                Ty::Union(a, b)
-                | Ty::Inter(a, b)
-                | Ty::Map {
-                    src: a, mapper: b, ..
-                } => stack.extend([*a, *b]),
-                Ty::KeyOp(op) => stack.extend(op.args().copied()),
-                Ty::Primitive(_) | Ty::StrLit(_) | Ty::TyVar(_) | Ty::Frozen(_) => {}
-            }
+            concrete.for_each_child(|child| stack.push(child));
         }
 
         seen.clear();
-        self.escape_scratch = (stack, seen);
     }
 
     /// Walk the type graph reachable from `ty_id` and lift any variables
@@ -2074,46 +1820,7 @@ impl CheckCtx<'_> {
         // Concrete type — clone and recurse into children.
         let entry = self.types.storage.get(ty_id).clone();
         if let TypeEntry::Concrete(ty) = entry {
-            match ty {
-                Ty::Lambda { param, body } => {
-                    self.lift_reachable_vars_inner(param, visited);
-                    self.lift_reachable_vars_inner(body, visited);
-                }
-                Ty::List(elem) => {
-                    self.lift_reachable_vars_inner(elem, visited);
-                }
-                Ty::AttrSet(ref attr) => {
-                    for &field_ty in attr.fields.values() {
-                        self.lift_reachable_vars_inner(field_ty, visited);
-                    }
-                    if let Some(dyn_ty) = attr.dyn_ty {
-                        self.lift_reachable_vars_inner(dyn_ty, visited);
-                    }
-                    for &default in attr.defaults().map(|(_, v)| v) {
-                        self.lift_reachable_vars_inner(default, visited);
-                    }
-                }
-                Ty::Union(a, b)
-                | Ty::Inter(a, b)
-                | Ty::Map {
-                    src: a, mapper: b, ..
-                } => {
-                    self.lift_reachable_vars_inner(a, visited);
-                    self.lift_reachable_vars_inner(b, visited);
-                }
-                Ty::Neg(inner) | Ty::Pred(inner) => {
-                    self.lift_reachable_vars_inner(inner, visited);
-                }
-                Ty::KeyOp(ref op) => {
-                    for &arg in op.args() {
-                        self.lift_reachable_vars_inner(arg, visited);
-                    }
-                }
-                Ty::Named(_, inner) => {
-                    self.lift_reachable_vars_inner(inner, visited);
-                }
-                Ty::Primitive(_) | Ty::StrLit(_) | Ty::TyVar(_) | Ty::Frozen(_) => {}
-            }
+            ty.for_each_child(|child| self.lift_reachable_vars_inner(child, visited));
         }
     }
 
@@ -2131,7 +1838,7 @@ impl CheckCtx<'_> {
 
         let mut diagnostics = Vec::new();
 
-        for (_, expr) in self.module.exprs() {
+        for (_, expr) in self.syntax.module.exprs() {
             let parts = match expr {
                 Expr::StringInterpolation(parts) | Expr::PathInterpolation(parts) => parts,
                 _ => continue,

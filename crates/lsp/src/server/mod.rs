@@ -49,11 +49,11 @@ use serde::de::DeserializeOwned;
 
 use crate::config::{DiagnosticsConfig, TixConfig};
 use crate::db::TixDatabase;
-use crate::project_config::{rooted, ProjectConfig};
-use crate::store_stubs::GeneratedStubs;
 use handlers::{uri_to_path, Ctx};
 use pull_diags::{PullState, Scope};
 use scheduler::{guarded, Failure, Lane, Pool};
+use tix_project::config::{rooted, ProjectConfig};
+use tix_project::store_stubs::GeneratedStubs;
 
 /// `workspace/executeCommand`: canonical paths of files whose full check
 /// result is in memory.
@@ -355,13 +355,13 @@ impl Server {
     /// Find and load tix.toml from the workspace root upwards.
     fn load_project(&self) -> Option<Project> {
         let root = self.root.as_ref()?;
-        let Some(path) = crate::project_config::find_config(root) else {
+        let Some(path) = tix_project::config::find_config(root) else {
             log::info!("No tix.toml found");
             return None;
         };
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
 
-        let config = match crate::project_config::load_config(&path) {
+        let config = match tix_project::config::load_config(&path) {
             Ok(config) => config,
             Err(e) => {
                 log::warn!("Failed to load {}: {e}", path.display());
@@ -399,8 +399,8 @@ impl Server {
         let tasks = self.tasks.clone();
         std::thread::spawn(move || {
             log::info!("Starting runtime stub generation...");
-            let result =
-                crate::store_stubs::generate_stubs(&gen_config, &dir).map_err(|e| e.to_string());
+            let result = tix_project::store_stubs::generate_stubs(&gen_config, &dir)
+                .map_err(|e| e.to_string());
             let _ = tasks.send(Task::StubsGenerated(result));
         });
     }
@@ -417,7 +417,7 @@ impl Server {
         }
 
         for path in &self.editor.stubs {
-            if let Err(e) = crate::load_stubs(&mut registry, path) {
+            if let Err(e) = tix_project::load_stubs(&mut registry, path) {
                 log::warn!("Failed to load config stubs from {}: {e}", path.display());
             }
         }
@@ -425,7 +425,7 @@ impl Server {
         if let Some(project) = &self.project {
             for stub in project.config.stubs.paths() {
                 let path = project.dir.join(stub);
-                if let Err(e) = crate::load_stubs(&mut registry, &path) {
+                if let Err(e) = tix_project::load_stubs(&mut registry, &path) {
                     log::warn!("Failed to load config stub '{}': {e}", path.display());
                 }
             }

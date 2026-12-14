@@ -127,6 +127,21 @@ pub const SCENARIOS: &[Scenario] = &[
         },
     },
     Scenario {
+        name: "poly_reuse",
+        base: CHEAP_BASE,
+        build: |n| format!("let f = x: x; in {}", attrs(n, |i| format!("f {i}"))),
+    },
+    Scenario {
+        name: "poly_reuse_curried",
+        base: CHEAP_BASE,
+        build: |n| {
+            format!(
+                "let f = x: y: x; in {}",
+                attrs(n, |i| format!("f {i} \"s\""))
+            )
+        },
+    },
+    Scenario {
         name: "wide_param_selects",
         base: CHEAP_BASE,
         build: |n| {
@@ -146,4 +161,10 @@ fn record(n: usize) -> String {
 fn list(n: usize, item: impl Fn(usize) -> String) -> String {
     let items: Vec<String> = (0..n).map(item).collect();
     format!("[ {} ]", items.join(" "))
+}
+
+/// `{ a0 = value(0); ... }` with `n` fields.
+fn attrs(n: usize, value: impl Fn(usize) -> String) -> String {
+    let fields: String = (0..n).map(|i| format!("a{i} = {}; ", value(i))).collect();
+    format!("{{ {fields}}}")
 }

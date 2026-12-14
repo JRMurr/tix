@@ -74,6 +74,22 @@ pub struct TixDiagnostic {
     pub kind: TixDiagnosticKind,
 }
 
+impl TixDiagnostic {
+    /// Where the diagnostic points: its own span, a duplicate key's second
+    /// definition, or else its expression's.
+    pub fn range(&self, source_map: &lang_ast::ModuleSourceMap) -> Option<rnix::TextRange> {
+        if let Some(range) = self.kind.own_range() {
+            return Some(range);
+        }
+        if let TixDiagnosticKind::DuplicateKey { second, .. } = &self.kind {
+            return Some(second.text_range());
+        }
+        source_map
+            .node_for_expr(self.at_expr)
+            .map(|ptr| ptr.text_range())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TixDiagnosticKind {
     TypeMismatch {
@@ -940,48 +956,22 @@ pub fn warnings_to_diagnostics(warnings: &[Located<Warning>]) -> Vec<TixDiagnost
 
 /// Filter out diagnostics on lines suppressed by `# tix-ignore`.
 ///
-/// For each diagnostic, resolves its source location to a 0-indexed line number
-/// and removes it if that line is in `ignore_lines`.
-///
-/// `syntax_root` should be `root.syntax()` (the root `SyntaxNode`).
+/// `line_of` maps a byte offset to its 0-indexed line. Diagnostics without a
+/// source location are kept.
 pub fn filter_ignored_diagnostics(
-    diagnostics: Vec<TixDiagnostic>,
+    diagnostics: &mut Vec<TixDiagnostic>,
     ignore_lines: &rustc_hash::FxHashSet<u32>,
     source_map: &lang_ast::ModuleSourceMap,
-    syntax_root: &rnix::SyntaxNode,
-    source_text: &str,
-) -> Vec<TixDiagnostic> {
+    line_of: impl Fn(u32) -> u32,
+) {
     if ignore_lines.is_empty() {
-        return diagnostics;
+        return;
     }
 
-    diagnostics
-        .into_iter()
-        .filter(|diag| {
-            let byte_offset = match &diag.kind {
-                // DuplicateKey carries its own AstPtr — use the second (duplicate) span.
-                TixDiagnosticKind::DuplicateKey { second, .. } => {
-                    let node = second.to_node(syntax_root);
-                    Some(usize::from(node.text_range().start()))
-                }
-                TixDiagnosticKind::SyntaxError { range, .. }
-                | TixDiagnosticKind::Lint { range, .. } => Some(usize::from(range.start())),
-                _ => source_map.node_for_expr(diag.at_expr).map(|ptr| {
-                    let node = ptr.to_node(syntax_root);
-                    usize::from(node.text_range().start())
-                }),
-            };
-
-            match byte_offset {
-                Some(offset) => {
-                    let line = lang_ast::line_of_offset(source_text, offset);
-                    !ignore_lines.contains(&line)
-                }
-                // No source location — keep the diagnostic.
-                None => true,
-            }
-        })
-        .collect()
+    diagnostics.retain(|diag| {
+        diag.range(source_map)
+            .is_none_or(|range| !ignore_lines.contains(&line_of(range.start().into())))
+    });
 }
 
 /// Convert lowering-phase diagnostics into `TixDiagnostic`s.

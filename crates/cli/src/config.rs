@@ -2,7 +2,7 @@
 // tix.toml Configuration
 // ==============================================================================
 //
-// Re-exports shared tix.toml types from `tix_lsp::project_config` and adds
+// Re-exports shared tix.toml types from `tix_project::config` and adds
 // CLI-specific file discovery logic (used by `tix check`).
 //
 // Example tix.toml:
@@ -22,11 +22,12 @@
 use std::path::{Path, PathBuf};
 
 // Re-export shared types so the rest of the CLI can use `config::TixConfig`, etc.
-pub use tix_lsp::project_config::{find_config, load_config, resolve_context_for_file};
+pub use tix_project::config::{find_config, load_config};
+use tix_project::config::{glob_set, matcher_for_file, ContextMatcher};
 
 /// Type alias: the CLI historically called this `TixConfig` while the LSP
 /// uses `ProjectConfig`. Same struct — tix.toml representation.
-pub type TixConfig = tix_lsp::project_config::ProjectConfig;
+pub type TixConfig = tix_project::config::ProjectConfig;
 
 // ==============================================================================
 // File Discovery
@@ -48,18 +49,18 @@ pub fn discover_all_nix_files(root: &Path, config: &TixConfig) -> Vec<PathBuf> {
     // If [project] includes is specified, use those globs instead of walking
     // everything. This reduces checked files dramatically for projects that
     // only want a subset analyzed (e.g. 40 → 7 files).
-    let mut files = tix_lsp::project_config::resolve_include_globs(config, root);
+    let mut files = tix_project::config::resolve_include_globs(config, root);
     if files.is_empty() {
         return walk_nix_files(root, &exclude_set);
     }
 
     // A context declares files tix knows how to type: check them too.
     if !config.context.is_empty() {
-        let contexts = CompiledContexts::new(config);
+        let contexts = ContextMatcher::compile(config);
         files.extend(
             walk_nix_files(root, &exclude_set)
                 .into_iter()
-                .filter(|f| contexts.find_matching(f, root).is_some()),
+                .filter(|f| matcher_for_file(f, root, &contexts).is_some()),
         );
         files.sort();
         files.dedup();
@@ -70,26 +71,11 @@ pub fn discover_all_nix_files(root: &Path, config: &TixConfig) -> Vec<PathBuf> {
 
 /// Build a GlobSet from the `[project] exclude` patterns.
 fn build_exclude_set(config: &TixConfig) -> Option<globset::GlobSet> {
-    let patterns: Vec<&str> = config
-        .project
-        .as_ref()
-        .map(|p| p.excludes.iter().map(|s| s.as_str()).collect())
-        .unwrap_or_default();
-
+    let patterns = &config.project.as_ref()?.excludes;
     if patterns.is_empty() {
         return None;
     }
-
-    let mut builder = globset::GlobSetBuilder::new();
-    for pattern in patterns {
-        if let Ok(glob) = globset::GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .build()
-        {
-            builder.add(glob);
-        }
-    }
-    builder.build().ok()
+    Some(glob_set(patterns))
 }
 
 /// Walk `root` collecting `.nix` files, respecting `.gitignore` rules.
@@ -143,56 +129,6 @@ fn walk_nix_files(root: &Path, exclude_set: &Option<globset::GlobSet>) -> Vec<Pa
         }
     }
     paths
-}
-
-/// Pre-compiled context glob patterns for efficient per-file matching.
-/// Build once via `CompiledContexts::new()`, then call `find_matching()`
-/// per file — avoids recompiling glob patterns on every call.
-pub struct CompiledContexts {
-    /// (context_name, includes_set, excludes_set)
-    contexts: Vec<(String, globset::GlobSet, globset::GlobSet)>,
-}
-
-impl CompiledContexts {
-    pub fn new(config: &TixConfig) -> Self {
-        let contexts = config
-            .context
-            .iter()
-            .map(|(name, ctx)| {
-                let includes = compile_glob_set(&ctx.includes);
-                let excludes = compile_glob_set(&ctx.excludes);
-                (name.clone(), includes, excludes)
-            })
-            .collect();
-        Self { contexts }
-    }
-
-    /// Check if a file path matches any context. Returns the context name
-    /// if matched, or None.
-    pub fn find_matching<'a>(&'a self, file_path: &Path, config_dir: &Path) -> Option<&'a str> {
-        let relative = file_path.strip_prefix(config_dir).unwrap_or(file_path);
-        for (name, includes, excludes) in &self.contexts {
-            if includes.is_match(relative) && !excludes.is_match(relative) {
-                return Some(name.as_str());
-            }
-        }
-        None
-    }
-}
-
-fn compile_glob_set(patterns: &[String]) -> globset::GlobSet {
-    let mut builder = globset::GlobSetBuilder::new();
-    for pattern in patterns {
-        if let Ok(glob) = globset::GlobBuilder::new(pattern)
-            .literal_separator(true)
-            .build()
-        {
-            builder.add(glob);
-        }
-    }
-    builder
-        .build()
-        .unwrap_or_else(|_| globset::GlobSet::empty())
 }
 
 #[cfg(test)]
@@ -252,9 +188,9 @@ mod tests {
             includes = ["**/*.nix"]
         "#;
         let config: TixConfig = toml::from_str(toml_str).expect("parse error");
-        let contexts = CompiledContexts::new(&config);
+        let contexts = ContextMatcher::compile(&config);
 
-        let name = contexts.find_matching(Path::new("modules/foo.nix"), Path::new("."));
+        let name = context_name(Path::new("modules/foo.nix"), &contexts);
         assert_eq!(name, Some("zeta"));
     }
 
@@ -424,16 +360,19 @@ mod tests {
         )
         .expect("parse error");
 
-        let compiled = CompiledContexts::new(&config);
+        let compiled = ContextMatcher::compile(&config);
 
         // A file in common/ matches nixos context (not excluded).
-        let result = compiled.find_matching(Path::new("common/programs.nix"), Path::new("."));
+        let result = context_name(Path::new("common/programs.nix"), &compiled);
         assert_eq!(result, Some("nixos"));
 
         // A file in common/homemanager/ is excluded from nixos, falls through to home.
-        let result =
-            compiled.find_matching(Path::new("common/homemanager/default.nix"), Path::new("."));
+        let result = context_name(Path::new("common/homemanager/default.nix"), &compiled);
         assert_eq!(result, Some("home"));
+    }
+
+    fn context_name<'a>(file: &Path, matchers: &'a [ContextMatcher]) -> Option<&'a str> {
+        matcher_for_file(file, Path::new("."), matchers).map(|m| m.name.as_str())
     }
 
     /// `discover_all_nix_files` should skip directories listed in `.gitignore`.
@@ -542,11 +481,19 @@ mod tests {
         .expect("parse error");
 
         let mut registry = TypeAliasRegistry::with_builtins();
+        let contexts =
+            tix_project::config::load_contexts(&config, Path::new("."), &mut registry, &mut |w| {
+                panic!("unexpected warning: {w}")
+            });
+        let args_for = |file: &str| {
+            tix_project::config::context_for_file(Path::new(file), Path::new("."), &contexts)
+                .expect("should match")
+                .args
+                .clone()
+        };
 
         // A file directly in common/ should match the nixos context.
-        let direct = Path::new("common/programs.nix");
-        let args = resolve_context_for_file(direct, &config, Path::new("."), &mut registry)
-            .expect("resolve error");
+        let args = args_for("common/programs.nix");
         assert!(
             args.contains_key("modulesPath"),
             "common/programs.nix should match nixos context (has modulesPath), got keys: {:?}",
@@ -555,9 +502,7 @@ mod tests {
 
         // A file in a subdirectory should NOT match `common/*.nix` — it should
         // fall through to the `common/homemanager/**/*.nix` glob instead.
-        let nested = Path::new("common/homemanager/default.nix");
-        let args = resolve_context_for_file(nested, &config, Path::new("."), &mut registry)
-            .expect("resolve error");
+        let args = args_for("common/homemanager/default.nix");
         assert!(
             args.contains_key("osConfig"),
             "common/homemanager/default.nix should match home-manager context (has osConfig), got keys: {:?}",

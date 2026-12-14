@@ -13,7 +13,8 @@ lang_ast = { path = "../lang_ast" }
 lang_check = { path = "../lang_check" }
 lang_ty = { path = "../lang_ty" }
 comment_parser = { path = "../comment_parser" }
-tix-lsp = { path = "../lsp" }
+tix-lsp = { path = "../lsp", optional = true }
+tix_project = { path = "../project" }
 rnix = { workspace = true }
 rowan = { workspace = true }
 toml = { workspace = true }
@@ -24,7 +25,6 @@ serde_json = { workspace = true }
 rustc-hash = { workspace = true }
 smol_str = { workspace = true }
 rayon = { workspace = true }
-parking_lot = "0.12"
 dashmap = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -41,6 +41,9 @@ indoc = { workspace = true }
 tempfile = "3"
 
 [features]
+default = ["lsp"]
+# `tix lsp`. Off for a batch-only binary without salsa/lsp-server.
+lsp = ["dep:tix-lsp"]
 dhat-heap = ["dep:dhat"]
 
 [[bin]]

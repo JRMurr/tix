@@ -1,7 +1,9 @@
 pub mod aliases;
 mod annotations;
+mod budget;
 mod builtins;
 mod cancel;
+use budget::Budget;
 pub use cancel::{CancelCheck, InferOutcome};
 pub(crate) mod collect;
 mod constrain;
@@ -1012,67 +1014,39 @@ pub struct DeferredConstraints {
     pub carried: FxHashMap<lang_ast::NameId, Vec<PendingOverload>>,
 }
 
-/// Identity of an alias being interned: a registry alias by name, or an
-/// `import("./x.nix").T` export by file and name.
+/// Inputs from outside the file: imported files' types and the context
+/// args from `tix.toml`.
+#[derive(Debug, Clone, Default)]
+struct FileInputs {
+    /// Pre-computed types for resolved import expressions. When an Apply ExprId
+    /// is in this map, its type comes from the imported file's root expression
+    /// rather than from the generic `import :: a -> b` builtin signature.
+    import_types: HashMap<ExprId, OwnedTy>,
 
-#[derive(Debug, Clone)]
-pub struct CheckCtx<'db> {
-    module: &'db Module,
-    name_res: &'db NameResolution,
+    /// Context argument types for the root lambda (from `tix.toml` context
+    /// configuration). Maps parameter names (e.g. "config", "lib", "pkgs") to
+    /// their declared types. Applied only to the module's entry expression
+    /// when it's a lambda with a pattern parameter.
+    context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
 
-    /// Maps names to their binding expressions (RHS of `let x = expr`,
-    /// `inherit (env) x`, etc.). Used by narrowing analysis to trace
-    /// through local aliases to recognize builtin calls like
-    /// `let isString = builtins.isString`.
-    binding_exprs: &'db HashMap<NameId, ExprId>,
+    /// Type exports from other files, keyed by (canonical path, type name).
+    /// Populated by the coordinator for files that declare types via
+    /// `/** type Foo = ...; */` doc comments. Used to resolve
+    /// `import("./path.nix").TypeName` in type annotations.
+    imported_type_exports: ImportedTypeExports,
 
-    /// The expression currently being inferred. Updated at the top of
-    /// `infer_expr` so that errors from `constrain()` or sub-calls are
-    /// attributed to the correct source location.
-    current_expr: ExprId,
+    /// Base directory for resolving relative import paths in type annotations.
+    file_base_dir: Option<PathBuf>,
 
-    /// Warnings accumulated during inference (e.g. unresolved names).
-    warnings: Vec<LocatedWarning>,
+    /// Inferred root types of other files, for resolving `typeof import("path")`.
+    /// Populated by the coordinator from FileSignature results.
+    typeof_import_types: HashMap<PathBuf, OwnedTy>,
+}
 
-    /// Errors from lambda pattern/body inference where we chose to continue
-    /// with a best-effort type rather than abort. Collected alongside the
-    /// normal errors at the end of inference.
-    deferred_errors: Vec<LocatedError>,
-
-    types: TypeTable,
-
-    /// Maps generalized names to their polymorphic schemes.
-    poly_type_env: ArenaMap<NameId, PolyTy>,
-
-    /// Constraints whose resolution is deferred until operand types are known.
-    deferred: DeferredConstraints,
-
-    /// Pattern defaults to check against their field once the lambda body
-    /// is inferred (see `check_defaults`).
-    pending_defaults: Vec<PendingDefault>,
-
-    /// Defaults whose definition-site check failed. Call sites omitting the
-    /// field skip them: the error is the definition's, already reported.
-    failed_defaults: FxHashSet<TyId>,
-
-    /// Reusable scratch map for `extrude` — cleared per call, kept allocated.
-    extrude_scratch: FxHashMap<TyId, TyId>,
-
-    /// Variables at or above this level are copied by the running `extrude`.
-    extrude_floor: u32,
-
-    /// Upper bounds allocated at or after this slot are not copied by the
-    /// running `extrude` (see `freshen_var`).
-    extrude_end: usize,
-
-    /// The running `extrude` copies upper bounds only, unlinked from the
-    /// originals: a probe of what a type requires (see `check_defaults`).
-    extrude_upper_only: bool,
-
-    /// Reusable scratch for `lower_escaped`: its work stack and the concrete
-    /// types it has visited.
-    escape_scratch: (Vec<TyId>, FxHashSet<TyId>),
-
+/// Types recorded during inference for display only: they never feed back
+/// into inference.
+#[derive(Debug, Clone, Default)]
+struct DisplayRecord {
     /// Early-canonicalized types for names, captured at generalization time
     /// before use-site extrusions contaminate polymorphic variables with
     /// concrete bounds.
@@ -1082,6 +1056,98 @@ pub struct CheckCtx<'db> {
 
     /// DSU shared by the `early_canonical` snapshots, synced per use.
     early_equiv: collect::EquivDsu,
+
+    /// References to generalized names that inference skipped because a
+    /// select copied only one field of the scheme, with the type they
+    /// display (hover, completion after `lib.`).
+    scheme_refs: FxHashMap<ExprId, TyId>,
+
+    /// Per generalized name, one unconstrained copy of its scheme, shown by
+    /// its `scheme_refs`. The scheme itself also carries every use's bounds.
+    scheme_shown: FxHashMap<NameId, TyId>,
+
+    /// One unconstrained `builtins` record, the base of what the
+    /// `builtins` references a select skipped show (see `scheme_refs`).
+    builtins_shown: Option<lang_ty::AttrSetTy<TyId>>,
+}
+
+/// Read-only view of the file being checked. Borrowed apart from the
+/// mutable inference state.
+#[derive(Debug, Clone, Copy)]
+struct Syntax<'db> {
+    module: &'db Module,
+    name_res: &'db NameResolution,
+
+    /// Maps names to their binding expressions (RHS of `let x = expr`,
+    /// `inherit (env) x`, etc.). Used by narrowing analysis to trace
+    /// through local aliases to recognize builtin calls like
+    /// `let isString = builtins.isString`.
+    binding_exprs: &'db HashMap<NameId, ExprId>,
+}
+
+/// Diagnostics produced during inference besides the error it aborts with.
+#[derive(Debug, Clone, Default)]
+struct Diagnostics {
+    /// Warnings accumulated during inference (e.g. unresolved names).
+    warnings: Vec<LocatedWarning>,
+
+    /// Errors from lambda pattern/body inference where we chose to continue
+    /// with a best-effort type rather than abort. Collected alongside the
+    /// normal errors at the end of inference.
+    deferred_errors: Vec<LocatedError>,
+}
+
+/// Pattern defaults (`{ x ? d }`) and their definition-site checks.
+#[derive(Debug, Clone, Default)]
+struct Defaults {
+    /// Pattern defaults to check against their field once the lambda body
+    /// is inferred (see `check_defaults`).
+    pending: Vec<PendingDefault>,
+
+    /// Defaults whose definition-site check failed. Call sites omitting the
+    /// field skip them: the error is the definition's, already reported.
+    failed: FxHashSet<TyId>,
+}
+
+/// Reusable buffers, cleared per use and kept allocated.
+#[derive(Debug, Clone, Default)]
+struct Scratch {
+    /// For `extrude`: original var to its copy.
+    extrude: FxHashMap<TyId, TyId>,
+
+    /// For `lower_escaped`: its work stack and the concrete types it has
+    /// visited.
+    escape: (Vec<TyId>, FxHashSet<TyId>),
+}
+
+/// Identity of an alias being interned: a registry alias by name, or an
+/// `import("./x.nix").T` export by file and name.
+
+#[derive(Debug, Clone)]
+pub struct CheckCtx<'db> {
+    syntax: Syntax<'db>,
+
+    /// The expression currently being inferred. Updated at the top of
+    /// `infer_expr` so that errors from `constrain()` or sub-calls are
+    /// attributed to the correct source location.
+    current_expr: ExprId,
+
+    diags: Diagnostics,
+
+    types: TypeTable,
+
+    /// Maps generalized names to their polymorphic schemes.
+    poly_type_env: ArenaMap<NameId, PolyTy>,
+
+    /// Constraints whose resolution is deferred until operand types are known.
+    deferred: DeferredConstraints,
+
+    defaults: Defaults,
+
+    scratch: Scratch,
+
+    /// What hover and the collector show for names and skipped references.
+    display: DisplayRecord,
 
     /// How much the collector canonicalizes. `SignatureOnly` reads no
     /// `early_canonical`, so inference skips building it.
@@ -1093,16 +1159,8 @@ pub struct CheckCtx<'db> {
     /// (inline aliases or context loading).
     type_aliases: Arc<TypeAliasRegistry>,
 
-    /// Pre-computed types for resolved import expressions. When an Apply ExprId
-    /// is in this map, its type comes from the imported file's root expression
-    /// rather than from the generic `import :: a -> b` builtin signature.
-    import_types: HashMap<ExprId, OwnedTy>,
-
-    /// Context argument types for the root lambda (from `tix.toml` context
-    /// configuration). Maps parameter names (e.g. "config", "lib", "pkgs") to
-    /// their declared types. Applied only to the module's entry expression
-    /// when it's a lambda with a pattern parameter.
-    context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
+    /// What this file's inference knows of other files and its context.
+    inputs: FileInputs,
 
     /// Type narrowing overrides for the current branch scope.
     ///
@@ -1118,59 +1176,13 @@ pub struct CheckCtx<'db> {
     /// double-applying the annotation.
     pre_annotated_params: FxHashSet<NameId>,
 
-    /// References to generalized names that inference skipped because a
-    /// select copied only one field of the scheme, with the type they
-    /// display (hover, completion after `lib.`).
-    scheme_refs: FxHashMap<ExprId, TyId>,
-
-    /// Per generalized name, one unconstrained copy of its scheme, shown by
-    /// its `scheme_refs`. The scheme itself also carries every use's bounds.
-    scheme_shown: FxHashMap<NameId, TyId>,
-
-    /// One unconstrained `builtins` record, the base of what the
-    /// `builtins` references a select skipped show (see `scheme_refs`).
-    builtins_shown: Option<lang_ty::AttrSetTy<TyId>>,
-
-    /// Operation counter for periodic RSS checks. Incremented in
-    /// constrain() (the main hotspot for cascading work). Checked every
-    /// RSS_CHECK_INTERVAL operations to avoid excessive procfs reads.
-    op_counter: u32,
-
-    /// Set when an RSS check fires. Once set, constrain()
-    /// returns Ok(()) immediately, infer_expr short-circuits to a fresh
-    /// variable, and extrude returns the original type as-is.
-    bailed_out: bool,
-
-    /// Optional RSS limit in MB. When set, `should_bail()` periodically
-    /// checks the process RSS and triggers early exit if it exceeds this
-    /// threshold, so the process degrades gracefully instead of being
-    /// OOM-killed.
-    rss_limit_mb: Option<f64>,
-
-    /// Caller-supplied cancellation hook, polled alongside the RSS check.
-    cancel_check: Option<CancelCheck>,
-
-    /// Set when `cancel_check` fires. Implies `bailed_out`, so every
-    /// short-circuit path also applies to cancellation.
-    cancelled: bool,
+    /// When inference gives up: RSS limit and cancellation.
+    budget: Budget,
 
     /// Tracks which expressions have already been inferred. Prevents O(N²)
     /// re-evaluation of shared sub-expressions — e.g. `inherit (from) f1..fN`
     /// where `from` is referenced by N Select expressions.
     inferred_exprs: FxHashSet<ExprId>,
-
-    /// Type exports from other files, keyed by (canonical path, type name).
-    /// Populated by the coordinator for files that declare types via
-    /// `/** type Foo = ...; */` doc comments. Used to resolve
-    /// `import("./path.nix").TypeName` in type annotations.
-    imported_type_exports: ImportedTypeExports,
-
-    /// Base directory for resolving relative import paths in type annotations.
-    file_base_dir: Option<PathBuf>,
-
-    /// Inferred root types of other files, for resolving `typeof import("path")`.
-    /// Populated by the coordinator from FileSignature results.
-    typeof_import_types: HashMap<PathBuf, OwnedTy>,
 }
 
 /// Nixpkgs doc comments conventionally use uppercase primitive names
@@ -1201,112 +1213,62 @@ impl<'db> CheckCtx<'db> {
         context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
     ) -> Self {
         Self {
-            module,
-            name_res,
-            binding_exprs,
+            syntax: Syntax {
+                module,
+                name_res,
+                binding_exprs,
+            },
             current_expr: module.entry_expr,
-            warnings: Vec::new(),
-            deferred_errors: Vec::new(),
+            diags: Diagnostics::default(),
             types: TypeTable::with_capacity(module.names().len() + module.exprs().len()),
             poly_type_env: ArenaMap::new(),
+            display: DisplayRecord::default(),
             deferred: DeferredConstraints::default(),
-            pending_defaults: Vec::new(),
-            failed_defaults: FxHashSet::default(),
-            extrude_scratch: FxHashMap::default(),
-            extrude_floor: 0,
-            extrude_end: usize::MAX,
-            extrude_upper_only: false,
-            escape_scratch: Default::default(),
-            early_canonical: ArenaMap::new(),
-            early_equiv: Default::default(),
+            defaults: Defaults::default(),
+            scratch: Scratch::default(),
             mode: InferenceMode::Full,
             type_aliases,
-            import_types,
-            context_args,
+            inputs: FileInputs {
+                import_types,
+                context_args,
+                ..Default::default()
+            },
             narrow_overrides: FxHashMap::default(),
             pre_annotated_params: FxHashSet::default(),
-            scheme_refs: FxHashMap::default(),
-            scheme_shown: FxHashMap::default(),
-            builtins_shown: None,
-            op_counter: 0,
-            bailed_out: false,
-            rss_limit_mb: None,
-            cancel_check: None,
-            cancelled: false,
+            budget: Budget::default(),
             inferred_exprs: FxHashSet::default(),
-            imported_type_exports: HashMap::default(),
-            file_base_dir: None,
-            typeof_import_types: HashMap::default(),
         }
     }
 
     /// Set imported type exports for cross-file type import resolution.
     pub fn with_imported_type_exports(mut self, exports: ImportedTypeExports) -> Self {
-        self.imported_type_exports = exports;
+        self.inputs.imported_type_exports = exports;
         self
     }
 
     /// Set the base directory for resolving relative paths in type imports.
     pub fn with_file_base_dir(mut self, dir: PathBuf) -> Self {
-        self.file_base_dir = Some(dir);
+        self.inputs.file_base_dir = Some(dir);
         self
     }
 
     /// Set inferred file types for resolving `typeof import("path")`.
     pub fn with_typeof_import_types(mut self, types: HashMap<PathBuf, OwnedTy>) -> Self {
-        self.typeof_import_types = types;
+        self.inputs.typeof_import_types = types;
         self
     }
 
     /// Set an RSS limit in MB. When RSS exceeds this threshold, inference
     /// bails out with partial results. Used by the LSP to bound memory.
     pub fn with_rss_limit(mut self, limit_mb: f64) -> Self {
-        self.rss_limit_mb = Some(limit_mb);
+        self.budget.set_rss_limit(limit_mb);
         self
     }
 
     /// Set a cancellation hook, polled wherever the RSS limit is checked.
     pub fn with_cancel_check(mut self, check: CancelCheck) -> Self {
-        self.cancel_check = Some(check);
+        self.budget.set_cancel_check(check);
         self
-    }
-
-    /// How often (in constrain ops) to check RSS. `/proc/self/statm` is a
-    /// procfs read so we don't want to do it on every constrain call.
-    const RSS_CHECK_INTERVAL: u32 = 4096;
-
-    /// Check whether inference should bail out due to memory pressure or
-    /// cancellation. Caches a positive result in `bailed_out` so subsequent
-    /// checks are O(1).
-    fn should_bail(&mut self) -> bool {
-        if self.bailed_out {
-            return true;
-        }
-        if self
-            .cancel_check
-            .as_ref()
-            .is_some_and(CancelCheck::is_cancelled)
-        {
-            log::info!("inference cancelled");
-            self.cancelled = true;
-            self.bailed_out = true;
-            return true;
-        }
-        if let Some(limit) = self.rss_limit_mb {
-            if self.op_counter.is_multiple_of(Self::RSS_CHECK_INTERVAL) {
-                let rss = infer::rss_mb();
-                if rss > limit {
-                    log::warn!(
-                        "RSS limit exceeded during inference: {:.0}MB > {:.0}MB limit, bailing out",
-                        rss,
-                        limit,
-                    );
-                    self.bailed_out = true;
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     /// Allocate a fresh type variable at the current level.
@@ -1391,7 +1353,7 @@ impl<'db> CheckCtx<'db> {
     /// Count the number of visible nested lambda parameters in an expression.
     /// For `x: y: body`, this returns 2. For a non-lambda, returns 0.
     fn expr_lambda_arity(&self, expr: ExprId) -> usize {
-        match &self.module[expr] {
+        match &self.syntax.module[expr] {
             Expr::Lambda { body, .. } => {
                 lang_ast::stack::with_stack(|| 1 + self.expr_lambda_arity(*body))
             }
@@ -1413,7 +1375,7 @@ impl<'db> CheckCtx<'db> {
 
     /// Get the pre-allocated TyId for an expression.
     fn ty_for_expr(&self, i: ExprId) -> TyId {
-        let idx = self.module.names().len() as u32 + u32::from(i.into_raw());
+        let idx = self.syntax.module.names().len() as u32 + u32::from(i.into_raw());
         let id: TyId = idx.into();
         debug_assert!(
             usize::from(id) < self.types.storage.len(),
@@ -1425,7 +1387,7 @@ impl<'db> CheckCtx<'db> {
 
     /// True iff `ty` is a name or expression slot of this module.
     fn is_module_slot(&self, ty: TyId) -> bool {
-        let slots = self.module.names().len() + self.module.exprs().len();
+        let slots = self.syntax.module.names().len() + self.syntax.module.exprs().len();
         usize::from(ty) < slots
     }
 
@@ -1434,8 +1396,8 @@ impl<'db> CheckCtx<'db> {
     /// (i.e. it's a name slot or a dynamically created type).
     fn expr_for_ty(&self, ty: TyId) -> Option<ExprId> {
         let raw = ty.0;
-        let names_len = self.module.names().len() as u32;
-        let exprs_len = self.module.exprs().len() as u32;
+        let names_len = self.syntax.module.names().len() as u32;
+        let exprs_len = self.syntax.module.exprs().len() as u32;
         if raw >= names_len && raw < names_len + exprs_len {
             Some(ExprId::from_raw((raw - names_len).into()))
         } else {
@@ -1453,7 +1415,7 @@ impl<'db> CheckCtx<'db> {
 
     /// Record a warning at the current expression.
     fn emit_warning(&mut self, warning: Warning) {
-        self.warnings.push(Located {
+        self.diags.warnings.push(Located {
             payload: warning,
             at_expr: self.current_expr,
         });

@@ -96,7 +96,7 @@ impl CheckCtx<'_> {
         // Bail out if memory pressure was detected (flag set by constrain()'s
         // periodic check). Return a fresh variable so callers still get a
         // valid TyId.
-        if self.bailed_out {
+        if self.budget.bailed_out() {
             return Ok(self.new_var());
         }
 
@@ -134,24 +134,26 @@ impl CheckCtx<'_> {
     }
 
     fn infer_expr_inner(&mut self, e: ExprId) -> Result<TyId, LocatedError> {
-        let expr = &self.module[e];
-        match expr.clone() {
+        // Borrows `'db`, not `self`, so arms can call `&mut self` methods
+        // without cloning the expression.
+        let module = self.syntax.module;
+        match module[e] {
             Expr::Missing => Ok(self.new_var()),
 
-            Expr::Literal(Literal::String(text)) => {
-                Ok(self.types.alloc_str_lit(text, LitOrigin::Value))
+            Expr::Literal(Literal::String(ref text)) => {
+                Ok(self.types.alloc_str_lit(text.clone(), LitOrigin::Value))
             }
-            Expr::Literal(lit) => {
-                let prim = literal_prim(&lit);
+            Expr::Literal(ref lit) => {
+                let prim = literal_prim(lit);
                 Ok(self.alloc_prim(prim))
             }
 
-            Expr::Reference(var_name) => self.infer_reference(e, &var_name),
+            Expr::Reference(ref var_name) => self.infer_reference(e, var_name),
 
             Expr::Apply { fun, arg } => {
                 // If this Apply is a resolved import, use the pre-computed type
                 // from the imported file instead of the generic `import :: a -> b`.
-                if let Some(import_ty) = self.import_types.get(&e).cloned() {
+                if let Some(import_ty) = self.inputs.import_types.get(&e).cloned() {
                     // Still infer fun and arg so their expr→type slots are populated
                     // (needed for LSP hover/goto-def on the `import` keyword and path).
                     self.infer_expr(fun)?;
@@ -186,7 +188,11 @@ impl CheckCtx<'_> {
                 Ok(ret_ty)
             }
 
-            Expr::Lambda { param, pat, body } => {
+            Expr::Lambda {
+                param,
+                ref pat,
+                body,
+            } => {
                 // Use the pre-allocated name slot directly as the Lambda's param type,
                 // and lift it to the current level. This ensures:
                 // 1. The Lambda param is the same TyId the body references via name resolution
@@ -205,18 +211,19 @@ impl CheckCtx<'_> {
                 // Lambda type (with a fresh return type if the body failed) so
                 // that callers see a function type instead of `a`.
                 let mut lambda_error: Option<LocatedError> = None;
-                let defaults_start = self.pending_defaults.len();
+                let defaults_start = self.defaults.pending.len();
 
-                if let Some(pat) = &pat {
+                if let Some(pat) = pat {
                     // Determine context args for this lambda. Two sources:
                     // - File-level context (from tix.toml) applies only to the root lambda
                     // - Doc comment context (/** context: nixos */) applies to any lambda
-                    let effective_context =
-                        if e == self.module.entry_expr && !self.context_args.is_empty() {
-                            Some(Arc::clone(&self.context_args))
-                        } else {
-                            self.resolve_doc_comment_context(e)
-                        };
+                    let effective_context = if e == self.syntax.module.entry_expr
+                        && !self.inputs.context_args.is_empty()
+                    {
+                        Some(Arc::clone(&self.inputs.context_args))
+                    } else {
+                        self.resolve_doc_comment_context(e)
+                    };
 
                     let mut fields = BTreeMap::new();
                     let mut optional = BTreeSet::new();
@@ -240,8 +247,8 @@ impl CheckCtx<'_> {
                         // the field. Checked against the body once the group
                         // is inferred.
                         if let (Some(default_ty), Some(at)) = (default_ty, default_expr) {
-                            defaults.insert(self.module[name].text.clone(), default_ty);
-                            self.pending_defaults.push(crate::PendingDefault {
+                            defaults.insert(self.syntax.module[name].text.clone(), default_ty);
+                            self.defaults.pending.push(crate::PendingDefault {
                                 field: name_ty,
                                 default: default_ty,
                                 at,
@@ -250,7 +257,7 @@ impl CheckCtx<'_> {
                         // Apply doc comment type annotations and context args, unless
                         // this name was already pre-annotated before SCC groups
                         // (to avoid double-applying and creating redundant constraint paths).
-                        let field_text = self.module[name].text.clone();
+                        let field_text = self.syntax.module[name].text.clone();
                         if !self.pre_annotated_params.contains(&name) {
                             if let Err(err) = self.apply_param_annotations(
                                 name,
@@ -294,7 +301,7 @@ impl CheckCtx<'_> {
 
                 // `v: isAttrs v && v ? f` — a body that is exactly a test on
                 // the param makes the lambda a predicate: `a -> a is T`.
-                let body_ty = match (param, &pat) {
+                let body_ty = match (param, pat) {
                     (Some(param), None) => self.synthesize_pred(body, param).unwrap_or(body_ty),
                     _ => body_ty,
                 };
@@ -308,13 +315,13 @@ impl CheckCtx<'_> {
                 // but return the lambda type so callers see a function type
                 // rather than a collapsed `a`.
                 if let Some(err) = lambda_error {
-                    self.deferred_errors.push(err);
+                    self.diags.deferred_errors.push(err);
                 }
 
                 Ok(lambda_ty)
             }
 
-            Expr::BinOp { lhs, rhs, op } => {
+            Expr::BinOp { lhs, rhs, ref op } => {
                 // Short-circuit narrowing for `&&` and `||`:
                 //
                 // `a && b` — b only evaluates when a is true, so b gets
@@ -329,7 +336,7 @@ impl CheckCtx<'_> {
                     BinOP::Normal(NormalBinOp::Bool(BoolBinOp::Or)) => {
                         self.infer_bool_short_circuit(lhs, rhs, false)
                     }
-                    _ => self.infer_bin_op(lhs, rhs, &op),
+                    _ => self.infer_bin_op(lhs, rhs, op),
                 }
             }
 
@@ -344,9 +351,9 @@ impl CheckCtx<'_> {
 
                 // Analyze the condition for type narrowing opportunities.
                 let narrow_info = lang_ast::narrow::analyze_condition(
-                    self.module,
-                    self.name_res,
-                    self.binding_exprs,
+                    self.syntax.module,
+                    self.syntax.name_res,
+                    self.syntax.binding_exprs,
                     cond,
                 );
 
@@ -362,27 +369,27 @@ impl CheckCtx<'_> {
                 Ok(result)
             }
 
-            Expr::LetIn { bindings, body } => {
-                self.infer_bindings(&bindings)?;
+            Expr::LetIn { ref bindings, body } => {
+                self.infer_bindings(bindings)?;
                 self.infer_expr(body)
             }
 
             Expr::AttrSet {
                 is_rec: _,
-                bindings,
+                ref bindings,
             } => {
-                let attr_ty = self.infer_bindings_to_attrset(&bindings)?;
+                let attr_ty = self.infer_bindings_to_attrset(bindings)?;
                 Ok(self.alloc_concrete(Ty::AttrSet(attr_ty)))
             }
 
             Expr::Select {
                 set,
-                attrpath,
+                ref attrpath,
                 default_expr,
             } => {
-                let field = match self.select_scheme_field(set, &attrpath)? {
+                let field = match self.select_scheme_field(set, attrpath)? {
                     Some(field) => Some(field),
-                    None => self.select_builtins_field(set, &attrpath)?,
+                    None => self.select_builtins_field(set, attrpath)?,
                 };
                 let (set_ty, attrpath) = match field {
                     Some((field, depth)) => (field, &attrpath[depth..]),
@@ -399,7 +406,7 @@ impl CheckCtx<'_> {
                     let str_ty = self.alloc_prim(PrimitiveTy::String);
                     self.constrain_at(attr_ty, str_ty)?;
 
-                    let opt_key = match &self.module[attr] {
+                    let opt_key = match &self.syntax.module[attr] {
                         Expr::Literal(Literal::String(key)) => key.clone(),
                         _ => {
                             // Dynamic select key (e.g. `s.${k}`): constrain set_ty to
@@ -462,11 +469,11 @@ impl CheckCtx<'_> {
                 }
             }
 
-            Expr::List(inner) => {
+            Expr::List(ref inner) => {
                 // All elements flow into a single element variable.
                 // Heterogeneous lists naturally produce union types.
                 let elem_ty = self.new_var();
-                for elem_expr in &inner {
+                for elem_expr in inner.iter() {
                     let et = self.infer_expr(*elem_expr)?;
                     self.constrain_at(et, elem_ty)?;
                 }
@@ -492,7 +499,7 @@ impl CheckCtx<'_> {
                 }
             }
 
-            Expr::HasAttr { set, attrpath } => {
+            Expr::HasAttr { set, ref attrpath } => {
                 self.infer_expr(set)?;
 
                 // Infer attrpath elements so their expr→type slots are
@@ -516,9 +523,9 @@ impl CheckCtx<'_> {
                 // so apply then-branch narrowings (e.g. `assert x != null;`
                 // narrows x to non-null in the body).
                 let narrow_info = lang_ast::narrow::analyze_condition(
-                    self.module,
-                    self.name_res,
-                    self.binding_exprs,
+                    self.syntax.module,
+                    self.syntax.name_res,
+                    self.syntax.binding_exprs,
                     cond,
                 );
                 self.infer_with_narrowing(body, &narrow_info, true)
@@ -528,7 +535,7 @@ impl CheckCtx<'_> {
                 self.infer_expr(env)?;
                 self.infer_expr(body)
             }
-            Expr::StringInterpolation(parts) | Expr::PathInterpolation(parts) => {
+            Expr::StringInterpolation(ref parts) | Expr::PathInterpolation(ref parts) => {
                 // Nix implicitly coerces interpolated sub-expressions via toString,
                 // so we infer each sub-expression (to populate ty_for_expr) but don't
                 // constrain its type. The overall expression is string or path.
@@ -537,7 +544,7 @@ impl CheckCtx<'_> {
                         self.infer_expr(*expr_id)?;
                     }
                 }
-                let prim = match expr {
+                let prim = match module[e] {
                     Expr::PathInterpolation(_) => PrimitiveTy::Path,
                     _ => PrimitiveTy::String,
                 };
@@ -558,21 +565,21 @@ impl CheckCtx<'_> {
     /// The type `name`'s skipped references display: a copy of its scheme
     /// made once and never constrained.
     fn scheme_shown(&mut self, name: NameId) -> TyId {
-        if let Some(&shown) = self.scheme_shown.get(&name) {
+        if let Some(&shown) = self.display.scheme_shown.get(&name) {
             return shown;
         }
         let scheme = self.poly_type_env[name];
         let shown = self.instantiate_scheme(scheme);
-        self.scheme_shown.insert(name, shown);
+        self.display.scheme_shown.insert(name, shown);
         shown
     }
 
     /// The generalized name `e` references, unless narrowed here.
     fn poly_reference(&self, e: ExprId) -> Option<NameId> {
-        let Expr::Reference(_) = &self.module[e] else {
+        let Expr::Reference(_) = &self.syntax.module[e] else {
             return None;
         };
-        let &ResolveResult::Definition(name) = self.name_res.get(e)? else {
+        let &ResolveResult::Definition(name) = self.syntax.name_res.get(e)? else {
             return None;
         };
         if self.narrow_overrides.contains_key(&name) {
@@ -594,7 +601,7 @@ impl CheckCtx<'_> {
         };
         let keys: Vec<SmolStr> = attrpath
             .iter()
-            .map_while(|&attr| match &self.module[attr] {
+            .map_while(|&attr| match &self.syntax.module[attr] {
                 Expr::Literal(Literal::String(key)) => Some(key.clone()),
                 _ => None,
             })
@@ -605,7 +612,7 @@ impl CheckCtx<'_> {
 
         if self.inferred_exprs.insert(set) {
             let shown = self.scheme_shown(name);
-            self.scheme_refs.insert(set, shown);
+            self.display.scheme_refs.insert(set, shown);
         }
         for &attr in &attrpath[..depth] {
             self.infer_expr(attr)?;
@@ -627,7 +634,7 @@ impl CheckCtx<'_> {
         let Some(&attr) = attrpath.first() else {
             return Ok(None);
         };
-        let Expr::Literal(Literal::String(key)) = &self.module[attr] else {
+        let Expr::Literal(Literal::String(key)) = &self.syntax.module[attr] else {
             return Ok(None);
         };
         let key = key.clone();
@@ -640,7 +647,7 @@ impl CheckCtx<'_> {
             let shown = self
                 .builtins_shown(key, field)
                 .map_err(|err| self.locate_err(err))?;
-            self.scheme_refs.insert(set, shown);
+            self.display.scheme_refs.insert(set, shown);
         }
         self.infer_expr(attr)?;
         Ok(Some((field, 1)))
@@ -648,10 +655,10 @@ impl CheckCtx<'_> {
 
     /// Whether `e` references the global `builtins`, not a shadowing binding.
     fn is_builtins_ref(&self, e: ExprId) -> bool {
-        let Expr::Reference(name) = &self.module[e] else {
+        let Expr::Reference(name) = &self.syntax.module[e] else {
             return false;
         };
-        match self.name_res.get(e) {
+        match self.syntax.name_res.get(e) {
             Some(ResolveResult::Builtin(builtin)) => *builtin == "builtins",
             None => name == "builtins",
             Some(_) => false,
@@ -661,11 +668,11 @@ impl CheckCtx<'_> {
     /// The type a skipped `builtins` reference shows: one shared record of
     /// unconstrained builtins, with the selected `key` swapped for `field`.
     fn builtins_shown(&mut self, key: SmolStr, field: TyId) -> Result<TyId, crate::InferenceError> {
-        let mut record = match &self.builtins_shown {
+        let mut record = match &self.display.builtins_shown {
             Some(record) => record.clone(),
             None => {
                 let record = self.synth_builtins_record()?;
-                self.builtins_shown = Some(record.clone());
+                self.display.builtins_shown = Some(record.clone());
                 record
             }
         };
@@ -674,7 +681,7 @@ impl CheckCtx<'_> {
     }
 
     fn infer_reference(&mut self, e: ExprId, var_name: &SmolStr) -> Result<TyId, LocatedError> {
-        match self.name_res.get(e) {
+        match self.syntax.name_res.get(e) {
             None => {
                 // true, false, and null can be shadowed...
                 match var_name.as_str() {
@@ -734,7 +741,7 @@ impl CheckCtx<'_> {
 
                     // Single `with`: fast path — no fallback needed.
                     if all_with_exprs.len() == 1 {
-                        let env_id = match &self.module[all_with_exprs[0]] {
+                        let env_id = match &self.syntax.module[all_with_exprs[0]] {
                             Expr::With { env, .. } => *env,
                             _ => unreachable!("WithExprs should reference With nodes"),
                         };
@@ -762,7 +769,7 @@ impl CheckCtx<'_> {
                     let mut env_pairs: Vec<(TyId, TyId)> = Vec::new();
 
                     for with_expr_id in &all_with_exprs {
-                        let env_id = match &self.module[*with_expr_id] {
+                        let env_id = match &self.syntax.module[*with_expr_id] {
                             Expr::With { env, .. } => *env,
                             _ => unreachable!("WithExprs should reference With nodes"),
                         };
@@ -815,9 +822,9 @@ impl CheckCtx<'_> {
         fun_expr: ExprId,
     ) -> Option<crate::narrow::NarrowInfo> {
         lang_ast::narrow::detect_conditional_apply_narrowing(
-            self.module,
-            self.name_res,
-            self.binding_exprs,
+            self.syntax.module,
+            self.syntax.name_res,
+            self.syntax.binding_exprs,
             fun_expr,
         )
     }
@@ -1107,9 +1114,9 @@ impl CheckCtx<'_> {
 
         // Analyze the LHS as a condition for narrowing.
         let narrow_info = lang_ast::narrow::analyze_condition(
-            self.module,
-            self.name_res,
-            self.binding_exprs,
+            self.syntax.module,
+            self.syntax.name_res,
+            self.syntax.binding_exprs,
             lhs,
         );
 
@@ -1287,7 +1294,7 @@ impl CheckCtx<'_> {
     /// Infer `e` for its side effects, deferring any error.
     fn infer_deferring(&mut self, e: ExprId) {
         if let Err(err) = self.infer_expr(e) {
-            self.deferred_errors.push(err);
+            self.diags.deferred_errors.push(err);
         }
     }
 
@@ -1303,7 +1310,7 @@ impl CheckCtx<'_> {
 
         let mut fields = BTreeMap::new();
         for &(name, value) in bindings.statics.iter() {
-            let name_text = self.module[name].text.clone();
+            let name_text = self.syntax.module[name].text.clone();
 
             if self.poly_type_env.contains_idx(name) {
                 // Attribute any constraint propagation errors to this binding's value.
@@ -1323,7 +1330,7 @@ impl CheckCtx<'_> {
             // comment annotations must be applied here (GitHub issue #24).
             let value = self.infer_expr(e);
             let (value_ty, err) = self.bind_name(name, value);
-            self.deferred_errors.extend(err);
+            self.diags.deferred_errors.extend(err);
 
             // Like `let`: expose the value wrapped in the annotation's alias,
             // not the name slot, which also holds unchecked annotations.

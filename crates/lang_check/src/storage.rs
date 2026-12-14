@@ -6,7 +6,9 @@
 // Each type variable tracks lower bounds (types that flow into it) and
 // upper bounds (types it flows into). Concrete types are stored directly.
 
-use rustc_hash::FxHashSet;
+use std::collections::hash_map::Entry;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use super::TyId;
@@ -29,6 +31,13 @@ pub struct TypeVariable {
 pub enum TypeEntry {
     Variable(TypeVariable),
     Concrete(Ty<TyId>),
+}
+
+/// A variable's upper bounds other than its instantiation links.
+#[derive(Debug, Clone)]
+struct OwnUpper {
+    bounds: SmallVec<[TyId; 4]>,
+    first_link: TyId,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +65,13 @@ pub struct TypeStorage {
     /// Like `default_values`, the mark survives `constrain` (bound TyIds
     /// are unchanged); copies made by compaction and defaults inherit it.
     pub(crate) value_lits: FxHashSet<TyId>,
+    /// For variables with instantiation links (`add_link`): their other
+    /// upper bounds. Extrusion copies only these, so a scheme used n times
+    /// doesn't rescan the links of every earlier use: O(n), not O(n²).
+    /// `upper_bounds` keeps everything, in order, for the rest.
+    own_upper: FxHashMap<TyId, OwnUpper>,
+    /// The variable each link's copy was made from: `copy -> var`.
+    link_sources: FxHashMap<TyId, TyId>,
 }
 
 impl TypeStorage {
@@ -66,6 +82,8 @@ impl TypeStorage {
             equiv_pairs: Vec::new(),
             default_values: FxHashSet::default(),
             value_lits: FxHashSet::default(),
+            own_upper: FxHashMap::default(),
+            link_sources: FxHashMap::default(),
         }
     }
 
@@ -76,6 +94,8 @@ impl TypeStorage {
             equiv_pairs: Vec::new(),
             default_values: FxHashSet::default(),
             value_lits: FxHashSet::default(),
+            own_upper: FxHashMap::default(),
+            link_sources: FxHashMap::default(),
         }
     }
 
@@ -177,16 +197,58 @@ impl TypeStorage {
     /// Record that `bound` is an upper bound of variable `var` (var <: bound).
     /// Idempotent for short bound lists — see [`Self::BOUND_DEDUP_SCAN_LIMIT`].
     pub fn add_upper_bound(&mut self, var: TyId, bound: TyId) {
+        if !self.push_upper(var, bound) {
+            return;
+        }
+        if let Some(own) = self.own_upper.get_mut(&var) {
+            own.bounds.push(bound);
+        }
+    }
+
+    /// Record the instantiation link `var <: copy`, where `copy` is a
+    /// variable extrusion made from `var`. An upper bound like any other,
+    /// except that [`Self::upper_bounds_below`] can leave it out.
+    pub fn add_link(&mut self, var: TyId, copy: TyId) {
+        let entry = &self.entries[var.0 as usize];
+        if let (Entry::Vacant(slot), TypeEntry::Variable(v)) = (self.own_upper.entry(var), entry) {
+            slot.insert(OwnUpper {
+                bounds: v.upper_bounds.clone(),
+                first_link: copy,
+            });
+        }
+        self.push_upper(var, copy);
+        self.link_sources.insert(copy, var);
+    }
+
+    /// The upper bounds of `var` an extrusion copying those below `end`
+    /// must look at, in order: all of them if `var` has a link below `end`
+    /// (it belongs to an earlier scheme too, whose copies' links count
+    /// here), else those other than links.
+    pub fn upper_bounds_below(&self, var: TyId, end: usize) -> &[TyId] {
+        if let Some(own) = self.own_upper.get(&var) {
+            // Links are fresh variables, so the first is the lowest.
+            if usize::from(own.first_link) >= end {
+                return &own.bounds;
+            }
+        }
+        self.get_var(var).map_or(&[], |v| &v.upper_bounds)
+    }
+
+    /// Push `bound` onto `var`'s upper bounds unless already there (short
+    /// lists only). Returns whether it was pushed.
+    fn push_upper(&mut self, var: TyId, bound: TyId) -> bool {
         match self.get_mut(var) {
             TypeEntry::Variable(v) => {
-                if v.upper_bounds.len() > Self::BOUND_DEDUP_SCAN_LIMIT
-                    || !v.upper_bounds.contains(&bound)
-                {
+                let new = v.upper_bounds.len() > Self::BOUND_DEDUP_SCAN_LIMIT
+                    || !v.upper_bounds.contains(&bound);
+                if new {
                     v.upper_bounds.push(bound);
                 }
+                new
             }
             TypeEntry::Concrete(_) => {
                 debug_assert!(false, "add_upper_bound called on concrete type {var:?}");
+                false
             }
         }
     }
@@ -216,6 +278,15 @@ impl TypeStorage {
     pub fn replace_var_with_concrete(&mut self, id: TyId, ty: Ty<TyId>) {
         debug_assert!(matches!(self.get(id), TypeEntry::Variable(_)));
         *self.get_mut(id) = TypeEntry::Concrete(ty);
+        self.own_upper.remove(&id);
+
+        // A link's copy turned concrete is a concrete upper bound of its
+        // source like any other: pinning sees it.
+        if let Some(source) = self.link_sources.remove(&id) {
+            if let Some(own) = self.own_upper.get_mut(&source) {
+                own.bounds.push(id);
+            }
+        }
     }
 
     /// Sort and deduplicate the bounds vectors of a variable. No-op for
@@ -227,6 +298,10 @@ impl TypeStorage {
             v.lower_bounds.dedup();
             v.upper_bounds.sort_unstable_by_key(|t| t.0);
             v.upper_bounds.dedup();
+        }
+        if let Some(own) = self.own_upper.get_mut(&id) {
+            own.bounds.sort_unstable_by_key(|t| t.0);
+            own.bounds.dedup();
         }
     }
 

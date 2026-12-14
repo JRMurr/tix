@@ -5,8 +5,8 @@ use lang_check::aliases::TypeAliasRegistry;
 use salsa::{Database, DatabaseKeyIndex};
 
 use super::*;
-use crate::project_config::{ProjectConfig, ProjectSection};
 use crate::test_util::TempProject;
+use tix_project::config::{ProjectConfig, ProjectSection};
 
 // =============================================================================
 // Helpers

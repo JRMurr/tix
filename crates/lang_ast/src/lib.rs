@@ -5,6 +5,7 @@ mod ast_utils;
 mod cancel;
 pub mod classify;
 mod comment;
+mod line_index;
 pub mod lint;
 mod lower;
 pub mod nameres;
@@ -25,6 +26,7 @@ pub use comment::line_of_offset;
 use comment::{gather_doc_comments, gather_ignore_lines, has_nocheck_directive};
 use derive_more::From;
 use la_arena::{Arena, ArenaMap, Idx as Id};
+pub use line_index::LineIndex;
 use lower::lower;
 pub use nameres::{
     compute_group_def, compute_name_resolution, compute_scopes, GroupedDefs, ModuleScopes,
