@@ -14,10 +14,9 @@ pub fn resolve_tix(
     release: bool,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     if let Some(p) = explicit_path {
-        if !p.exists() {
-            return Err(format!("tix binary not found at {}", p.display()).into());
-        }
-        return Ok(p.to_path_buf());
+        // Absolute: tix runs from inside each repo.
+        return std::fs::canonicalize(p)
+            .map_err(|e| format!("tix binary not found at {}: {e}", p.display()).into());
     }
 
     if let Ok(p) = std::env::var("TIX_PATH") {
