@@ -81,7 +81,7 @@ pub struct CheckStats {
     pub files_checked: usize,
     pub errors: usize,
     pub warnings: usize,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub error_codes: BTreeMap<String, usize>,
 }
 
@@ -190,6 +190,18 @@ pub fn load_snapshot(path: &Path) -> Result<Snapshot, Box<dyn std::error::Error>
 
 #[cfg(test)]
 mod tests {
+    /// A clean repo has no error codes; its snapshot must still load.
+    #[test]
+    fn check_stats_without_error_codes_round_trip() {
+        let stats = CheckStats {
+            files_checked: 3,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&stats).unwrap();
+        let back: CheckStats = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.files_checked, 3);
+    }
+
     use super::*;
 
     #[test]

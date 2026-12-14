@@ -144,7 +144,7 @@ fn init_phase(
             duration_secs: output.duration.as_secs_f64(),
             panicked,
             timed_out: output.timed_out,
-            stderr: if panicked || output.timed_out {
+            stderr: if panicked || output.timed_out || output.exit_code >= 2 {
                 Some(truncate_string(&output.stderr, 4096))
             } else {
                 None
@@ -184,7 +184,7 @@ fn check_phase(
     timeout: Duration,
 ) -> CheckPhaseResult {
     let config_arg = tix_toml_path.display().to_string();
-    let args = vec!["--format", "json", "check", "--config", &config_arg];
+    let args = vec!["check", "--format", "json", "--config", &config_arg];
 
     let output = match tix::run_tix(tix_path, &args, work_dir, timeout) {
         Ok(o) => o,
@@ -218,7 +218,7 @@ fn check_phase(
             duration_secs: output.duration.as_secs_f64(),
             panicked,
             timed_out: output.timed_out,
-            stderr: if panicked || output.timed_out {
+            stderr: if panicked || output.timed_out || output.exit_code >= 2 {
                 Some(truncate_string(&output.stderr, 4096))
             } else {
                 None
