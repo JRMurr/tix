@@ -1,0 +1,71 @@
+== ./callpackage/package.nix
+Bindings:
+  config :: Derivation
+  fetchurl :: { url: string, ... } -> Derivation
+  hash :: a
+  lib :: Lib
+  license :: a
+  meta :: { license: a }
+  nativeBuildInputs :: [Derivation]
+  passthru :: { config: Derivation }
+  pname :: string
+  python3Packages :: Python313Packages
+  src :: Derivation
+  stdenv :: { buildPlatform: { isDarwin: bool, isLinux: bool, system: string, ... }, cc: Derivation, hostPlatform: { isAarch64: bool, isDarwin: bool, isLinux: bool, isx86_64: bool, system: string, ... }, isDarwin: bool, isLinux: bool, mkDerivation: ({ name: string, ... } | { pname: string, version: string, ... } | ({ ... } -> { ... 2 fields ... } | { ... 3 fields ... })) -> Derivation, shell: path, targetPlatform: { isDarwin: bool, isLinux: bool, system: string, ... }, ... }
+  url :: string
+  version :: string
+  writeText :: string -> string -> Derivation
+
+Root type:
+  { fetchurl: { url: string, ... } -> Derivation, lib: Lib, python3Packages: Python313Packages, stdenv: { buildPlatform: { isDarwin: bool, isLinux: bool, system: string, ... }, cc: Derivation, hostPlatform: { isAarch64: bool, isDarwin: bool, isLinux: bool, isx86_64: bool, system: string, ... }, isDarwin: bool, isLinux: bool, mkDerivation: ({ ... 2 fields ... } | { ... 3 fields ... } | (... -> ...)) -> Derivation, shell: path, targetPlatform: { isDarwin: bool, isLinux: bool, system: string, ... }, ... }, writeText: string -> string -> Derivation } -> Derivation
+
+== ./callpackage/self-reference.nix
+Bindings:
+  buildHello :: Derivation
+  buildPackages :: Pkgs
+  enable :: a
+  hello :: Derivation
+  id :: int
+  pkgs :: Pkgs
+
+Root type:
+  { buildPackages: Pkgs, enable?: f108 = bool, pkgs: Pkgs } -> { buildHello: Derivation, enable: f108, hello: Derivation, id: int }
+
+== ./callpackage/shell-args.nix
+Bindings:
+  lib :: Lib
+  writeText :: string -> string -> Derivation
+
+Root type:
+  { lib: Lib, writeText: string -> string -> Derivation, ... } -> string
+
+== ./home/home.nix
+Bindings:
+  USER_NAME :: string
+  bash :: { enable: bool }
+  config :: HomeManagerConfig
+  enable :: bool
+  home :: { packages: [Derivation], sessionVariables: { USER_NAME: string } }
+  lib :: Lib
+  packages :: [Derivation]
+  pkgs :: Pkgs
+  programs :: { bash: { enable: bool } }
+  sessionVariables :: { USER_NAME: string }
+
+Root type:
+  { config: HomeManagerConfig, lib: Lib, pkgs: Pkgs, ... } -> { home: { packages: [Derivation], sessionVariables: { USER_NAME: string } }, programs: { bash: { enable: bool } } }
+
+== ./nixos/module.nix
+Bindings:
+  allowedTCPPorts :: [int]
+  config :: NixosConfig
+  environment :: { systemPackages: [Derivation] }
+  firewall :: { allowedTCPPorts: [int] }
+  lib :: Lib
+  networking :: { firewall: { allowedTCPPorts: [int] } }
+  pkgs :: Pkgs
+  systemPackages :: [Derivation]
+
+Root type:
+  { config: NixosConfig, lib: Lib, pkgs: Pkgs, ... } -> { config: { _type: "if", condition: bool, content: { environment: { systemPackages: [...] }, networking: { firewall: { ... 1 fields ... } } } } }
+

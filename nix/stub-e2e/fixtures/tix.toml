@@ -1,0 +1,13 @@
+# Contexts for the stub-e2e check: each folder is checked against the
+# generated stubs (`.#stubs`), the same ones `[stubs.generate]` produces.
+[context.callpackage]
+includes = ["callpackage/**/*.nix"]
+stubs = ["@callpackage"]
+
+[context.nixos]
+includes = ["nixos/**/*.nix"]
+stubs = ["@nixos"]
+
+[context.home]
+includes = ["home/**/*.nix"]
+stubs = ["@home-manager"]

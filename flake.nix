@@ -89,6 +89,8 @@
           # Wraps the tix binary so that @nixos and @home-manager context
           # references in tix.toml resolve to the fully-typed generated stubs
           # instead of the minimal compiled-in ones.
+          stub-e2e = import ./nix/stub-e2e { inherit pkgs tix-with-stubs; };
+
           tix-with-stubs = pkgs.symlinkJoin {
             name = "tix-with-stubs";
             paths = [ rustAttrs.binary ];
@@ -140,6 +142,7 @@
             rust-bin = rustAttrs.binary;
             stubs = tix-stubs;
             with-stubs = tix-with-stubs;
+            stub-e2e-report = stub-e2e.report;
             inherit
               tix-code
               tix-code-dev
@@ -164,6 +167,8 @@
           };
 
           checks = rustAttrs.checks // {
+            stub-e2e = stub-e2e.check;
+
             # Verify the with-stubs wrapper (TIX_BUILTIN_STUBS baked in via
             # makeWrapper) can type-check files that use @nixos and
             # @home-manager contexts end-to-end.

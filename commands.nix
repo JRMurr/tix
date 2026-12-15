@@ -79,6 +79,13 @@ in
   # Generated stubs at ./.stubs, used by the LSP e2e test on real stubs.
   stubs = command "stubs" { } ''nix build .#stubs -o .stubs "$@"'';
 
+  # Rewrite nix/stub-e2e/expected.txt from the fixtures checked against the
+  # generated stubs; review the change with `jj diff`.
+  stub-e2e = command "stub-e2e" { } ''
+    cp "$(nix build --no-link --print-out-paths .#stub-e2e-report)" nix/stub-e2e/expected.txt
+    chmod u+w nix/stub-e2e/expected.txt
+  '';
+
   # Diff the LSP golden responses of the working tree against a revision's
   # (default HEAD). The revision's come from `checks.golden`, which cachix has
   # for anything CI built.
