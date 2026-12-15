@@ -39,7 +39,7 @@ use salsa::{Durability, Setter};
 use crate::config::DiagnosticsConfig;
 use crate::snapshot::CompleteCheck;
 use crate::state::SyntaxData;
-use tix_project::config::ProjectConfig;
+use tix_project::config::{ProjectConfig, StubGeneration};
 
 pub use diags::diagnostics;
 use infer::WeakCheckSlot;
@@ -347,13 +347,18 @@ impl TixDatabase {
         &mut self,
         mut registry: TypeAliasRegistry,
         project: Option<(&ProjectConfig, &Path)>,
+        generation: StubGeneration,
     ) {
         let contexts = match project {
             Some((cfg, dir)) => ProjectContexts {
                 config_dir: Some(dir.to_path_buf()),
-                contexts: tix_project::config::load_contexts(cfg, dir, &mut registry, &mut |w| {
-                    log::warn!("{w}")
-                }),
+                contexts: tix_project::config::load_contexts(
+                    cfg,
+                    dir,
+                    &mut registry,
+                    generation,
+                    &mut |w| log::warn!("{w}"),
+                ),
             },
             None => ProjectContexts::default(),
         };

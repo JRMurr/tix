@@ -433,9 +433,19 @@ pub struct LoadedContext {
     pub args: Arc<HashMap<SmolStr, ParsedTy>>,
 }
 
+/// Whether `[stubs.generate]` output is still being built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StubGeneration {
+    /// Generated `<name>.tix` files may not exist yet.
+    Pending,
+    /// Generation finished, failed, or never ran.
+    Settled,
+}
+
 /// Load every context's stubs up front. A failing single-stub context yields
 /// no args; a failing entry of a multi-stub context is skipped. Failures go
-/// to `warn`.
+/// to `warn`, except an `@<name>` of a `[stubs.generate.systems.<name>]`
+/// still `Pending`, which is logged at info.
 ///
 /// A single-stub context shares the registry's cached map; a multi-stub one
 /// merges its entries, later overriding earlier on name collisions: users
@@ -445,15 +455,25 @@ pub fn load_contexts(
     config: &ProjectConfig,
     config_dir: &Path,
     registry: &mut TypeAliasRegistry,
+    generation: StubGeneration,
     warn: &mut dyn FnMut(String),
 ) -> Vec<LoadedContext> {
     let matchers = ContextMatcher::compile(config);
+    let pending = |entry: &str| {
+        generation == StubGeneration::Pending
+            && entry.strip_prefix('@').is_some_and(|name| {
+                config
+                    .stubs
+                    .generate()
+                    .is_some_and(|g| g.systems.contains_key(name))
+            })
+    };
     config
         .context
         .values()
         .zip(matchers)
         .map(|(ctx, matcher)| {
-            let args = load_context_args(&matcher.name, ctx, config_dir, registry, warn);
+            let args = load_context_args(&matcher.name, ctx, config_dir, registry, &pending, warn);
             LoadedContext { matcher, args }
         })
         .collect()
@@ -464,6 +484,7 @@ fn load_context_args(
     ctx: &ContextConfig,
     config_dir: &Path,
     registry: &mut TypeAliasRegistry,
+    pending: &dyn Fn(&str) -> bool,
     warn: &mut dyn FnMut(String),
 ) -> Arc<HashMap<SmolStr, ParsedTy>> {
     let mut merged = HashMap::default();
@@ -471,6 +492,9 @@ fn load_context_args(
         match load_stub_entry(entry, config_dir, registry) {
             Ok(args) if ctx.stubs.len() == 1 => return args,
             Ok(args) => merged.extend(args.iter().map(|(k, v)| (k.clone(), v.clone()))),
+            Err(_) if pending(entry) => {
+                log::info!("Context '{name}' stub '{entry}' pending stub generation")
+            }
             Err(e) => warn(format!(
                 "Failed to load context '{name}' stub '{entry}': {e}"
             )),
@@ -1052,9 +1076,13 @@ gitignore = false
 
     fn load_test_contexts(config: &ProjectConfig) -> Vec<LoadedContext> {
         let mut registry = lang_check::aliases::TypeAliasRegistry::with_builtins();
-        load_contexts(config, Path::new("."), &mut registry, &mut |w| {
-            panic!("unexpected warning: {w}")
-        })
+        load_contexts(
+            config,
+            Path::new("."),
+            &mut registry,
+            StubGeneration::Settled,
+            &mut |w| panic!("unexpected warning: {w}"),
+        )
     }
 
     /// tix.toml with several contexts matching every file: the first declared
@@ -1336,6 +1364,46 @@ gitignore = false
         let de = gen.systems.get("devenv").expect("devenv");
         assert!(de.options_expr.contains("devenv-opts"));
         assert!(de.context_args.is_empty()); // default
+    }
+
+    const CUSTOM_SYSTEM_CONTEXT_TOML: &str = r#"
+        [stubs.generate.systems.demo]
+        options_expr = "{}"
+
+        [context.demo]
+        includes = ["mod.nix"]
+        stubs = ["@demo"]
+    "#;
+
+    fn context_warnings(generation: StubGeneration) -> Vec<String> {
+        let config: ProjectConfig = toml::from_str(CUSTOM_SYSTEM_CONTEXT_TOML).unwrap();
+        let mut registry = lang_check::aliases::TypeAliasRegistry::with_builtins();
+        let mut warnings = Vec::new();
+        load_contexts(
+            &config,
+            Path::new("."),
+            &mut registry,
+            generation,
+            &mut |w| warnings.push(w),
+        );
+        warnings
+    }
+
+    /// `@demo` comes from `[stubs.generate.systems.demo]`; missing while
+    /// generation runs is expected.
+    #[test]
+    fn generated_context_pending_no_warning() {
+        assert_eq!(
+            context_warnings(StubGeneration::Pending),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn generated_context_settled_missing_warns() {
+        let warnings = context_warnings(StubGeneration::Settled);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("@demo"), "{warnings:?}");
     }
 }
 

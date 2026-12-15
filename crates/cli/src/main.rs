@@ -1200,11 +1200,13 @@ fn run_check(
 
     // Load tix.toml contexts once; each file (root and imports) picks its own.
     let contexts = match (&toml_config, &config_dir) {
-        (Some(cfg), Some(dir)) => {
-            tix_project::config::load_contexts(cfg, dir, &mut registry, &mut |w| {
-                eprintln!("Warning: {w}")
-            })
-        }
+        (Some(cfg), Some(dir)) => tix_project::config::load_contexts(
+            cfg,
+            dir,
+            &mut registry,
+            tix_project::config::StubGeneration::Settled,
+            &mut |w| eprintln!("Warning: {w}"),
+        ),
         _ => Vec::new(),
     };
     let context_args_for = |path: &std::path::Path| match &config_dir {

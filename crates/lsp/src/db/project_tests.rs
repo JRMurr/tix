@@ -6,7 +6,7 @@ use salsa::{Database, DatabaseKeyIndex};
 
 use super::*;
 use crate::test_util::TempProject;
-use tix_project::config::{ProjectConfig, ProjectSection};
+use tix_project::config::{ProjectConfig, ProjectSection, StubGeneration};
 
 // =============================================================================
 // Helpers
@@ -42,6 +42,7 @@ impl Project {
         db.set_config(
             TypeAliasRegistry::default(),
             Some((&cfg, &project.root_dir())),
+            StubGeneration::Settled,
         );
         Self { project, db, log }
     }
@@ -357,7 +358,11 @@ fn index_nixpkgs_lib() {
     let cfg = project_config(&["lib/**/*.nix"], &[]);
 
     let t = Instant::now();
-    db.set_config(TypeAliasRegistry::default(), Some((&cfg, &nixpkgs)));
+    db.set_config(
+        TypeAliasRegistry::default(),
+        Some((&cfg, &nixpkgs)),
+        StubGeneration::Settled,
+    );
     let glob = t.elapsed();
 
     let t = Instant::now();

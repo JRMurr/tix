@@ -481,10 +481,13 @@ mod tests {
         .expect("parse error");
 
         let mut registry = TypeAliasRegistry::with_builtins();
-        let contexts =
-            tix_project::config::load_contexts(&config, Path::new("."), &mut registry, &mut |w| {
-                panic!("unexpected warning: {w}")
-            });
+        let contexts = tix_project::config::load_contexts(
+            &config,
+            Path::new("."),
+            &mut registry,
+            tix_project::config::StubGeneration::Settled,
+            &mut |w| panic!("unexpected warning: {w}"),
+        );
         let args_for = |file: &str| {
             tix_project::config::context_for_file(Path::new(file), Path::new("."), &contexts)
                 .expect("should match")

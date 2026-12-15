@@ -24,7 +24,9 @@ use lang_ast::ModuleSourceMap;
 use lang_check::coordinator::{InferenceCoordinator, SyntaxProvider};
 use lang_check::SyntaxBundle;
 use rayon::prelude::*;
-use tix_project::config::{context_for_file, load_contexts, DiagnosticFilter, LoadedContext};
+use tix_project::config::{
+    context_for_file, load_contexts, DiagnosticFilter, LoadedContext, StubGeneration,
+};
 use tix_project::diagnostics::{finalize_diagnostics, DiagnosticSite, Hints};
 
 use crate::config::{self, TixConfig};
@@ -196,9 +198,13 @@ pub fn run_check_project(
         std::process::exit(1);
     }
 
-    let contexts = load_contexts(&toml_config, &config_dir, &mut registry, &mut |w| {
-        eprintln!("warning: {w}")
-    });
+    let contexts = load_contexts(
+        &toml_config,
+        &config_dir,
+        &mut registry,
+        StubGeneration::Settled,
+        &mut |w| eprintln!("warning: {w}"),
+    );
     timer.mark("registry+stubs");
 
     // Step 3: Discover all .nix files.

@@ -52,7 +52,7 @@ use crate::db::TixDatabase;
 use handlers::{uri_to_path, Ctx};
 use pull_diags::{PullState, Scope};
 use scheduler::{guarded, Failure, Lane, Pool};
-use tix_project::config::{rooted, ProjectConfig};
+use tix_project::config::{rooted, ProjectConfig, StubGeneration};
 use tix_project::store_stubs::GeneratedStubs;
 
 /// `workspace/executeCommand`: canonical paths of files whose full check
@@ -187,6 +187,7 @@ struct Server {
     root: Option<PathBuf>,
     project: Option<Project>,
     generated: Option<GeneratedStubs>,
+    stub_generation: StubGeneration,
     /// The client supports dynamic `didChangeWatchedFiles` registration.
     watch_files: bool,
     /// `Some` when the client pulls diagnostics; `None` means push.
@@ -228,6 +229,7 @@ impl Server {
             root: None,
             project: None,
             generated: None,
+            stub_generation: StubGeneration::Settled,
             watch_files: false,
             pull: None,
             open: HashMap::default(),
@@ -272,7 +274,7 @@ impl Server {
         self.root = params.root_uri.as_ref().and_then(uri_to_path);
         self.project = self.load_project();
         if let Some(project) = &self.project {
-            self.spawn_stub_generation(project);
+            self.stub_generation = self.spawn_stub_generation(project);
         }
 
         self.apply_config();
@@ -382,15 +384,15 @@ impl Server {
 
     /// `[stubs.generate]`: build stubs via nix in the background; the result
     /// comes back as `Task::StubsGenerated`.
-    fn spawn_stub_generation(&self, project: &Project) {
+    fn spawn_stub_generation(&self, project: &Project) -> StubGeneration {
         let Some(gen_config) = project.config.stubs.generate() else {
-            return;
+            return StubGeneration::Settled;
         };
         if std::env::var("TIX_BUILTIN_STUBS").is_ok() {
             log::info!(
                 "[stubs.generate] configured but TIX_BUILTIN_STUBS is set, skipping runtime generation"
             );
-            return;
+            return StubGeneration::Settled;
         }
 
         log::info!("[stubs.generate] configured, spawning background stub generation");
@@ -403,6 +405,7 @@ impl Server {
                 .map_err(|e| e.to_string());
             let _ = tasks.send(Task::StubsGenerated(result));
         });
+        StubGeneration::Pending
     }
 
     /// Registry from the base plus generated, editor and project stubs.
@@ -441,7 +444,7 @@ impl Server {
     fn apply_config(&mut self) {
         let registry = self.build_registry();
         let project = self.project.as_ref().map(|p| (&p.config, p.dir.as_path()));
-        self.db.set_config(registry, project);
+        self.db.set_config(registry, project, self.stub_generation);
         self.db.set_diagnostics_config(self.diagnostics_config());
         self.inputs_changed(Scope::Workspace);
     }
@@ -941,13 +944,21 @@ impl Server {
                 }
             }
             Task::Diagnostics(diags) => self.on_diagnostics(diags),
-            Task::StubsGenerated(Ok(generated)) => {
+            Task::StubsGenerated(result) => self.stubs_generated(result),
+        }
+    }
+
+    /// Reload contexts either way: ones still missing now warn.
+    fn stubs_generated(&mut self, result: Result<GeneratedStubs, String>) {
+        match result {
+            Ok(generated) => {
                 log::info!("Generated stubs: {}", generated.stubs_dir.display());
                 self.generated = Some(generated);
-                self.apply_config();
             }
-            Task::StubsGenerated(Err(e)) => log::warn!("Stub generation failed: {e}"),
+            Err(e) => log::warn!("Stub generation failed: {e}"),
         }
+        self.stub_generation = StubGeneration::Settled;
+        self.apply_config();
     }
 
     fn respond(&self, resp: Response) {
@@ -1159,5 +1170,49 @@ mod tests {
             .map(|n| PathBuf::from(format!("/p/{n}")))
             .collect();
         assert_eq!(order, expected);
+    }
+
+    /// `@demo` from `[stubs.generate.systems.demo]` resolves once
+    /// generation reports a stubs dir holding `demo.tix`.
+    #[test]
+    fn generated_context_resolves_after_generation() {
+        let project = crate::test_util::TempProject::new(&[
+            (
+                "tix.toml",
+                indoc::indoc! {r#"
+                    [stubs.generate.systems.demo]
+                    options_expr = "{}"
+
+                    [context.demo]
+                    includes = ["mod.nix"]
+                    stubs = ["@demo"]
+                "#},
+            ),
+            ("stubs/demo.tix", "val config :: { name: string };"),
+        ]);
+
+        let (client, _) = unbounded();
+        let mut server = Server::new(client, TypeAliasRegistry::with_builtins(), None);
+        let config = tix_project::config::load_config(&project.path("tix.toml")).unwrap();
+        server.project = Some(Project {
+            config,
+            dir: project.root_dir(),
+        });
+        server.stub_generation = StubGeneration::Pending;
+        server.apply_config();
+
+        let demo_args = |server: &Server| {
+            let contexts = crate::db::Config::get(&server.db).contexts(&server.db);
+            contexts.contexts[0].args.clone()
+        };
+        assert!(demo_args(&server).is_empty());
+
+        server.on_task(Task::StubsGenerated(Ok(GeneratedStubs {
+            stubs_dir: project.path("stubs"),
+            source_roots: Vec::new(),
+        })));
+
+        assert_eq!(server.stub_generation, StubGeneration::Settled);
+        assert!(demo_args(&server).contains_key("config"));
     }
 }

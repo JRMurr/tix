@@ -10,6 +10,7 @@ use salsa::{Database, DatabaseKeyIndex};
 
 use super::*;
 use crate::test_util::TempProject;
+use tix_project::config::StubGeneration;
 
 // =============================================================================
 // Helpers
@@ -782,8 +783,11 @@ fn context_args_come_from_preloaded_config() {
     )
     .expect("valid tix.toml");
     let dir = fx.project.root_dir();
-    fx.db
-        .set_config(TypeAliasRegistry::default(), Some((&cfg, &dir)));
+    fx.db.set_config(
+        TypeAliasRegistry::default(),
+        Some((&cfg, &dir)),
+        StubGeneration::Settled,
+    );
 
     let a = fx.db.file(&fx.path("modules/a.nix"));
     let other = fx.db.file(&fx.path("other.nix"));

@@ -156,7 +156,7 @@ mod internal {
     use crate::snapshot::{file_snapshot, Need};
     use crate::state::FileSnapshot;
     use lang_check::aliases::{DocIndex, TypeAliasRegistry};
-    use tix_project::config::{ContextConfig, ProjectConfig};
+    use tix_project::config::{ContextConfig, ProjectConfig, StubGeneration};
 
     use super::temp_path;
 
@@ -181,7 +181,11 @@ mod internal {
             config_dir: &Path,
         ) -> Self {
             let mut db = TixDatabase::new(TypeAliasRegistry::default());
-            db.set_config(registry, Some((config, config_dir)));
+            db.set_config(
+                registry,
+                Some((config, config_dir)),
+                StubGeneration::Settled,
+            );
             Self::from_db(db)
         }
 
