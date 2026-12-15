@@ -94,6 +94,8 @@ You can also set context per-file with a doc comment at the top:
 }
 ```
 
+The context is the first word after `context:`; the rest of the comment is free text.
+
 ### Project settings
 
 The `[project]` section configures project-level behavior for both the LSP and `tix check`.

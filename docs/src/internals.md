@@ -104,7 +104,7 @@ The CLI prints binding types and the root expression type. The LSP serves the `I
 
 When a file contains `import ./other.nix`, tix resolves it demand-driven:
 
-1. **Import scanning** — `scan_literal_imports()` finds literal `import <path>` patterns. Dynamic imports (where the path is computed) remain unconstrained.
+1. **Import table** — lowering records every literal import site (`import`, `builtins.import`, `callPackage`, annotation `import("..").T` and `typeof import(..)`); `lang_check::imports::import_table` resolves them to canonical paths (a directory means its `default.nix`). `tix check`, `tix inspect` and the LSP all consume this table. Dynamic imports (where the path is computed) remain unconstrained.
 2. **Demand-driven analysis** — when file A imports file B, B is inferred first (with cycle detection). In `tix check`, an `InferenceCoordinator` manages this and runs files in parallel via rayon; the LSP uses the salsa `file_signature` query instead (see [LSP architecture](#lsp-architecture)).
 3. **Type integration** — the imported file's root `OutputTy` is wrapped in a `Ty::Frozen(Arc<OutputTy>)` — a single TyId that lazily materializes fields on demand. When the importer accesses `lib.strings`, only that field's type is interned; the other 493 fields remain frozen. This prevents O(N) TyId allocations for large imports. For `callPackage ./file.nix {}` patterns, tix recognizes the convention and peels the outer lambda layer.
 

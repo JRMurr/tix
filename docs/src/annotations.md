@@ -29,6 +29,8 @@ Follows the [nixdoc](https://github.com/nix-community/nixdoc) convention. The ty
 concatStringsSep = sep: list: builtins.concatStringsSep sep list;
 ````
 
+The fence may carry a language tag (```` ```nix ````). A long declaration may wrap onto following lines inside the fence.
+
 ### Inline type annotation
 
 For quick one-liners, use either block comments or line comments:
@@ -197,7 +199,7 @@ in withOverride (x: x + 1)
 - A two-parameter alias can be a `Map` mapper: `Map(R, Wrap)` with `type Wrap(k, a) = [a];` is `Map(R, k -> a -> Wrap(k, a))`. The first parameter gets the key, the second the field type, like `mapAttrs`.
 - Recursion must pass the parameters unchanged: `type Tree(a) = { value: a, children: [Tree(a)] };` is fine. `type Nest(a) = { next: Nest([a]) };` or `type DeepPartial(r) = Map(r, k -> a -> DeepPartial(a));` change the arguments on each unfolding, so they have no finite expansion: stubs with them are rejected, and inline the recursive use degrades to `any`.
 
-**Disambiguation:** `type:` (with a colon) triggers a binding annotation (`type: name :: Type`). `type ` (with a space followed by an uppercase letter) triggers an alias declaration (`type Name = ...;`).
+**Disambiguation:** `type:` (with a colon) triggers a binding annotation (`type: name :: Type`). `type` followed by whitespace and an uppercase letter triggers an alias declaration (`type Name = ...;`).
 
 ## Annotation safety
 
