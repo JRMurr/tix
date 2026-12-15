@@ -5558,6 +5558,7 @@ fn narrow_operators_no_leak_into_result() {
         ("isString", r#""${v}""#),
         ("isPath", r#"v + "/x""#),
         ("isInt", "builtins.add v 1"),
+        ("isBool", "!v"),
     ];
     for (guard, use_) in uses {
         let nix = format!(

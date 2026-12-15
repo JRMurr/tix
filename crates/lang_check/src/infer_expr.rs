@@ -483,10 +483,12 @@ impl CheckCtx<'_> {
             Expr::UnaryOp { op, expr } => {
                 let ty = self.infer_expr(expr)?;
                 match op {
+                    // Only flows into `bool`: as an equality, a narrowed
+                    // operand `α ∧ bool` would make `bool` a lower bound of `α`.
                     rnix::ast::UnaryOpKind::Invert => {
                         let bool_ty = self.alloc_prim(PrimitiveTy::Bool);
-                        self.constrain_equal(ty, bool_ty)?;
-                        Ok(ty)
+                        self.constrain_at(ty, bool_ty)?;
+                        Ok(bool_ty)
                     }
                     rnix::ast::UnaryOpKind::Negate => {
                         // Negation: constrain the operand to Number immediately.
