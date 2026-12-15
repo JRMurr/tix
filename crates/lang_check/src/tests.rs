@@ -11488,6 +11488,79 @@ fn renamed_lib_is_attrs_narrows() {
     result.expect("`isSet x` should narrow like `lib.isAttrs x`");
 }
 
+/// Check `body` against the shipped lib stubs, with `lib :: Lib` in scope.
+fn check_with_shipped_lib(body: &str) -> Result<InferenceResult, Box<TixDiagnostic>> {
+    let registry = registry_from_tix(include_str!("../../../stubs/lib.tix"));
+    let src = format!("let\n  /** type: lib :: Lib */\n  lib = import ./lib.nix;\nin {body}");
+    check_str_with_aliases(&src, &registry).1
+}
+
+/// Each `pipe` stage may change the type.
+#[test]
+fn shipped_pipe_stages_change_type() {
+    check_with_shipped_lib(
+        r#"builtins.concatStringsSep "," (lib.pipe { b = 1; } [ lib.attrNames (map lib.toUpper) ])"#,
+    )
+    .expect("stages from a record to a list of strings");
+}
+
+/// `flatten` takes any nesting and non-list elements.
+#[test]
+fn shipped_flatten_takes_any_value() {
+    check_with_shipped_lib(r#"[ (lib.flatten [ "a" [ "b" [ "c" ] ] ]) (lib.flatten "d") ]"#)
+        .expect("flatten accepts mixed nesting and a bare value");
+}
+
+#[test]
+fn shipped_lib_stubs_accept_common_idioms() {
+    check_with_shipped_lib(indoc! {r#"
+        {
+          enable = lib.mkEnableOption null // { description = "Whether to do it."; };
+          single = lib.findSingle (a: a.primary) null null [ { primary = true; } ];
+          args = lib.escapeShellArgs [ "-u" 42 ];
+          search = lib.makeSearchPath "bin" [ ./. null ];
+          contents = p: lib.fileContents "${p}/x";
+          rev = lib.trivial.revisionWithDefault null;
+          prio = (lib.mkDefault { }).priority + (lib.mkOptionDefault { }).priority;
+        }
+    "#})
+    .expect("lib stubs should accept these calls");
+}
+
+/// Module-system wrappers are the tagged records nixpkgs builds.
+#[test]
+fn shipped_module_wrappers_are_tagged_records() {
+    check_with_shipped_lib(indoc! {r#"
+        let
+          cond = lib.mkIf true { a = 1; };
+          merged = lib.mkMerge [ { a = 1; } ];
+          before = lib.mkBefore [ "x" ];
+          forced = lib.mkForce 5;
+        in [
+          (cond.content.a + forced.content + forced.priority + before.priority)
+          cond.condition
+          (builtins.head merged.contents).a
+          (builtins.head before.content)
+        ]
+    "#})
+    .expect("wrapper fields are readable");
+
+    check_with_shipped_lib("(lib.mkIf true { a = 1; }).a").expect_err("`mkIf` wraps its content");
+}
+
+/// `cartesianProduct` keeps each field's element type.
+#[test]
+fn shipped_cartesian_product_field_types() {
+    let product = r#"builtins.head (lib.cartesianProduct { name = [ "a" ]; size = [ 1 ]; })"#;
+
+    check_with_shipped_lib(&format!(
+        "let e = {product}; in [ (e.name + \"\") (e.size + 1) ]"
+    ))
+    .expect("each field has its own element type");
+    check_with_shipped_lib(&format!("let e = {product}; in e.size + \"\""))
+        .expect_err("`size` is an int");
+}
+
 /// Fetchers take `tag` in place of `rev`.
 #[test]
 fn shipped_fetchers_accept_tag() {
