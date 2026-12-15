@@ -102,10 +102,11 @@ The `[project]` section configures project-level behavior for both the LSP and `
 [project]
 includes = ["lib/*.nix", "pkgs/**/*.nix"]
 excludes = ["result", ".direnv", "vendor/**"]
+gitignore = true
 ```
 
 - **includes** — glob patterns for files `tix check` checks. The LSP never type-checks them (it checks open files and infers the types of their imports on demand), but indexes their syntax for find references, rename and workspace symbols.
-- **excludes** — glob patterns for files/directories to skip during `tix check`. Excluded files are fully skipped from discovery. Hardcoded ignores (`.git`, `node_modules`, `result`, `.direnv`, `target`) are always applied.
+- **excludes** — glob patterns for files/directories to skip during `tix check`. Excluded files are fully skipped from discovery, as are files ignored by a `.gitignore` (in the project or above it, up to the repository root) unless `gitignore = false`. Hardcoded ignores (`.git`, `node_modules`, `result`, `.direnv`, `target`) are always applied.
 
 `tix check` checks the files matching `includes` plus every file matching a `[context.*]`'s globs. Without `includes`, it checks every `.nix` file under the config directory.
 

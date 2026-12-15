@@ -8,6 +8,7 @@
 pub mod config;
 pub mod diagnostics;
 pub mod gen_stubs;
+mod gitignore;
 pub mod json;
 pub mod store_stubs;
 

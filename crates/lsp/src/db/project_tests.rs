@@ -22,6 +22,7 @@ fn project_config(includes: &[&str], excludes: &[&str]) -> ProjectConfig {
         project: Some(ProjectSection {
             includes: strings(includes),
             excludes: strings(excludes),
+            ..Default::default()
         }),
         ..Default::default()
     }

@@ -2142,6 +2142,8 @@ dependencies = [
  "comment_parser",
  "dirs",
  "globset",
+ "hegeltest",
+ "ignore",
  "indexmap",
  "lang_ast",
  "lang_check",
