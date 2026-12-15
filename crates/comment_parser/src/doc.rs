@@ -26,6 +26,15 @@ const ALIAS_KEYWORD: &str = "type";
 const CONTEXT_PREFIX: &str = "context:";
 const FENCE: &str = "```";
 
+/// Where a block of `name :: T` lines came from. A `# Type` heading is the
+/// nixdoc convention, whose types are often not tix syntax: lines that don't
+/// parse are skipped silently.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Trigger,
+    Nixdoc,
+}
+
 /// Everything a doc comment declares.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DocAnnotations {
@@ -188,7 +197,7 @@ fn scan_line(lines: &[Line], i: usize, out: &mut DocAnnotations) -> usize {
 
     if is_heading(line.text) {
         return match next_nonblank(lines, i + 1) {
-            Some(open) if lines[open].is_fence() => fenced(lines, open, out),
+            Some(open) if lines[open].is_fence() => fenced(lines, open, Origin::Nixdoc, out),
             _ => i + 1,
         };
     }
@@ -204,7 +213,7 @@ fn scan_line(lines: &[Line], i: usize, out: &mut DocAnnotations) -> usize {
             start: line.end() - inline.len(),
         };
         if first.is_fence() {
-            return fenced(lines, i, out);
+            return fenced(lines, i, Origin::Trigger, out);
         }
         decl(first, out);
         return unfenced(lines, i + 1, out);
@@ -214,7 +223,7 @@ fn scan_line(lines: &[Line], i: usize, out: &mut DocAnnotations) -> usize {
         return lines.len();
     };
     if lines[open].is_fence() {
-        return fenced(lines, open, out);
+        return fenced(lines, open, Origin::Trigger, out);
     }
     decl(lines[open], out);
     unfenced(lines, open + 1, out)
@@ -245,11 +254,11 @@ fn unfenced(lines: &[Line], from: usize, out: &mut DocAnnotations) -> usize {
 
 /// A fenced block opening at line `open`. A line that doesn't start a
 /// `name ::` declaration continues the previous one.
-fn fenced(lines: &[Line], open: usize, out: &mut DocAnnotations) -> usize {
+fn fenced(lines: &[Line], open: usize, origin: Origin, out: &mut DocAnnotations) -> usize {
     let mut entry: Option<(String, usize, usize)> = None;
     let flush = |entry: &mut Option<(String, usize, usize)>, out: &mut DocAnnotations| {
         if let Some((text, start, end)) = entry.take() {
-            parse_entry(&text, start, end, out);
+            parse_entry(&text, start, end, origin, out);
         }
     };
 
@@ -276,6 +285,10 @@ fn fenced(lines: &[Line], open: usize, out: &mut DocAnnotations) -> usize {
     }
 
     flush(&mut entry, out);
+    if origin == Origin::Nixdoc {
+        return lines.len();
+    }
+
     let fence = lines[open];
     out.errors.push(DocError {
         name: None,
@@ -299,12 +312,13 @@ fn declared_name(text: &str) -> Option<&str> {
 }
 
 fn decl(line: Line, out: &mut DocAnnotations) {
-    parse_entry(line.text, line.start, line.end(), out);
+    parse_entry(line.text, line.start, line.end(), Origin::Trigger, out);
 }
 
-fn parse_entry(text: &str, start: usize, end: usize, out: &mut DocAnnotations) {
+fn parse_entry(text: &str, start: usize, end: usize, origin: Origin, out: &mut DocAnnotations) {
     match parse_type_line(text) {
         Ok(decl) => out.decls.push(decl),
+        Err(_) if origin == Origin::Nixdoc => {}
         Err(message) => out.errors.push(DocError {
             name: declared_name(text).map(SmolStr::from),
             message,
@@ -373,6 +387,22 @@ mod tests {
         let parsed = parse_doc(doc);
         let (start, end) = parsed.errors[0].span;
         assert_eq!(&doc[start..end], "x :: [int");
+    }
+
+    #[test]
+    fn nixdoc_type_block_skips_bad_lines_silently() {
+        let doc = "# Type\n\n```\nf :: int\nattrVals :: [String] -> AttrSet -> [Any]\ng :: [String] -> { [String] :: a } -> [a]\n```\n";
+        let parsed = parse_doc(doc);
+        let names: Vec<_> = parsed.decls.iter().map(|d| d.identifier.as_str()).collect();
+        assert_eq!(names, ["f", "attrVals"]);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    }
+
+    #[test]
+    fn nixdoc_unclosed_fence_is_silent() {
+        let parsed = parse_doc("# Type\n```\nf :: int\n");
+        assert_eq!(parsed.decls.len(), 1);
+        assert!(parsed.errors.is_empty());
     }
 
     #[test]
