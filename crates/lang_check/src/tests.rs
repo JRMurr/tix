@@ -1120,6 +1120,17 @@ test_case!(
     "{ a = builtins.head [1]; b = builtins.head [''x'']; }",
     { "a": Int, "b": String }
 );
+// Regression: `ceil`/`floor` return an int argument unchanged.
+test_case!(builtin_ceil_int, "builtins.ceil 3", Int);
+test_case!(builtin_floor_int, "builtins.floor (7 / 2)", Int);
+
+// Regression: `listToAttrs` reads only `name` and `value` of each element.
+test_case!(
+    builtin_list_to_attrs_extra_field,
+    "builtins.listToAttrs [ { name = ''a''; value = 1; extra = true; } ]",
+    { "a": Int }
+);
+
 #[test]
 fn builtin_select_default() {
     let ty = get_inferred_root("builtins.length or null");

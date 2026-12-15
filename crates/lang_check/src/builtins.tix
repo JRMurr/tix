@@ -32,8 +32,8 @@ val partition :: (a -> bool) -> [a] -> { right: [a], wrong: [a] };
 val groupBy :: (a -> string) -> [a] -> { _: [a], ... };
 
 # Numbers
-val ceil :: float -> int;
-val floor :: float -> int;
+val ceil :: number -> int;
+val floor :: number -> int;
 
 # Strings
 val stringLength :: string -> int;
@@ -54,7 +54,7 @@ val hasAttr :: string -> { ... } -> bool;
 val getAttr :: string -> { _: a, ... } -> a;
 val removeAttrs :: { ... } -> [string] -> { ... };
 val mapAttrs :: (string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b);
-val listToAttrs :: [{ name: k, value: a }] -> Record(k, a);
+val listToAttrs :: [{ name: k, value: a, ... }] -> Record(k, a);
 val functionArgs :: (a -> b) -> { _: bool, ... };
 
 # Serialization and files
