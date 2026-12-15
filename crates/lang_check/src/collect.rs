@@ -127,8 +127,18 @@ impl EquivDsu {
     }
 }
 
+/// What a canonicalized type is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanonMode {
+    /// Shown to people: display heuristics may widen or drop parts.
+    Display,
+    /// The file signature other files import: no lossy display heuristics.
+    Export,
+}
+
 struct Canonicalizer<'a> {
     table: &'a TypeStorage,
+    mode: CanonMode,
     /// Owned arena for interning all canonicalized OutputTy nodes.
     arena: TypeArena,
     /// Cache stores `TyRef` (arena index) so that multiple parents
@@ -177,6 +187,7 @@ impl<'a> Canonicalizer<'a> {
     fn new_with_equiv(table: &'a TypeStorage, equiv: EquivDsu) -> Self {
         Self {
             table,
+            mode: CanonMode::Display,
             arena: TypeArena::new(),
             cache: FxHashMap::default(),
             in_progress: FxHashSet::default(),
@@ -241,6 +252,11 @@ impl<'a> Canonicalizer<'a> {
 
     fn with_deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
+        self
+    }
+
+    fn with_mode(mut self, mode: CanonMode) -> Self {
+        self.mode = mode;
         self
     }
 
@@ -477,13 +493,23 @@ impl<'a> Canonicalizer<'a> {
         should_drop_filler(m, &self.cooccurring, self.table.len())
     }
 
-    /// Whether `m` is filler in a narrowing `Inter` at `polarity`. In
-    /// positive position a narrowed var reads as its narrowed type: `a & T`
-    /// widens to `T`.
+    /// Whether `m` is filler in a narrowing `Inter` at `polarity`. For
+    /// display, in positive position a narrowed var reads as its narrowed
+    /// type: `a & T` widens to `T`. Export keeps a co-occurring var, which
+    /// links the narrowed value to its source.
     fn drops_inter_member(&self, m: &OutputTy, polarity: Polarity) -> bool {
-        match (m, polarity) {
-            (OutputTy::TyVar(_), Positive) => true,
+        match (m, polarity, self.mode) {
+            (OutputTy::TyVar(_), Positive, CanonMode::Display) => true,
             _ => should_drop_filler(m, &self.cooccurring, self.table.len()),
+        }
+    }
+
+    /// `factor_shared_from_intersection` for display; export keeps the
+    /// intersection as is.
+    fn factor_shared(&mut self, members: Vec<OutputTy>) -> Vec<OutputTy> {
+        match self.mode {
+            CanonMode::Display => factor_shared_from_intersection(&mut self.arena, members),
+            CanonMode::Export => members,
         }
     }
 
@@ -571,7 +597,7 @@ impl<'a> Canonicalizer<'a> {
                 }
                 // Factor shared members from intersections of unions:
                 // (A|C) & (B|C) = C | (A&B).
-                factor_shared_from_intersection(&mut self.arena, concrete)
+                self.factor_shared(concrete)
             }
         };
 
@@ -802,8 +828,9 @@ impl<'a> Canonicalizer<'a> {
                 let concrete = if has_type_contradiction(&self.arena, &concrete) {
                     let a_is_var = matches!(self.table.get(*a), TypeEntry::Variable(_));
                     let b_is_var = matches!(self.table.get(*b), TypeEntry::Variable(_));
+                    let retry = self.mode == CanonMode::Display && (a_is_var || b_is_var);
 
-                    if a_is_var || b_is_var {
+                    if retry {
                         // Re-canonicalize variable members at the flipped polarity.
                         // Non-variable members reuse the cached result (O(1)).
                         let ca_retry = if a_is_var {
@@ -853,7 +880,7 @@ impl<'a> Canonicalizer<'a> {
                 let concrete = simplify_union_neg_intersection(&mut self.arena, concrete);
                 // Factor shared members from intersections of unions:
                 // (A|C) & (B|C) = C | (A&B).
-                let concrete = factor_shared_from_intersection(&mut self.arena, concrete);
+                let concrete = self.factor_shared(concrete);
                 let concrete = absorb_unions(&mut self.arena, concrete);
                 match concrete.len() {
                     // Tautology removal emptied a non-empty vec in positive
@@ -909,14 +936,6 @@ impl<'a> Canonicalizer<'a> {
     }
 }
 
-/// Whether `Collector::canonicalize_linked` runs co-occurrence simplification,
-/// as name types get.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Linked {
-    Simplified,
-    Raw,
-}
-
 /// Canonicalize a TyId into an OutputTy using only a TypeStorage reference.
 /// This captures the type's canonical form at the current moment — before
 /// use-site extrusions add concrete bounds back onto polymorphic variables.
@@ -966,8 +985,16 @@ fn canonicalize_two_pass(
     value_lits: ValueLits,
 ) -> (TypeArena, TyRef) {
     let equiv = EquivDsu::from_storage(table);
-    let (arena, ty, _) =
-        canonicalize_two_pass_with(table, ty_id, polarity, deadline, cancel, value_lits, equiv);
+    let (arena, ty, _) = canonicalize_two_pass_with(
+        table,
+        ty_id,
+        polarity,
+        deadline,
+        cancel,
+        value_lits,
+        CanonMode::Display,
+        equiv,
+    );
     (arena, ty)
 }
 
@@ -989,6 +1016,7 @@ pub(crate) fn canonicalize_standalone_shared(
         None,
         None,
         ValueLits::Widened,
+        CanonMode::Display,
         shared,
     );
     *equiv = shared;
@@ -998,6 +1026,7 @@ pub(crate) fn canonicalize_standalone_shared(
 /// `canonicalize_two_pass` with a caller-owned DSU, handed back for reuse.
 /// Building one is O(storage), so callers canonicalizing many types from
 /// the same storage must share it or the total goes quadratic.
+#[allow(clippy::too_many_arguments)]
 fn canonicalize_two_pass_with(
     table: &TypeStorage,
     ty_id: TyId,
@@ -1005,6 +1034,7 @@ fn canonicalize_two_pass_with(
     deadline: Option<Instant>,
     cancel: Option<CancelCheck>,
     value_lits: ValueLits,
+    mode: CanonMode,
     equiv: EquivDsu,
 ) -> (TypeArena, TyRef, EquivDsu) {
     // Two-pass strategy for co-occurring variable detection:
@@ -1013,7 +1043,8 @@ fn canonicalize_two_pass_with(
     // call and Pass 2 benefits from Pass 1's path compression.
     let mut canon = Canonicalizer::new_with_equiv(table, equiv)
         .with_cancel(cancel.clone())
-        .with_value_lits(value_lits);
+        .with_value_lits(value_lits)
+        .with_mode(mode);
     if let Some(d) = deadline {
         canon = canon.with_deadline(d);
     }
@@ -1028,7 +1059,8 @@ fn canonicalize_two_pass_with(
     let mut canon2 = Canonicalizer::new_with_equiv(table, canon.equiv)
         .with_cooccurring(cooccurring)
         .with_cancel(cancel)
-        .with_value_lits(value_lits);
+        .with_value_lits(value_lits)
+        .with_mode(mode);
     if let Some(d) = deadline {
         canon2 = canon2.with_deadline(d);
     }
@@ -2117,7 +2149,7 @@ impl<'db> Collector<'db> {
                         &mut canon.arena,
                         ty,
                         canon_deadline,
-                        Linked::Simplified,
+                        CanonMode::Display,
                     )
                 } else {
                     canon.canonicalize_child(ty, Positive)
@@ -2222,18 +2254,18 @@ impl<'db> Collector<'db> {
     /// detects co-occurring variables within this specific type graph.
     fn file_sig_ty(&self, arena: &mut TypeArena, deadline: Option<Instant>) -> TyRef {
         let entry_ty = self.ctx.ty_for_expr(self.ctx.syntax.module.entry_expr);
-        let linked = self.canonicalize_linked(arena, entry_ty, deadline, Linked::Raw);
+        let linked = self.canonicalize_linked(arena, entry_ty, deadline, CanonMode::Export);
         arena.normalize_vars(linked)
     }
 
     /// Two-pass (co-occurrence-aware) canonicalization of `ty` at positive
-    /// polarity, imported into `arena`.
+    /// polarity, imported into `arena`. Display types are also simplified.
     fn canonicalize_linked(
         &self,
         arena: &mut TypeArena,
         ty: TyId,
         deadline: Option<Instant>,
-        linked: Linked,
+        mode: CanonMode,
     ) -> TyRef {
         let storage = &self.ctx.types.storage;
         let equiv = self
@@ -2247,10 +2279,11 @@ impl<'db> Collector<'db> {
             deadline,
             self.ctx.budget.cancel_check().cloned(),
             ValueLits::Widened,
+            mode,
             equiv,
         );
         self.linked_equiv.replace(Some(equiv));
-        if linked == Linked::Simplified {
+        if mode == CanonMode::Display {
             src_ref = simplify(&mut src_arena, src_ref);
         }
         let mut import_cache = FxHashMap::default();

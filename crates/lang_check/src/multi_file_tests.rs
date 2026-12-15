@@ -174,3 +174,49 @@ fn imported_record_fields_share_vars() {
     let out = check_with_lib(lib, "(i: i.put (i.get 1)) (import ./lib.nix)");
     assert_eq!(out.root, "int");
 }
+
+/// Exports `f`, whose narrowed param is passed to a function from a param.
+const NARROWED_ARG_LIB: &str = r#"{ lib }: { f = x: if x != null then lib.toUpper x else ""; }"#;
+
+#[test]
+fn narrowed_arg_export_keeps_var() {
+    let sig = Project::new(&[("lib.nix", NARROWED_ARG_LIB)]).signature("lib.nix");
+    assert_eq!(
+        sig,
+        "{ lib: { toUpper: (a & ~null) -> b, ... } } -> { f: a -> b | string }"
+    );
+}
+
+#[test]
+fn narrowed_arg_import_accepts_matching_lib() {
+    let main = indoc! {r#"
+        let lib = { toUpper = s: builtins.substring 0 1 s; }; in
+        (import ./lib.nix { inherit lib; }).f "a"
+    "#};
+    let out = check_with_lib(NARROWED_ARG_LIB, main);
+    assert_eq!(out.errors, [] as [&str; 0], "root {}", out.root);
+}
+
+/// `x` must be `int | null`, `string | null` and `~null`: never `null`.
+const FACTORED_PARAM_LIB: &str = indoc! {"
+    let
+      /** type: g :: (int | null) -> int */
+      g = x: 1;
+      /** type: h :: (string | null) -> int */
+      h = x: 2;
+      /** type: k :: ~null -> int */
+      k = x: 3;
+    in x: [ (g x) (h x) (k x) ]
+"};
+
+#[test]
+fn factored_param_export_rejects_null() {
+    let sig = Project::new(&[("lib.nix", FACTORED_PARAM_LIB)]).signature("lib.nix");
+    assert_eq!(sig, "((int | null) & (string | null) & ~null) -> [int]");
+}
+
+#[test]
+fn factored_param_import_rejects_null() {
+    let out = check_with_lib(FACTORED_PARAM_LIB, "(import ./lib.nix) null");
+    assert_eq!(out.errors, ["type-mismatch"], "root {}", out.root);
+}

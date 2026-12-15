@@ -60,11 +60,10 @@ fn assert_same_type(src: &str, use_: &str) {
 
 #[hegel::test(test_cases = 200)]
 fn import_preserves_type(tc: TestCase) {
-    // Known: an exported narrowed param loses its var (`a -> a & string | null`
-    // exports as `a -> string | null`), exported unresolved overloads lose
-    // their constraint (`x: y: x + y`), and an imported `a -> [a | int]`
-    // applied shows `[int]`, and a let-bound if/else keeps only its first
-    // branch; see the ignored tests below.
+    // Known: exported unresolved overloads lose their constraint
+    // (`x: y: x + y`), an imported `a -> [a | int]` applied shows `[int]`,
+    // and a let-bound if/else keeps only its first branch; see the ignored
+    // tests below.
     let (src, use_) = draw(&tc, Snippets::Plain);
     assert_same_type(&src, use_);
 }
@@ -99,7 +98,6 @@ fn assert_same_errors(src: &str, use_: &str) {
 // ------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "an imported narrowed param loses its var: `f 1` is `string | null`, locally `(int | a) & string | null`"]
 fn narrowed_param_import() {
     assert_same_type("x: if builtins.isString x then x else null", "v 1");
 }

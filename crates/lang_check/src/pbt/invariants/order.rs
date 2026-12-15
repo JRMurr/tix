@@ -136,17 +136,6 @@ fn any_set_op(raw: &RawTy, pred: &impl Fn(&RawTy, &[&RawTy]) -> bool) -> bool {
     here || raw.children().into_iter().any(|c| any_set_op(c, pred))
 }
 
-/// An intersection of three or more members, two of them unions.
-fn has_factorable_intersection(raw: &RawTy) -> bool {
-    any_set_op(raw, &|op, members| {
-        let unions = members
-            .iter()
-            .filter(|m| matches!(m, RawTy::Union(_)))
-            .count();
-        matches!(op, RawTy::Intersection(_)) && members.len() > 2 && unions >= 2
-    })
-}
-
 /// `any` or `never` directly in a union or intersection.
 fn has_top_or_bottom_member(raw: &RawTy) -> bool {
     any_set_op(raw, &|_, members| {
@@ -194,9 +183,6 @@ fn has_union_in_mapper(raw: &RawTy) -> bool {
 #[hegel::test(test_cases = 100)]
 fn annotation_set_op_order(tc: TestCase) {
     let raw = tc.draw(printable_raw_tys(TYPE_DEPTH));
-    // Known: factoring a member shared by two unions out of an intersection
-    // drops the intersection's other members from the factored arm.
-    tc.assume(!has_factorable_intersection(&raw));
     // Known: `never | a` and `any & a` simplify differently from `a | never`
     // and `a & any`.
     tc.assume(!has_top_or_bottom_member(&raw));
@@ -314,7 +300,6 @@ fn cyclic_file_check_order(tc: TestCase) {
 // ------------------------------------------------------------------------------
 
 #[test]
-#[ignore = "factoring `bool` out of an intersection keeps `string` only on one arm"]
 fn intersection_factoring_order() {
     let src = |ty: &str| format!("let /** type: x :: {ty} */ x = throw \"x\"; in x");
     assert_same_signature(
@@ -324,7 +309,6 @@ fn intersection_factoring_order() {
 }
 
 #[test]
-#[ignore = "`any & a` simplifies to a fresh var, `a & any` to `a`"]
 fn top_member_order() {
     let src = |ty: &str| format!("let /** type: x :: {ty} */ x = throw \"x\"; in x");
     assert_same_signature(&src("a -> (a & any)"), &src("a -> (any & a)"));
