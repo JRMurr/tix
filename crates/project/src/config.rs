@@ -15,6 +15,9 @@ use lang_check::aliases::TypeAliasRegistry;
 use serde::Deserialize;
 use smol_str::SmolStr;
 
+pub use crate::gitignore::GitignoreMode;
+use crate::gitignore::{self, EntryKind, GitIgnores};
+
 /// Top-level `tix.toml` configuration.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ProjectConfig {
@@ -288,6 +291,10 @@ pub struct ProjectSection {
     /// Example: `excludes = ["result", "vendor/**"]`
     #[serde(default)]
     pub excludes: Vec<String>,
+
+    /// Whether discovery skips gitignored files (default: true).
+    #[serde(default)]
+    pub gitignore: GitignoreMode,
 }
 
 /// A single context definition within `tix.toml`.
@@ -515,6 +522,7 @@ pub fn resolve_include_globs(config: &ProjectConfig, config_dir: &Path) -> Vec<P
 pub struct ProjectMatcher {
     root: PathBuf,
     includes: globset::GlobSet,
+    gitignore: GitignoreMode,
     excludes: Option<globset::GlobSet>,
     /// Literal leading directories of each include pattern: the walk never
     /// leaves them.
@@ -584,6 +592,7 @@ impl ProjectMatcher {
             root: config_dir.to_path_buf(),
             includes,
             excludes,
+            gitignore: section.gitignore,
             bases: section.includes.iter().map(|p| literal_base(p)).collect(),
         })
     }
@@ -593,7 +602,8 @@ impl ProjectMatcher {
     pub fn walk(&self) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         let mut seen = std::collections::HashSet::default();
-        walk_dir_matching(self, &self.root, &mut seen, &mut paths);
+        let mut ignores = GitIgnores::at(&self.root, self.gitignore);
+        walk_dir_matching(self, &self.root, &mut ignores, &mut seen, &mut paths);
         paths
     }
 
@@ -607,7 +617,7 @@ impl ProjectMatcher {
 
     /// Whether the walk would yield `path` if it were a .nix file on disk:
     /// included, and neither it nor a directory between it and the root is
-    /// excluded. Only the existence check is left to the caller.
+    /// excluded or gitignored. Only the existence check is left to the caller.
     pub fn matches(&self, path: &Path) -> bool {
         if path.extension().is_none_or(|e| e != "nix") {
             return false;
@@ -616,10 +626,9 @@ impl ProjectMatcher {
             .root
             .canonicalize()
             .unwrap_or_else(|_| self.root.clone());
-        let Some(relative) = path
-            .strip_prefix(&root)
-            .ok()
-            .or_else(|| path.strip_prefix(&self.root).ok())
+        let Some((base, relative)) = [root.as_path(), self.root.as_path()]
+            .into_iter()
+            .find_map(|base| Some((base, path.strip_prefix(base).ok()?)))
         else {
             return false;
         };
@@ -633,7 +642,7 @@ impl ProjectMatcher {
                 }
             }
         }
-        self.includes.is_match(relative)
+        self.includes.is_match(relative) && !gitignore::is_ignored(base, relative, self.gitignore)
     }
 }
 
@@ -656,11 +665,12 @@ fn literal_base(pattern: &str) -> (PathBuf, Reach) {
 }
 
 /// Recursively walk `dir`, matching files against the matcher's globs using
-/// paths relative to its root. Directory symlinks are not followed (circular
-/// ones would loop); file symlinks are.
+/// paths relative to its root, and skipping gitignored entries. Directory
+/// symlinks are not followed (circular ones would loop); file symlinks are.
 fn walk_dir_matching(
     matcher: &ProjectMatcher,
     dir: &Path,
+    ignores: &mut GitIgnores,
     seen: &mut std::collections::HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
 ) {
@@ -687,7 +697,14 @@ fn walk_dir_matching(
             if !matcher.may_contain(path.strip_prefix(root).unwrap_or(&path)) {
                 continue;
             }
-            walk_dir_matching(matcher, &path, seen, out);
+            if ignores.ignores(&path, EntryKind::Dir) {
+                continue;
+            }
+            let entered = ignores.enter(&path);
+            walk_dir_matching(matcher, &path, ignores, seen, out);
+            if entered {
+                ignores.leave();
+            }
         } else if path.is_file() && path.extension().is_some_and(|e| e == "nix") {
             let relative = path.strip_prefix(root).unwrap_or(&path);
             // Skip excluded files.
@@ -696,7 +713,7 @@ fn walk_dir_matching(
                     continue;
                 }
             }
-            if glob_set.is_match(relative) {
+            if glob_set.is_match(relative) && !ignores.ignores(&path, EntryKind::File) {
                 // Canonicalize so background-queue paths match uri_to_path()
                 // (which also canonicalizes). Without this, symlinked dirs
                 // like /etc/nixos → /home/user/config produce different URIs
@@ -835,6 +852,7 @@ mod tests {
             project: Some(ProjectSection {
                 includes: vec!["**/*.nix".to_string()],
                 excludes: vec!["**/Cargo.nix".to_string()],
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -846,6 +864,96 @@ mod tests {
             "no Cargo.nix should be in the results: {:?}",
             result
         );
+    }
+
+    /// Write `contents` to `root/relative`, creating its directories.
+    fn write_file(root: &Path, relative: &str, contents: &str) {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    fn relative_paths(root: &Path, paths: &[PathBuf]) -> Vec<String> {
+        let root = root.canonicalize().unwrap();
+        let mut names: Vec<String> = paths
+            .iter()
+            .map(|p| p.strip_prefix(&root).unwrap().display().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Regression: a gitignored scratch dir holding a worktree of the repo
+    /// was walked, doubling the project files.
+    #[test]
+    fn walk_skips_gitignored_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(root, ".gitignore", "scratch/\n");
+        write_file(root, "a.nix", "1");
+        write_file(root, "scratch/worktree/a.nix", "1");
+        write_file(root, "lib/.gitignore", "generated.nix\n");
+        write_file(root, "lib/strings.nix", "1");
+        write_file(root, "lib/generated.nix", "1");
+
+        let config = config_with_includes(vec!["**/*.nix"]);
+        let paths = resolve_include_globs(&config, root);
+        assert_eq!(relative_paths(root, &paths), ["a.nix", "lib/strings.nix"]);
+    }
+
+    /// A tix.toml below the repository root still gets the root's rules.
+    #[test]
+    fn walk_reads_gitignore_above_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        write_file(repo, ".gitignore", "nix/scratch/\n");
+        write_file(repo, "nix/a.nix", "1");
+        write_file(repo, "nix/scratch/b.nix", "1");
+
+        let project = repo.join("nix");
+        let config = config_with_includes(vec!["**/*.nix"]);
+        let paths = resolve_include_globs(&config, &project);
+        assert_eq!(relative_paths(&project, &paths), ["a.nix"]);
+    }
+
+    /// `gitignore = false` walks gitignored paths again.
+    #[test]
+    fn gitignore_off_keeps_ignored_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_file(&root, ".gitignore", "scratch/\n");
+        write_file(&root, "a.nix", "1");
+        write_file(&root, "scratch/b.nix", "1");
+
+        let config: ProjectConfig = toml::from_str(
+            r#"
+[project]
+includes = ["**/*.nix"]
+gitignore = false
+"#,
+        )
+        .unwrap();
+        let m = ProjectMatcher::new(&config, &root).unwrap();
+        assert_eq!(relative_paths(&root, &m.walk()), ["a.nix", "scratch/b.nix"]);
+        assert!(m.matches(&root.join("scratch/b.nix")));
+    }
+
+    /// The watcher path check must agree with the walk, also for files that
+    /// no longer exist.
+    #[test]
+    fn matches_skips_gitignored_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write_file(&root, ".gitignore", "scratch/\n");
+        write_file(&root, "lib/.gitignore", "generated.nix\n");
+
+        let config = config_with_includes(vec!["**/*.nix"]);
+        let m = ProjectMatcher::new(&config, &root).unwrap();
+        assert!(m.matches(&root.join("a.nix")));
+        assert!(m.matches(&root.join("lib/strings.nix")));
+        assert!(!m.matches(&root.join("scratch/worktree/a.nix")));
+        assert!(!m.matches(&root.join("lib/generated.nix")));
     }
 
     #[test]
@@ -1228,5 +1336,66 @@ mod tests {
         let de = gen.systems.get("devenv").expect("devenv");
         assert!(de.options_expr.contains("devenv-opts"));
         assert!(de.context_args.is_empty()); // default
+    }
+}
+
+#[cfg(test)]
+mod hegel_tests {
+    use super::*;
+    use hegel::generators;
+    use hegel::TestCase;
+
+    const DIRS: &[&str] = &["a", "b"];
+    const FILES: &[&str] = &["x.nix", "y.nix"];
+    const RULES: &[&str] = &["a/", "/b", "x.nix", "!x.nix", "b/*.nix", "*", "!a/", "a"];
+    const MAX_DEPTH: usize = 3;
+    const MAX_FILES: usize = 12;
+    const MAX_GITIGNORES: usize = 4;
+    const MAX_RULES: usize = 3;
+
+    fn dir_path(tc: &TestCase) -> PathBuf {
+        let depth = tc.draw(generators::integers::<usize>().max_value(MAX_DEPTH));
+        (0..depth)
+            .map(|_| tc.draw(generators::sampled_from(DIRS.to_vec())))
+            .collect()
+    }
+
+    /// The walk yields exactly the .nix files on disk that `matches` accepts.
+    #[hegel::test]
+    fn walk_agrees_with_matches(tc: TestCase) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+
+        let n_files = tc.draw(generators::integers::<usize>().max_value(MAX_FILES));
+        let mut files = HashSet::default();
+        for _ in 0..n_files {
+            let file = dir_path(&tc).join(tc.draw(generators::sampled_from(FILES.to_vec())));
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "1").unwrap();
+            files.insert(path);
+        }
+
+        let n_gitignores = tc.draw(generators::integers::<usize>().max_value(MAX_GITIGNORES));
+        for _ in 0..n_gitignores {
+            let rules: Vec<&str> = tc.draw(
+                generators::vecs(generators::sampled_from(RULES.to_vec())).max_size(MAX_RULES),
+            );
+            let dir = root.join(dir_path(&tc));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(".gitignore"), rules.join("\n")).unwrap();
+        }
+
+        let config = ProjectConfig {
+            project: Some(ProjectSection {
+                includes: vec!["**/*.nix".to_string()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let matcher = ProjectMatcher::new(&config, &root).unwrap();
+        let walked: HashSet<PathBuf> = matcher.walk().into_iter().collect();
+        let matched: HashSet<PathBuf> = files.into_iter().filter(|f| matcher.matches(f)).collect();
+        assert_eq!(walked, matched);
     }
 }
