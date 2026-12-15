@@ -19,7 +19,6 @@ log = { workspace = true }
 rnix = { workspace = true }
 
 dashmap = { workspace = true }
-rayon = { workspace = true }
 petgraph = { workspace = true }
 parking_lot = { workspace = true }
 itertools = "0.14.0"

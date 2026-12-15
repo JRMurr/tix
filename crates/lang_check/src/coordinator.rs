@@ -8,14 +8,12 @@
 //
 // Two modes of operation:
 //   - Active: `demand_file()` recursively infers a file and its transitive
-//     imports. Used by the CLI for batch checking and by the LSP for resolving
-//     unanalyzed dependencies.
-//   - Passive: `set_signature()` / `get_signature()` for the LSP's event-driven
-//     analysis loop, where files are analyzed one at a time and results cached.
+//     imports. Used by `tix inspect`.
+//   - Passive: `set_signature()` / `get_signature()` for `tix check`, which
+//     schedules files itself and caches each result.
 //
 // The coordinator does NOT own syntax data. Syntax extraction is
-// delegated to a `SyntaxProvider` trait, which the CLI and LSP implement
-// differently (pre-extracted HashMap vs on-demand parsing).
+// delegated to a `SyntaxProvider` trait.
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cell::RefCell;
@@ -24,7 +22,6 @@ use std::sync::Arc;
 
 use dashmap::DashMap;
 use parking_lot::{Condvar, Mutex};
-use rayon::prelude::*;
 
 use crate::imports::{
     import_errors_to_diagnostics, resolve_import_types, ImportError, ImportErrorKind,
@@ -76,8 +73,6 @@ enum FileSlot {
 pub struct CoordinatedResult {
     pub check_result: CheckResult,
     pub signature: Option<FileSignature>,
-    /// Import paths discovered during scanning (for dependency tracking).
-    pub import_paths: Vec<PathBuf>,
 }
 
 // ==============================================================================
@@ -90,14 +85,6 @@ pub struct InferenceCoordinator {
 
     /// Concurrent cache of resolved type exports per file.
     type_export_cache: DashMap<PathBuf, TypeExportSlot>,
-
-    /// Reverse dependency index: imported file → set of importers.
-    /// Used for invalidation cascading.
-    reverse_deps: Mutex<HashMap<PathBuf, HashSet<PathBuf>>>,
-
-    /// Forward dependency index: importer → list of imported files.
-    /// Used for O(old_import_count) cleanup when deps change.
-    forward_deps: Mutex<HashMap<PathBuf, Vec<PathBuf>>>,
 
     /// RSS limit (MB) for demand-driven inference. `None` disables it.
     rss_limit_mb: Option<f64>,
@@ -153,8 +140,6 @@ impl InferenceCoordinator {
         Self {
             cache: DashMap::new(),
             type_export_cache: DashMap::new(),
-            reverse_deps: Mutex::new(HashMap::default()),
-            forward_deps: Mutex::new(HashMap::default()),
             rss_limit_mb,
         }
     }
@@ -169,7 +154,6 @@ impl InferenceCoordinator {
                 outcome: InferOutcome::Complete,
             },
             signature: sig.clone(),
-            import_paths: vec![],
         }
     }
 
@@ -284,22 +268,6 @@ impl InferenceCoordinator {
 
         IN_PROGRESS.with(|s| s.borrow_mut().remove(path));
         result
-    }
-
-    /// Batch inference: infer all files in parallel with demand-driven import
-    /// resolution. Returns results in the same order as the input files.
-    pub fn demand_batch(
-        &self,
-        files: &[PathBuf],
-        syntax_provider: &dyn SyntaxProvider,
-    ) -> Vec<(PathBuf, Option<CoordinatedResult>)> {
-        files
-            .par_iter()
-            .map(|path| {
-                let result = self.demand_file(path, syntax_provider);
-                (path.clone(), result)
-            })
-            .collect()
     }
 
     // =========================================================================
@@ -443,11 +411,11 @@ impl InferenceCoordinator {
     /// Resolve the cross-file type references (`import("x").T`,
     /// `typeof import("x")`) in `module`'s doc comments.
     ///
-    /// `path` is marked in progress for the duration so that a dependency
-    /// whose inference leads back here is reported as a cycle in `errors`
-    /// rather than silently degrading in the dependency (whose diagnostics
-    /// the user never sees).
-    pub fn resolve_type_imports(
+    /// The caller holds `path` in progress, so a dependency whose inference
+    /// leads back here is reported as a cycle in `errors` rather than
+    /// silently degrading in the dependency (whose diagnostics the user
+    /// never sees).
+    fn resolve_type_imports(
         &self,
         path: &Path,
         module: &lang_ast::Module,
@@ -458,8 +426,6 @@ impl InferenceCoordinator {
         let anchors = crate::imports::scan_type_import_anchors(module, binding_exprs);
         let mut res = TypeImportResolution::default();
 
-        // compute_file already holds the entry; the LSP entry path does not.
-        let inserted = IN_PROGRESS.with(|s| s.borrow_mut().insert(path.to_path_buf()));
         // Hits recorded during value-import resolution are not ours to report.
         take_cycle_hit(path);
 
@@ -495,9 +461,6 @@ impl InferenceCoordinator {
             }
         }
 
-        if inserted {
-            IN_PROGRESS.with(|s| s.borrow_mut().remove(path));
-        }
         res
     }
 
@@ -535,13 +498,6 @@ impl InferenceCoordinator {
         );
 
         let mut import_diagnostics = import_errors_to_diagnostics(&import_resolution.errors);
-
-        // Use the resolved paths from import resolution (already computed during
-        // scanning) instead of re-scanning the AST.
-        let import_paths = import_resolution.resolved_paths;
-
-        // Record dependencies for invalidation.
-        self.record_deps(path, &import_paths);
 
         // Scan doc comments for cross-file type references and resolve them.
         let type_imports = self.resolve_type_imports(
@@ -581,12 +537,11 @@ impl InferenceCoordinator {
         Some(CoordinatedResult {
             check_result,
             signature,
-            import_paths,
         })
     }
 
     // =========================================================================
-    // Passive mode: cache read/write for LSP event-driven analysis
+    // Passive mode: cache read/write for `tix check`
     // =========================================================================
 
     /// Get the cached root type for a file, if available.
@@ -638,76 +593,6 @@ impl InferenceCoordinator {
         )
     }
 
-    // =========================================================================
-    // Dependency tracking & invalidation
-    // =========================================================================
-
-    /// Record the import dependencies for a file. Replaces any previous entries.
-    pub fn record_deps(&self, importer: &Path, imported: &[PathBuf]) {
-        let mut reverse = self.reverse_deps.lock();
-        let mut forward = self.forward_deps.lock();
-
-        // Remove old entries using the forward index.
-        if let Some(old_deps) = forward.remove(importer) {
-            for dep in &old_deps {
-                if let Some(set) = reverse.get_mut(dep) {
-                    set.remove(importer);
-                }
-            }
-        }
-
-        // Insert new entries.
-        for dep in imported {
-            reverse
-                .entry(dep.clone())
-                .or_default()
-                .insert(importer.to_path_buf());
-        }
-        forward.insert(importer.to_path_buf(), imported.to_vec());
-    }
-
-    /// Invalidate a file and all its transitive dependents. Returns the list
-    /// of paths that were evicted (excluding the root path itself).
-    pub fn invalidate(&self, path: &Path) -> Vec<PathBuf> {
-        let mut evicted = Vec::new();
-        let mut visited = HashSet::default();
-        // Snapshot reverse_deps once to avoid multiple lock acquisitions
-        // during recursion and to prevent TOCTOU races with concurrent
-        // cache modifications.
-        let reverse_deps = self.reverse_deps.lock().clone();
-        self.invalidate_inner(path, &reverse_deps, &mut visited, &mut evicted);
-        evicted
-    }
-
-    fn invalidate_inner(
-        &self,
-        path: &Path,
-        reverse_deps: &HashMap<PathBuf, HashSet<PathBuf>>,
-        visited: &mut HashSet<PathBuf>,
-        evicted: &mut Vec<PathBuf>,
-    ) {
-        if !visited.insert(path.to_path_buf()) {
-            return;
-        }
-        self.cache.remove(path);
-        self.type_export_cache.remove(path);
-        if let Some(dependents) = reverse_deps.get(path) {
-            for dep in dependents {
-                evicted.push(dep.clone());
-                self.invalidate_inner(dep, reverse_deps, visited, evicted);
-            }
-        }
-    }
-
-    /// Return the set of files that import the given path.
-    pub fn get_dependents(&self, path: &Path) -> Vec<PathBuf> {
-        self.reverse_deps
-            .lock()
-            .get(path)
-            .map(|set| set.iter().cloned().collect())
-            .unwrap_or_default()
-    }
-
     /// Remove signatures for a batch of files. Used by the CLI's
     /// reference-counted eviction to drop signatures whose importers
     /// have all been processed.
@@ -715,14 +600,6 @@ impl InferenceCoordinator {
         for path in paths {
             self.cache.remove(path.as_path());
         }
-    }
-
-    /// Clear all cached state (used on registry reload).
-    pub fn clear(&self) {
-        self.cache.clear();
-        self.type_export_cache.clear();
-        self.reverse_deps.lock().clear();
-        self.forward_deps.lock().clear();
     }
 }
 
@@ -826,29 +703,6 @@ mod tests {
     }
 
     #[test]
-    fn invalidation_cascades() {
-        let coord = InferenceCoordinator::new();
-        let a = PathBuf::from("/a.nix");
-        let b = PathBuf::from("/b.nix");
-        let c = PathBuf::from("/c.nix");
-
-        // a imports b, b imports c
-        coord.set_signature(&a, make_sig(OutputTy::Primitive(lang_ty::PrimitiveTy::Int)));
-        coord.set_signature(&b, make_sig(OutputTy::Primitive(lang_ty::PrimitiveTy::Int)));
-        coord.set_signature(&c, make_sig(OutputTy::Primitive(lang_ty::PrimitiveTy::Int)));
-        coord.record_deps(&a, std::slice::from_ref(&b));
-        coord.record_deps(&b, std::slice::from_ref(&c));
-
-        // Invalidate c → should cascade to b and a.
-        let evicted = coord.invalidate(&c);
-        assert!(evicted.contains(&b));
-        assert!(evicted.contains(&a));
-        assert!(coord.get_signature(&a).is_none());
-        assert!(coord.get_signature(&b).is_none());
-        assert!(coord.get_signature(&c).is_none());
-    }
-
-    #[test]
     fn demand_file_simple() {
         let dir = tempfile::tempdir().unwrap();
         let b_path = write_nix(dir.path(), "b.nix", "42");
@@ -906,23 +760,6 @@ mod tests {
     }
 
     #[test]
-    fn demand_batch_parallel() {
-        let dir = tempfile::tempdir().unwrap();
-        let a_path = write_nix(dir.path(), "a.nix", "1");
-        let b_path = write_nix(dir.path(), "b.nix", "2");
-        let c_path = write_nix(dir.path(), "c.nix", "3");
-
-        let provider = TestSyntaxProvider::new();
-        let coord = InferenceCoordinator::new();
-
-        let results = coord.demand_batch(&[a_path, b_path, c_path], &provider);
-        assert_eq!(results.len(), 3);
-        for (_, result) in &results {
-            assert!(result.is_some());
-        }
-    }
-
-    #[test]
     fn diamond_dependency() {
         let dir = tempfile::tempdir().unwrap();
 
@@ -954,73 +791,6 @@ mod tests {
         assert!(coord.get_signature(&b_path).is_some());
         assert!(coord.get_signature(&c_path).is_some());
         assert!(coord.get_signature(&d_path).is_some());
-    }
-
-    #[test]
-    fn clear_resets_everything() {
-        let coord = InferenceCoordinator::new();
-        let path = PathBuf::from("/tmp/test_clear.nix");
-        coord.set_signature(
-            &path,
-            make_sig(OutputTy::Primitive(lang_ty::PrimitiveTy::Int)),
-        );
-        coord.record_deps(&path, &[PathBuf::from("/tmp/dep.nix")]);
-
-        coord.clear();
-        assert!(coord.get_signature(&path).is_none());
-        assert!(coord.get_dependents(&path).is_empty());
-    }
-
-    /// Regression: invalidation with cycles in the reverse_deps graph must
-    /// not loop infinitely. The visited set (W1) prevents re-entering nodes.
-    #[test]
-    fn invalidation_with_cycle_in_deps() {
-        let coord = InferenceCoordinator::new();
-        let a = PathBuf::from("/cycle_a.nix");
-        let b = PathBuf::from("/cycle_b.nix");
-
-        coord.set_signature(&a, make_sig(OutputTy::Primitive(lang_ty::PrimitiveTy::Int)));
-        coord.set_signature(&b, make_sig(OutputTy::Primitive(lang_ty::PrimitiveTy::Int)));
-
-        // Create a cycle: a→b and b→a in reverse deps.
-        coord.record_deps(&a, std::slice::from_ref(&b));
-        coord.record_deps(&b, std::slice::from_ref(&a));
-
-        // Should not infinite-loop.
-        let evicted = coord.invalidate(&a);
-        // b should be evicted (it depends on a).
-        assert!(evicted.contains(&b));
-        assert!(coord.get_signature(&a).is_none());
-        assert!(coord.get_signature(&b).is_none());
-    }
-
-    /// After invalidating a dependency and re-demanding the importer, the
-    /// importer should be re-inferred with fresh dependency types.
-    #[test]
-    fn invalidation_then_re_demand() {
-        let dir = tempfile::tempdir().unwrap();
-        let b_path = write_nix(dir.path(), "b.nix", "42");
-        let a_contents = format!("import {}", b_path.display());
-        let a_path = write_nix(dir.path(), "a.nix", &a_contents);
-
-        let provider = TestSyntaxProvider::new();
-        let coord = InferenceCoordinator::new();
-
-        // First demand: infer A (which imports B).
-        let result = coord.demand_file(&a_path, &provider);
-        assert!(result.is_some());
-        assert!(coord.get_signature(&b_path).is_some());
-
-        // Invalidate B → should cascade to A.
-        let evicted = coord.invalidate(&b_path);
-        assert!(evicted.contains(&a_path));
-        assert!(coord.get_signature(&a_path).is_none());
-        assert!(coord.get_signature(&b_path).is_none());
-
-        // Re-demand A → should re-infer with fresh B.
-        let result2 = coord.demand_file(&a_path, &provider);
-        assert!(result2.is_some());
-        assert!(coord.get_signature(&b_path).is_some());
     }
 
     /// Demand-inferred imports honour the coordinator's RSS limit.

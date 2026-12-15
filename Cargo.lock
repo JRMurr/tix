@@ -1049,7 +1049,6 @@ dependencies = [
  "miette",
  "parking_lot 0.12.3",
  "petgraph",
- "rayon",
  "rnix",
  "rowan",
  "rustc-hash 2.1.0",
