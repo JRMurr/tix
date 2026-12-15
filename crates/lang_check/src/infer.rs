@@ -664,26 +664,20 @@ impl CheckCtx<'_> {
         let group_end = self.types.storage.len();
 
         // Record the inferred type in poly_type_env for successfully-inferred
-        // names, resolving Variables to their concrete type where possible.
-        //
-        // Only resolve to a concrete type when the variable has a SINGLE
-        // concrete lower bound. A variable with multiple concrete lower bounds
-        // represents a union type (e.g. `null | int`), and resolving to just
-        // one member would lose the union semantics. This matters for type
-        // narrowing: `if x == null then ... else x + 1` needs the variable
-        // to contain both null and int so that narrowing can exclude null.
+        // names. Keep the variable: no single lower bound stands for it, as
+        // several are a union and a subtype variable is recorded only on its
+        // own upper bounds.
         let inferred_names: FxHashSet<_> = inferred.iter().map(|&(n, _)| n).collect();
         for (name_id, ty) in inferred {
             if self.poly_type_env.contains_idx(name_id) {
                 continue;
             }
-            let poly_ty = self.types.resolve_to_single_concrete_id(ty).unwrap_or(ty);
 
             // If the name slot has a Named lower bound (from type annotation),
             // wrap poly_ty in Named so that extrusion at usage sites preserves
             // the alias name (e.g. `Pkgs` instead of the structural attrset).
             let name_slot = self.ty_for_name_direct(name_id);
-            let poly_ty = self.wrap_named_if_annotated(name_slot, poly_ty);
+            let poly_ty = self.wrap_named_if_annotated(name_slot, ty);
 
             self.poly_type_env.insert(
                 name_id,
@@ -1532,11 +1526,8 @@ impl CheckCtx<'_> {
     /// intern Frozen imports so the caller's match sees the real constructor.
     fn resolve_operand_concrete(&mut self, id: TyId) -> Option<Ty<TyId>> {
         let mut current = self.types.find_concrete_through_inter(id)?;
-        while let Ty::Named(_, inner) = &current {
-            match self.types.storage.get(*inner) {
-                crate::storage::TypeEntry::Concrete(c) => current = c.clone(),
-                _ => break,
-            }
+        while let Ty::Named(_, inner) = current {
+            current = self.types.find_concrete_through_inter(inner)?;
         }
         if let Ty::Frozen(owned) = &current {
             // The interned root may itself be an alias (`OptionType`).

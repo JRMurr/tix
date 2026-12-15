@@ -193,9 +193,8 @@ macro_rules! arc_ty {
 
     // -- Union: union!(ty1, ty2, ...)
     ($arena:expr, union!($($member:tt),+ $(,)?)) => {{
-        $arena.intern($crate::OutputTy::Union(vec![
-            $($crate::arc_ty!($arena, $member),)+
-        ]))
+        let members = vec![$($crate::arc_ty!($arena, $member),)+];
+        $arena.intern($crate::OutputTy::Union(members))
     }};
 
     // -- Intersection: isect!(ty1, ty2, ...)

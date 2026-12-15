@@ -115,13 +115,11 @@ fn var_union_import() {
 }
 
 #[test]
-#[ignore = "applying a let-bound if/else of lambdas checks only the first branch"]
 fn lambda_union_import() {
     assert_same_errors("if true then (p: null) else (p: p.a)", "v \"s\"");
 }
 
 #[test]
-#[ignore = "a let-bound if/else keeps only its first branch: `[[null]]`, imported `[null] | [[null]]`"]
 fn if_union_import() {
     assert_same_type("if true then [ [ null ] ] else [ null ]", "v");
 }

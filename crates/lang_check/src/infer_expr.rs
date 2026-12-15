@@ -863,9 +863,7 @@ impl CheckCtx<'_> {
     /// first for nested narrowing support.
     ///
     /// We intentionally bypass `poly_type_env` here because we want the raw
-    /// variable with all its lower bounds. While `resolve_to_single_concrete_id`
-    /// now preserves unions (returning None for multi-headed bounds), the name
-    /// slot variable is still the right source for narrowing intersections.
+    /// variable with all its lower bounds.
     ///
     /// `None` when the predicate turns out to narrow nothing: a `ByCallee`
     /// whose callee is not a predicate.

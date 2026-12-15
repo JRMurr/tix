@@ -4478,7 +4478,7 @@ test_case!(
       b = optional true \"s\";
     in b
     ",
-    [String]
+    (union!([String], [(# 0)]))
 );
 
 /// Context args should type `config` as an open attrset.
@@ -6052,7 +6052,7 @@ test_case!(
     ",
     {
         "intResult": (Int),
-        "listResult": [Int]
+        "listResult": (union!([Int], [(# 0)]))
     }
 );
 
@@ -7827,10 +7827,11 @@ fn narrow_and_hasattr_at_pattern() {
     "#};
     let ty = get_inferred_root(nix);
     let (_param, body) = unwrap_lambda(&ty);
+    // The else branch is `args.name`, unconstrained.
     assert_eq!(
         body,
-        expected_ty!(String),
-        "&&-hasattr with @ should produce string, got: {body}"
+        expected_ty!(union!((# 0), String)),
+        "&&-hasattr with @ should produce `a | string`, got: {body}"
     );
 }
 
@@ -8211,6 +8212,44 @@ fn and_short_circuit_isstring() {
 // ==============================================================================
 // storePath builtin
 // ==============================================================================
+
+// ==============================================================================
+// Let-bound unions keep every member
+// ==============================================================================
+
+test_case!(
+    let_bound_if_keeps_both_lists,
+    "c: let v = if c then [ 1 ] else [ \"s\" ]; in v",
+    (Bool -> union!([Int], [String]))
+);
+
+test_case!(
+    let_bound_if_keeps_both_records,
+    "c: let v = if c then { a = 1; } else { b = 1; }; in v",
+    (Bool -> union!({ "a": Int }, { "b": Int }))
+);
+
+test_case!(
+    let_bound_if_keeps_param_branch,
+    "c: x: let v = if c then \"s\" else x.z; in v",
+    (Bool -> ({ "z": (# 0); ... } -> union!((# 0), String)))
+);
+
+error_case!(
+    let_bound_if_applies_every_lambda,
+    "let v = if true then (p: null) else (p: p.a); in v \"s\"",
+    matches TixDiagnosticKind::TypeMismatch { .. }
+);
+
+test_case!(
+    let_bound_if_of_predicates_does_not_narrow,
+    "
+    c: x:
+    let f = if c then builtins.isString else builtins.isInt;
+    in if f x then x else null
+    ",
+    (Bool -> ((# 0) -> union!((# 0), Null)))
+);
 
 // ==============================================================================
 // Null narrowing for let-bound variables (poly_type_env interaction)
