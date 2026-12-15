@@ -29,7 +29,7 @@ Bindings:
   pkgs :: Pkgs
 
 Root type:
-  { buildPackages: Pkgs, enable?: f108 = bool, pkgs: Pkgs } -> { buildHello: Derivation, enable: f108, hello: Derivation, id: int }
+  { buildPackages: Pkgs, enable?: a = bool, pkgs: Pkgs } -> { buildHello: Derivation, enable: a, hello: Derivation, id: int }
 
 == ./callpackage/shell-args.nix
 Bindings:

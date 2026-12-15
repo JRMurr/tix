@@ -4554,6 +4554,32 @@ fn callpackage_context_resolves_pkgs_self_reference() {
     }
 }
 
+/// A frozen context param (an `Extern`) must not shift the numbering of
+/// local variables: `x` displays as `a`, not after the extern's generics.
+#[test]
+fn callpackage_self_reference_param_normalizes_vars() {
+    let mut registry = TypeAliasRegistry::with_builtins();
+    let file = comment_parser::parse_tix_file(indoc! { "
+        module pkgs {
+          val pkgs :: Pkgs;
+          val buildPackages :: Pkgs;
+        }
+    " })
+    .expect("stub should parse");
+    registry.load_tix_file(&file);
+    let ctx = registry
+        .load_context_by_name("callpackage")
+        .unwrap()
+        .unwrap();
+
+    let ty = get_inferred_root_with_aliases_and_context(
+        "{ buildPackages, x }: x",
+        &registry,
+        (*ctx).clone(),
+    );
+    assert_eq!(ty.to_string(), "{ buildPackages: Pkgs, x: a } -> a");
+}
+
 fn assert_callpackage_pkgs_is_alias(mut registry: TypeAliasRegistry) {
     let ctx = registry
         .load_context_by_name("callpackage")

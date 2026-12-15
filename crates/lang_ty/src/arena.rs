@@ -150,12 +150,13 @@ impl TypeArena {
     }
 
     /// Normalize all ty vars to start from 0 instead of the original indices.
+    /// `Extern` nodes keep their own (already normalized) numbering.
     pub fn normalize_vars(&mut self, ty: TyRef) -> TyRef {
         // Extern types are already finalized in their source arena.
         if matches!(self[ty], OutputTy::Extern(_)) {
             return ty;
         }
-        let free_vars = self.free_type_vars(ty);
+        let free_vars = self.local_free_type_vars(ty);
 
         // Concrete types with no TyVar nodes are already normalized.
         if free_vars.is_empty() {
@@ -210,7 +211,7 @@ impl TypeArena {
         if matches!(self[ty], OutputTy::TyVar(_)) {
             return true;
         }
-        !self.free_type_vars(ty).is_empty()
+        !self.local_free_type_vars(ty).is_empty()
     }
 
     /// Like `normalize_vars`, but displays `?` when the entire type is a bare
@@ -227,21 +228,35 @@ impl TypeArena {
 
     /// Collect free type variables in order of first appearance, deduplicated.
     pub fn free_type_vars(&self, ty: TyRef) -> Vec<u32> {
+        self.free_type_vars_with(ty, ExternVars::Include)
+    }
+
+    /// Like `free_type_vars`, but without the variables of `Extern` nodes:
+    /// those are numbered in their own arena.
+    fn local_free_type_vars(&self, ty: TyRef) -> Vec<u32> {
+        self.free_type_vars_with(ty, ExternVars::Skip)
+    }
+
+    fn free_type_vars_with(&self, ty: TyRef, externs: ExternVars) -> Vec<u32> {
         let mut result = Vec::new();
         let mut seen = FxHashSet::default();
         let mut visited = FxHashSet::default();
-        self.collect_free_type_vars(ty, &mut result, &mut seen, &mut visited);
+        self.collect_free_type_vars(ty, externs, &mut result, &mut seen, &mut visited);
         result
     }
 
     fn collect_free_type_vars(
         &self,
         ty: TyRef,
+        externs: ExternVars,
         result: &mut Vec<u32>,
         seen: &mut FxHashSet<u32>,
         visited: &mut FxHashSet<TyRef>,
     ) {
         if let OutputTy::Extern(owned) = &self[ty] {
+            if externs == ExternVars::Skip {
+                return;
+            }
             // Delegate to the external arena for its free vars.
             let ext_vars = owned.arena.free_type_vars(owned.root);
             for v in ext_vars {
@@ -260,7 +275,7 @@ impl TypeArena {
         crate::stack::with_stack(|| {
             self[ty].for_each_child(&mut |child| {
                 if visited.insert(child) {
-                    self.collect_free_type_vars(child, result, seen, visited);
+                    self.collect_free_type_vars(child, externs, result, seen, visited);
                 }
             });
         });
@@ -272,13 +287,31 @@ impl TypeArena {
         let mut seen = FxHashSet::default();
         let mut visited = FxHashSet::default();
         for &v in attr.fields.values() {
-            self.collect_free_type_vars(v, &mut result, &mut seen, &mut visited);
+            self.collect_free_type_vars(
+                v,
+                ExternVars::Include,
+                &mut result,
+                &mut seen,
+                &mut visited,
+            );
         }
         if let Some(dyn_ty) = attr.dyn_ty {
-            self.collect_free_type_vars(dyn_ty, &mut result, &mut seen, &mut visited);
+            self.collect_free_type_vars(
+                dyn_ty,
+                ExternVars::Include,
+                &mut result,
+                &mut seen,
+                &mut visited,
+            );
         }
         for &v in attr.defaults().map(|(_, v)| v) {
-            self.collect_free_type_vars(v, &mut result, &mut seen, &mut visited);
+            self.collect_free_type_vars(
+                v,
+                ExternVars::Include,
+                &mut result,
+                &mut seen,
+                &mut visited,
+            );
         }
         result
     }
@@ -973,6 +1006,13 @@ pub fn import_node_from_arena(
 pub struct OwnedTy {
     pub arena: Arc<TypeArena>,
     pub root: TyRef,
+}
+
+/// Whether free-variable collection descends into `Extern` nodes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExternVars {
+    Include,
+    Skip,
 }
 
 impl OwnedTy {
@@ -2444,6 +2484,37 @@ mod hegel_tests {
         let vars = arena.free_type_vars(result);
         let expected: Vec<u32> = (0..vars.len() as u32).collect();
         assert_eq!(vars, expected);
+    }
+
+    /// An `Extern`'s variables live in its own arena: they must not shift the
+    /// numbering of the local variables next to it.
+    #[hegel::test]
+    fn normalize_vars_ignores_extern_vars(tc: hegel::TestCase) {
+        let local = tc.draw(raw_tys(DEPTH));
+        let external = tc.draw(raw_tys(DEPTH));
+
+        let mut ext_arena = TypeArena::new();
+        let ext_root = intern_raw(&mut ext_arena, &external);
+        let ext_root = ext_arena.normalize_vars(ext_root);
+        let ext = OwnedTy::new(Arc::new(ext_arena), ext_root);
+
+        let mut alone = TypeArena::new();
+        let expected = intern_raw(&mut alone, &local);
+        let expected = alone.normalize_vars(expected);
+
+        let mut arena = TypeArena::new();
+        let param = arena.intern(OutputTy::Extern(ext));
+        let body = intern_raw(&mut arena, &local);
+        let root = arena.intern(OutputTy::Lambda { param, body });
+        let root = arena.normalize_vars(root);
+        let OutputTy::Lambda { body, .. } = arena[root] else {
+            panic!("normalize_vars changed the root's shape");
+        };
+
+        assert_eq!(
+            arena.display(body).to_string(),
+            alone.display(expected).to_string()
+        );
     }
 
     /// Renaming variables in the raw tree (injectively) must not change the
