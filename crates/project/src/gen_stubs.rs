@@ -1076,6 +1076,10 @@ fn build_pkgs_classify_expr(nixpkgs: &Option<PathBuf>, max_depth: u32) -> String
   # Alias detection: for non-recursed attrsets where recurseForDerivations is
   # explicitly false (the dontRecurseIntoAttrs signature), find a recursed
   # sibling with identical attrNames. Only runs at the top level.
+  #
+  # Whole package sets (pkgs.pkgs, buildPackages, pkgsStatic, ...) alias
+  # `pkgs` itself. Only top-level package sets carry both pkgsCross and stdenv.
+  isPkgSet = v: (builtins.tryEval (v ? pkgsCross && v ? stdenv)).value or false;
   namesOf = s: builtins.filter (n: n != "recurseForDerivations") (builtins.attrNames s);
 
   detectAliases = tree: attrset:
@@ -1091,7 +1095,8 @@ fn build_pkgs_classify_expr(nixpkgs: &Option<PathBuf>, max_depth: u32) -> String
         hasExplicitFalse = val.success
           && val.value ? recurseForDerivations
           && val.value.recurseForDerivations == false;
-      in if !hasExplicitFalse then entry
+      in if val.success && isPkgSet val.value then entry // {{ alias_of = "pkgs"; }}
+      else if !hasExplicitFalse then entry
       else let
         candNames = namesOf val.value;
         match = builtins.filter (rName:
@@ -3314,6 +3319,44 @@ mod tests {
             }
             other => panic!("expected AttrSet for Pkgs, got: {other:?}"),
         }
+    }
+
+    /// nixpkgs' self-references (`pkgs.pkgs`, `buildPackages`, `pkgsStatic`, ...)
+    /// are classified as aliases of `pkgs`, so they emit `val name :: Pkgs;`
+    /// instead of `{ ... }`. Needs nix; skipped without it.
+    #[test]
+    fn classify_pkgs_self_references_as_pkgs_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("default.nix"),
+            r#"{ }: let self = {
+                pkgs = self;
+                buildPackages = self;
+                pkgsCross = { };
+                stdenv = { };
+                hello = { type = "derivation"; };
+                opaque = { };
+              }; in self"#,
+        )
+        .unwrap();
+
+        let tree = match invoke_pkgs_classify(&Some(dir.path().to_path_buf()), 1) {
+            Ok(tree) => tree,
+            Err(e) => {
+                eprintln!("skipping: nix eval unavailable: {e}");
+                return;
+            }
+        };
+
+        for name in ["pkgs", "buildPackages"] {
+            assert_eq!(tree[name].alias_of.as_deref(), Some("pkgs"), "{name}");
+        }
+        for name in ["pkgsCross", "stdenv", "opaque"] {
+            assert_eq!(tree[name].alias_of, None, "{name}");
+        }
+
+        let tix = generate_pkgs_tix(&tree, &[]);
+        assert!(tix.contains("val buildPackages :: Pkgs;"), "{tix}");
     }
 
     #[test]

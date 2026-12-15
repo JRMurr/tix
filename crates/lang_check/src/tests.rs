@@ -4502,7 +4502,59 @@ fn context_args_config_is_open_attrset() {
 /// name matches the module name (nixpkgs exposes `pkgs.pkgs` as a self-reference).
 #[test]
 fn callpackage_context_types_pkgs_parameter_as_alias() {
+    assert_callpackage_pkgs_is_alias(TypeAliasRegistry::with_builtins());
+}
+
+/// Generated pkgs stubs older than the self-reference fix declare
+/// `val pkgs :: { ... };`, which must not override `pkgs :: Pkgs`.
+#[test]
+fn callpackage_context_types_pkgs_as_alias_with_generated_stubs() {
     let mut registry = TypeAliasRegistry::with_builtins();
+    let file = comment_parser::parse_tix_file(indoc! { "
+        module pkgs {
+          val pkgs :: { ... };
+          val hello :: Derivation;
+        }
+    " })
+    .expect("stub should parse");
+    registry.load_tix_file(&file);
+    assert_callpackage_pkgs_is_alias(registry);
+}
+
+/// Generated stubs declare nixpkgs' self-references as `val pkgs :: Pkgs;`
+/// inside `module pkgs`; @callpackage params named after one get `Pkgs`.
+#[test]
+fn callpackage_context_resolves_pkgs_self_reference() {
+    let mut registry = TypeAliasRegistry::with_builtins();
+    let file = comment_parser::parse_tix_file(indoc! { "
+        module pkgs {
+          val pkgs :: Pkgs;
+          val buildPackages :: Pkgs;
+          val hello :: Derivation;
+        }
+    " })
+    .expect("stub should parse");
+    registry.load_tix_file(&file);
+    let ctx = registry
+        .load_context_by_name("callpackage")
+        .unwrap()
+        .unwrap();
+
+    // Nested self-references (`pkgs.pkgs.hello`) stay untyped: freezing the
+    // context type to an `OutputTy` cuts the alias cycle to a variable.
+    for src in [
+        "{ pkgs, ... }: pkgs.hello",
+        "{ buildPackages, ... }: buildPackages.hello",
+    ] {
+        let ty = get_inferred_root_with_aliases_and_context(src, &registry, (*ctx).clone());
+        let OutputTy::Lambda { body, .. } = ty.output_ty() else {
+            panic!("expected lambda for {src}, got: {ty}");
+        };
+        assert_eq!(ty.arena.display(*body).to_string(), "Derivation", "{src}");
+    }
+}
+
+fn assert_callpackage_pkgs_is_alias(mut registry: TypeAliasRegistry) {
     let ctx = registry
         .load_context_by_name("callpackage")
         .unwrap()

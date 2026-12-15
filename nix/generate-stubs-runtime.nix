@@ -196,6 +196,11 @@ let
 
   namesOf = s: builtins.filter (n: n != "recurseForDerivations") (builtins.attrNames s);
 
+  # Whole package sets (pkgs.pkgs, buildPackages, pkgsStatic, ...) alias
+  # `pkgs` itself. Only top-level package sets carry both pkgsCross and stdenv.
+  # Mirrors build_pkgs_classify_expr in crates/project/src/gen_stubs.rs.
+  isPkgSet = v: (builtins.tryEval (v ? pkgsCross && v ? stdenv)).value or false;
+
   detectAliases =
     tree: attrset:
     let
@@ -215,7 +220,9 @@ let
             && val.value ? recurseForDerivations
             && val.value.recurseForDerivations == false;
         in
-        if !hasExplicitFalse then
+        if val.success && isPkgSet val.value then
+          entry // { alias_of = "pkgs"; }
+        else if !hasExplicitFalse then
           entry
         else
           let
