@@ -1,7 +1,7 @@
 af7ef534618658ac  ascii-table.nix.json
 902776402b83de25  basic.nix.json
 8949b7c6eaee2e86  basic_let.nix.json
-004b69faf0bb7aba  hasattr_narrowing.nix.json
+7bfbfa03df680f5e  hasattr_narrowing.nix.json
 cbc6ee1607ad0315  ignore.nix.json
 246d1ad98c775ccd  import/barrel.nix.json
 219c4a89e7673519  import/default.nix.json
@@ -40,7 +40,7 @@ ce38e86412e05d9e  regress/bwrap_false_positive/network.nix.json
 17b7495a72eea313  scratch.nix.json
 218e589be2ee6432  shell_scripts.nix.json
 8a2027e58e8c3607  simple.nix.json
-99a760bc96a62952  stubs_test.nix.json
+5722fa94c4303ca6  stubs_test.nix.json
 d1a1ef17caa89524  type_error.nix.json
 cc88a39d5af7eb1c  type_imports/app.nix.json
 02b69e01907efdb2  type_imports/config.nix.json

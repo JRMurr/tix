@@ -526,10 +526,21 @@ impl CheckCtx<'_> {
         }
     }
 
-    /// Interns `name`'s annotation, recording it for completion.
+    /// Interns `name`'s annotation. Records it for field completion when
+    /// `name` is bound to an attrset literal (or `{ a }`, which parses as a
+    /// pattern lambda); others are skipped, as canonicalizing a big
+    /// declared type (`lib :: Lib`) is costly.
     fn intern_declared(&mut self, name: NameId, annotation: ParsedTy) -> TyId {
         let ty = self.intern_fresh_ty(annotation);
-        self.display.declared.insert(name, ty);
+        let completes_fields = self.syntax.binding_exprs.get(&name).is_some_and(|&e| {
+            matches!(
+                self.syntax.module[e],
+                Expr::AttrSet { .. } | Expr::Lambda { pat: Some(_), .. }
+            )
+        });
+        if completes_fields {
+            self.display.declared.insert(name, ty);
+        }
         ty
     }
 
