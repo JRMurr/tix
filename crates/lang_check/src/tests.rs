@@ -3512,6 +3512,25 @@ mod import_tests {
         );
     }
 
+    // Peeling a partially applied `mapAttrs` leaves a Map whose mapper body
+    // is a union of its own locals; selecting from it used to panic.
+    #[test]
+    fn callpackage_map_with_union_body() {
+        get_multifile_root(&[
+            (
+                "/main.nix",
+                r#"
+                let callPackage = x: x {};
+                in (callPackage /meta.nix {}).x.homepage or null
+                "#,
+            ),
+            (
+                "/meta.nix",
+                "builtins.mapAttrs (_: value: if builtins.isFunction value then value { } else value)",
+            ),
+        ]);
+    }
+
     // Regression: merging a callPackage result (Ty::Frozen from cross-file
     // inference) with an attrset literal should succeed, not produce E004.
     #[test]
