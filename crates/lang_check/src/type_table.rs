@@ -7,9 +7,12 @@
 // constrain() and its recursive helpers stay on CheckCtx because they
 // interleave storage operations with current_expr tracking.
 
+use std::sync::Arc;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::TyId;
+use crate::nf::Nf;
 use crate::storage::{TypeEntry, TypeStorage, TypeVariable};
 use lang_ty::{PrimitiveTy, Ty};
 use smol_str::SmolStr;
@@ -130,6 +133,14 @@ pub(crate) struct TypeTable {
     /// append-only. During extrusion, variable-free subtrees are returned
     /// as-is in O(1) — no clone, no recursion.
     pub(crate) variable_free: FxHashSet<TyId>,
+
+    /// Normal forms by TyId (see `nf`). Entries are immutable once allocated;
+    /// a variable later compacted into a concrete type keeps its variable
+    /// normal form, which is equivalent.
+    pub(crate) nf_cache: FxHashMap<TyId, Arc<Nf>>,
+
+    /// Types built by `mk_union`/`mk_inter`, so equal member sets share ids.
+    pub(crate) cons_cache: FxHashMap<Ty<TyId>, TyId>,
 }
 
 impl TypeTable {
@@ -144,6 +155,8 @@ impl TypeTable {
             inter_var_cache: FxHashMap::default(),
             union_member_cache: FxHashSet::default(),
             variable_free: FxHashSet::default(),
+            nf_cache: FxHashMap::default(),
+            cons_cache: FxHashMap::default(),
         }
     }
 

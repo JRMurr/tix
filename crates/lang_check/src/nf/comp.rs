@@ -1,0 +1,347 @@
+//! Structural components: one list, function or record shape, children kept
+//! as `Ext`. A component never stands for ⊥.
+
+use std::collections::BTreeMap;
+use std::fmt::Debug;
+
+use lang_ty::{AttrSetTy, Ty};
+use smol_str::SmolStr;
+
+use super::Ext;
+use crate::type_table::TypeTable;
+use crate::TyId;
+
+/// A component of a structural head (list, function, record).
+pub(crate) trait Comp: Clone + Ord + Debug {
+    /// Union members whose keys are equal and `Some` merge.
+    type Key: Ord;
+
+    fn key(&self) -> Option<Self::Key>;
+
+    /// `self ∨ other`, for components with the same key.
+    fn join(&self, tt: &mut TypeTable, other: &Self) -> Self;
+
+    /// `self ∧ other`; `None` is ⊥.
+    fn meet(&self, tt: &mut TypeTable, other: &Self) -> Option<Self>;
+
+    /// The single component that is this one's complement within the head.
+    fn complement(&self) -> Option<Self> {
+        None
+    }
+
+    /// The component as one `Ty`, when expressible.
+    fn to_ty(&self) -> Option<Ty<TyId>>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct List {
+    pub(crate) elem: Ext,
+}
+
+impl Comp for List {
+    type Key = ();
+
+    fn key(&self) -> Option<()> {
+        Some(())
+    }
+
+    fn join(&self, tt: &mut TypeTable, other: &Self) -> Self {
+        List {
+            elem: tt.ext_union(self.elem, other.elem),
+        }
+    }
+
+    fn meet(&self, tt: &mut TypeTable, other: &Self) -> Option<Self> {
+        Some(List {
+            elem: tt.ext_inter(self.elem, other.elem),
+        })
+    }
+
+    fn to_ty(&self) -> Option<Ty<TyId>> {
+        Some(Ty::List(self.elem.id()?))
+    }
+}
+
+/// An overload set: the intersection of its arrows. Only single arrows merge
+/// in unions.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Fun {
+    pub(crate) arrows: Vec<(Ext, Ext)>,
+}
+
+impl Comp for Fun {
+    type Key = ();
+
+    fn key(&self) -> Option<()> {
+        (self.arrows.len() == 1).then_some(())
+    }
+
+    fn join(&self, tt: &mut TypeTable, other: &Self) -> Self {
+        let [(p1, b1)] = self.arrows[..] else {
+            unreachable!("only single arrows merge")
+        };
+        let [(p2, b2)] = other.arrows[..] else {
+            unreachable!("only single arrows merge")
+        };
+        let arrow = (tt.ext_inter(p1, p2), tt.ext_union(b1, b2));
+        Fun {
+            arrows: vec![arrow],
+        }
+    }
+
+    fn meet(&self, _tt: &mut TypeTable, other: &Self) -> Option<Self> {
+        let mut arrows: Vec<_> = self.arrows.iter().chain(&other.arrows).copied().collect();
+        arrows.sort();
+        arrows.dedup();
+        Some(Fun { arrows })
+    }
+
+    fn to_ty(&self) -> Option<Ty<TyId>> {
+        let [(param, body)] = self.arrows[..] else {
+            return None;
+        };
+        Some(Ty::Lambda {
+            param: param.id()?,
+            body: body.id()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Presence {
+    Required,
+    Optional,
+    Absent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Field {
+    pub(crate) ty: Ext,
+    pub(crate) presence: Presence,
+}
+
+/// The fields a record doesn't list: none, or any number of type `T`
+/// (`Dyn(Top)` is an open record).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Rest {
+    Closed,
+    Dyn(Ext),
+}
+
+/// A record's tag head: its first required field typed by one literal.
+pub(crate) type Tag = (SmolStr, SmolStr);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Rec {
+    pub(crate) tag: Option<Tag>,
+    pub(crate) fields: BTreeMap<SmolStr, Field>,
+    pub(crate) rest: Rest,
+}
+
+const ABSENT: Field = Field {
+    ty: Ext::Bot,
+    presence: Presence::Absent,
+};
+
+impl Rec {
+    /// Normalizes presence and rest; `None` when a required field is ⊥.
+    pub(crate) fn build(
+        tt: &TypeTable,
+        fields: BTreeMap<SmolStr, Field>,
+        rest: Rest,
+    ) -> Option<Self> {
+        let rest = match rest {
+            Rest::Dyn(Ext::Bot) => Rest::Closed,
+            rest => rest,
+        };
+
+        let mut kept = BTreeMap::new();
+        for (name, field) in fields {
+            let field = match (field.presence, field.ty) {
+                (Presence::Required, Ext::Bot) => return None,
+                (Presence::Absent, _) | (_, Ext::Bot) => ABSENT,
+                _ => field,
+            };
+            if field == Rec::rest_field(rest) {
+                continue;
+            }
+            kept.insert(name, field);
+        }
+
+        let tag = kept.iter().find_map(|(name, field)| {
+            if field.presence != Presence::Required {
+                return None;
+            }
+            let lit = tt.single_lit(field.ty.id()?)?;
+            Some((name.clone(), lit))
+        });
+
+        Some(Rec {
+            tag,
+            fields: kept,
+            rest,
+        })
+    }
+
+    pub(crate) fn of_attr(tt: &TypeTable, attr: &AttrSetTy<TyId>) -> Self {
+        let fields = attr
+            .fields
+            .iter()
+            .map(|(name, &ty)| {
+                let presence = if attr.is_optional(name) {
+                    Presence::Optional
+                } else {
+                    Presence::Required
+                };
+                let field = Field {
+                    ty: Ext::Ty(ty),
+                    presence,
+                };
+                (name.clone(), field)
+            })
+            .collect();
+
+        let rest = match (attr.dyn_ty, attr.open) {
+            (Some(dyn_ty), _) => Rest::Dyn(Ext::Ty(dyn_ty)),
+            (None, true) => Rest::Dyn(Ext::Top),
+            (None, false) => Rest::Closed,
+        };
+
+        Rec::build(tt, fields, rest).expect("a record of TyIds has no ⊥ field")
+    }
+
+    fn rest_field(rest: Rest) -> Field {
+        match rest {
+            Rest::Closed => ABSENT,
+            Rest::Dyn(ty) => Field {
+                ty,
+                presence: Presence::Optional,
+            },
+        }
+    }
+
+    fn field(&self, name: &SmolStr) -> Field {
+        self.fields
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| Rec::rest_field(self.rest))
+    }
+
+    fn names<'a>(&'a self, other: &'a Self) -> Vec<SmolStr> {
+        let mut names: Vec<_> = self
+            .fields
+            .keys()
+            .chain(other.fields.keys())
+            .cloned()
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// `{f: ⊤, ...}` or `{f absent, ...}`: the one field of an open record,
+    /// when it is a presence test.
+    fn presence_test(&self) -> Option<(&SmolStr, Presence)> {
+        if self.rest != Rest::Dyn(Ext::Top) || self.fields.len() != 1 {
+            return None;
+        }
+        let (name, field) = self.fields.iter().next()?;
+        match (field.presence, field.ty) {
+            (Presence::Required, Ext::Top) | (Presence::Absent, _) => Some((name, field.presence)),
+            _ => None,
+        }
+    }
+}
+
+impl Comp for Rec {
+    type Key = Option<Tag>;
+
+    fn key(&self) -> Option<Option<Tag>> {
+        Some(self.tag.clone())
+    }
+
+    fn join(&self, tt: &mut TypeTable, other: &Self) -> Self {
+        let mut fields = BTreeMap::new();
+        for name in self.names(other) {
+            let (a, b) = (self.field(&name), other.field(&name));
+            let presence = match (a.presence, b.presence) {
+                (Presence::Required, Presence::Required) => Presence::Required,
+                (Presence::Absent, Presence::Absent) => Presence::Absent,
+                _ => Presence::Optional,
+            };
+            let ty = tt.ext_union(a.ty, b.ty);
+            fields.insert(name, Field { ty, presence });
+        }
+
+        let rest = match (self.rest, other.rest) {
+            (Rest::Closed, rest) | (rest, Rest::Closed) => rest,
+            (Rest::Dyn(a), Rest::Dyn(b)) => Rest::Dyn(tt.ext_union(a, b)),
+        };
+
+        Rec::build(tt, fields, rest).expect("a join keeps required fields non-⊥")
+    }
+
+    fn meet(&self, tt: &mut TypeTable, other: &Self) -> Option<Self> {
+        let mut fields = BTreeMap::new();
+        for name in self.names(other) {
+            let (a, b) = (self.field(&name), other.field(&name));
+            let presence = match (a.presence, b.presence) {
+                (Presence::Absent, Presence::Required) | (Presence::Required, Presence::Absent) => {
+                    return None
+                }
+                (Presence::Absent, _) | (_, Presence::Absent) => Presence::Absent,
+                (Presence::Required, _) | (_, Presence::Required) => Presence::Required,
+                (Presence::Optional, Presence::Optional) => Presence::Optional,
+            };
+            let ty = match presence {
+                Presence::Absent => Ext::Bot,
+                _ => tt.ext_inter(a.ty, b.ty),
+            };
+            fields.insert(name, Field { ty, presence });
+        }
+
+        let rest = match (self.rest, other.rest) {
+            (Rest::Closed, _) | (_, Rest::Closed) => Rest::Closed,
+            (Rest::Dyn(a), Rest::Dyn(b)) => Rest::Dyn(tt.ext_inter(a, b)),
+        };
+
+        Rec::build(tt, fields, rest)
+    }
+
+    fn complement(&self) -> Option<Self> {
+        let (name, presence) = self.presence_test()?;
+        let field = match presence {
+            Presence::Absent => Field {
+                ty: Ext::Top,
+                presence: Presence::Required,
+            },
+            _ => ABSENT,
+        };
+        Some(Rec {
+            tag: None,
+            fields: BTreeMap::from([(name.clone(), field)]),
+            rest: self.rest,
+        })
+    }
+
+    fn to_ty(&self) -> Option<Ty<TyId>> {
+        let (dyn_ty, open) = match self.rest {
+            Rest::Closed => (None, false),
+            Rest::Dyn(Ext::Top) => (None, true),
+            Rest::Dyn(ty) => (Some(ty.id()?), false),
+        };
+
+        let mut attr = AttrSetTy::new();
+        attr.dyn_ty = dyn_ty;
+        attr.open = open;
+        for (name, field) in &self.fields {
+            match field.presence {
+                Presence::Absent => return None,
+                Presence::Optional => attr.insert_optional(name.clone()),
+                Presence::Required => {}
+            }
+            attr.fields.insert(name.clone(), field.ty.id()?);
+        }
+        Some(Ty::AttrSet(attr))
+    }
+}

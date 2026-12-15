@@ -17,6 +17,7 @@ pub(crate) mod infer_expr;
 mod key_ops;
 mod mapped;
 mod narrow;
+mod nf;
 mod operators;
 mod predicate;
 pub(crate) mod storage;
@@ -484,7 +485,7 @@ impl Polarity {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Copy, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Copy, Hash)]
 #[debug("TyId({_0:?})")]
 pub struct TyId(u32);
 
