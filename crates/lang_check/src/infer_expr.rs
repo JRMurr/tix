@@ -77,6 +77,16 @@ impl CheckCtx<'_> {
         self.alloc_concrete(Ty::Union(attr, non_attr))
     }
 
+    /// The key `ty` is known to be: one string literal (`let k = "a"`, or
+    /// `k` under `k == "a"`).
+    fn literal_key(&self, ty: TyId) -> Option<SmolStr> {
+        let members = self.types.concrete_lower_bounds(ty)?;
+        let [Ty::StrLit(key)] = &members[..] else {
+            return None;
+        };
+        Some(key.clone())
+    }
+
     /// Allocate an open attrset type with a single field `{ field: field_ty, ... }`.
     pub(crate) fn alloc_single_field_open_attrset(
         &mut self,
@@ -424,9 +434,13 @@ impl CheckCtx<'_> {
                     let str_ty = self.alloc_prim(PrimitiveTy::String);
                     self.constrain_at(attr_ty, str_ty)?;
 
-                    let opt_key = match &self.syntax.module[attr] {
-                        Expr::Literal(Literal::String(key)) => key.clone(),
-                        _ => {
+                    let static_key = match &self.syntax.module[attr] {
+                        Expr::Literal(Literal::String(key)) => Some(key.clone()),
+                        _ => self.literal_key(attr_ty),
+                    };
+                    let opt_key = match static_key {
+                        Some(key) => key,
+                        None => {
                             // Dynamic select key (e.g. `s.${k}`): constrain set_ty to
                             // have a dynamic field type and return that as the result.
                             let dyn_ty = self.new_var();

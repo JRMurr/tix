@@ -24,7 +24,7 @@ Enum option types in generated NixOS stubs are still `string`.
 
 ### Dynamic field access
 
-Dynamic attrset field access (`x.${name}`) uses a general dynamic field type but can't track which specific field is being accessed.
+Dynamic attrset field access (`x.${name}`) selects one field only when `name` is known to be one string literal (`let name = "a"; in x.${name}`, or under `if name == "a"`). Otherwise the result is the union of every field's type.
 
 ## Type narrowing
 

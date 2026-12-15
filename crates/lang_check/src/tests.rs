@@ -1859,6 +1859,24 @@ fn dynamic_select_no_panic() {
     assert_eq!(ty, expected_ty!(Int));
 }
 
+const LITERAL_KEY_STUB: &str = "type Cfg = { programs: { a: { enable: bool, ... }, b: { enable: { ... }, ... } }, ... }; val cfgv :: Cfg;";
+
+// A key known to be one literal selects that field only.
+#[test]
+fn dynamic_select_let_bound_literal_key() {
+    let registry = registry_from_tix(LITERAL_KEY_STUB);
+    let src = r#"let k = "a"; cfg = cfgv.programs.${k}; in if cfg.enable then 1 else 2"#;
+    let ty = get_inferred_root_with_aliases(src, &registry);
+    assert_eq!(ty.to_string(), "int");
+}
+
+#[test]
+fn dynamic_select_narrowed_literal_key() {
+    let registry = registry_from_tix(LITERAL_KEY_STUB);
+    let src = r#"k: if k == "a" then cfgv.programs.${k}.enable && true else false"#;
+    get_inferred_root_with_aliases(src, &registry);
+}
+
 // Dynamic intermediate keys in nested attr paths should not panic.
 #[test]
 fn dynamic_intermediate_attr_key() {
