@@ -508,14 +508,7 @@ fn pbt_stub_merge_completion_includes_merged_fields(tc: TestCase) {
             let snapshot = t.snapshot();
             let docs = &t.state.registry.docs;
             let pos = snapshot.syntax.line_index.position(off);
-            let result = completion(
-                &snapshot,
-                pos,
-                &t.root,
-                docs,
-                &snapshot.syntax.line_index,
-                None,
-            );
+            let result = completion(&snapshot, pos, &t.root, docs, &snapshot.syntax.line_index);
             let labels = result.as_ref().map(completion_labels).unwrap_or_default();
             for name in expected_names {
                 assert!(
@@ -533,14 +526,7 @@ fn pbt_stub_merge_completion_includes_merged_fields(tc: TestCase) {
             let docs = ctx.docs();
             let root = ctx.root();
             let pos = snapshot.syntax.line_index.position(off);
-            let result = completion(
-                &snapshot,
-                pos,
-                &root,
-                docs,
-                &snapshot.syntax.line_index,
-                None,
-            );
+            let result = completion(&snapshot, pos, &root, docs, &snapshot.syntax.line_index);
             let labels = result.as_ref().map(completion_labels).unwrap_or_default();
             for name in expected_names {
                 assert!(
@@ -580,14 +566,7 @@ fn pbt_stub_merge_crash_freedom(tc: TestCase) {
             for ip in &positions {
                 let pos = snapshot.syntax.line_index.position(ip.byte_offset());
                 let _ = hover(&snapshot, pos, &t.root, docs);
-                let _ = completion(
-                    &snapshot,
-                    pos,
-                    &t.root,
-                    docs,
-                    &snapshot.syntax.line_index,
-                    None,
-                );
+                let _ = completion(&snapshot, pos, &t.root, docs, &snapshot.syntax.line_index);
                 let _ = goto_definition(
                     &crate::import_nav::Disk,
                     &t.state.registry,
@@ -609,14 +588,7 @@ fn pbt_stub_merge_crash_freedom(tc: TestCase) {
             for ip in &positions {
                 let pos = snapshot.syntax.line_index.position(ip.byte_offset());
                 let _ = hover(&snapshot, pos, &root, docs);
-                let _ = completion(
-                    &snapshot,
-                    pos,
-                    &root,
-                    docs,
-                    &snapshot.syntax.line_index,
-                    None,
-                );
+                let _ = completion(&snapshot, pos, &root, docs, &snapshot.syntax.line_index);
                 let _ = goto_definition(
                     &crate::import_nav::Disk,
                     &ctx.state.registry,

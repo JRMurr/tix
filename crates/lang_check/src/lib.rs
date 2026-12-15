@@ -536,6 +536,8 @@ pub struct InferenceResult {
     pub arena: Arc<TypeArena>,
     pub name_ty_map: ArenaMap<NameId, TyRef>,
     pub expr_ty_map: ArenaMap<ExprId, TyRef>,
+    /// Types names declare by doc-comment annotation.
+    pub declared_ty_map: ArenaMap<NameId, TyRef>,
     /// Entry expression type with co-occurring variable preservation.
     /// Used by `extract_file_signature` for cross-file polymorphism.
     /// `None` when no co-occurring variables were detected (use expr_ty_map).
@@ -1083,6 +1085,9 @@ struct DisplayRecord {
     /// One unconstrained `builtins` record, the base of what the
     /// `builtins` references a select skipped show (see `scheme_refs`).
     builtins_shown: Option<lang_ty::AttrSetTy<TyId>>,
+
+    /// Interned doc-comment annotations of names.
+    declared: FxHashMap<NameId, TyId>,
 }
 
 /// Read-only view of the file being checked. Borrowed apart from the

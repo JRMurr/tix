@@ -24,7 +24,6 @@
 //    all visible names (let bindings, lambda params, `with` env fields, builtins).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use lang_ast::nameres::{self, ResolveResult};
 use lang_ast::{AstPtr, Expr, ExprId, NameKind};
@@ -61,7 +60,6 @@ pub fn completion(
     root: &rnix::Root,
     docs: &DocIndex,
     line_index: &LineIndex,
-    file_path: Option<&std::path::Path>,
 ) -> Option<CompletionResponse> {
     let inference = analysis.inference_result();
     let offset = line_index.offset(pos);
@@ -116,7 +114,7 @@ pub fn completion(
         }
 
         // Try binding type completion (cursor inside `{ }` of an annotated let binding).
-        if let Some(items) = try_binding_type_completion(analysis, inf, &token, docs, file_path) {
+        if let Some(items) = try_binding_type_completion(analysis, inf, &token, docs) {
             if !items.is_empty() {
                 return Some(CompletionResponse::Array(items));
             }
@@ -884,7 +882,6 @@ fn try_binding_type_completion(
     inference: &lang_check::InferenceResult,
     token: &rowan::SyntaxToken<rnix::NixLanguage>,
     _docs: &DocIndex,
-    file_path: Option<&std::path::Path>,
 ) -> Option<Vec<CompletionItem>> {
     let node = token.parent()?;
 
@@ -940,22 +937,24 @@ fn try_binding_type_completion(
     if attrs.next().is_some() {
         return None;
     }
-    let binding_name = match first {
-        rnix::ast::Attr::Ident(ident) => ident.ident_token()?.text().to_string(),
-        _ => return None,
-    };
+    if !matches!(first, rnix::ast::Attr::Ident(_)) {
+        return None;
+    }
+    let name_id = analysis
+        .syntax
+        .source_map
+        .name_for_node(AstPtr::new(first.syntax()))?;
 
     // Expected fields: from the doc comment annotation (the authoritative
     // source of "what fields should be here"), else from the inferred type.
-    let annotated = resolve_annotation_fields(analysis, &binding_name, file_path);
-    let expected_fields = match annotated {
+    let declared = inference
+        .declared_ty_map
+        .get(name_id)
+        .map(|&ty| collect_attrset_fields(&ty_at(&inference.arena, ty)))
+        .filter(|fields| !fields.is_empty());
+    let expected_fields = match declared {
         Some(fields) => fields,
         None => {
-            let (name_id, _) = analysis
-                .syntax
-                .module
-                .names()
-                .find(|(_, name)| name.text == binding_name.as_str())?;
             let &ty_ref = inference.name_ty_map.get(name_id)?;
             collect_attrset_fields(&ty_at(&inference.arena, ty_ref))
         }
@@ -971,109 +970,6 @@ fn try_binding_type_completion(
     }
 
     Some(fields_to_completion_items(&remaining, None))
-}
-
-/// Resolve annotation fields directly from doc comments when the inferred type
-/// doesn't have fields (e.g., annotation applied after early-canonical snapshot).
-/// `None` when there is no annotation or it has no fields.
-///
-/// `file_path` is needed to resolve `import("./path.nix").TypeName` annotations
-/// relative to the current file's directory.
-fn resolve_annotation_fields(
-    analysis: &FileSnapshot,
-    binding_name: &str,
-    file_path: Option<&std::path::Path>,
-) -> Option<BTreeMap<SmolStr, OwnedTy>> {
-    // Find the NameId for this binding.
-    let (name_id, _) = analysis
-        .syntax
-        .module
-        .names()
-        .find(|(_, name)| name.text == binding_name)?;
-
-    // Get doc comments for this name.
-    let docs = analysis.syntax.module.type_dec_map.docs_for_name(name_id)?;
-
-    // Parse the doc comments and find the annotation matching the binding name.
-    let mut annotation_ty = None;
-    for doc in docs.iter() {
-        if let Ok(decls) = comment_parser::parse_and_collect(doc) {
-            for decl in decls {
-                if decl.identifier == binding_name {
-                    annotation_ty = Some(decl.type_expr);
-                    break;
-                }
-            }
-        }
-        if annotation_ty.is_some() {
-            break;
-        }
-    }
-
-    let parsed_ty = annotation_ty?;
-
-    // If the annotation is an ImportType, resolve it by reading the target
-    // file's type exports from disk. This handles cross-file annotations like
-    // `import("./config.nix").Config` without depending on inference having
-    // resolved the import first.
-    let resolved_ty = resolve_import_type_annotation(&parsed_ty, file_path);
-    let effective_ty = resolved_ty.as_ref().unwrap_or(&parsed_ty);
-
-    // Convert ParsedTy to OutputTy in a temporary arena.
-    let registry = lang_check::aliases::TypeAliasRegistry::default();
-    let mut arena = lang_ty::TypeArena::new();
-    let output_ty =
-        lang_check::aliases::parsed_ty_to_output_ty(effective_ty, &registry, &mut arena, 0);
-    let root = arena.intern(output_ty);
-
-    let fields = collect_attrset_fields(&ty_at(&Arc::new(arena), root));
-    if fields.is_empty() {
-        return None;
-    }
-
-    Some(fields)
-}
-
-/// Resolve a `ParsedTy::ImportType(path, name)` by reading the target file
-/// from disk and extracting the named type alias. Returns `None` if the
-/// annotation is not an ImportType or resolution fails.
-fn resolve_import_type_annotation(
-    ty: &comment_parser::ParsedTy,
-    file_path: Option<&std::path::Path>,
-) -> Option<comment_parser::ParsedTy> {
-    let comment_parser::ParsedTy::ImportType(import_path, type_name) = ty else {
-        return None;
-    };
-    let base_dir = file_path?.parent()?;
-    let target = base_dir.join(import_path);
-    let target_src = std::fs::read_to_string(&target).ok()?;
-
-    // Scan doc comment blocks (/** ... */) for type alias declarations.
-    // This avoids depending on the full lower pipeline.
-    extract_type_alias_from_source(&target_src, type_name)
-}
-
-/// Extract a named type alias from Nix source by scanning `/** ... */` blocks.
-fn extract_type_alias_from_source(
-    source: &str,
-    type_name: &str,
-) -> Option<comment_parser::ParsedTy> {
-    let mut search_from = 0;
-    while let Some(start) = source[search_from..].find("/**") {
-        let abs_start = search_from + start + 3; // skip "/**"
-        if let Some(end) = source[abs_start..].find("*/") {
-            let comment_text = source[abs_start..abs_start + end].trim();
-            if let Some((name, body)) = comment_parser::parse_inline_type_alias(comment_text) {
-                if name == type_name {
-                    return Some(body);
-                }
-            }
-            search_from = abs_start + end + 2;
-        } else {
-            break;
-        }
-    }
-    None
 }
 
 // ==============================================================================
@@ -1592,14 +1488,7 @@ mod tests {
         let pos = analysis.syntax.line_index.position(offset);
         let docs = DocIndex::new();
 
-        match completion(
-            &analysis,
-            pos,
-            &t.root,
-            &docs,
-            &analysis.syntax.line_index,
-            None,
-        ) {
+        match completion(&analysis, pos, &t.root, &docs, &analysis.syntax.line_index) {
             Some(CompletionResponse::Array(items)) => items,
             _ => Vec::new(),
         }
@@ -1622,17 +1511,11 @@ mod tests {
             .into_iter()
             .map(|(num, offset)| {
                 let pos = analysis.syntax.line_index.position(offset);
-                let items = match completion(
-                    &analysis,
-                    pos,
-                    &t.root,
-                    &docs,
-                    &analysis.syntax.line_index,
-                    None,
-                ) {
-                    Some(CompletionResponse::Array(items)) => items,
-                    _ => Vec::new(),
-                };
+                let items =
+                    match completion(&analysis, pos, &t.root, &docs, &analysis.syntax.line_index) {
+                        Some(CompletionResponse::Array(items)) => items,
+                        _ => Vec::new(),
+                    };
                 (num, items)
             })
             .collect()
@@ -1796,7 +1679,6 @@ mod tests {
             &t.root,
             &DocIndex::new(),
             &analysis.syntax.line_index,
-            None,
         ) {
             Some(CompletionResponse::Array(items)) => items,
             _ => Vec::new(),
@@ -1850,14 +1732,7 @@ mod tests {
         let pos = analysis.syntax.line_index.position(markers[&1]);
         let docs = DocIndex::new();
 
-        let items = match completion(
-            &analysis,
-            pos,
-            &t.root,
-            &docs,
-            &analysis.syntax.line_index,
-            None,
-        ) {
+        let items = match completion(&analysis, pos, &t.root, &docs, &analysis.syntax.line_index) {
             Some(CompletionResponse::Array(items)) => items,
             _ => Vec::new(),
         };
@@ -1902,14 +1777,7 @@ mod tests {
         let pos = fresh_line_index.position(dot_offset);
         let docs = DocIndex::new();
 
-        let items = match completion(
-            &stale_analysis,
-            pos,
-            &fresh_root,
-            &docs,
-            &fresh_line_index,
-            None,
-        ) {
+        let items = match completion(&stale_analysis, pos, &fresh_root, &docs, &fresh_line_index) {
             Some(CompletionResponse::Array(items)) => items,
             _ => Vec::new(),
         };
@@ -2030,14 +1898,7 @@ mod tests {
         let docs = DocIndex::new();
 
         let pos = fresh_line_index.position(markers[&1]);
-        let items = match completion(
-            &stale_analysis,
-            pos,
-            &fresh_root,
-            &docs,
-            &fresh_line_index,
-            None,
-        ) {
+        let items = match completion(&stale_analysis, pos, &fresh_root, &docs, &fresh_line_index) {
             Some(CompletionResponse::Array(items)) => items,
             _ => Vec::new(),
         };
@@ -2076,14 +1937,7 @@ mod tests {
         let docs = DocIndex::new();
 
         let pos = fresh_line_index.position(markers[&1]);
-        let items = match completion(
-            &stale_analysis,
-            pos,
-            &fresh_root,
-            &docs,
-            &fresh_line_index,
-            None,
-        ) {
+        let items = match completion(&stale_analysis, pos, &fresh_root, &docs, &fresh_line_index) {
             Some(CompletionResponse::Array(items)) => items,
             _ => Vec::new(),
         };
@@ -2401,14 +2255,7 @@ mod tests {
         let markers = parse_markers(app_src);
         let docs = &state.registry.docs;
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let items = match completion(
-            &analysis,
-            pos,
-            &root,
-            docs,
-            &analysis.syntax.line_index,
-            Some(&app_path),
-        ) {
+        let items = match completion(&analysis, pos, &root, docs, &analysis.syntax.line_index) {
             Some(CompletionResponse::Array(items)) => items,
             _ => Vec::new(),
         };
@@ -2428,6 +2275,66 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn binding_type_completion_uses_shadowing_binding() {
+        let src = indoc! {r#"
+            let
+                /** type: cfg :: { outer: int } */
+                cfg = { outer = 1; };
+                x = let
+                  /** type: cfg :: { inner: int } */
+                  cfg = { };
+            #             ^1
+                in cfg;
+            in x
+        "#};
+        let results = complete_at_markers(src);
+        assert_eq!(labels(&results[&1]), ["inner"]);
+    }
+
+    #[test]
+    fn binding_type_completion_reads_open_import_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let config_path = dir.join("config.nix");
+        std::fs::write(&config_path, "/** type Config = { onDisk: int }; */ 1").unwrap();
+
+        let app_src = indoc! {r#"
+            let
+                /** type: cfg :: import("./config.nix").Config */
+                cfg = {  };
+            #           ^1
+            in cfg
+        "#};
+        let app_path = dir.join("app.nix");
+        std::fs::write(&app_path, app_src).unwrap();
+
+        let mut state = TestDb::new(TypeAliasRegistry::default());
+        state.update_file(
+            config_path,
+            "/** type Config = { inBuffer: int }; */ 1".to_string(),
+        );
+        state.update_file(app_path.clone(), app_src.to_string());
+
+        let analysis = state.snapshot(&app_path);
+        let root = rnix::Root::parse(app_src).tree();
+        let pos = analysis
+            .syntax
+            .line_index
+            .position(parse_markers(app_src)[&1]);
+        let items = match completion(
+            &analysis,
+            pos,
+            &root,
+            &state.registry.docs,
+            &analysis.syntax.line_index,
+        ) {
+            Some(CompletionResponse::Array(items)) => items,
+            _ => Vec::new(),
+        };
+        assert_eq!(labels(&items), ["inBuffer"]);
     }
 
     // ------------------------------------------------------------------
@@ -2632,17 +2539,11 @@ mod tests {
             .into_iter()
             .map(|(num, offset)| {
                 let pos = fresh_line_index.position(offset);
-                let items = match completion(
-                    &stale_analysis,
-                    pos,
-                    &fresh_root,
-                    &docs,
-                    &fresh_line_index,
-                    None,
-                ) {
-                    Some(CompletionResponse::Array(items)) => items,
-                    _ => Vec::new(),
-                };
+                let items =
+                    match completion(&stale_analysis, pos, &fresh_root, &docs, &fresh_line_index) {
+                        Some(CompletionResponse::Array(items)) => items,
+                        _ => Vec::new(),
+                    };
                 (num, items)
             })
             .collect()
@@ -2878,14 +2779,7 @@ mod tests {
         let pos = analysis.syntax.line_index.position(markers[&1]);
         let docs = DocIndex::new();
 
-        let items = match completion(
-            &analysis,
-            pos,
-            &t.root,
-            &docs,
-            &analysis.syntax.line_index,
-            None,
-        ) {
+        let items = match completion(&analysis, pos, &t.root, &docs, &analysis.syntax.line_index) {
             Some(CompletionResponse::Array(items)) => items,
             _ => Vec::new(),
         };
@@ -2928,14 +2822,7 @@ mod tests {
         let pos = analysis.syntax.line_index.position(markers[&1]);
         let docs = DocIndex::new();
 
-        let items = match completion(
-            &analysis,
-            pos,
-            &t.root,
-            &docs,
-            &analysis.syntax.line_index,
-            None,
-        ) {
+        let items = match completion(&analysis, pos, &t.root, &docs, &analysis.syntax.line_index) {
             Some(CompletionResponse::Array(items)) => items,
             _ => Vec::new(),
         };
@@ -3005,14 +2892,7 @@ mod tests {
         let pos = analysis.syntax.line_index.position(markers[&1]);
         let docs = DocIndex::new();
 
-        let items = match completion(
-            &analysis,
-            pos,
-            &t.root,
-            &docs,
-            &analysis.syntax.line_index,
-            None,
-        ) {
+        let items = match completion(&analysis, pos, &t.root, &docs, &analysis.syntax.line_index) {
             Some(CompletionResponse::Array(items)) => items,
             _ => Vec::new(),
         };
@@ -3073,14 +2953,7 @@ mod tests {
         let pos = analysis.syntax.line_index.position(markers[&1]);
         let docs = DocIndex::new();
 
-        let items = match completion(
-            &analysis,
-            pos,
-            &t.root,
-            &docs,
-            &analysis.syntax.line_index,
-            None,
-        ) {
+        let items = match completion(&analysis, pos, &t.root, &docs, &analysis.syntax.line_index) {
             Some(CompletionResponse::Array(items)) => items,
             _ => Vec::new(),
         };
@@ -3121,7 +2994,7 @@ mod tests {
             let line_index = &analysis.syntax.line_index;
             let pos = line_index.position(markers[&marker]);
             let Some(CompletionResponse::Array(items)) =
-                completion(&analysis, pos, &t.root, &docs, line_index, None)
+                completion(&analysis, pos, &t.root, &docs, line_index)
             else {
                 return None;
             };
@@ -3271,17 +3144,11 @@ mod tests {
             .into_iter()
             .map(|(num, offset)| {
                 let pos = analysis.syntax.line_index.position(offset);
-                let items = match completion(
-                    &analysis,
-                    pos,
-                    &root,
-                    docs,
-                    &analysis.syntax.line_index,
-                    None,
-                ) {
-                    Some(CompletionResponse::Array(items)) => items,
-                    _ => Vec::new(),
-                };
+                let items =
+                    match completion(&analysis, pos, &root, docs, &analysis.syntax.line_index) {
+                        Some(CompletionResponse::Array(items)) => items,
+                        _ => Vec::new(),
+                    };
                 (num, items)
             })
             .collect()
@@ -3774,7 +3641,6 @@ mod tests {
                         &root,
                         docs,
                         &analysis.syntax.line_index,
-                        Some(&path),
                     ) {
                         Some(CompletionResponse::Array(items)) => items,
                         _ => Vec::new(),
@@ -4193,14 +4059,7 @@ mod tests {
         let docs = &state.registry.docs;
         let markers = parse_markers(src);
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let items = match completion(
-            &analysis,
-            pos,
-            &root,
-            docs,
-            &analysis.syntax.line_index,
-            None,
-        ) {
+        let items = match completion(&analysis, pos, &root, docs, &analysis.syntax.line_index) {
             Some(CompletionResponse::Array(items)) => items,
             _ => Vec::new(),
         };
@@ -4335,14 +4194,7 @@ mod tests {
         let docs = &state.registry.docs;
         let markers = parse_markers(src);
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let items = match completion(
-            &analysis,
-            pos,
-            &root,
-            docs,
-            &analysis.syntax.line_index,
-            Some(&nix_path),
-        ) {
+        let items = match completion(&analysis, pos, &root, docs, &analysis.syntax.line_index) {
             Some(CompletionResponse::Array(items)) => items,
             _ => Vec::new(),
         };
@@ -4425,14 +4277,7 @@ mod tests {
         let docs = &state.registry.docs;
         let markers = parse_markers(src);
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let items = match completion(
-            &analysis,
-            pos,
-            &root,
-            docs,
-            &analysis.syntax.line_index,
-            Some(&nix_path),
-        ) {
+        let items = match completion(&analysis, pos, &root, docs, &analysis.syntax.line_index) {
             Some(CompletionResponse::Array(items)) => items,
             _ => Vec::new(),
         };
@@ -4516,14 +4361,7 @@ mod tests {
         let docs = &state.registry.docs;
         let markers = parse_markers(src);
         let pos = analysis.syntax.line_index.position(markers[&1]);
-        let items = match completion(
-            &analysis,
-            pos,
-            &root,
-            docs,
-            &analysis.syntax.line_index,
-            Some(&nix_path),
-        ) {
+        let items = match completion(&analysis, pos, &root, docs, &analysis.syntax.line_index) {
             Some(CompletionResponse::Array(items)) => items,
             _ => Vec::new(),
         };
@@ -4590,17 +4428,11 @@ mod tests {
             .into_iter()
             .map(|(num, offset)| {
                 let pos = analysis.syntax.line_index.position(offset);
-                let items = match completion(
-                    &analysis,
-                    pos,
-                    &root,
-                    docs,
-                    &analysis.syntax.line_index,
-                    None,
-                ) {
-                    Some(CompletionResponse::Array(items)) => items,
-                    _ => Vec::new(),
-                };
+                let items =
+                    match completion(&analysis, pos, &root, docs, &analysis.syntax.line_index) {
+                        Some(CompletionResponse::Array(items)) => items,
+                        _ => Vec::new(),
+                    };
                 (num, items)
             })
             .collect()

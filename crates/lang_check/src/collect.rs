@@ -2114,6 +2114,11 @@ impl<'db> Collector<'db> {
             }
         }
 
+        let mut declared_ty_map = ArenaMap::default();
+        for (&name, &ty) in &self.ctx.display.declared {
+            declared_ty_map.insert(name, canon.canonicalize_child(ty, Positive));
+        }
+
         // Cancelled results are discarded; skip the remaining work.
         if canon.cancelled {
             self.cancelled = true;
@@ -2156,6 +2161,7 @@ impl<'db> Collector<'db> {
             arena: std::sync::Arc::new(arena),
             name_ty_map,
             expr_ty_map,
+            declared_ty_map,
             file_sig_ty,
             type_slots: self.ctx.types.storage.len(),
         }
@@ -2183,6 +2189,7 @@ impl<'db> Collector<'db> {
             arena: std::sync::Arc::new(arena),
             name_ty_map: ArenaMap::new(),
             expr_ty_map: ArenaMap::new(),
+            declared_ty_map: ArenaMap::new(),
             file_sig_ty,
             type_slots: self.ctx.types.storage.len(),
         }

@@ -170,7 +170,6 @@ pub fn completion(
             &root,
             &registry.docs,
             &newest.line_index,
-            Some(&path),
         )
     })
 }

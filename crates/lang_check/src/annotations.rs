@@ -242,7 +242,7 @@ impl CheckCtx<'_> {
             // top-level arity is 0 (it's not a Lambda node), which would
             // incorrectly trigger the arity mismatch.
             if known_ty.is_intersection_of_lambdas() {
-                let annotation_ty = self.intern_fresh_ty(known_ty);
+                let annotation_ty = self.intern_declared(name_id, known_ty);
                 // Add annotation as lower bound of the name slot for display
                 // (no constraint propagation — avoids the false errors that
                 // caused the skip). Use the name slot (always a variable),
@@ -325,14 +325,14 @@ impl CheckCtx<'_> {
                 // Still intern for display purposes, but don't apply constraints.
                 // Add annotation as lower bound of the name slot so
                 // canonicalization shows the alias.
-                let annotation_ty = self.intern_fresh_ty(known_ty);
+                let annotation_ty = self.intern_declared(name_id, known_ty);
                 let name_slot = self.ty_for_name_direct(name_id);
                 self.types.storage.add_lower_bound(name_slot, annotation_ty);
                 self.propagate_annotation_bounds(annotation_ty, name_id);
                 return Ok(declares_pred.then_some(annotation_ty));
             }
 
-            let annotation_ty = self.intern_fresh_ty(known_ty);
+            let annotation_ty = self.intern_declared(name_id, known_ty);
             self.constrain_equal(ty, annotation_ty)?;
             // constrain_equal unwraps Named transparently, so the Named
             // wrapper doesn't flow into bounds. Add it explicitly as a
@@ -524,6 +524,13 @@ impl CheckCtx<'_> {
             }
             _ => ty.clone(),
         }
+    }
+
+    /// Interns `name`'s annotation, recording it for completion.
+    fn intern_declared(&mut self, name: NameId, annotation: ParsedTy) -> TyId {
+        let ty = self.intern_fresh_ty(annotation);
+        self.display.declared.insert(name, ty);
+        ty
     }
 
     /// Intern a ParsedTy with fresh type variables for each free generic var

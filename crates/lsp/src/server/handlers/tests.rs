@@ -353,7 +353,6 @@ mod hegel_tests {
                 &root,
                 &registry.docs,
                 &snap.syntax.line_index,
-                Some(&f.path),
             ),
             "completion at {pos:?}"
         );
