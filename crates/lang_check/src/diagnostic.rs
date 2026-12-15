@@ -650,6 +650,8 @@ fn canonicalize_ty_structural(
 
     match ty {
         lang_ty::Ty::Primitive(p) => arena.intern(OutputTy::Primitive(*p)),
+        lang_ty::Ty::Top => arena.intern(OutputTy::Top),
+        lang_ty::Ty::Bottom => arena.intern(OutputTy::Bottom),
         lang_ty::Ty::StrLit(text) => match lit {
             LitDisplay::Exact => arena.intern(OutputTy::StrLit(text.clone())),
             LitDisplay::Widened => arena.intern(OutputTy::Primitive(lang_ty::PrimitiveTy::String)),

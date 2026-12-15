@@ -44,6 +44,14 @@ where
     #[debug("{_0:?}")]
     Primitive(PrimitiveTy),
 
+    /// ⊤: every value.
+    #[debug("Top")]
+    Top,
+
+    /// ⊥: no value.
+    #[debug("Bottom")]
+    Bottom,
+
     /// Literal string type `"a"`: a subtype of `string` holding only `a`.
     #[debug("StrLit({_0:?})")]
     StrLit(smol_str::SmolStr),

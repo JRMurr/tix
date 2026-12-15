@@ -62,8 +62,8 @@ impl TypeHead {
             Ty::Inter(_, _) => TypeHead::Inter,
             Ty::Union(_, _) => TypeHead::Union,
             Ty::Named(_, _) => TypeHead::Named,
-            Ty::Frozen(_) => TypeHead::Named, // conservative — rare path
-            Ty::Map { .. } | Ty::KeyOp(_) => TypeHead::Named, // conservative, like Frozen
+            Ty::Frozen(_) | Ty::Top | Ty::Bottom => TypeHead::Named, // conservative — rare path
+            Ty::Map { .. } | Ty::KeyOp(_) => TypeHead::Named,        // conservative, like Frozen
         }
     }
 }
@@ -141,6 +141,12 @@ pub(crate) struct TypeTable {
 
     /// Types built by `mk_union`/`mk_inter`, so equal member sets share ids.
     pub(crate) cons_cache: FxHashMap<Ty<TyId>, TyId>,
+
+    /// Ids whose normal form is being computed.
+    pub(crate) nf_active: FxHashSet<TyId>,
+
+    /// Nesting of `mk_union`/`mk_inter`.
+    pub(crate) mk_depth: u32,
 }
 
 impl TypeTable {
@@ -157,6 +163,8 @@ impl TypeTable {
             variable_free: FxHashSet::default(),
             nf_cache: FxHashMap::default(),
             cons_cache: FxHashMap::default(),
+            nf_active: FxHashSet::default(),
+            mk_depth: 0,
         }
     }
 
@@ -183,6 +191,9 @@ impl TypeTable {
     /// - `Neg(Inter(a,b))` → `Union(Neg(a), Neg(b))`
     /// - `Neg(Union(a,b))` → `Inter(Neg(a), Neg(b))`
     pub fn alloc_concrete(&mut self, ty: Ty<TyId>) -> TyId {
+        if matches!(ty, Ty::Top | Ty::Bottom) {
+            return self.alloc_bound(ty);
+        }
         if let Ty::Neg(inner) = &ty {
             // Deduplicate: return cached Neg if we've seen this inner before.
             if let Some(&cached) = self.neg_cache.get(inner) {
@@ -191,6 +202,8 @@ impl TypeTable {
             let inner_val = *inner;
             match self.storage.get(inner_val) {
                 TypeEntry::Concrete(Ty::Neg(x)) => return *x, // ¬¬A → A
+                TypeEntry::Concrete(Ty::Top) => return self.alloc_bound(Ty::Bottom),
+                TypeEntry::Concrete(Ty::Bottom) => return self.alloc_bound(Ty::Top),
                 TypeEntry::Concrete(Ty::Inter(a, b)) => {
                     // ¬(A ∧ B) → ¬A ∨ ¬B
                     let (a, b) = (*a, *b);
@@ -216,6 +229,29 @@ impl TypeTable {
             return id;
         }
         self.storage.new_concrete(ty)
+    }
+
+    /// `⊤` or `⊥`, interned once.
+    fn alloc_bound(&mut self, ty: Ty<TyId>) -> TyId {
+        if let Some(&id) = self.cons_cache.get(&ty) {
+            return id;
+        }
+        let id = self.storage.new_concrete(ty.clone());
+        self.variable_free.insert(id);
+        self.cons_cache.insert(ty, id);
+        id
+    }
+
+    pub fn is_top(&self, id: TyId) -> bool {
+        matches!(self.storage.get(id), TypeEntry::Concrete(Ty::Top))
+    }
+
+    pub fn alloc_top(&mut self) -> TyId {
+        self.alloc_bound(Ty::Top)
+    }
+
+    pub fn alloc_bottom(&mut self) -> TyId {
+        self.alloc_bound(Ty::Bottom)
     }
 
     /// Allocate a primitive type, deduplicating via cache (except inside

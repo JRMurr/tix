@@ -244,7 +244,9 @@ impl CheckCtx<'_> {
                 instance.insert(ty, fresh);
                 return fresh;
             }
-            TypeEntry::Concrete(Ty::Primitive(_) | Ty::StrLit(_) | Ty::Frozen(_)) => return ty,
+            TypeEntry::Concrete(
+                Ty::Primitive(_) | Ty::Top | Ty::Bottom | Ty::StrLit(_) | Ty::Frozen(_),
+            ) => return ty,
             TypeEntry::Concrete(concrete) => concrete.clone(),
         };
 
@@ -285,7 +287,12 @@ impl CheckCtx<'_> {
                 mods,
             },
             Ty::KeyOp(op) => Ty::KeyOp(op.map(|&arg| go(self, arg))),
-            Ty::TyVar(_) | Ty::Primitive(_) | Ty::StrLit(_) | Ty::Frozen(_) => {
+            Ty::TyVar(_)
+            | Ty::Primitive(_)
+            | Ty::Top
+            | Ty::Bottom
+            | Ty::StrLit(_)
+            | Ty::Frozen(_) => {
                 unreachable!("handled above")
             }
         };

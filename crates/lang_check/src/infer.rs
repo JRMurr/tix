@@ -1014,7 +1014,12 @@ impl CheckCtx<'_> {
                 return ty_id;
             }
             TypeEntry::Concrete(
-                Ty::Primitive(_) | Ty::StrLit(_) | Ty::TyVar(_) | Ty::Frozen(_),
+                Ty::Primitive(_)
+                | Ty::Top
+                | Ty::Bottom
+                | Ty::StrLit(_)
+                | Ty::TyVar(_)
+                | Ty::Frozen(_),
             ) => {
                 // Leaf concrete types (and frozen imports) are trivially variable-free.
                 self.types.variable_free.insert(ty_id);
@@ -1400,6 +1405,10 @@ impl CheckCtx<'_> {
         match concrete {
             Ty::AttrSet(attr) => {
                 if let Some(&actual_field_ty) = attr.fields.get(&hf.field) {
+                    // `x ? f` narrows to `{ f: ⊤, ... }`: present, of any type.
+                    if self.types.is_top(actual_field_ty) {
+                        return Ok(true);
+                    }
                     // Field found — link the types. This is likely redundant with
                     // the existing constrain() from Select, but harmless (the
                     // constrain_cache deduplicates).
@@ -1930,6 +1939,8 @@ fn is_type_interpolable(types: &crate::type_table::TypeTable, ty: &lang_ty::Ty<T
         // Frozen types come from imports/stubs — can't inspect cheaply,
         // assume interpolable (derivations are common).
         Ty::Frozen(_) => true,
+        // A field `x ? f` only knows is present: unknown, like a variable.
+        Ty::Top => true,
         // A mapped record, like an attrset; keys are strings.
         Ty::Map { .. } | Ty::KeyOp(_) => true,
         // Union/Inter: could be partially interpolable, skip to avoid

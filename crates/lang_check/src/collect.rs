@@ -661,6 +661,8 @@ impl<'a> Canonicalizer<'a> {
     ) -> OutputTy {
         match ty {
             Ty::Primitive(p) => OutputTy::Primitive(*p),
+            Ty::Top => OutputTy::Top,
+            Ty::Bottom => OutputTy::Bottom,
             // A string literal expression's type is shown as `string`.
             Ty::StrLit(_)
                 if self.value_lits == ValueLits::Widened && self.table.is_value_lit(ty_id) =>
