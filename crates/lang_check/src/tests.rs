@@ -4580,6 +4580,28 @@ fn callpackage_self_reference_param_normalizes_vars() {
     assert_eq!(ty.to_string(), "{ buildPackages: Pkgs, x: a } -> a");
 }
 
+/// A context arg's type variables display after the file's own, and the
+/// same whatever the file allocated before freezing it.
+#[test]
+fn context_arg_vars_display_after_local_vars() {
+    let mut registry = TypeAliasRegistry::with_builtins();
+    let ctx = registry
+        .load_context_stubs("val f :: a -> a;")
+        .expect("stub should parse");
+
+    for (src, expected) in [
+        ("{ f, x }: x", "{ f: b -> b, x: a } -> a"),
+        ("{ f, x, y }: [ x y ]", "{ f: b -> b, x: a, y: a } -> [a]"),
+        (
+            "{ f, x, y }: { inherit x y; }",
+            "{ f: c -> c, x: a, y: b } -> { x: a, y: b }",
+        ),
+    ] {
+        let ty = get_inferred_root_with_aliases_and_context(src, &registry, ctx.clone());
+        assert_eq!(ty.to_string(), expected, "{src}");
+    }
+}
+
 fn assert_callpackage_pkgs_is_alias(mut registry: TypeAliasRegistry) {
     let ctx = registry
         .load_context_by_name("callpackage")

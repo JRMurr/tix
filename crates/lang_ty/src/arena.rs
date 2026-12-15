@@ -7,6 +7,7 @@
 // same index. This eliminates per-node allocation overhead, enables O(1)
 // equality via index comparison, and improves cache locality.
 
+use std::cell::OnceCell;
 use std::fmt;
 use std::ops::{ControlFlow, Index};
 use std::sync::Arc;
@@ -125,6 +126,21 @@ impl TypeArena {
         TypeDisplay { arena: self, ty }
     }
 
+    /// The node `ty` displays as: an `Extern` shows the node it stands for.
+    fn shown(&self, ty: TyRef) -> &OutputTy {
+        match &self[ty] {
+            OutputTy::Extern(owned) => owned.arena.shown(owned.root),
+            node => node,
+        }
+    }
+
+    /// One past the highest variable of `ty` outside its `Extern`s: where
+    /// the names of those externs' variables start.
+    fn var_span(&self, ty: TyRef) -> u32 {
+        let vars = self.local_free_type_vars(ty);
+        vars.iter().max().map_or(0, |&max| max.saturating_add(1))
+    }
+
     /// Render the type with truncation limits applied.
     pub fn display_truncated(&self, ty: TyRef, config: &DisplayConfig) -> String {
         if config.is_unlimited() {
@@ -135,6 +151,7 @@ impl TypeArena {
             config,
             bytes_written: 0,
             budget_exceeded: false,
+            vars: VarScope::new(0, ty),
         };
         self.write_truncated(ty, &mut buf, &mut state, 0);
         buf
@@ -657,10 +674,14 @@ impl TypeArena {
         let node = self[ty].clone();
         crate::stack::with_stack(|| match &node {
             OutputTy::Extern(owned) => {
+                let inner = VarScope::new(state.vars.extern_base(self), owned.root);
+                let outer = std::mem::replace(&mut state.vars, inner);
                 owned.arena.write_truncated(owned.root, buf, state, depth);
+                state.vars = outer;
             }
             OutputTy::TyVar(x) => {
-                state.push(buf, &tyvar_name(*x));
+                let name = state.vars.name(*x);
+                state.push(buf, &name);
             }
             OutputTy::Primitive(p) => {
                 state.push(buf, &format!("{p}"));
@@ -694,7 +715,7 @@ impl TypeArena {
                 if state.at_depth_limit(depth) {
                     state.push(buf, "... -> ...");
                 } else {
-                    if needs_parens_in_lambda_param(&self[*param]) {
+                    if needs_parens_in_lambda_param(self.shown(*param)) {
                         state.push(buf, "(");
                         if !state.budget_exceeded {
                             self.write_truncated(*param, buf, state, depth + 1);
@@ -711,7 +732,7 @@ impl TypeArena {
 
                     let (shown, close) = match &self[*body] {
                         OutputTy::Pred(asserted) => {
-                            let parens = needs_parens_in_pred(&self[*asserted]);
+                            let parens = needs_parens_in_pred(self.shown(*asserted));
                             let open = if parens { "(" } else { "" };
                             if !state.budget_exceeded {
                                 let subject = self.pred_subject(*param);
@@ -846,16 +867,16 @@ impl TypeArena {
             }
             OutputTy::Union(members) => {
                 self.write_members_truncated(members, " | ", depth, buf, state, |arena, m| {
-                    needs_parens_in_union_member(&arena[m])
+                    needs_parens_in_union_member(arena.shown(m))
                 });
             }
             OutputTy::Intersection(members) => {
                 self.write_members_truncated(members, " & ", depth, buf, state, |arena, m| {
-                    needs_parens_in_intersection_member(&arena[m])
+                    needs_parens_in_intersection_member(arena.shown(m))
                 });
             }
             OutputTy::Neg(inner) => {
-                if needs_parens_in_neg(&self[*inner]) {
+                if needs_parens_in_neg(self.shown(*inner)) {
                     state.push(buf, "~(");
                     if !state.budget_exceeded {
                         self.write_truncated(*inner, buf, state, depth);
@@ -1761,48 +1782,102 @@ pub struct TypeDisplay<'a> {
 
 impl fmt::Display for TypeDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_ty(self.arena, self.ty, f)
+        write_ty(self.arena, self.ty, &VarScope::new(0, self.ty), f)
     }
 }
 
-fn write_ty(arena: &TypeArena, ty: TyRef, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+/// Variable names for one arena of a display. An `Extern` keeps its own
+/// numbering, so its variables are named from one past the highest
+/// variable of the type around it: the two never share a name.
+struct VarScope {
+    base: u32,
+    root: TyRef,
+    span: OnceCell<u32>,
+}
+
+impl VarScope {
+    fn new(base: u32, root: TyRef) -> Self {
+        Self {
+            base,
+            root,
+            span: OnceCell::new(),
+        }
+    }
+
+    fn name(&self, var: u32) -> String {
+        if var == UNKNOWN_TYVAR {
+            return tyvar_name(var);
+        }
+        tyvar_name(var.saturating_add(self.base))
+    }
+
+    /// Where the variable names of an `Extern` inside `arena` start.
+    fn extern_base(&self, arena: &TypeArena) -> u32 {
+        let span = *self.span.get_or_init(|| arena.var_span(self.root));
+        self.base.saturating_add(span)
+    }
+}
+
+/// A child of the type being displayed, in its display's `VarScope`.
+struct ScopedDisplay<'a> {
+    arena: &'a TypeArena,
+    ty: TyRef,
+    vars: &'a VarScope,
+}
+
+impl fmt::Display for ScopedDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_ty(self.arena, self.ty, self.vars, f)
+    }
+}
+
+fn write_ty(
+    arena: &TypeArena,
+    ty: TyRef,
+    vars: &VarScope,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    let child = |ty| ScopedDisplay { arena, ty, vars };
     crate::stack::with_stack(|| match &arena[ty] {
-        OutputTy::Extern(owned) => write!(f, "{}", owned.arena.display(owned.root)),
-        OutputTy::TyVar(x) => write!(f, "{}", tyvar_name(*x)),
+        OutputTy::Extern(owned) => {
+            let inner = VarScope::new(vars.extern_base(arena), owned.root);
+            write_ty(&owned.arena, owned.root, &inner, f)
+        }
+        OutputTy::TyVar(x) => write!(f, "{}", vars.name(*x)),
         OutputTy::Primitive(p) => write!(f, "{p}"),
         OutputTy::StrLit(text) => write!(f, "{}", quote_str_lit(text)),
         OutputTy::List(inner) => {
-            write!(f, "[{}]", arena.display(*inner))
+            write!(f, "[{}]", child(*inner))
         }
         OutputTy::Lambda { param, body } => {
-            if needs_parens_in_lambda_param(&arena[*param]) {
-                write!(f, "({}) -> ", arena.display(*param))?;
+            if needs_parens_in_lambda_param(arena.shown(*param)) {
+                write!(f, "({}) -> ", child(*param))?;
             } else {
-                write!(f, "{} -> ", arena.display(*param))?;
+                write!(f, "{} -> ", child(*param))?;
             }
 
             let OutputTy::Pred(asserted) = &arena[*body] else {
-                return write!(f, "{}", arena.display(*body));
+                return write!(f, "{}", child(*body));
             };
             let subject = arena.pred_subject(*param);
-            if needs_parens_in_pred(&arena[*asserted]) {
-                write!(f, "{subject} is ({})", arena.display(*asserted))
+            if needs_parens_in_pred(arena.shown(*asserted)) {
+                write!(f, "{subject} is ({})", child(*asserted))
             } else {
-                write!(f, "{subject} is {}", arena.display(*asserted))
+                write!(f, "{subject} is {}", child(*asserted))
             }
         }
         // Outside a lambda body a predicate is just a bool.
         OutputTy::Pred(_) => write!(f, "{}", PrimitiveTy::Bool),
-        OutputTy::AttrSet(attr) => write_attrset_display(arena, attr, f),
+        OutputTy::AttrSet(attr) => write_attrset_display(arena, attr, vars, f),
         OutputTy::Union(members) => {
             for (i, &m) in members.iter().enumerate() {
                 if i > 0 {
                     write!(f, " | ")?;
                 }
-                if needs_parens_in_union_member(&arena[m]) {
-                    write!(f, "({})", arena.display(m))?;
+                if needs_parens_in_union_member(arena.shown(m)) {
+                    write!(f, "({})", child(m))?;
                 } else {
-                    write!(f, "{}", arena.display(m))?;
+                    write!(f, "{}", child(m))?;
                 }
             }
             Ok(())
@@ -1812,32 +1887,27 @@ fn write_ty(arena: &TypeArena, ty: TyRef, f: &mut fmt::Formatter<'_>) -> fmt::Re
                 if i > 0 {
                     write!(f, " & ")?;
                 }
-                if needs_parens_in_intersection_member(&arena[m]) {
-                    write!(f, "({})", arena.display(m))?;
+                if needs_parens_in_intersection_member(arena.shown(m)) {
+                    write!(f, "({})", child(m))?;
                 } else {
-                    write!(f, "{}", arena.display(m))?;
+                    write!(f, "{}", child(m))?;
                 }
             }
             Ok(())
         }
         OutputTy::Named(name, _) => write!(f, "{name}"),
         OutputTy::Neg(inner) => {
-            if needs_parens_in_neg(&arena[*inner]) {
-                write!(f, "~({})", arena.display(*inner))
+            if needs_parens_in_neg(arena.shown(*inner)) {
+                write!(f, "~({})", child(*inner))
             } else {
-                write!(f, "~{}", arena.display(*inner))
+                write!(f, "~{}", child(*inner))
             }
         }
         OutputTy::Bottom => write!(f, "never"),
         OutputTy::Top => write!(f, "any"),
         OutputTy::Map { src, mapper, mods } => match mods.keyword() {
-            Some(keyword) => write!(f, "{keyword}({})", arena.display(*src)),
-            None => write!(
-                f,
-                "Map({}, {})",
-                arena.display(*src),
-                arena.display(*mapper)
-            ),
+            Some(keyword) => write!(f, "{keyword}({})", child(*src)),
+            None => write!(f, "Map({}, {})", child(*src), child(*mapper)),
         },
         OutputTy::KeyOp(op) => {
             write!(f, "{}(", op.keyword())?;
@@ -1845,7 +1915,7 @@ fn write_ty(arena: &TypeArena, ty: TyRef, f: &mut fmt::Formatter<'_>) -> fmt::Re
                 if i > 0 {
                     write!(f, ", ")?;
                 }
-                write!(f, "{}", arena.display(arg))?;
+                write!(f, "{}", child(arg))?;
             }
             if let Some(keys) = op.key_set() {
                 write!(f, ", {}", crate::display_key_set(keys))?;
@@ -1858,8 +1928,10 @@ fn write_ty(arena: &TypeArena, ty: TyRef, f: &mut fmt::Formatter<'_>) -> fmt::Re
 fn write_attrset_display(
     arena: &TypeArena,
     attr: &AttrSetTy<TyRef>,
+    vars: &VarScope,
     f: &mut fmt::Formatter<'_>,
 ) -> fmt::Result {
+    let child = |ty| ScopedDisplay { arena, ty, vars };
     write!(f, "{{ ")?;
     let mut first = true;
     for (k, &v) in attr.fields.iter() {
@@ -1868,9 +1940,9 @@ fn write_attrset_display(
         }
         first = false;
         let opt = if attr.is_optional(k) { "?" } else { "" };
-        write!(f, "{k}{opt}: {}", arena.display(v))?;
+        write!(f, "{k}{opt}: {}", child(v))?;
         if let Some(default) = attr.shown_default(k) {
-            write!(f, " = {}", arena.display(default))?;
+            write!(f, " = {}", child(default))?;
         }
     }
     if let Some(dyn_ty) = attr.dyn_ty {
@@ -1878,7 +1950,7 @@ fn write_attrset_display(
             write!(f, ", ")?;
         }
         first = false;
-        write!(f, "_: {}", arena.display(dyn_ty))?;
+        write!(f, "_: {}", child(dyn_ty))?;
     }
     if attr.open {
         if !first {
@@ -1897,6 +1969,7 @@ struct TruncState<'a> {
     config: &'a DisplayConfig,
     bytes_written: usize,
     budget_exceeded: bool,
+    vars: VarScope,
 }
 
 impl TruncState<'_> {
@@ -2514,6 +2587,49 @@ mod hegel_tests {
         assert_eq!(
             arena.display(body).to_string(),
             alone.display(expected).to_string()
+        );
+    }
+
+    /// An `Extern`'s variables display after the local ones, as if it were
+    /// inlined with its variables shifted: the names never overlap.
+    #[hegel::test]
+    fn display_names_extern_vars_after_local_vars(tc: hegel::TestCase) {
+        let local = tc.draw(raw_tys(DEPTH)).normalize_vars();
+        let external = tc.draw(raw_tys(DEPTH)).normalize_vars();
+
+        let mut ext_arena = TypeArena::new();
+        let ext_root = intern_raw(&mut ext_arena, &external);
+        let ext = OwnedTy::new(Arc::new(ext_arena), ext_root);
+
+        let mut arena = TypeArena::new();
+        let param = arena.intern(OutputTy::Extern(ext));
+        let body = intern_raw(&mut arena, &local);
+        let root = arena.intern(OutputTy::Lambda { param, body });
+
+        let local_vars = local.free_type_vars().len();
+        let shifted = match local_vars {
+            0 => external.clone(),
+            n => external.offset_free_vars(&mut (n - 1)),
+        };
+        let mut inlined = TypeArena::new();
+        let param = intern_raw(&mut inlined, &shifted);
+        let body = intern_raw(&mut inlined, &local);
+        let expected = inlined.intern(OutputTy::Lambda { param, body });
+
+        // Non-zero limits take the truncating renderer; these never truncate.
+        let unlimited = DisplayConfig {
+            max_fields: usize::MAX,
+            max_members: usize::MAX,
+            max_depth: usize::MAX,
+            max_chars: usize::MAX,
+        };
+        assert_eq!(
+            arena.display(root).to_string(),
+            inlined.display(expected).to_string()
+        );
+        assert_eq!(
+            arena.display_truncated(root, &unlimited),
+            inlined.display_truncated(expected, &unlimited)
         );
     }
 
