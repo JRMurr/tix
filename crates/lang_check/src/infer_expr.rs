@@ -641,12 +641,9 @@ impl CheckCtx<'_> {
         let Some(field) = self.builtins_field(&key) else {
             return Ok(None);
         };
-        let field = field.map_err(|err| self.locate_err(err))?;
 
         if self.inferred_exprs.insert(set) {
-            let shown = self
-                .builtins_shown(key, field)
-                .map_err(|err| self.locate_err(err))?;
+            let shown = self.builtins_shown(key, field);
             self.display.scheme_refs.insert(set, shown);
         }
         self.infer_expr(attr)?;
@@ -667,17 +664,17 @@ impl CheckCtx<'_> {
 
     /// The type a skipped `builtins` reference shows: one shared record of
     /// unconstrained builtins, with the selected `key` swapped for `field`.
-    fn builtins_shown(&mut self, key: SmolStr, field: TyId) -> Result<TyId, crate::InferenceError> {
+    fn builtins_shown(&mut self, key: SmolStr, field: TyId) -> TyId {
         let mut record = match &self.display.builtins_shown {
             Some(record) => record.clone(),
             None => {
-                let record = self.synth_builtins_record()?;
+                let record = self.synth_builtins_record();
                 self.display.builtins_shown = Some(record.clone());
                 record
             }
         };
         record.fields.insert(key, field);
-        Ok(self.alloc_concrete(Ty::AttrSet(record)))
+        self.alloc_concrete(Ty::AttrSet(record))
     }
 
     fn infer_reference(&mut self, e: ExprId, var_name: &SmolStr) -> Result<TyId, LocatedError> {
@@ -687,9 +684,7 @@ impl CheckCtx<'_> {
                 match var_name.as_str() {
                     "true" | "false" => Ok(self.alloc_prim(PrimitiveTy::Bool)),
                     "null" => Ok(self.alloc_prim(PrimitiveTy::Null)),
-                    "builtins" => self
-                        .synth_builtins_attrset()
-                        .map_err(|err| self.locate_err(err)),
+                    "builtins" => Ok(self.synth_builtins_attrset()),
                     #[cfg(test)]
                     name if name.starts_with("__pbt_assert_") => {
                         self.infer_pbt_assert_builtin(name)
@@ -806,9 +801,7 @@ impl CheckCtx<'_> {
 
                     Ok(result_ty)
                 }
-                ResolveResult::Builtin(name) => self
-                    .synthesize_builtin(name)
-                    .map_err(|err| self.locate_err(err)),
+                ResolveResult::Builtin(name) => Ok(self.synthesize_builtin(name)),
             },
         }
     }

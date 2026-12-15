@@ -244,7 +244,7 @@ What stays in memory, from largest to smallest:
 | `lang_check/src/constrain.rs` | Core subtyping constraint function |
 | `lang_check/src/collect.rs` | Canonicalization from bounds to OutputTy |
 | `lang_check/src/storage.rs` | Bounds-based type variable storage |
-| `lang_check/src/builtins.rs` | Nix builtin type synthesis |
+| `lang_check/src/builtins.rs`, `builtins.tix` | Builtin types, declared in `.tix` syntax and interned per reference |
 | `lang_check/src/aliases.rs` | TypeAliasRegistry (loads stubs, resolves aliases) |
 | `lang_check/src/imports.rs` | Import scanning, demand-driven cross-file resolution |
 | `lang_check/src/coordinator.rs` | Concurrent multi-file inference coordinator (`tix check`) |

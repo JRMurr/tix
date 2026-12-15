@@ -145,7 +145,7 @@ Nix source → [lang_ast::lower] Parse with rnix → Tix AST
 - `lang_check/src/constrain.rs` — core subtyping constraint function
 - `lang_check/src/collect.rs` — canonicalization from bounds to OutputTy
 - `lang_check/src/storage.rs` — bounds-based type variable storage
-- `lang_check/src/builtins.rs` — Nix builtin type synthesis (uses `synth_ty!` macro)
+- `lang_check/src/builtins.rs` — builtin types, declared in `lang_check/src/builtins.tix` (compiled in, not a stub dir file)
 
 
 ### Boolean-Algebraic Subtyping + Type Narrowing

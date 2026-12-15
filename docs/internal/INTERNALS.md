@@ -74,7 +74,7 @@ Operators like `+` and `*` are overloaded across types. Resolution is deferred u
 | `lang_check/src/constrain.rs` | Core subtyping constraint function |
 | `lang_check/src/collect.rs` | Canonicalization from bounds to OutputTy |
 | `lang_check/src/storage.rs` | Bounds-based type variable storage |
-| `lang_check/src/builtins.rs` | Nix builtin type synthesis (`synth_ty!` macro) |
+| `lang_check/src/builtins.rs` | Builtin types: interns the declarations in `builtins.tix` per reference |
 | `lang_ast/src/lower.rs` | Nix to Tix AST lowering |
 | `lang_ast/src/nameres.rs` | Name resolution and scope analysis |
 | `lang_ast/src/group_defs.rs` | SCC grouping for mutual recursion |
