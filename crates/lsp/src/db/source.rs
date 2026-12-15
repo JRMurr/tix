@@ -12,9 +12,7 @@ use lang_ast::{
     ExprId, GroupedDefs, LowerDiagnostic, Module, ModuleIndices, ModuleScopes, ModuleSourceMap,
     NameId,
 };
-use lang_check::imports::{
-    resolve_import_types_with, scan_type_import_anchors, scan_typeof_import_paths, ImportLookup,
-};
+use lang_check::imports::{import_table, ImportTable};
 use rustc_hash::FxHashMap as HashMap;
 use smol_str::SmolStr;
 
@@ -165,29 +163,20 @@ pub fn base_dir(db: &dyn Db, file: SourceFile) -> PathBuf {
         .to_path_buf()
 }
 
-/// Resolved value-import paths of a file. Path resolution only: no types.
+/// Resolved import paths of a file. Path resolution only: no types.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FileImports {
-    /// Import sub-expressions (Apply, Reference, Literal) → target path.
+    /// Every import site resolved to its canonical target.
+    pub table: Arc<ImportTable>,
+    /// Import sub-expressions (Apply, callee, Literal) → target path.
     pub targets: HashMap<ExprId, PathBuf>,
     /// Names bound to an import → target path (Select-through-import nav).
     pub name_to_import: HashMap<NameId, PathBuf>,
-    /// Distinct target paths, sorted.
+    /// Distinct value-import target paths, sorted.
     pub paths: Vec<PathBuf>,
-    /// Doc-comment type imports (`import("x").T`, `typeof import("x")`).
-    pub type_imports: Vec<TypeImport>,
     /// Whether the file's type exports need inference (`typeof` targets),
     /// which depends on its value imports.
     pub exports_infer: bool,
-}
-
-/// A doc-comment type import's target and what it needs of it.
-#[derive(Debug, PartialEq, Eq)]
-pub struct TypeImport {
-    pub path: PathBuf,
-    /// `typeof import(...)`: needs the target's signature, not just its
-    /// type exports.
-    pub needs_signature: bool,
 }
 
 #[salsa::tracked(returns(ref))]
@@ -197,53 +186,34 @@ pub fn imports(db: &dyn Db, file: SourceFile) -> Arc<FileImports> {
 
 pub fn file_imports(db: &dyn Db, file: SourceFile, data: &ModuleData) -> Arc<FileImports> {
     let dir = base_dir(db, file);
-    let registry = Config::get(db).registry(db);
-
-    let resolution = resolve_import_types_with(
-        &data.module,
-        &data.name_res,
-        &dir,
-        |_| ImportLookup::Untyped,
-        Some(&registry),
-    );
-    let name_to_import = crate::state::build_name_to_import(
-        &data.module,
-        &resolution.targets,
-        &data.grouped_defs,
-        Some(&dir),
-    );
-    let paths: BTreeSet<PathBuf> = resolution.targets.values().cloned().collect();
+    let table = import_table(&data.module, &data.name_res, &dir);
+    let targets = table.nav_targets();
+    let name_to_import =
+        crate::state::build_name_to_import(&data.module, &targets, &data.grouped_defs, Some(&dir));
+    let paths: BTreeSet<PathBuf> = table.values.iter().map(|v| v.target.clone()).collect();
     let exports = lang_check::extract_type_exports(&data.module);
 
     Arc::new(FileImports {
-        targets: resolution.targets,
+        table: Arc::new(table),
+        targets,
         name_to_import,
         paths: paths.into_iter().collect(),
-        type_imports: type_import_targets(&dir, data),
         exports_infer: !lang_check::find_typeof_targets(&exports).is_empty(),
     })
 }
 
-/// Doc-comment type import targets, sorted by path.
-fn type_import_targets(dir: &Path, data: &ModuleData) -> Vec<TypeImport> {
-    let anchors = scan_type_import_anchors(&data.module, &data.indices.binding_expr);
-    let typeof_paths = scan_typeof_import_paths(&data.module);
-
-    let mut targets: Vec<TypeImport> = anchors
-        .into_keys()
-        .map(|path_str| TypeImport {
-            needs_signature: typeof_paths.contains(&path_str),
-            path: type_import_path(dir, &path_str),
-        })
-        .collect();
-    targets.sort_by(|a, b| a.path.cmp(&b.path));
-    targets
-}
-
-/// Canonical path of a doc-comment type import.
-pub fn type_import_path(dir: &Path, path_str: &str) -> PathBuf {
-    let resolved = dir.join(path_str);
-    resolved.canonicalize().unwrap_or(resolved)
+/// The import table of `file`, whose module is `data`. Open files share
+/// the memoized [`imports`]; closed ones (import closure members) resolve
+/// it from `data` rather than lower the file a second time.
+pub fn import_table_of(db: &dyn Db, file: SourceFile, data: &ModuleData) -> Arc<ImportTable> {
+    if file.open(db) {
+        return Arc::clone(&imports(db, file).table);
+    }
+    Arc::new(import_table(
+        &data.module,
+        &data.name_res,
+        &base_dir(db, file),
+    ))
 }
 
 /// Context args (tix.toml `[context.*]`) for a file. Compared by pointer:

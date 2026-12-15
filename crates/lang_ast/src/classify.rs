@@ -157,31 +157,22 @@ pub fn classify_nix_file(module: &Module, _name_res: &NameResolution) -> Classif
 
 /// Check doc comments for `/** context: X */` annotations.
 fn check_explicit_context(module: &Module) -> Option<Classification> {
-    // Check doc comments on the entry expression.
-    let docs = module.type_dec_map.docs_for_expr(module.entry_expr)?;
-
-    for doc in docs {
-        let trimmed = doc.trim();
-        if let Some(ctx_name) = trimmed.strip_prefix("context:") {
-            let ctx_name = ctx_name.trim();
-            let kind = match ctx_name {
-                "nixos" => NixFileKind::NixosModule,
-                "home-manager" => NixFileKind::HomeManagerModule,
-                "callpackage" | "callPackage" => NixFileKind::CallPackage,
-                "overlay" => NixFileKind::Overlay,
-                "library" => NixFileKind::Library,
-                "flake" => NixFileKind::Flake,
-                _ => NixFileKind::PlainExpression,
-            };
-            return Some(Classification {
-                kind,
-                confidence: 1.0,
-                explicit_context: Some(SmolStr::from(ctx_name)),
-                reason: format!("explicit /** context: {ctx_name} */ annotation"),
-            });
-        }
-    }
-    None
+    let ctx_name = module.annotations.context(module.entry_expr)?;
+    let kind = match ctx_name.as_str() {
+        "nixos" => NixFileKind::NixosModule,
+        "home-manager" => NixFileKind::HomeManagerModule,
+        "callpackage" | "callPackage" => NixFileKind::CallPackage,
+        "overlay" => NixFileKind::Overlay,
+        "library" => NixFileKind::Library,
+        "flake" => NixFileKind::Flake,
+        _ => NixFileKind::PlainExpression,
+    };
+    Some(Classification {
+        kind,
+        confidence: 1.0,
+        explicit_context: Some(ctx_name.clone()),
+        reason: format!("explicit /** context: {ctx_name} */ annotation"),
+    })
 }
 
 // ==============================================================================
@@ -573,6 +564,17 @@ mod tests {
         );
         assert_eq!(c.kind, NixFileKind::NixosModule);
         assert_eq!(c.confidence, 1.0);
+        assert_eq!(c.explicit_context, Some(SmolStr::from("nixos")));
+    }
+
+    #[test]
+    fn explicit_context_ignores_rest_of_doc() {
+        let c = classify(
+            r#"/** context: nixos
+              Configures foo. */
+            { pkgs, ... }: pkgs"#,
+        );
+        assert_eq!(c.kind, NixFileKind::NixosModule);
         assert_eq!(c.explicit_context, Some(SmolStr::from("nixos")));
     }
 

@@ -913,7 +913,7 @@ fn golden_fixtures() -> Vec<Golden> {
         Golden {
             files: vec![("main.nix", "import ./missing.nix")],
             open: "main.nix",
-            expected: &["0:0-0:20 Warning [E007] import target not found: $ROOT/./missing.nix"],
+            expected: &["0:0-0:20 Warning [E007] import target not found: $ROOT/missing.nix"],
         },
         Golden {
             files: vec![("main.nix", "import <somewhere>")],

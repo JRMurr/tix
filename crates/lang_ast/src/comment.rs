@@ -6,69 +6,126 @@ use rnix::{
 };
 use rowan::ast::AstNode;
 
-use crate::cancel::Poller;
-use crate::{AstPtr, DocComment, DocComments};
+use std::sync::Arc;
 
-fn doc_text(comment: &rnix::ast::Comment) -> Option<DocComment> {
-    let text = comment.syntax().text();
+use comment_parser::{parse_doc, DocAnnotations, ParsedTy};
+use rnix::{TextRange, TextSize};
+use smol_str::SmolStr;
+
+use crate::cancel::Poller;
+use crate::imports::{AnnotationAnchor, ImportSite};
+use crate::{AstPtr, DocComment, DocComments, LowerDiagnostic};
+
+/// A doc comment's text and its byte offset in the source.
+fn doc_text(comment: &rnix::ast::Comment) -> Option<(DocComment, TextSize)> {
+    let full = comment.syntax().text();
+    let start = comment.syntax().text_range().start();
+    let inner = comment.text();
+    let inner_offset = inner.as_ptr() as usize - full.as_ptr() as usize;
+
     // Block doc-comment: /** type: name :: Type */
-    if text.starts_with(r#"/**"#) && comment.text().starts_with('*') {
-        comment.text().strip_prefix('*').map(|x| x.into())
-    // Line comment with type annotation: # type: name :: Type
-    // rnix's Comment::text() strips the `#` prefix, so for `# type: pkgs :: Pkgs`
-    // it returns ` type: pkgs :: Pkgs` — exactly what the pest grammar expects.
-    } else if text.starts_with('#') {
-        let trimmed = comment.text().trim_start();
-        // Line comment with type annotation: # type: name :: Type
-        // Line comment with inline type alias: # type Foo = ...;
-        if trimmed.starts_with("type:")
-            || (trimmed.starts_with("type ")
-                && trimmed
-                    .as_bytes()
-                    .get(5)
-                    .is_some_and(|b| b.is_ascii_uppercase()))
-        {
-            Some(comment.text().into())
-        } else {
-            None
+    if full.starts_with("/**") {
+        let doc = inner.strip_prefix('*')?;
+        return Some((doc.into(), start + TextSize::from(inner_offset as u32 + 1)));
+    }
+
+    // Line comment with a type annotation (`# type: pkgs :: Pkgs`) or an
+    // inline alias (`# type Foo = ...;`). The text keeps its leading space.
+    let trimmed = inner.trim_start();
+    if trimmed.starts_with(TYPE_TRIGGER) || comment_parser::is_inline_alias(trimmed) {
+        return Some((inner.into(), start + TextSize::from(inner_offset as u32)));
+    }
+    None
+}
+
+const TYPE_TRIGGER: &str = "type:";
+
+/// Doc comments attached to one node.
+#[derive(Default, Debug, Clone)]
+pub(crate) struct NodeDocs {
+    pub texts: DocComments,
+    /// Parsed annotations of the texts that have any.
+    pub annotations: Vec<Arc<DocAnnotations>>,
+}
+
+impl NodeDocs {
+    /// The type declared for `name`.
+    pub fn decl_for(&self, name: &str) -> Option<&ParsedTy> {
+        self.annotations
+            .iter()
+            .flat_map(|a| &a.decls)
+            .find(|decl| decl.identifier == name)
+            .map(|decl| &decl.type_expr)
+    }
+
+    pub fn context(&self) -> Option<&SmolStr> {
+        self.annotations.iter().find_map(|a| a.context.as_ref())
+    }
+
+    /// Files the declarations refer to.
+    pub fn type_imports(&self, anchor: AnnotationAnchor, out: &mut Vec<ImportSite>) {
+        for decl in self.annotations.iter().flat_map(|a| &a.decls) {
+            crate::imports::type_imports(&decl.type_expr, anchor, out);
         }
-    } else {
-        None
     }
 }
 
-// Type alias doc comments (e.g. `/** type Foo = int; */` or `# type Foo = int;`)
-// are recognized by doc_text() and collected during lowering into
-// Module.inline_type_aliases. They may be orphan comments or attached to a
-// nearby node — both cases are handled.
 #[derive(Default, Debug)]
 pub struct DocCommentCtx {
     /// For each node's pointer, store *all* doc comments that were associated with it.
     /// Sometimes people gather multiple lines of doc comments, or just a single.
-    docs_for_node: HashMap<AstPtr, DocComments>,
+    docs_for_node: HashMap<AstPtr, NodeDocs>,
 
-    /// Comments that you couldn't attach to any particular node (e.g. file-level
-    /// doc or trailing comments).
-    pub(crate) orphan_docs: Vec<String>,
+    /// Inline type aliases of every doc comment, in source order.
+    pub(crate) aliases: Vec<(SmolStr, ParsedTy)>,
+
+    /// Malformed annotations.
+    pub(crate) diagnostics: Vec<LowerDiagnostic>,
 }
 
 impl DocCommentCtx {
-    pub fn get_docs(&self, ptr: &AstPtr) -> Option<&DocComments> {
+    pub(crate) fn get_docs(&self, ptr: &AstPtr) -> Option<&NodeDocs> {
         self.docs_for_node.get(ptr)
     }
 
-    pub fn get_docs_for_syntax(&self, node: &SyntaxNode) -> Option<&DocComments> {
-        let ptr = AstPtr::new(node);
-        self.get_docs(&ptr)
+    pub(crate) fn get_docs_for_syntax(&self, node: &SyntaxNode) -> Option<&NodeDocs> {
+        self.get_docs(&AstPtr::new(node))
+    }
+
+    /// Parse one doc comment; keep what it declares.
+    fn parse(
+        &mut self,
+        text: DocComment,
+        offset: TextSize,
+    ) -> (DocComment, Option<Arc<DocAnnotations>>) {
+        let mut parsed = parse_doc(&text);
+        if parsed.is_empty() {
+            return (text, None);
+        }
+
+        for error in parsed.errors.drain(..) {
+            let (start, end) = error.span;
+            let range = TextRange::new(
+                offset + TextSize::from(start as u32),
+                offset + TextSize::from(end as u32),
+            );
+            self.diagnostics.push(LowerDiagnostic::AnnotationError {
+                name: error.name,
+                message: error.message,
+                range,
+            });
+        }
+        self.aliases.append(&mut parsed.aliases);
+        (text, Some(Arc::new(parsed)))
     }
 }
 
 /// First pass: walk all tokens in the file, and figure out which doc comments
-/// should be attached to which node.
+/// should be attached to which node. Every doc comment is parsed here, once.
 pub(crate) fn gather_doc_comments(root: &Root, poller: &mut Poller) -> DocCommentCtx {
     let mut out = DocCommentCtx::default();
 
-    let mut pending_doc_comments: Vec<String> = Vec::new();
+    let mut pending = NodeDocs::default();
     for event in root.syntax().preorder_with_tokens() {
         if poller.tick() {
             break;
@@ -78,8 +135,10 @@ pub(crate) fn gather_doc_comments(root: &Root, poller: &mut Poller) -> DocCommen
             WalkEvent::Enter(NodeOrToken::Token(ref token)) => {
                 match_ast! { match token {
                         ast::Comment(it) => {
-                            if let Some(text) = doc_text(&it) {
-                                pending_doc_comments.push(text);
+                            if let Some((text, offset)) = doc_text(&it) {
+                                let (text, parsed) = out.parse(text, offset);
+                                pending.texts.push(text);
+                                pending.annotations.extend(parsed);
                             }
                         },
                         _ => {}
@@ -87,7 +146,7 @@ pub(crate) fn gather_doc_comments(root: &Root, poller: &mut Poller) -> DocCommen
                 }
             }
             WalkEvent::Enter(NodeOrToken::Node(node)) => {
-                if pending_doc_comments.is_empty() {
+                if pending.texts.is_empty() {
                     continue;
                 }
 
@@ -102,20 +161,13 @@ pub(crate) fn gather_doc_comments(root: &Root, poller: &mut Poller) -> DocCommen
                 };
 
                 if let Some(ptr) = ptr {
-                    out.docs_for_node
-                        .entry(ptr)
-                        .or_default()
-                        .append(&mut pending_doc_comments);
+                    let docs = out.docs_for_node.entry(ptr).or_default();
+                    docs.texts.append(&mut pending.texts);
+                    docs.annotations.append(&mut pending.annotations);
                 }
             }
             WalkEvent::Leave(_) => {}
         }
-    }
-
-    // If there are doc comments left unassigned (e.g. they were trailing at the end
-    // of the file, or no node follows them), throw them into orphan docs
-    if !pending_doc_comments.is_empty() {
-        out.orphan_docs.append(&mut pending_doc_comments);
     }
 
     out

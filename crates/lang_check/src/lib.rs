@@ -51,7 +51,6 @@ use lang_ast::{Expr, ExprId, Module, NameId, NameResolution, OverloadBinOp};
 use lang_ty::{OutputTy, OwnedTy, PrimitiveTy, Ty, TyRef, TypeArena};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use std::path::PathBuf;
 
 use std::sync::Arc;
 use thiserror::Error;
@@ -62,13 +61,7 @@ use type_table::TypeTable;
 /// Returns a map of alias name → ParsedTy body. These are the types that
 /// other files can import via `import("./path.nix").TypeName`.
 pub fn extract_type_exports(module: &lang_ast::Module) -> HashMap<smol_str::SmolStr, ParsedTy> {
-    let mut exports = HashMap::default();
-    for alias_source in &module.inline_type_aliases {
-        if let Some((name, body)) = comment_parser::parse_inline_type_alias(alias_source) {
-            exports.insert(name, body);
-        }
-    }
-    exports
+    module.annotations.aliases.iter().cloned().collect()
 }
 
 /// For exported type aliases that contain `typeof varname`, return the
@@ -422,17 +415,16 @@ fn load_inline_aliases(
     aliases: Arc<TypeAliasRegistry>,
     module: &lang_ast::Module,
 ) -> Arc<TypeAliasRegistry> {
-    if module.inline_type_aliases.is_empty() {
-        aliases
-    } else {
-        let mut cloned = (*aliases).clone();
-        for alias_source in &module.inline_type_aliases {
-            if let Some((name, body)) = comment_parser::parse_inline_type_alias(alias_source) {
-                cloned.load_inline_alias(name, body);
-            }
-        }
-        Arc::new(cloned)
+    let inline = &module.annotations.aliases;
+    if inline.is_empty() {
+        return aliases;
     }
+
+    let mut cloned = (*aliases).clone();
+    for (name, body) in inline {
+        cloned.load_inline_alias(name.clone(), body.clone());
+    }
+    Arc::new(cloned)
 }
 
 /// Type-check Nix source from scratch (parses, lowers, resolves, infers).
@@ -702,8 +694,33 @@ pub struct SyntaxBundle {
     pub module_indices: lang_ast::ModuleIndices,
     pub name_res: NameResolution,
     pub grouped_defs: lang_ast::GroupedDefs,
+    /// The module's imports resolved against `path`'s directory.
+    pub imports: imports::ImportTable,
     pub registry: Arc<TypeAliasRegistry>,
     pub context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
+}
+
+impl SyntaxBundle {
+    /// Bundle the syntax of the file at `path`, resolving its imports.
+    pub fn new(
+        path: &std::path::Path,
+        syntax: lang_ast::SyntaxResult,
+        registry: Arc<TypeAliasRegistry>,
+        context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
+    ) -> Self {
+        let base_dir = path.parent().unwrap_or(std::path::Path::new("/"));
+        let imports = imports::import_table(&syntax.module, &syntax.name_res, base_dir);
+        Self {
+            path: path.to_path_buf(),
+            module: syntax.module,
+            module_indices: syntax.module_indices,
+            name_res: syntax.name_res,
+            grouped_defs: syntax.grouped_defs,
+            imports,
+            registry,
+            context_args,
+        }
+    }
 }
 
 /// How much of the inferred type graph to canonicalize into `OutputTy`.
@@ -722,10 +739,14 @@ pub enum InferenceMode {
 // InferenceInputs: precomputed data for running inference
 // ==============================================================================
 
-/// Type exports of other files by canonical path, shared with the files'
-/// own export maps.
+/// Type exports of other files by the path annotations name them with (as
+/// written), shared with the files' own export maps.
 pub type ImportedTypeExports =
-    HashMap<std::path::PathBuf, Arc<HashMap<smol_str::SmolStr, ParsedTy>>>;
+    HashMap<smol_str::SmolStr, Arc<HashMap<smol_str::SmolStr, ParsedTy>>>;
+
+/// Root types of other files for `typeof import(...)`, by the path as
+/// written.
+pub type TypeofImportTypes = HashMap<smol_str::SmolStr, OwnedTy>;
 
 /// Everything needed to run type inference after the syntax phase (parse, lower,
 /// nameres, SCC grouping). This bundle is `Send + Sync` so inference can run on
@@ -753,13 +774,11 @@ pub struct InferenceInputs {
     /// File path for tracing span context. `None` is fine — the span field
     /// will just be omitted.
     pub file_path: Option<std::path::PathBuf>,
-    /// Type exports from other files, keyed by canonical path → name → ParsedTy.
-    /// Populated by the coordinator when cross-file type imports are detected.
+    /// Type exports of the files annotations import (`import("x").T`).
     pub imported_type_exports: ImportedTypeExports,
-    /// Inferred root types of other files for `typeof import("path")`.
-    pub typeof_import_types: HashMap<std::path::PathBuf, OwnedTy>,
-    /// Base directory for resolving relative paths in type annotations.
-    pub file_base_dir: Option<std::path::PathBuf>,
+    /// Inferred root types of the files annotations name with
+    /// `typeof import("x")`.
+    pub typeof_import_types: TypeofImportTypes,
     pub mode: InferenceMode,
 }
 
@@ -848,8 +867,7 @@ pub struct CheckBuilder {
     rss_limit_mb: Option<f64>,
     cancel_check: Option<CancelCheck>,
     imported_type_exports: ImportedTypeExports,
-    typeof_import_types: HashMap<PathBuf, OwnedTy>,
-    file_base_dir: Option<PathBuf>,
+    typeof_import_types: TypeofImportTypes,
     mode: InferenceMode,
 }
 
@@ -875,7 +893,6 @@ impl CheckBuilder {
             cancel_check: None,
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
-            file_base_dir: None,
             mode: InferenceMode::Full,
         }
     }
@@ -902,7 +919,6 @@ impl CheckBuilder {
             cancel_check: None,
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
-            file_base_dir: None,
             mode: InferenceMode::Full,
         }
     }
@@ -922,7 +938,6 @@ impl CheckBuilder {
             cancel_check: inputs.cancel_check.clone(),
             imported_type_exports: inputs.imported_type_exports.clone(),
             typeof_import_types: inputs.typeof_import_types.clone(),
-            file_base_dir: inputs.file_base_dir.clone(),
             mode: inputs.mode,
         }
     }
@@ -936,6 +951,13 @@ impl CheckBuilder {
     /// Choose how much of the result to canonicalize.
     pub fn mode(mut self, mode: InferenceMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// Set the resolved cross-file type references of annotations.
+    pub fn type_imports(mut self, imports: coordinator::TypeImportResolution) -> Self {
+        self.imported_type_exports = imports.imported_type_exports;
+        self.typeof_import_types = imports.typeof_import_types;
         self
     }
 
@@ -966,9 +988,6 @@ impl CheckBuilder {
         }
         if !self.imported_type_exports.is_empty() {
             check = check.with_imported_type_exports(self.imported_type_exports);
-        }
-        if let Some(dir) = self.file_base_dir {
-            check = check.with_file_base_dir(dir);
         }
         if !self.typeof_import_types.is_empty() {
             check = check.with_typeof_import_types(self.typeof_import_types);
@@ -1030,18 +1049,12 @@ struct FileInputs {
     /// when it's a lambda with a pattern parameter.
     context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
 
-    /// Type exports from other files, keyed by (canonical path, type name).
-    /// Populated by the coordinator for files that declare types via
-    /// `/** type Foo = ...; */` doc comments. Used to resolve
-    /// `import("./path.nix").TypeName` in type annotations.
+    /// Type exports of other files (`/** type Foo = ...; */` doc comments),
+    /// for `import("./path.nix").TypeName` in annotations.
     imported_type_exports: ImportedTypeExports,
 
-    /// Base directory for resolving relative import paths in type annotations.
-    file_base_dir: Option<PathBuf>,
-
-    /// Inferred root types of other files, for resolving `typeof import("path")`.
-    /// Populated by the coordinator from FileSignature results.
-    typeof_import_types: HashMap<PathBuf, OwnedTy>,
+    /// Inferred root types of other files, for `typeof import("path")`.
+    typeof_import_types: TypeofImportTypes,
 }
 
 /// Types recorded during inference for display only: they never feed back
@@ -1247,14 +1260,8 @@ impl<'db> CheckCtx<'db> {
         self
     }
 
-    /// Set the base directory for resolving relative paths in type imports.
-    pub fn with_file_base_dir(mut self, dir: PathBuf) -> Self {
-        self.inputs.file_base_dir = Some(dir);
-        self
-    }
-
     /// Set inferred file types for resolving `typeof import("path")`.
-    pub fn with_typeof_import_types(mut self, types: HashMap<PathBuf, OwnedTy>) -> Self {
+    pub fn with_typeof_import_types(mut self, types: TypeofImportTypes) -> Self {
         self.inputs.typeof_import_types = types;
         self
     }

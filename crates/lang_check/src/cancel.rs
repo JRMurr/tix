@@ -160,7 +160,6 @@ mod tests {
             file_path: None,
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
-            file_base_dir: None,
             mode: crate::InferenceMode::Full,
         };
         let result = crate::run_inference(&inputs);

@@ -1251,15 +1251,12 @@ fn run_check(
             let contents = std::fs::read_to_string(path).ok()?;
             let r = lang_ast::run_syntax_pipeline_for_file(path, &contents);
 
-            Some(lang_check::SyntaxBundle {
-                path: path.to_path_buf(),
-                module: r.module,
-                module_indices: r.module_indices,
-                name_res: r.name_res,
-                grouped_defs: r.grouped_defs,
-                registry: Arc::clone(&self.registry),
-                context_args: (self.context_args_for)(path),
-            })
+            Some(lang_check::SyntaxBundle::new(
+                path,
+                r,
+                Arc::clone(&self.registry),
+                (self.context_args_for)(path),
+            ))
         }
     }
 
@@ -1269,10 +1266,9 @@ fn run_check(
     };
 
     // Resolve imports using the coordinator (demand-driven).
+    let import_table = lang_check::imports::import_table(&module, &name_res, base_dir);
     let import_resolution = lang_check::imports::resolve_import_types(
-        &module,
-        &name_res,
-        base_dir,
+        &import_table,
         |dep_path| {
             // Demand the dependency's type from the coordinator.
             let result = coordinator.demand_file(dep_path, &syntax_provider)?;
@@ -1281,7 +1277,16 @@ fn run_check(
         Some(&registry),
     );
 
-    let import_diagnostics = import_errors_to_diagnostics(&import_resolution.errors);
+    let type_imports = coordinator.resolve_type_imports(
+        &canonical_path,
+        &module,
+        &module_indices.binding_expr,
+        &import_table,
+        lang_check::coordinator::Deps::Demand(&syntax_provider),
+    );
+
+    let mut import_diagnostics = import_errors_to_diagnostics(&import_resolution.errors);
+    import_diagnostics.extend(import_errors_to_diagnostics(&type_imports.errors));
     timer.mark("import-resolution");
 
     let mut result = lang_check::CheckBuilder::from_precomputed(
@@ -1293,6 +1298,7 @@ fn run_check(
         import_resolution.types,
         context_args,
     )
+    .type_imports(type_imports)
     .run();
     timer.mark("inference+collect");
 

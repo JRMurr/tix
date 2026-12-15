@@ -1015,6 +1015,7 @@ checksum = "3752f229dcc5a481d60f385fa479ff46818033d881d2d801aa27dffcfb5e8306"
 name = "lang_ast"
 version = "0.2.0"
 dependencies = [
+ "comment_parser",
  "derive_more",
  "hegeltest",
  "indoc",

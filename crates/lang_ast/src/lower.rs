@@ -10,7 +10,12 @@ use super::{
     AstPtr, Attrpath, BindingValue, Bindings, Expr, ExprId, InterpolPart, Literal, LowerDiagnostic,
     Module, ModuleSourceMap, Name, NameId, NameKind,
 };
-use crate::{cancel::Poller, comment::DocCommentCtx, DocComments, ModuleTypeDecMap, Pat};
+use crate::{
+    cancel::Poller,
+    comment::{DocCommentCtx, NodeDocs},
+    imports::{self, AnnotationAnchor, ImportSite},
+    ModuleAnnotations, ModuleTypeDecMap, Pat,
+};
 
 struct LowerCtx<'p> {
     poller: &'p mut Poller,
@@ -19,6 +24,9 @@ struct LowerCtx<'p> {
     source_map: ModuleSourceMap,
     doc_comments: DocCommentCtx,
     type_dec_map: ModuleTypeDecMap, // should this just be a part of the source map?
+    annotations: ModuleAnnotations,
+    /// Annotation type imports, from the docs of lowered nodes.
+    type_imports: Vec<ImportSite>,
     diagnostics: Vec<LowerDiagnostic>,
 }
 
@@ -35,48 +43,32 @@ pub fn lower(
         names: Arena::new(),
         source_map: ModuleSourceMap::default(),
         type_dec_map: ModuleTypeDecMap::default(),
+        annotations: ModuleAnnotations::default(),
+        type_imports: Vec::new(),
         doc_comments,
         diagnostics: Vec::new(),
     };
 
     let entry = ctx.lower_expr_opt(root.expr());
 
-    // Collect inline type alias declarations from all doc comments.
-    // These are comments matching `type <Uppercase>...` which declare file-scoped
-    // type aliases (as opposed to `type: name :: Type` binding annotations).
-    let is_type_alias = |doc: &str| -> bool {
-        let trimmed = doc.trim();
-        trimmed.starts_with("type ")
-            && trimmed
-                .as_bytes()
-                .get(5)
-                .is_some_and(|b| b.is_ascii_uppercase())
-    };
+    let mut diagnostics = std::mem::take(&mut ctx.doc_comments.diagnostics);
+    diagnostics.append(&mut ctx.diagnostics);
+    ctx.annotations.aliases = std::mem::take(&mut ctx.doc_comments.aliases);
 
-    let mut inline_type_aliases: Vec<String> = Vec::new();
-
-    // From orphan docs (free-floating comments not attached to any node)
-    for doc in &ctx.doc_comments.orphan_docs {
-        if is_type_alias(doc) {
-            inline_type_aliases.push(doc.trim().to_string());
-        }
+    let mut imports = imports::value_imports(&ctx.exprs);
+    for (_, alias) in &ctx.annotations.aliases {
+        imports::type_imports(alias, AnnotationAnchor::File, &mut imports);
     }
-
-    // From docs attached to expressions and names (e.g. a type alias comment
-    // above a let-block or next to a binding)
-    for doc in ctx.type_dec_map.all_doc_strings() {
-        if is_type_alias(doc) {
-            inline_type_aliases.push(doc.trim().to_string());
-        }
-    }
+    imports.append(&mut ctx.type_imports);
 
     let module = Module {
         exprs: ctx.exprs,
         names: ctx.names,
         entry_expr: entry,
         type_dec_map: ctx.type_dec_map,
-        inline_type_aliases,
-        lower_diagnostics: ctx.diagnostics,
+        annotations: ctx.annotations,
+        imports,
+        lower_diagnostics: diagnostics,
         nocheck: false,
         ignore_lines: Default::default(),
     };
@@ -87,8 +79,12 @@ impl LowerCtx<'_> {
     fn alloc_expr(&mut self, expr: Expr, ptr: AstPtr) -> ExprId {
         let id = self.exprs.alloc(expr);
         self.source_map.insert_expr(id, ptr);
-        if let Some(docs) = self.doc_comments.get_docs(&ptr).cloned() {
-            self.type_dec_map.insert_expr(id, docs);
+        if let Some(docs) = self.doc_comments.get_docs(&ptr) {
+            if let Some(context) = docs.context() {
+                self.annotations.contexts.insert(id, context.clone());
+            }
+            docs.type_imports(AnnotationAnchor::Expr(id), &mut self.type_imports);
+            self.type_dec_map.insert_expr(id, docs.texts.clone());
         }
         id
     }
@@ -98,12 +94,21 @@ impl LowerCtx<'_> {
         text: SmolStr,
         kind: NameKind,
         ptr: AstPtr,
-        doc_comments: Option<DocComments>,
+        doc_comments: Option<NodeDocs>,
     ) -> NameId {
+        let declared = doc_comments
+            .as_ref()
+            .and_then(|docs| docs.decl_for(&text))
+            .cloned();
         let id = self.names.alloc(Name { text, kind });
+        if let Some(ty) = declared {
+            self.annotations.names.insert(id, ty);
+        }
+
         self.source_map.insert_name(id, ptr);
         if let Some(docs) = doc_comments {
-            self.type_dec_map.insert_name(id, docs);
+            docs.type_imports(AnnotationAnchor::Name(id), &mut self.type_imports);
+            self.type_dec_map.insert_name(id, docs.texts);
         }
         id
     }
@@ -459,7 +464,7 @@ impl MergingSet {
         ctx: &mut LowerCtx,
         attrs: &[ast::Attr],
         value: BindingValueKind,
-        doc_comments: Option<DocComments>,
+        doc_comments: Option<NodeDocs>,
     ) {
         let (first, rest) = attrs.split_first().expect("attrs must be non-empty");
 
@@ -574,7 +579,7 @@ impl MergingSet {
         key: SmolStr,
         attr_ptr: AstPtr,
         value: BindingValue,
-        doc_comments: Option<DocComments>,
+        doc_comments: Option<NodeDocs>,
     ) {
         use std::collections::btree_map::Entry;
         match self.statics.entry(key.clone()) {
@@ -609,7 +614,7 @@ impl MergingSet {
         ctx: &mut LowerCtx,
         attr: ast::Attr,
         value: BindingValueKind,
-        doc_comments: Option<DocComments>,
+        doc_comments: Option<NodeDocs>,
     ) {
         let attr_ptr = AstPtr::new(attr.syntax());
 

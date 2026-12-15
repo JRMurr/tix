@@ -8,12 +8,9 @@
 // Split out of lib.rs; all methods are on CheckCtx.
 
 use std::borrow::Cow;
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use comment_parser::{
-    parse_and_collect, parse_context_annotation, ParsedTy, ParsedTyRef, TypeVarValue,
-};
+use comment_parser::{ParsedTy, ParsedTyRef, TypeVarValue};
 
 use lang_ast::{Expr, ExprId, NameId};
 use lang_ty::{OutputTy, OwnedTy, TyRef, TypeArena};
@@ -26,7 +23,8 @@ use crate::{uppercase_primitive_alias, CheckCtx, LocatedError, Ty, TyId, Warning
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum AliasKey {
     Local(SmolStr),
-    Imported(PathBuf, SmolStr),
+    /// The import path as written, and the alias name.
+    Imported(SmolStr, SmolStr),
     /// A parameterized alias applied to arguments. Their generics are the
     /// annotation's own or uniquely renamed alias-body ones, so equal
     /// arguments mean the same types.
@@ -230,37 +228,8 @@ impl CheckCtx<'_> {
         name_id: NameId,
         ty: TyId,
     ) -> Result<Option<TyId>, LocatedError> {
-        // Extract doc strings without borrowing self mutably so we can
-        // emit diagnostics for parse errors afterwards.
-        let docs = self
-            .syntax
-            .module
-            .type_dec_map
-            .docs_for_name(name_id)
-            .cloned();
+        let type_annotation = self.syntax.module.annotations.name_ty(name_id).cloned();
         let name_str = self.syntax.module[name_id].text.clone();
-
-        let type_annotation = docs.and_then(|docs| {
-            let mut all_decls = Vec::new();
-            for doc in docs.iter() {
-                match parse_and_collect(doc) {
-                    Ok(decls) => all_decls.extend(decls),
-                    Err(err) => {
-                        self.emit_warning(Warning::AnnotationParseError {
-                            name: name_str.clone(),
-                            error: err.to_string().into(),
-                        });
-                    }
-                }
-            }
-            all_decls.into_iter().find_map(|decl| {
-                if decl.identifier == *name_str {
-                    Some(decl.type_expr)
-                } else {
-                    None
-                }
-            })
-        });
 
         if let Some(known_ty) = type_annotation {
             self.report_alias_app_errors(&known_ty, &name_str);
@@ -301,7 +270,9 @@ impl CheckCtx<'_> {
             // function body may return a function (eta-reduction), e.g.
             // `escape :: [string] -> string -> string` on `escape = list: ...`
             // where the body returns `string -> string`.
-            let annot_arity = known_ty.arity_resolving(&|name| self.type_aliases.get(name));
+            // Alias lookups go by name; imported aliases are inlined first.
+            let view = self.inline_imported_aliases(&known_ty);
+            let annot_arity = view.arity_resolving(&|name| self.type_aliases.get(name));
             let expr_arity = self
                 .syntax
                 .binding_exprs
@@ -341,15 +312,15 @@ impl CheckCtx<'_> {
                     .get(&name_id)
                     .is_some_and(|&e| lang_ast::narrow::guards_field_access(self.syntax.module, e))
             };
-            let has_union = known_ty.has_branchable_union(&lookup)
-                || (known_ty.contains_union_resolving(&lookup) && guards_field());
+            let has_union = view.has_branchable_union(&lookup)
+                || (view.contains_union_resolving(&lookup) && guards_field());
 
             // The body only ever infers `bool` for a test tix cannot read
             // (`v.type or null == "derivation"`), and `constrain` reads
             // `Pred` as `bool`, so a declared predicate anywhere in the
             // annotation (`{ isDrv: a -> a is Drv }`) would be lost: the
             // declared type replaces the inferred one.
-            let declares_pred = known_ty.contains_pred_resolving(&lookup);
+            let declares_pred = view.contains_pred_resolving(&lookup);
             if has_union && expr_arity > 0 {
                 // Still intern for display purposes, but don't apply constraints.
                 // Add annotation as lower bound of the name slot so
@@ -378,6 +349,32 @@ impl CheckCtx<'_> {
         Ok(None)
     }
 
+    /// `ty` with each plain imported alias (`import("x").T`) replaced by its
+    /// body.
+    fn inline_imported_aliases<'t>(&self, ty: &'t ParsedTy) -> Cow<'t, ParsedTy> {
+        let mut imports = false;
+        ty.visit(&mut |node| imports |= matches!(node, ParsedTy::ImportType(..)));
+        if !imports {
+            return Cow::Borrowed(ty);
+        }
+        Cow::Owned(self.inline_imports(ty))
+    }
+
+    fn inline_imports(&self, ty: &ParsedTy) -> ParsedTy {
+        let ParsedTy::ImportType(path, name) = ty else {
+            return ty.map_children(&mut |child| self.inline_imports(&child.0).into());
+        };
+        let body = self
+            .inputs
+            .imported_type_exports
+            .get(path.as_str())
+            .and_then(|exports| exports.get(name));
+        match body {
+            Some(body) if body.alias_params().is_empty() => body.clone(),
+            _ => ty.clone(),
+        }
+    }
+
     /// Report malformed alias applications in `binding`'s annotation `ty`.
     /// They degrade to fresh variables when interned.
     fn report_alias_app_errors(&mut self, ty: &ParsedTy, binding: &SmolStr) {
@@ -385,12 +382,7 @@ impl CheckCtx<'_> {
 
         let lookup = |head: &ParsedTy| match head {
             ParsedTy::ImportType(path, name) => {
-                let exports = self
-                    .inputs
-                    .file_base_dir
-                    .as_ref()
-                    .and_then(|base| self.inputs.imported_type_exports.get(&base.join(path)));
-                match exports {
+                match self.inputs.imported_type_exports.get(path.as_str()) {
                     Some(exports) => exports
                         .get(name)
                         .map_or(HeadLookup::Unknown, HeadLookup::Alias),
@@ -658,14 +650,13 @@ impl CheckCtx<'_> {
                 Some((AliasKey::Local(name.clone()), body))
             }
             ParsedTy::ImportType(path, name) => {
-                let resolved = self.inputs.file_base_dir.as_ref()?.join(path);
                 let body = self
                     .inputs
                     .imported_type_exports
-                    .get(&resolved)?
+                    .get(path.as_str())?
                     .get(name)?
                     .clone();
-                Some((AliasKey::Imported(resolved, name.clone()), body))
+                Some((AliasKey::Imported(path.into(), name.clone()), body))
             }
             _ => None,
         }
@@ -982,14 +973,10 @@ impl CheckCtx<'_> {
 
             // import("./path.nix").TypeName — resolve from imported type exports.
             ParsedTy::ImportType(path, name) => {
-                if let Some(base) = &self.inputs.file_base_dir {
-                    let resolved = base.join(path);
-                    if let Some(exports) = self.inputs.imported_type_exports.get(&resolved) {
-                        if let Some(alias_body) = exports.get(name.as_str()).cloned() {
-                            let key = AliasKey::Imported(resolved, name.clone());
-                            return self.intern_alias_ref(key, &alias_body, st, memo);
-                        }
-                    }
+                let exports = self.inputs.imported_type_exports.get(path.as_str());
+                if let Some(alias_body) = exports.and_then(|e| e.get(name.as_str())).cloned() {
+                    let key = AliasKey::Imported(path.into(), name.clone());
+                    return self.intern_alias_ref(key, &alias_body, st, memo);
                 }
                 // Unresolved — degrade to fresh var.
                 // TODO: emit diagnostic
@@ -999,12 +986,9 @@ impl CheckCtx<'_> {
             // typeof import("./path.nix") — resolve to the inferred root type
             // of another file.
             ParsedTy::TypeOfImport(path) => {
-                if let Some(base) = &self.inputs.file_base_dir {
-                    let resolved = base.join(path);
-                    if let Some(owned_ty) = self.inputs.typeof_import_types.get(&resolved).cloned()
-                    {
-                        return self.intern_frozen_owned_ty(&owned_ty);
-                    }
+                if let Some(owned_ty) = self.inputs.typeof_import_types.get(path.as_str()).cloned()
+                {
+                    return self.intern_frozen_owned_ty(&owned_ty);
                 }
                 // Unresolved — degrade to fresh var.
                 // TODO: emit diagnostic
@@ -1136,32 +1120,23 @@ impl CheckCtx<'_> {
     /// Check whether a lambda expression has a `/** context: <name> */` doc
     /// comment annotation. If so, load the named context's stubs and return
     /// the arg→type map.
-    ///
-    /// Results are NOT cached because context annotations are rare (typically
-    /// one per file at most), and the cost of re-parsing is negligible compared
-    /// to inference.
     pub(crate) fn resolve_doc_comment_context(
         &mut self,
         expr_id: ExprId,
     ) -> Option<Arc<HashMap<smol_str::SmolStr, ParsedTy>>> {
-        let docs = self.syntax.module.type_dec_map.docs_for_expr(expr_id)?;
-        for doc in docs {
-            if let Some(context_name) = parse_context_annotation(doc) {
-                // Arc::make_mut triggers a clone only when the refcount > 1
-                // AND this rare code path fires (context doc comments).
-                match Arc::make_mut(&mut self.type_aliases).load_context_by_name(&context_name) {
-                    Some(Ok(args)) => return Some(args),
-                    Some(Err(e)) => {
-                        log::warn!("Failed to parse context stubs for '{context_name}': {e}");
-                        return None;
-                    }
-                    None => {
-                        log::warn!("Unknown context name: '{context_name}'");
-                        return None;
-                    }
-                }
+        let context_name = self.syntax.module.annotations.context(expr_id)?.clone();
+        // Arc::make_mut triggers a clone only when the refcount > 1
+        // AND this rare code path fires (context doc comments).
+        match Arc::make_mut(&mut self.type_aliases).load_context_by_name(&context_name) {
+            Some(Ok(args)) => Some(args),
+            Some(Err(e)) => {
+                log::warn!("Failed to parse context stubs for '{context_name}': {e}");
+                None
+            }
+            None => {
+                log::warn!("Unknown context name: '{context_name}'");
+                None
             }
         }
-        None
     }
 }

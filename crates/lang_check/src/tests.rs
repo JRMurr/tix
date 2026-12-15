@@ -2338,7 +2338,6 @@ test_case!(
 
 mod import_tests {
     use lang_ty::{arc_ty, OutputTy, PrimitiveTy, TypeArena};
-    use rustc_hash::FxHashMap as HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -2347,7 +2346,6 @@ mod import_tests {
         get_multifile_root, get_multifile_root_with_aliases, RootTy,
     };
     use crate::aliases::TypeAliasRegistry;
-    use crate::imports::resolve_import_types_from_stubs;
 
     // Import a file that evaluates to a literal int.
     #[test]
@@ -2824,25 +2822,19 @@ mod import_tests {
             ("/lib.nix", "42"),
         ]);
 
-        let resolution = resolve_import_types_from_stubs(
-            &entry.module,
-            &entry.name_res,
-            Path::new("/"),
-            &HashMap::default(),
-            None,
-        );
+        let targets = crate::imports::import_table(&entry.module, &entry.name_res, Path::new("/"))
+            .nav_targets();
 
         // There should be exactly 3 target entries: Apply, fun (Reference), arg (Literal).
         assert_eq!(
-            resolution.targets.len(),
+            targets.len(),
             3,
-            "expected 3 target entries (Apply + fun + arg), got {:?}",
-            resolution.targets
+            "expected 3 target entries (Apply + fun + arg), got {targets:?}",
         );
 
         // All three should point to the same target path.
         let target = PathBuf::from("/lib.nix");
-        for path in resolution.targets.values() {
+        for path in targets.values() {
             assert_eq!(*path, target, "all targets should resolve to /lib.nix");
         }
 
@@ -2850,7 +2842,7 @@ mod import_tests {
         let mut has_apply = false;
         let mut has_reference = false;
         let mut has_path_literal = false;
-        for expr_id in resolution.targets.keys() {
+        for expr_id in targets.keys() {
             match &entry.module[*expr_id] {
                 Expr::Apply { .. } => has_apply = true,
                 Expr::Reference(name) if name == "import" => has_reference = true,
@@ -3587,20 +3579,15 @@ mod import_tests {
             ("/pkg.nix", "{ }: { name = 1; }"),
         ]);
 
-        let resolution = resolve_import_types_from_stubs(
-            &entry.module,
-            &entry.name_res,
-            Path::new("/"),
-            &HashMap::default(),
-            None,
-        );
+        let targets = crate::imports::import_table(&entry.module, &entry.name_res, Path::new("/"))
+            .nav_targets();
 
         // The callPackage pattern should produce target entries for the path
         // literal and the outer Apply.
         let target = PathBuf::from("/pkg.nix");
         let mut has_path_literal = false;
         let mut has_apply = false;
-        for (expr_id, path) in &resolution.targets {
+        for (expr_id, path) in &targets {
             assert_eq!(*path, target, "all targets should resolve to /pkg.nix");
             match &entry.module[*expr_id] {
                 Expr::Literal(Literal::Path(_)) => has_path_literal = true,
@@ -10062,8 +10049,6 @@ fn param_of_generic_covariant() {
 /// If the body mismatches, it should error.
 #[test]
 fn import_type_constrains() {
-    use std::path::PathBuf;
-
     // Simulate file A declaring `type Config = { x: int };`
     let mut exports = rustc_hash::FxHashMap::default();
     let config_ty = comment_parser::ParsedTy::AttrSet(lang_ty::AttrSetTy {
@@ -10082,7 +10067,7 @@ fn import_type_constrains() {
     exports.insert(smol_str::SmolStr::from("Config"), config_ty);
 
     let mut imported_exports = rustc_hash::FxHashMap::default();
-    imported_exports.insert(PathBuf::from("/a.nix"), Arc::new(exports));
+    imported_exports.insert(smol_str::SmolStr::from("/a.nix"), Arc::new(exports));
 
     // File B: annotate x with import("/a.nix").Config, but x = "hello" (string)
     let nix = indoc! {r#"
@@ -10108,8 +10093,7 @@ fn import_type_constrains() {
         rustc_hash::FxHashMap::default(),
         Arc::default(),
     )
-    .with_imported_type_exports(imported_exports)
-    .with_file_base_dir(PathBuf::from("/"));
+    .with_imported_type_exports(imported_exports);
 
     let (result, diagnostics, _) = check.infer_prog_partial(r.grouped_defs);
     // Config is { x: int } but x = "hello" is string — should produce diagnostics
@@ -10122,14 +10106,12 @@ fn import_type_constrains() {
 /// import("./a.nix").Config resolves correctly when types match.
 #[test]
 fn import_type_basic() {
-    use std::path::PathBuf;
-
     let mut exports = rustc_hash::FxHashMap::default();
     let config_ty = comment_parser::ParsedTy::Primitive(lang_ty::PrimitiveTy::Int);
     exports.insert(smol_str::SmolStr::from("MyInt"), config_ty);
 
     let mut imported_exports = rustc_hash::FxHashMap::default();
-    imported_exports.insert(PathBuf::from("/a.nix"), Arc::new(exports));
+    imported_exports.insert(smol_str::SmolStr::from("/a.nix"), Arc::new(exports));
 
     let nix = indoc! {r#"
         let
@@ -10154,8 +10136,7 @@ fn import_type_basic() {
         rustc_hash::FxHashMap::default(),
         Arc::default(),
     )
-    .with_imported_type_exports(imported_exports)
-    .with_file_base_dir(PathBuf::from("/"));
+    .with_imported_type_exports(imported_exports);
 
     let (result, diagnostics, _) = check.infer_prog_partial(r.grouped_defs);
     assert!(
@@ -10177,15 +10158,13 @@ fn import_type_basic() {
 /// typeof import("/a.nix") should resolve to the inferred root type.
 #[test]
 fn typeof_import_basic() {
-    use std::path::PathBuf;
-
     // Simulate file A inferred as int
     let mut arena = lang_ty::TypeArena::new();
     let int_ref = arena.intern(lang_ty::OutputTy::Primitive(lang_ty::PrimitiveTy::Int));
     let owned = lang_ty::OwnedTy::new(Arc::new(arena), int_ref);
 
     let mut typeof_imports = rustc_hash::FxHashMap::default();
-    typeof_imports.insert(PathBuf::from("/a.nix"), owned);
+    typeof_imports.insert(smol_str::SmolStr::from("/a.nix"), owned);
 
     let nix = indoc! {r#"
         let
@@ -10210,8 +10189,7 @@ fn typeof_import_basic() {
         rustc_hash::FxHashMap::default(),
         Arc::default(),
     )
-    .with_typeof_import_types(typeof_imports)
-    .with_file_base_dir(PathBuf::from("/"));
+    .with_typeof_import_types(typeof_imports);
 
     let (result, diagnostics, _) = check.infer_prog_partial(r.grouped_defs);
     assert!(
@@ -10229,14 +10207,12 @@ fn typeof_import_basic() {
 /// typeof import("/a.nix") constrains: if A inferred as int, but body is string → error.
 #[test]
 fn typeof_import_constrains() {
-    use std::path::PathBuf;
-
     let mut arena = lang_ty::TypeArena::new();
     let int_ref = arena.intern(lang_ty::OutputTy::Primitive(lang_ty::PrimitiveTy::Int));
     let owned = lang_ty::OwnedTy::new(Arc::new(arena), int_ref);
 
     let mut typeof_imports = rustc_hash::FxHashMap::default();
-    typeof_imports.insert(PathBuf::from("/a.nix"), owned);
+    typeof_imports.insert(smol_str::SmolStr::from("/a.nix"), owned);
 
     let nix = indoc! {r#"
         let
@@ -10261,8 +10237,7 @@ fn typeof_import_constrains() {
         rustc_hash::FxHashMap::default(),
         Arc::default(),
     )
-    .with_typeof_import_types(typeof_imports)
-    .with_file_base_dir(PathBuf::from("/"));
+    .with_typeof_import_types(typeof_imports);
 
     let (_, diagnostics, _) = check.infer_prog_partial(r.grouped_defs);
     assert!(
@@ -10624,7 +10599,6 @@ fn partial_inputs(nix: &str) -> crate::InferenceInputs {
         file_path: None,
         imported_type_exports: HashMap::default(),
         typeof_import_types: HashMap::default(),
-        file_base_dir: None,
         mode: crate::InferenceMode::Full,
     }
 }
@@ -10673,6 +10647,16 @@ fn run_partial_inference_polls_cancel() {
     assert!(polls.load(Ordering::Relaxed) > 0);
 }
 
+fn type_import_paths(module: &lang_ast::Module) -> Vec<&str> {
+    use lang_ast::imports::ImportKind;
+    module
+        .imports
+        .iter()
+        .filter(|site| matches!(site.kind, ImportKind::Type(_) | ImportKind::TypeOf(_)))
+        .map(|site| site.path.as_str())
+        .collect()
+}
+
 #[test]
 fn scan_type_import_paths_inline_alias() {
     let nix = indoc! {"
@@ -10683,9 +10667,9 @@ fn scan_type_import_paths_inline_alias() {
     "};
     let r = lang_ast::run_syntax_pipeline(nix);
     let module = r.module;
-    let paths = crate::imports::scan_type_import_paths(&module);
+    let paths = type_import_paths(&module);
     assert!(
-        paths.contains("./a.nix"),
+        paths.contains(&"./a.nix"),
         "should find import path: {paths:?}"
     );
 }
@@ -10702,9 +10686,9 @@ fn scan_type_import_paths_per_binding() {
     "};
     let r = lang_ast::run_syntax_pipeline(nix);
     let module = r.module;
-    let paths = crate::imports::scan_type_import_paths(&module);
+    let paths = type_import_paths(&module);
     assert!(
-        paths.contains("./b.nix"),
+        paths.contains(&"./b.nix"),
         "should find import path: {paths:?}"
     );
 }
@@ -10714,7 +10698,7 @@ fn scan_type_import_paths_none() {
     let nix = "let x = 42; in x";
     let r = lang_ast::run_syntax_pipeline(nix);
     let module = r.module;
-    let paths = crate::imports::scan_type_import_paths(&module);
+    let paths = type_import_paths(&module);
     assert!(paths.is_empty());
 }
 
@@ -11905,6 +11889,57 @@ fn negated_doc_comment_param_rejects_null() {
 }
 
 /// No `~{..}`: a negated record is reported, not silently dropped.
+fn has_mismatch(diags: &[TixDiagnostic]) -> bool {
+    diags
+        .iter()
+        .any(|d| matches!(d.kind, TixDiagnosticKind::TypeMismatch { .. }))
+}
+
+#[test]
+fn malformed_annotation_reports_e011_at_its_text() {
+    for (ty, bad) in [("string (f)", "x :: string (f)"), ("[int", "x :: [int")] {
+        let src = format!("let\n  /** type: x :: {ty} */\n  x = 1;\nin x");
+        let diags = collect_diagnostics(&src);
+        let range = diags
+            .iter()
+            .find_map(|d| match &d.kind {
+                TixDiagnosticKind::AnnotationParseError { name, range, .. }
+                    if name.as_deref() == Some("x") =>
+                {
+                    *range
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{ty}: no E011 in {diags:?}"));
+        assert_eq!(&src[std::ops::Range::<usize>::from(range)], bad);
+    }
+}
+
+#[test]
+fn inline_alias_with_any_whitespace_after_type() {
+    for alias in ["type  Foo = int;", "type\n  Foo = int;"] {
+        let src = format!("/** {alias} */\nlet /** type: x :: Foo */ x = \"s\"; in x");
+        assert!(has_mismatch(&collect_diagnostics(&src)), "{alias:?}");
+    }
+}
+
+#[test]
+fn nix_tagged_type_fence_is_checked() {
+    let src = indoc! {"
+        let
+          /**
+            # Type
+
+            ```nix
+            f :: int
+            ```
+          */
+          f = \"s\";
+        in f
+    "};
+    assert!(has_mismatch(&collect_diagnostics(src)));
+}
+
 #[test]
 fn negated_record_annotation_warns() {
     let src = indoc! {"
@@ -11917,7 +11952,7 @@ fn negated_record_annotation_warns() {
     assert!(
         diags.iter().any(|d| matches!(
             &d.kind,
-            TixDiagnosticKind::AnnotationParseError { name, .. } if name == "f"
+            TixDiagnosticKind::AnnotationParseError { name, .. } if name.as_deref() == Some("f")
         )),
         "expected AnnotationParseError, got {:?}",
         diags.iter().map(|d| &d.kind).collect::<Vec<_>>()
@@ -12144,7 +12179,7 @@ fn map_non_function_mapper_warns() {
     assert!(
         diags.iter().any(|d| matches!(
             &d.kind,
-            TixDiagnosticKind::AnnotationParseError { name, .. } if name == "f"
+            TixDiagnosticKind::AnnotationParseError { name, .. } if name.as_deref() == Some("f")
         )),
         "expected AnnotationParseError, got {:?}",
         diags.iter().map(|d| &d.kind).collect::<Vec<_>>()

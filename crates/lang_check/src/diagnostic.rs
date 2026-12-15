@@ -156,8 +156,11 @@ pub enum TixDiagnosticKind {
     },
     /// A doc comment type annotation could not be parsed.
     AnnotationParseError {
-        name: SmolStr,
+        /// The annotated name, when known.
+        name: Option<SmolStr>,
         error: SmolStr,
+        /// The malformed text, for errors found at lowering.
+        range: Option<rnix::TextRange>,
     },
     /// Inference was aborted due to memory pressure (RSS limit exceeded).
     /// Bindings inferred before the limit was reached still have types;
@@ -291,6 +294,7 @@ impl TixDiagnosticKind {
         match self {
             TixDiagnosticKind::SyntaxError { range, .. }
             | TixDiagnosticKind::Lint { range, .. } => Some(*range),
+            TixDiagnosticKind::AnnotationParseError { range, .. } => *range,
             _ => None,
         }
     }
@@ -443,8 +447,17 @@ impl fmt::Display for TixDiagnosticKind {
                     "annotation for `{name}` accepted but not verified: {reason}"
                 )
             }
-            TixDiagnosticKind::AnnotationParseError { name, error } => {
+            TixDiagnosticKind::AnnotationParseError {
+                name: Some(name),
+                error,
+                ..
+            } => {
                 write!(f, "type annotation for `{name}` failed to parse: {error}")
+            }
+            TixDiagnosticKind::AnnotationParseError {
+                name: None, error, ..
+            } => {
+                write!(f, "type annotation failed to parse: {error}")
             }
             TixDiagnosticKind::DuplicateKey { key, .. } => {
                 write!(f, "duplicate key `{key}` in binding set")
@@ -922,8 +935,9 @@ fn warning_to_diagnostic(warning: &LocatedWarning) -> TixDiagnostic {
             reason: reason.clone(),
         },
         Warning::AnnotationParseError { name, error } => TixDiagnosticKind::AnnotationParseError {
-            name: name.clone(),
+            name: Some(name.clone()),
             error: error.clone(),
+            range: None,
         },
     };
 
@@ -1007,6 +1021,18 @@ pub fn lower_diagnostics_to_tix(
                 kind: TixDiagnosticKind::Lint {
                     lint: lint.clone(),
                     range: *range,
+                },
+            },
+            lang_ast::LowerDiagnostic::AnnotationError {
+                name,
+                message,
+                range,
+            } => TixDiagnostic {
+                at_expr: fallback_expr,
+                kind: TixDiagnosticKind::AnnotationParseError {
+                    name: name.clone(),
+                    error: message.into(),
+                    range: Some(*range),
                 },
             },
         })
