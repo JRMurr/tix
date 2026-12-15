@@ -375,7 +375,15 @@ fn list_inter_meets_elements() {
     assert_eq!(lists, Head::of(List { elem: Ext::Bot }));
     // No Ty for [⊥]: the members stay.
     let id = tb.inter_id(&[strings, ints]);
-    assert_eq!(tb.chain_members(id), vec![ints, strings]);
+    let mut elems: Vec<_> = tb
+        .chain_members(id)
+        .into_iter()
+        .map(|list| tb.get(list))
+        .collect();
+    elems.sort_by_key(|ty| format!("{ty:?}"));
+    let mut expected = vec![Ty::List(int), Ty::List(string)];
+    expected.sort_by_key(|ty| format!("{ty:?}"));
+    assert_eq!(elems, expected);
 }
 
 #[test]
@@ -599,32 +607,63 @@ fn untagged_records_do_not_merge_with_tagged() {
     assert_eq!(tb.ground(ty).recs.parts.len(), 2);
 }
 
-#[test]
-fn negated_presence_test_is_absent_field() {
-    let mut tb = Tb::new();
-    let has_f = Rec {
+fn has_field(name: &str) -> Rec {
+    Rec {
         tag: None,
         fields: BTreeMap::from([(
-            "f".into(),
+            name.into(),
             Field {
                 ty: Ext::Top,
                 presence: Presence::Required,
             },
         )]),
         rest: Rest::Dyn(Ext::Top),
+    }
+}
+
+fn lacks_field(name: &str) -> Rec {
+    Rec {
+        tag: None,
+        fields: BTreeMap::from([(
+            name.into(),
+            Field {
+                ty: Ext::Bot,
+                presence: Presence::Absent,
+            },
+        )]),
+        rest: Rest::Dyn(Ext::Top),
+    }
+}
+
+/// `{f absent, ...}` is written `¬{f: ⊤, ...}`, so it combines with other
+/// negations like one.
+#[test]
+fn absent_field_is_negated_presence_test() {
+    let mut tb = Tb::new();
+    let negated = Head {
+        parts: vec![Part {
+            pos: None,
+            neg: vec![has_field("f")],
+        }],
     };
-    let head = Head::of(has_f.clone());
-    let lacks = head.negate(&mut tb.tt);
-    let [Part {
-        pos: Some(rec),
-        neg,
-    }] = &lacks.parts[..]
-    else {
-        panic!("{lacks:?}")
+    assert_eq!(Head::of(lacks_field("f")), negated);
+    assert_eq!(Head::of(has_field("f")).negate(&mut tb.tt), negated);
+    assert_eq!(negated.negate(&mut tb.tt), Head::of(has_field("f")));
+}
+
+#[test]
+fn closed_record_lacks_unlisted_fields() {
+    let mut tb = Tb::new();
+    let int = tb.int();
+    let closed = tb.rec(&[("g", int)], Closed);
+    let ground = tb.ground(closed);
+    let lacks = Head {
+        parts: vec![Part {
+            pos: None,
+            neg: vec![has_field("f")],
+        }],
     };
-    assert!(neg.is_empty());
-    assert_eq!(rec.fields["f"].presence, Presence::Absent);
-    assert_eq!(lacks.negate(&mut tb.tt), head);
+    assert_eq!(ground.recs.inter(&mut tb.tt, &lacks), ground.recs);
 }
 
 #[test]

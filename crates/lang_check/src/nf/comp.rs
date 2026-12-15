@@ -24,8 +24,16 @@ pub(crate) trait Comp: Clone + Ord + Debug {
     /// `self ∧ other`; `None` is ⊥.
     fn meet(&self, tt: &mut TypeTable, other: &Self) -> Option<Self>;
 
-    /// The single component that is this one's complement within the head.
-    fn complement(&self) -> Option<Self> {
+    /// `sub ⊆ self`, as far as joins show it.
+    fn covers(&self, tt: &mut TypeTable, sub: &Self) -> bool {
+        self == sub || (self.key().is_some() && sub.key().is_some() && self.join(tt, sub) == *self)
+    }
+
+    /// Whether this is every value of the head.
+    fn is_full(&self) -> bool;
+
+    /// `N` when this component is canonically written `¬N` within the head.
+    fn as_negation(&self) -> Option<Self> {
         None
     }
 
@@ -55,6 +63,10 @@ impl Comp for List {
         Some(List {
             elem: tt.ext_inter(self.elem, other.elem),
         })
+    }
+
+    fn is_full(&self) -> bool {
+        self.elem == Ext::Top
     }
 
     fn to_ty(&self) -> Option<Ty<TyId>> {
@@ -89,11 +101,31 @@ impl Comp for Fun {
         }
     }
 
+    /// An overload set is within an arrow when one of its arrows is.
+    fn covers(&self, tt: &mut TypeTable, sub: &Self) -> bool {
+        if self == sub {
+            return true;
+        }
+        if self.key().is_none() {
+            return false;
+        }
+        sub.arrows.iter().any(|&arrow| {
+            let arrow = Fun {
+                arrows: vec![arrow],
+            };
+            self.join(tt, &arrow) == *self
+        })
+    }
+
     fn meet(&self, _tt: &mut TypeTable, other: &Self) -> Option<Self> {
         let mut arrows: Vec<_> = self.arrows.iter().chain(&other.arrows).copied().collect();
         arrows.sort();
         arrows.dedup();
         Some(Fun { arrows })
+    }
+
+    fn is_full(&self) -> bool {
+        self.arrows == [(Ext::Bot, Ext::Top)]
     }
 
     fn to_ty(&self) -> Option<Ty<TyId>> {
@@ -183,9 +215,32 @@ impl Rec {
         })
     }
 
-    pub(crate) fn of_attr(tt: &TypeTable, attr: &AttrSetTy<TyId>) -> Self {
-        let fields = attr
-            .fields
+    /// The record type `id`, children canonical; `None` when a required
+    /// field is ⊥.
+    pub(crate) fn of_id(tt: &mut TypeTable, id: TyId) -> Option<Self> {
+        let Ty::AttrSet(attr) = tt.concrete_ref(tt.peel(id)) else {
+            unreachable!("expected a record type")
+        };
+        let (dyn_ty, open) = (attr.dyn_ty, attr.open);
+        let listed = Rec::listed(attr);
+
+        let rest = match (dyn_ty, open) {
+            (Some(dyn_ty), _) => Rest::Dyn(tt.canon(dyn_ty)),
+            (None, true) => Rest::Dyn(Ext::Top),
+            (None, false) => Rest::Closed,
+        };
+        let fields = listed
+            .into_iter()
+            .map(|(name, ty, presence)| {
+                let ty = tt.canon(ty);
+                (name, Field { ty, presence })
+            })
+            .collect();
+        Rec::build(tt, fields, rest)
+    }
+
+    fn listed(attr: &AttrSetTy<TyId>) -> Vec<(SmolStr, TyId, Presence)> {
+        attr.fields
             .iter()
             .map(|(name, &ty)| {
                 let presence = if attr.is_optional(name) {
@@ -193,21 +248,9 @@ impl Rec {
                 } else {
                     Presence::Required
                 };
-                let field = Field {
-                    ty: Ext::Ty(ty),
-                    presence,
-                };
-                (name.clone(), field)
+                (name.clone(), ty, presence)
             })
-            .collect();
-
-        let rest = match (attr.dyn_ty, attr.open) {
-            (Some(dyn_ty), _) => Rest::Dyn(Ext::Ty(dyn_ty)),
-            (None, true) => Rest::Dyn(Ext::Top),
-            (None, false) => Rest::Closed,
-        };
-
-        Rec::build(tt, fields, rest).expect("a record of TyIds has no ⊥ field")
+            .collect()
     }
 
     fn rest_field(rest: Rest) -> Field {
@@ -308,20 +351,24 @@ impl Comp for Rec {
         Rec::build(tt, fields, rest)
     }
 
-    fn complement(&self) -> Option<Self> {
-        let (name, presence) = self.presence_test()?;
-        let field = match presence {
-            Presence::Absent => Field {
-                ty: Ext::Top,
-                presence: Presence::Required,
-            },
-            _ => ABSENT,
+    /// `{f absent, ...}` is `¬{f: ⊤, ...}`.
+    fn as_negation(&self) -> Option<Self> {
+        let (name, Presence::Absent) = self.presence_test()? else {
+            return None;
+        };
+        let field = Field {
+            ty: Ext::Top,
+            presence: Presence::Required,
         };
         Some(Rec {
             tag: None,
             fields: BTreeMap::from([(name.clone(), field)]),
             rest: self.rest,
         })
+    }
+
+    fn is_full(&self) -> bool {
+        self.fields.is_empty() && self.rest == Rest::Dyn(Ext::Top)
     }
 
     fn to_ty(&self) -> Option<Ty<TyId>> {

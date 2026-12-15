@@ -6,7 +6,7 @@ use lang_ty::{PrimitiveTy, Ty};
 use smol_str::SmolStr;
 
 use super::atoms::{Atoms, Strs, NUMBER, PRIM_BITS};
-use super::comp::{Comp, Fun, Rec, Tag};
+use super::comp::{Comp, Rec, Tag};
 use super::Ext;
 use crate::storage::TypeEntry;
 use crate::type_table::{LitOrigin, TypeTable};
@@ -60,6 +60,19 @@ struct Sorted {
 }
 
 impl Sorted {
+    fn add_atoms(&mut self, atoms: Atoms, op: SetOp) {
+        self.atoms = Some(match (&self.atoms, op) {
+            (None, _) => atoms,
+            (Some(acc), SetOp::Union) => acc.union(&atoms),
+            (Some(acc), SetOp::Inter) => acc.inter(&atoms),
+        });
+    }
+
+    fn add_rep(&mut self, key: AtomKey, id: TyId) {
+        let rep = self.reps.entry(key).or_insert(id);
+        *rep = (*rep).min(id);
+    }
+
     fn pos_heads(&self) -> Vec<HeadKind> {
         let present = [
             (HeadKind::Atoms, self.atoms.is_some()),
@@ -99,6 +112,10 @@ impl TypeTable {
 
     fn mk_union_inner(&mut self, members: &[TyId]) -> Ext {
         let flat = self.flatten(members, SetOp::Union);
+        let flat = match self.canon_members(flat, SetOp::Union) {
+            Ok(flat) => flat,
+            Err(absorbing) => return absorbing,
+        };
         let sorted = self.sort_members(&flat, SetOp::Union);
         if sorted
             .negated_others
@@ -153,6 +170,10 @@ impl TypeTable {
 
     fn mk_inter_inner(&mut self, members: &[TyId]) -> Ext {
         let flat = self.flatten(members, SetOp::Inter);
+        let flat = match self.canon_members(flat, SetOp::Inter) {
+            Ok(flat) => flat,
+            Err(absorbing) => return absorbing,
+        };
         let sorted = self.sort_members(&flat, SetOp::Inter);
         if sorted
             .negated_others
@@ -167,6 +188,13 @@ impl TypeTable {
             return Ext::Bot;
         }
         let pos_head = pos_heads.first().copied();
+        if let Some(head) = pos_head {
+            match self.narrow_unions(&flat, &sorted.others, head) {
+                Ok(Some(narrowed)) => return self.mk_inter_inner(&narrowed),
+                Ok(None) => {}
+                Err(bot) => return bot,
+            }
+        }
         // A positive head excludes every other head's negations.
         let keeps_neg = |head: HeadKind| pos_head.is_none_or(|p| p == head);
 
@@ -218,29 +246,122 @@ impl TypeTable {
         self.chain(SetOp::Inter, out)
     }
 
-    /// Members of nested `op` nodes, in order, without going through `Named`.
+    /// Within an intersection whose values all have `head`, union members
+    /// lose their members of other heads: `"a" ∧ (string ∨ [x]) = "a" ∧ string`.
+    /// `Ok(None)` when nothing changes, `Err` when a union has nothing left.
+    fn narrow_unions(
+        &mut self,
+        members: &[TyId],
+        others: &[TyId],
+        head: HeadKind,
+    ) -> Result<Option<Vec<TyId>>, Ext> {
+        let mut changed = false;
+        let mut out = Vec::new();
+        for &member in members {
+            let is_union = matches!(
+                self.storage.get(self.peel(member)),
+                TypeEntry::Concrete(Ty::Union(..))
+            );
+            if !is_union || !others.contains(&member) {
+                out.push(member);
+                continue;
+            }
+
+            let parts = self.flatten(&[member], SetOp::Union);
+            let mut kept = Vec::new();
+            let mut covers_head = false;
+            for &part in &parts {
+                match self.kind(part) {
+                    Kind::Atom(..) if head != HeadKind::Atoms => {}
+                    Kind::List(_) if head != HeadKind::List => {}
+                    Kind::Fun if head != HeadKind::Fun => {}
+                    Kind::Rec if head != HeadKind::Rec => {}
+                    Kind::NegAtom(_) if head != HeadKind::Atoms => covers_head = true,
+                    Kind::NegStruct(other) if other != head => covers_head = true,
+                    _ => kept.push(part),
+                }
+            }
+
+            if covers_head {
+                changed = true;
+                continue;
+            }
+            if kept.len() == parts.len() {
+                out.push(member);
+                continue;
+            }
+            changed = true;
+            match self.mk_union(&kept) {
+                Ext::Ty(id) => out.push(id),
+                Ext::Top => {}
+                Ext::Bot => return Err(Ext::Bot),
+            }
+        }
+        Ok(changed.then_some(out))
+    }
+
+    /// Members of nested `op` nodes, in order. Aliases are transparent, as in
+    /// normal forms, so an aliased set operation loses its name.
     fn flatten(&self, members: &[TyId], op: SetOp) -> Vec<TyId> {
         let mut out = Vec::new();
         let mut stack: Vec<TyId> = members.iter().rev().copied().collect();
         while let Some(id) = stack.pop() {
-            match (op, self.storage.get(id)) {
+            match (op, self.storage.get(self.peel(id))) {
                 (SetOp::Union, TypeEntry::Concrete(Ty::Union(a, b)))
                 | (SetOp::Inter, TypeEntry::Concrete(Ty::Inter(a, b))) => {
                     stack.push(*b);
                     stack.push(*a);
                 }
+                _ if out.contains(&id) => {}
                 _ => out.push(id),
             }
         }
         out
     }
 
-    fn is_inter(&self, id: TyId) -> bool {
-        matches!(self.storage.get(id), TypeEntry::Concrete(Ty::Inter(..)))
+    /// Canonicalize members of the other set operation, flattening what
+    /// they become. `Err` when one is the absorbing element of `op`.
+    fn canon_members(&mut self, members: Vec<TyId>, op: SetOp) -> Result<Vec<TyId>, Ext> {
+        let (absorbing, identity) = match op {
+            SetOp::Union => (Ext::Top, Ext::Bot),
+            SetOp::Inter => (Ext::Bot, Ext::Top),
+        };
+
+        let mut out = Vec::new();
+        for member in members {
+            let canon = match (op, self.storage.get(self.peel(member))) {
+                (SetOp::Union, TypeEntry::Concrete(Ty::Inter(..))) => self.mk_inter(&[member]),
+                (SetOp::Inter, TypeEntry::Concrete(Ty::Union(..))) => self.mk_union(&[member]),
+                _ => Ext::Ty(member),
+            };
+            if canon == absorbing {
+                return Err(absorbing);
+            }
+            if canon == identity {
+                continue;
+            }
+            let Ext::Ty(canon) = canon else {
+                unreachable!("⊤ and ⊥ handled above")
+            };
+            for flat in self.flatten(&[canon], op) {
+                if !out.contains(&flat) {
+                    out.push(flat);
+                }
+            }
+        }
+        Ok(out)
     }
 
+    fn is_inter(&self, id: TyId) -> bool {
+        matches!(
+            self.storage.get(self.peel(id)),
+            TypeEntry::Concrete(Ty::Inter(..))
+        )
+    }
+
+    /// What `id` is, through aliases.
     fn kind(&self, id: TyId) -> Kind {
-        let TypeEntry::Concrete(ty) = self.storage.get(id) else {
+        let TypeEntry::Concrete(ty) = self.storage.get(self.peel(id)) else {
             return Kind::Other;
         };
         match ty {
@@ -249,13 +370,13 @@ impl TypeTable {
             Ty::List(elem) => Kind::List(*elem),
             Ty::Lambda { .. } => Kind::Fun,
             Ty::AttrSet(_) => Kind::Rec,
-            Ty::Neg(inner) => match self.storage.get(*inner) {
+            Ty::Neg(inner) => match self.storage.get(self.peel(*inner)) {
                 TypeEntry::Concrete(Ty::Primitive(prim)) => Kind::NegAtom(Atoms::prim(*prim)),
                 TypeEntry::Concrete(Ty::StrLit(text)) => Kind::NegAtom(Atoms::lit(text.clone())),
                 TypeEntry::Concrete(Ty::List(_)) => Kind::NegStruct(HeadKind::List),
                 TypeEntry::Concrete(Ty::Lambda { .. }) => Kind::NegStruct(HeadKind::Fun),
                 TypeEntry::Concrete(Ty::AttrSet(_)) => Kind::NegStruct(HeadKind::Rec),
-                _ => Kind::NegOther(*inner),
+                _ => Kind::NegOther(self.peel(*inner)),
             },
             _ => Kind::Other,
         }
@@ -264,15 +385,17 @@ impl TypeTable {
     fn sort_members(&self, members: &[TyId], op: SetOp) -> Sorted {
         let mut sorted = Sorted::default();
         for &id in members {
+            if let Some((atoms, reps)) = self.atom_set(id, op) {
+                sorted.add_atoms(atoms, op);
+                for (key, rep) in reps {
+                    sorted.add_rep(key, rep);
+                }
+                continue;
+            }
             match self.kind(id) {
                 Kind::Atom(atoms, key) => {
-                    sorted.atoms = Some(match (&sorted.atoms, op) {
-                        (None, _) => atoms,
-                        (Some(acc), SetOp::Union) => acc.union(&atoms),
-                        (Some(acc), SetOp::Inter) => acc.inter(&atoms),
-                    });
-                    let rep = sorted.reps.entry(key).or_insert(id);
-                    *rep = (*rep).min(id);
+                    sorted.add_atoms(atoms, op);
+                    sorted.add_rep(key, id);
                 }
                 // ¬a ∨ ¬b = ¬(a ∧ b); ¬a ∧ ¬b = ¬(a ∨ b)
                 Kind::NegAtom(atoms) => {
@@ -296,6 +419,36 @@ impl TypeTable {
         sorted.funs.sort();
         sorted.funs.dedup();
         sorted
+    }
+
+    /// The atoms a member of the other operation stands for, when it is
+    /// made of atoms only (`int ∨ "a"` in an intersection, `string ∧ ¬"a"` in
+    /// a union), with their representatives.
+    fn atom_set(&self, id: TyId, op: SetOp) -> Option<(Atoms, Vec<(AtomKey, TyId)>)> {
+        let inner = match (op, self.storage.get(self.peel(id))) {
+            (SetOp::Inter, TypeEntry::Concrete(Ty::Union(..))) => SetOp::Union,
+            (SetOp::Union, TypeEntry::Concrete(Ty::Inter(..))) => SetOp::Inter,
+            _ => return None,
+        };
+
+        let mut atoms: Option<Atoms> = None;
+        let mut negated = Atoms::empty();
+        let mut reps = Vec::new();
+        for member in self.flatten(&[id], inner) {
+            match (self.kind(member), inner) {
+                (Kind::Atom(set, key), _) => {
+                    atoms = Some(match (atoms, inner) {
+                        (None, _) => set,
+                        (Some(acc), SetOp::Union) => acc.union(&set),
+                        (Some(acc), SetOp::Inter) => acc.inter(&set),
+                    });
+                    reps.push((key, member));
+                }
+                (Kind::NegAtom(set), SetOp::Inter) => negated = negated.union(&set),
+                _ => return None,
+            }
+        }
+        Some((atoms?.minus(&negated), reps))
     }
 
     /// Positive atoms as union members.
@@ -379,7 +532,10 @@ impl TypeTable {
         let elems: Vec<TyId> = lists.iter().map(|(_, elem)| *elem).collect();
         match self.mk_union(&elems) {
             Ext::Ty(elem) => vec![self.cons(Ty::List(elem))],
-            _ => originals(),
+            _ => {
+                let ids: Vec<TyId> = originals();
+                self.interned(&ids)
+            }
         }
     }
 
@@ -391,16 +547,10 @@ impl TypeTable {
         let elems: Vec<TyId> = lists.iter().map(|(_, elem)| *elem).collect();
         match self.mk_inter(&elems) {
             Ext::Ty(elem) => vec![self.cons(Ty::List(elem))],
-            _ => originals(),
-        }
-    }
-
-    fn arrow(&self, id: TyId) -> Fun {
-        let Ty::Lambda { param, body } = self.concrete_ref(id) else {
-            unreachable!("sorted as a function")
-        };
-        Fun {
-            arrows: vec![(Ext::Ty(*param), Ext::Ty(*body))],
+            _ => {
+                let ids: Vec<TyId> = originals();
+                self.interned(&ids)
+            }
         }
     }
 
@@ -408,55 +558,72 @@ impl TypeTable {
         let Some((&first, rest)) = funs.split_first() else {
             return Vec::new();
         };
-        let mut joined = self.arrow(first);
+        let mut joined = self.fun_comp(first);
         for &id in rest {
-            let next = self.arrow(id);
+            let next = self.fun_comp(id);
             joined = joined.join(self, &next);
         }
         self.rebuild(&joined, funs)
     }
 
     fn join_recs(&mut self, recs: &[TyId]) -> Vec<TyId> {
+        if recs.len() < 2 {
+            return recs.to_vec();
+        }
         let mut groups: BTreeMap<Option<Tag>, (Rec, Vec<TyId>)> = BTreeMap::new();
+        let mut kept = Vec::new();
         for &id in recs {
-            let rec = self.rec(id);
-            match groups.remove(&rec.tag) {
-                Some((acc, mut ids)) => {
-                    ids.push(id);
-                    let joined = acc.join(self, &rec);
-                    groups.insert(joined.tag.clone(), (joined, ids));
-                }
-                None => {
-                    groups.insert(rec.tag.clone(), (rec, vec![id]));
+            let Some(rec) = Rec::of_id(self, id) else {
+                continue;
+            };
+            // `{f absent, ...}` is a negation in normal forms; it doesn't merge.
+            if rec.as_negation().is_some() {
+                kept.push(id);
+                continue;
+            }
+            // A join can change the tag: keep joining into its new group.
+            let (mut rec, mut ids) = (rec, vec![id]);
+            while let Some((other, other_ids)) = groups.remove(&rec.tag) {
+                rec = other.join(self, &rec);
+                ids.extend(other_ids);
+            }
+            groups.insert(rec.tag.clone(), (rec, ids));
+        }
+
+        // As `head::merge`: drop groups another group covers.
+        let mut groups: Vec<(Rec, Vec<TyId>)> = groups.into_values().collect();
+        groups.sort();
+        groups.dedup_by(|a, b| a.0 == b.0);
+        let mut covered = vec![false; groups.len()];
+        for i in 0..groups.len() {
+            for j in 0..groups.len() {
+                if i != j && groups[j].0.covers(self, &groups[i].0) {
+                    covered[i] = true;
                 }
             }
         }
 
-        let mut out = Vec::new();
-        for (rec, ids) in groups.into_values() {
-            out.extend(self.rebuild(&rec, &ids));
+        let mut out = kept;
+        for ((rec, ids), covered) in groups.into_iter().zip(covered) {
+            if !covered {
+                out.extend(self.rebuild(&rec, &ids));
+            }
         }
         out
     }
 
     /// `None` when the records are disjoint.
     fn meet_recs(&mut self, recs: &[TyId]) -> Option<Vec<TyId>> {
-        let Some((&first, rest)) = recs.split_first() else {
-            return Some(Vec::new());
-        };
-        let mut met = self.rec(first);
+        if recs.len() < 2 {
+            return Some(recs.to_vec());
+        }
+        let (&first, rest) = recs.split_first()?;
+        let mut met = Rec::of_id(self, first)?;
         for &id in rest {
-            let next = self.rec(id);
+            let next = Rec::of_id(self, id)?;
             met = met.meet(self, &next)?;
         }
         Some(self.rebuild(&met, recs))
-    }
-
-    fn rec(&self, id: TyId) -> Rec {
-        let Ty::AttrSet(attr) = self.concrete_ref(id) else {
-            unreachable!("sorted as a record")
-        };
-        Rec::of_attr(self, attr)
     }
 
     /// The combined component as one type, or the originals when it has no
@@ -467,8 +634,23 @@ impl TypeTable {
         }
         match comp.to_ty() {
             Some(ty) => vec![self.cons(ty)],
-            None => originals.to_vec(),
+            None => self.interned(originals),
         }
+    }
+
+    /// Members that could not combine, as built by `cons`, so structurally
+    /// equal ones (a member and an earlier combination) share an id.
+    fn interned(&mut self, originals: &[TyId]) -> Vec<TyId> {
+        let mut out: Vec<TyId> = originals
+            .iter()
+            .map(|&id| {
+                let ty = self.concrete_ref(id).clone();
+                self.cons(ty)
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// Drop members absorbed by another: `x ∨ (x ∧ y) = x`, `x ∧ (x ∨ y) = x`.

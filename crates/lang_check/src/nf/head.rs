@@ -32,6 +32,17 @@ impl<P: Comp> Head<P> {
     }
 
     pub(crate) fn of(comp: P) -> Self {
+        if comp.is_full() {
+            return Head::full();
+        }
+        if let Some(negation) = comp.as_negation() {
+            return Head {
+                parts: vec![Part {
+                    pos: None,
+                    neg: vec![negation],
+                }],
+            };
+        }
         Head {
             parts: vec![Part {
                 pos: Some(comp),
@@ -96,7 +107,22 @@ impl<P: Comp> Head<P> {
 }
 
 /// Merge union members per key; keyless members stay apart.
-pub(crate) fn merge<P: Comp>(tt: &mut TypeTable, comps: Vec<P>) -> Vec<P> {
+pub(crate) fn merge<P: Comp>(tt: &mut TypeTable, mut comps: Vec<P>) -> Vec<P> {
+    // A join can change a key (a record's tag); merge again until none do.
+    loop {
+        let merged = merge_once(tt, comps);
+        let mut keys: Vec<_> = merged.iter().filter_map(P::key).collect();
+        let count = keys.len();
+        keys.sort();
+        keys.dedup();
+        if keys.len() == count {
+            return absorb(tt, merged);
+        }
+        comps = merged;
+    }
+}
+
+fn merge_once<P: Comp>(tt: &mut TypeTable, comps: Vec<P>) -> Vec<P> {
     let mut merged: Vec<P> = Vec::new();
     for comp in comps {
         let Some(key) = comp.key() else {
@@ -109,9 +135,25 @@ pub(crate) fn merge<P: Comp>(tt: &mut TypeTable, comps: Vec<P>) -> Vec<P> {
             None => merged.push(comp),
         }
     }
+    merged
+}
+
+/// Drop components another covers.
+fn absorb<P: Comp>(tt: &mut TypeTable, mut merged: Vec<P>) -> Vec<P> {
     merged.sort();
     merged.dedup();
-    merged
+
+    let mut kept = Vec::new();
+    for (i, comp) in merged.iter().enumerate() {
+        let absorbed = merged
+            .iter()
+            .enumerate()
+            .any(|(j, other)| i != j && other.covers(tt, comp));
+        if !absorbed {
+            kept.push(comp.clone());
+        }
+    }
+    kept
 }
 
 /// `(u₁ ∨ …) ∧ (v₁ ∨ …)`, distributed and merged.
@@ -128,9 +170,20 @@ fn meet_unions<P: Comp>(tt: &mut TypeTable, us: &[P], vs: &[P]) -> Vec<P> {
 fn normalize<P: Comp>(tt: &mut TypeTable, parts: Vec<Part<P>>) -> Head<P> {
     let mut plain = Vec::new();
     let mut negs: Option<Vec<P>> = None;
-    let mut mixed = Vec::new();
+    let mut mixed: Vec<(P, Vec<P>)> = Vec::new();
 
     for part in parts {
+        if part.neg.iter().any(P::is_full) {
+            continue;
+        }
+        let mut neg = part.neg;
+        let mut pos = part.pos.filter(|pos| !pos.is_full());
+        if let Some(negation) = pos.as_ref().and_then(P::as_negation) {
+            neg.push(negation);
+            neg = merge(tt, neg);
+            pos = None;
+        }
+        let part = Part { pos, neg };
         match (part.pos, part.neg.is_empty()) {
             (None, true) => return Head::full(),
             (Some(pos), true) => plain.push(pos),
@@ -138,45 +191,108 @@ fn normalize<P: Comp>(tt: &mut TypeTable, parts: Vec<Part<P>>) -> Head<P> {
             (None, false) => {
                 negs = Some(match negs {
                     None => part.neg,
+                    Some(acc) if acc == part.neg => acc,
                     Some(acc) => meet_unions(tt, &acc, &part.neg),
                 });
             }
             (Some(pos), false) => {
-                let neg: Vec<P> = part
-                    .neg
-                    .into_iter()
-                    .filter(|n| pos.meet(tt, n).is_some())
-                    .collect();
+                if any_covers(tt, &part.neg, &pos) {
+                    continue;
+                }
+                let mut neg = Vec::new();
+                for n in part.neg {
+                    if pos.meet(tt, &n).is_some() {
+                        neg.push(n);
+                    }
+                }
                 if neg.is_empty() {
                     plain.push(pos);
                 } else {
-                    mixed.push(Part {
-                        pos: Some(pos),
-                        neg,
-                    });
+                    mixed.push((pos, neg));
                 }
             }
         }
     }
 
-    let mut out = Vec::new();
-    match negs {
-        Some(neg) if neg.is_empty() => return Head::full(),
-        Some(neg) => match &neg[..] {
-            [single] if single.complement().is_some() => {
-                plain.extend(single.complement());
-            }
-            _ => out.push(Part { pos: None, neg }),
-        },
-        None => {}
+    // (P ∧ ¬U) ∨ Q = P ∨ Q when U ⊆ Q.
+    let mut plain = merge(tt, plain);
+    while let Some(i) = freed(tt, &mixed, &plain) {
+        let (pos, _) = mixed.remove(i);
+        plain.push(pos);
+        plain = merge(tt, plain);
+    }
+    if plain.iter().any(P::is_full) {
+        return Head::full();
     }
 
-    out.extend(merge(tt, plain).into_iter().map(|pos| Part {
+    let mut out = Vec::new();
+    let mut pure_neg = Vec::new();
+    if let Some(neg) = negs {
+        // ¬(u ∨ U) ∨ P = ¬U ∨ P when u ⊆ P.
+        let mut kept = Vec::new();
+        for n in neg {
+            if !any_covers(tt, &plain, &n) {
+                kept.push(n);
+            }
+        }
+        if kept.is_empty() {
+            return Head::full();
+        }
+        pure_neg = kept;
+    }
+
+    // P is within ¬V when it meets no member of V.
+    if !pure_neg.is_empty() {
+        let mut kept = Vec::new();
+        for pos in plain {
+            if !disjoint_from_all(tt, &pos, &pure_neg) {
+                kept.push(pos);
+            }
+        }
+        plain = kept;
+    }
+
+    // P ∧ ¬U is within ¬V when V ⊆ U or P meets no member of V, and within
+    // Q when P ⊆ Q.
+    for (pos, neg) in mixed {
+        let in_neg = !pure_neg.is_empty()
+            && (pure_neg.iter().all(|v| any_covers(tt, &neg, v))
+                || disjoint_from_all(tt, &pos, &pure_neg));
+        if in_neg || any_covers(tt, &plain, &pos) {
+            continue;
+        }
+        out.push(Part {
+            pos: Some(pos),
+            neg,
+        });
+    }
+    if !pure_neg.is_empty() {
+        out.push(Part {
+            pos: None,
+            neg: pure_neg,
+        });
+    }
+    out.extend(plain.into_iter().map(|pos| Part {
         pos: Some(pos),
         neg: Vec::new(),
     }));
-    out.extend(mixed);
     out.sort();
     out.dedup();
     Head { parts: out }
+}
+
+/// Some member of `sups` covers `sub`.
+fn any_covers<P: Comp>(tt: &mut TypeTable, sups: &[P], sub: &P) -> bool {
+    sups.iter().any(|sup| sup.covers(tt, sub))
+}
+
+fn disjoint_from_all<P: Comp>(tt: &mut TypeTable, pos: &P, others: &[P]) -> bool {
+    others.iter().all(|other| pos.meet(tt, other).is_none())
+}
+
+/// A mixed part whose negations the plain parts cover.
+fn freed<P: Comp>(tt: &mut TypeTable, mixed: &[(P, Vec<P>)], plain: &[P]) -> Option<usize> {
+    mixed
+        .iter()
+        .position(|(_, neg)| neg.iter().all(|n| any_covers(tt, plain, n)))
 }

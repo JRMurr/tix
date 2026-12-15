@@ -15,6 +15,8 @@ mod head;
 mod mk;
 
 #[cfg(test)]
+mod hegel_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::BTreeSet;
@@ -234,17 +236,9 @@ enum AtomSign {
 fn normalize(tt: &mut TypeTable, conjs: Vec<Conj>) -> Nf {
     let mut grouped: Vec<Conj> = Vec::new();
     for conj in conjs {
-        if conj.ground.is_empty() || !conj.pos.is_disjoint(&conj.neg) {
-            continue;
-        }
-        let same = grouped
-            .iter()
-            .position(|g| g.pos == conj.pos && g.neg == conj.neg);
-        match same {
-            Some(i) => grouped[i].ground = grouped[i].ground.union(tt, &conj.ground),
-            None => grouped.push(conj),
-        }
+        add_conj(tt, &mut grouped, conj);
     }
+    add_consensus(tt, &mut grouped);
 
     let mut out = Vec::new();
     for (i, conj) in grouped.iter().enumerate() {
@@ -267,6 +261,75 @@ fn normalize(tt: &mut TypeTable, conjs: Vec<Conj>) -> Nf {
 
     out.sort();
     Nf { conjs: out }
+}
+
+/// Add `conj`, unioning its ground into a conjunct with the same variables.
+/// Returns whether that changed anything.
+fn add_conj(tt: &mut TypeTable, grouped: &mut Vec<Conj>, conj: Conj) -> bool {
+    if conj.ground.is_empty() || !conj.pos.is_disjoint(&conj.neg) {
+        return false;
+    }
+    let same = grouped
+        .iter()
+        .position(|g| g.pos == conj.pos && g.neg == conj.neg);
+    let Some(i) = same else {
+        grouped.push(conj);
+        return true;
+    };
+    let ground = grouped[i].ground.union(tt, &conj.ground);
+    let changed = ground != grouped[i].ground;
+    grouped[i].ground = ground;
+    changed
+}
+
+/// Rounds of consensus before giving up on a fixpoint.
+const MAX_CONSENSUS_ROUNDS: usize = 8;
+
+/// `(X ∧ α ∧ G) ∨ (Y ∧ ¬α ∧ H)` contains `X ∧ Y ∧ G ∧ H`: add it, so that
+/// absorption can see `α ∨ ¬α = ⊤`.
+fn add_consensus(tt: &mut TypeTable, grouped: &mut Vec<Conj>) {
+    for _ in 0..MAX_CONSENSUS_ROUNDS {
+        let mut found = Vec::new();
+        for a in grouped.iter() {
+            for b in grouped.iter() {
+                let Some(conj) = consensus(tt, a, b) else {
+                    continue;
+                };
+                found.push(conj);
+            }
+        }
+
+        let mut changed = false;
+        for conj in found {
+            changed |= add_conj(tt, grouped, conj);
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
+fn consensus(tt: &mut TypeTable, a: &Conj, b: &Conj) -> Option<Conj> {
+    let &var = a.pos.iter().find(|v| b.neg.contains(v))?;
+    let pos: BTreeSet<_> = a
+        .pos
+        .iter()
+        .chain(&b.pos)
+        .filter(|v| **v != var)
+        .copied()
+        .collect();
+    let neg: BTreeSet<_> = a
+        .neg
+        .iter()
+        .chain(&b.neg)
+        .filter(|v| **v != var)
+        .copied()
+        .collect();
+    if !pos.is_disjoint(&neg) {
+        return None;
+    }
+    let ground = a.ground.inter(tt, &b.ground);
+    Some(Conj { pos, neg, ground })
 }
 
 impl TypeTable {
@@ -292,22 +355,27 @@ impl TypeTable {
             Ty::Primitive(prim) => Nf::of_ground(Ground::of_atoms(Atoms::prim(*prim))),
             Ty::Pred(_) => Nf::of_ground(Ground::of_atoms(Atoms::prim(PrimitiveTy::Bool))),
             Ty::StrLit(text) => Nf::of_ground(Ground::of_atoms(Atoms::lit(text.clone()))),
-            Ty::List(elem) => Nf::of_ground(Ground {
-                lists: Head::of(List {
-                    elem: Ext::Ty(*elem),
+            Ty::List(_) => {
+                let list = self.list_comp(id);
+                Nf::of_ground(Ground {
+                    lists: Head::of(list),
+                    ..Ground::empty()
+                })
+            }
+            Ty::Lambda { .. } => {
+                let fun = self.fun_comp(id);
+                Nf::of_ground(Ground {
+                    funs: Head::of(fun),
+                    ..Ground::empty()
+                })
+            }
+            Ty::AttrSet(_) => match Rec::of_id(self, id) {
+                Some(rec) => Nf::of_ground(Ground {
+                    recs: Head::of(rec),
+                    ..Ground::empty()
                 }),
-                ..Ground::empty()
-            }),
-            Ty::Lambda { param, body } => Nf::of_ground(Ground {
-                funs: Head::of(Fun {
-                    arrows: vec![(Ext::Ty(*param), Ext::Ty(*body))],
-                }),
-                ..Ground::empty()
-            }),
-            Ty::AttrSet(attr) => Nf::of_ground(Ground {
-                recs: Head::of(Rec::of_attr(self, attr)),
-                ..Ground::empty()
-            }),
+                None => Nf::bot(),
+            },
             Ty::Named(_, inner) => {
                 let inner = *inner;
                 (*self.nf(inner)).clone()
@@ -349,11 +417,52 @@ impl TypeTable {
         }
     }
 
-    /// The text of `id` when it is one literal string type.
+    /// `id` without its `Named` wrappers.
+    pub(crate) fn peel(&self, mut id: TyId) -> TyId {
+        while let TypeEntry::Concrete(Ty::Named(_, inner)) = self.storage.get(id) {
+            id = *inner;
+        }
+        id
+    }
+
+    /// `id` as `mk_union` builds it, so equal types share an id.
+    pub(crate) fn canon(&mut self, id: TyId) -> Ext {
+        match self.storage.get(self.peel(id)) {
+            TypeEntry::Concrete(Ty::Union(..) | Ty::Inter(..) | Ty::Neg(_)) => self.mk_union(&[id]),
+            _ => Ext::Ty(id),
+        }
+    }
+
+    pub(crate) fn list_comp(&mut self, id: TyId) -> List {
+        let Ty::List(elem) = self.concrete_ref(self.peel(id)) else {
+            unreachable!("expected a list type")
+        };
+        let elem = *elem;
+        List {
+            elem: self.canon(elem),
+        }
+    }
+
+    pub(crate) fn fun_comp(&mut self, id: TyId) -> Fun {
+        let Ty::Lambda { param, body } = self.concrete_ref(self.peel(id)) else {
+            unreachable!("expected a function type")
+        };
+        let (param, body) = (*param, *body);
+        Fun {
+            arrows: vec![(self.canon(param), self.canon(body))],
+        }
+    }
+
+    /// The text of `id` when it is one literal string type, through aliases
+    /// and unions of that literal.
     pub(crate) fn single_lit(&self, id: TyId) -> Option<SmolStr> {
         match self.storage.get(id) {
             TypeEntry::Concrete(Ty::StrLit(text)) => Some(text.clone()),
             TypeEntry::Concrete(Ty::Named(_, inner)) => self.single_lit(*inner),
+            TypeEntry::Concrete(Ty::Union(a, b)) => {
+                let lit = self.single_lit(*a)?;
+                (self.single_lit(*b)? == lit).then_some(lit)
+            }
             _ => None,
         }
     }
