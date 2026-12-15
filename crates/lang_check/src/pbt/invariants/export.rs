@@ -109,7 +109,6 @@ fn overload_import() {
 }
 
 #[test]
-#[ignore = "an imported `a -> [int | a]` applied to a string shows `[int]`, locally `[int | string]`"]
 fn var_union_import() {
     assert_same_type("x: [ x 1 ]", "v \"s\"");
 }

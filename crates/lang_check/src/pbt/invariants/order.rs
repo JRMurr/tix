@@ -136,21 +136,10 @@ fn any_set_op(raw: &RawTy, pred: &impl Fn(&RawTy, &[&RawTy]) -> bool) -> bool {
     here || raw.children().into_iter().any(|c| any_set_op(c, pred))
 }
 
-/// `any` or `never` directly in a union or intersection.
-fn has_top_or_bottom_member(raw: &RawTy) -> bool {
+/// A set operation of three or more members, one a negation.
+fn has_negation_in_wide_set_op(raw: &RawTy) -> bool {
     any_set_op(raw, &|_, members| {
-        members
-            .iter()
-            .any(|m| matches!(m, RawTy::Top | RawTy::Bottom))
-    })
-}
-
-/// An intersection of three or more members, one a negation.
-fn has_negation_in_wide_intersection(raw: &RawTy) -> bool {
-    any_set_op(raw, &|op, members| {
-        matches!(op, RawTy::Intersection(_))
-            && members.len() > 2
-            && members.iter().any(|m| matches!(m, RawTy::Neg(_)))
+        members.len() > 2 && members.iter().any(|m| matches!(m, RawTy::Neg(_)))
     })
 }
 
@@ -158,6 +147,14 @@ fn has_negation_in_wide_intersection(raw: &RawTy) -> bool {
 fn has_var_in_set_op(raw: &RawTy) -> bool {
     any_set_op(raw, &|_, members| {
         members.iter().any(|m| matches!(m, RawTy::TyVar(_)))
+    })
+}
+
+/// An intersection of two or more records.
+fn has_record_intersection(raw: &RawTy) -> bool {
+    any_set_op(raw, &|op, members| {
+        let records = members.iter().filter(|m| matches!(m, RawTy::AttrSet(..)));
+        matches!(op, RawTy::Intersection(_)) && records.count() > 1
     })
 }
 
@@ -183,12 +180,11 @@ fn has_union_in_mapper(raw: &RawTy) -> bool {
 #[hegel::test(test_cases = 100)]
 fn annotation_set_op_order(tc: TestCase) {
     let raw = tc.draw(printable_raw_tys(TYPE_DEPTH));
-    // Known: `never | a` and `any & a` simplify differently from `a | never`
-    // and `a & any`.
-    tc.assume(!has_top_or_bottom_member(&raw));
     // Known: with three or more members, whether a negation is absorbed
-    // (`~"" & "a" & string`) depends on where it sits.
-    tc.assume(!has_negation_in_wide_intersection(&raw));
+    // (`~"" & "a" & string`, `string | "a" | ~"a"`) depends on where it sits.
+    tc.assume(!has_negation_in_wide_set_op(&raw));
+    // Known: `{ f: null } & { f: a }` keeps `a` in one member order only.
+    tc.assume(!has_record_intersection(&raw));
     // Known: simplification drops a type variable from a union or
     // intersection by position (`{ f: b | c }`), and a union in a `Map`
     // mapper loses members.

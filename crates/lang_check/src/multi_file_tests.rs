@@ -101,12 +101,11 @@ fn big_lambda(n: usize) -> String {
 const BIG: usize = 65;
 
 #[test]
-#[ignore = "an imported union param is interned as a lower-bounded var, so args are unchecked"]
 fn imported_union_param_rejects_null() {
     let lib = "x: if builtins.isInt x then x + 1 else builtins.stringLength x";
     assert_eq!(
         Project::new(&[("lib.nix", lib)]).signature("lib.nix"),
-        "(string | int) -> int"
+        "(int | string) -> int"
     );
 
     let out = check_with_lib(lib, "(import ./lib.nix) null");
@@ -114,7 +113,6 @@ fn imported_union_param_rejects_null() {
 }
 
 #[test]
-#[ignore = "an imported `never` param is interned as a fresh var, so args are unchecked"]
 fn imported_never_param_rejects_int() {
     let lib = "x: [ (builtins.stringLength x) (builtins.length x) ]";
     assert_eq!(
@@ -219,4 +217,15 @@ fn factored_param_export_rejects_null() {
 fn factored_param_import_rejects_null() {
     let out = check_with_lib(FACTORED_PARAM_LIB, "(import ./lib.nix) null");
     assert_eq!(out.errors, ["type-mismatch"], "root {}", out.root);
+}
+
+#[test]
+fn top_and_bottom_absorb_in_any_member_order() {
+    let sig = |ty: &str| {
+        let src = format!("let /** type: x :: {ty} */ x = throw \"x\"; in {{ inherit x; }}");
+        Project::new(&[("lib.nix", &src)]).signature("lib.nix")
+    };
+    assert_eq!(sig("never | int"), sig("int | never"));
+    assert_eq!(sig("any & int"), sig("int & any"));
+    assert_eq!(sig("any | (null & bool)"), sig("(null & bool) | any"));
 }
