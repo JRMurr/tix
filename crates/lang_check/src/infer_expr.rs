@@ -553,13 +553,30 @@ impl CheckCtx<'_> {
         }
     }
 
-    /// The type of a `with` env for one name lookup through it. An env that
-    /// names a generalized binding (`with lib;`) is instantiated per lookup,
-    /// so two lookups don't share its type variables.
-    fn with_env_ty(&mut self, env: ExprId) -> TyId {
+    /// The type of a `with` env for one lookup of `name` through it. An env
+    /// that names a generalized binding (`with lib;`) or `builtins` is
+    /// instantiated per lookup, so two lookups don't share its type variables.
+    fn with_env_ty(&mut self, env: ExprId, name: &SmolStr) -> TyId {
+        if self.is_builtins_ref(env) {
+            return self.builtins_env(name);
+        }
         self.poly_reference(env)
             .and_then(|name| self.instantiate_name(name))
             .unwrap_or_else(|| self.ty_for_expr(env))
+    }
+
+    /// `builtins` as seen by one lookup of `name`: just that field, or an
+    /// open record that may have it if it is not modeled.
+    fn builtins_env(&mut self, name: &SmolStr) -> TyId {
+        let Some(field) = self.builtins_field(name) else {
+            let dyn_ty = Some(self.new_var());
+            return self.alloc_concrete(Ty::AttrSet(AttrSetTy {
+                dyn_ty,
+                open: true,
+                ..AttrSetTy::new()
+            }));
+        };
+        self.alloc_single_field_open_attrset(name.clone(), field)
     }
 
     /// The type `name`'s skipped references display: a copy of its scheme
@@ -747,7 +764,10 @@ impl CheckCtx<'_> {
                         if let Some((field, _)) = field {
                             return Ok(field);
                         }
-                        let env_ty = self.with_env_ty(env_id);
+                        if self.is_builtins_ref(env_id) {
+                            return Ok(self.synthesize_builtin(var_name));
+                        }
+                        let env_ty = self.with_env_ty(env_id, var_name);
                         let value_ty = self.new_var();
                         let field_attr =
                             self.alloc_single_field_open_attrset(var_name.clone(), value_ty);
@@ -768,7 +788,7 @@ impl CheckCtx<'_> {
                             Expr::With { env, .. } => *env,
                             _ => unreachable!("WithExprs should reference With nodes"),
                         };
-                        let env_ty = self.with_env_ty(env_id);
+                        let env_ty = self.with_env_ty(env_id, var_name);
                         let value_ty = self.new_var();
 
                         // Mark the field as optional so a closed attrset without

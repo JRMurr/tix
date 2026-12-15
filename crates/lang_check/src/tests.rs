@@ -1120,6 +1120,23 @@ test_case!(
     "{ a = builtins.head [1]; b = builtins.head [''x'']; }",
     { "a": Int, "b": String }
 );
+// Regression: `with builtins;` lookups shared one instance of each builtin.
+test_case!(
+    with_builtins_polymorphic,
+    "with builtins; { a = head [1]; b = head [''x'']; }",
+    { "a": Int, "b": String }
+);
+test_case!(
+    with_builtins_polymorphic_let,
+    "with builtins; let n = head [1]; s = head [''x'']; in stringLength s + n",
+    Int
+);
+test_case!(
+    nested_with_builtins_polymorphic,
+    "with builtins; with { y = 1; }; { a = head [1]; b = head [''x'']; }",
+    { "a": Int, "b": String }
+);
+
 // Regression: `ceil`/`floor` return an int argument unchanged.
 test_case!(builtin_ceil_int, "builtins.ceil 3", Int);
 test_case!(builtin_floor_int, "builtins.floor (7 / 2)", Int);
