@@ -835,11 +835,13 @@ impl TypeAliasRegistry {
             }
             // Also map the module name itself to the full alias type. In nixpkgs,
             // `pkgs.pkgs` is a self-reference, so files with `{ pkgs, ... }:`
-            // should get `pkgs :: Pkgs` rather than an untyped `{..}`.
+            // should get `pkgs :: Pkgs`. This overrides the field's own type,
+            // which generated stubs may have cut off as `{ ... }`.
             let module_name = SmolStr::from(alias_name.to_ascii_lowercase());
-            context_args.entry(module_name).or_insert_with(|| {
-                ParsedTy::TyVar(comment_parser::TypeVarValue::Reference(alias_name.clone()))
-            });
+            context_args.insert(
+                module_name,
+                ParsedTy::TyVar(comment_parser::TypeVarValue::Reference(alias_name.clone())),
+            );
             let arc = Arc::new(context_args);
             self.cached_context_args.insert(cache_key, Arc::clone(&arc));
             return Some(Ok(arc));

@@ -527,8 +527,14 @@ impl CheckCtx<'_> {
         let owned = registry.frozen_context(ty, || {
             let interned = self.intern_fresh_ty(ty.clone());
             let storage = &self.types.storage;
-            let (arena, root) =
+            let (mut arena, root) =
                 crate::collect::canonicalize_standalone(storage, interned, Polarity::Positive);
+            // Name vars from `a`, not by this file's storage ids: the frozen
+            // type is cached and shown to every file using the context.
+            // Renaming copies the nodes on the way to each var: drop the
+            // originals, the frozen type stays resident.
+            let root = arena.normalize_vars(root);
+            let (arena, root) = arena.compact(root);
             lang_ty::OwnedTy::new(Arc::new(arena), root)
         });
         self.intern_frozen_owned_ty(&owned)
