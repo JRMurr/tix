@@ -156,10 +156,12 @@ fn has_top_or_bottom_member(raw: &RawTy) -> bool {
     })
 }
 
-/// A union or intersection of three or more members, one a negation.
-fn has_negation_in_wide_set_op(raw: &RawTy) -> bool {
-    any_set_op(raw, &|_, members| {
-        members.len() > 2 && members.iter().any(|m| matches!(m, RawTy::Neg(_)))
+/// An intersection of three or more members, one a negation.
+fn has_negation_in_wide_intersection(raw: &RawTy) -> bool {
+    any_set_op(raw, &|op, members| {
+        matches!(op, RawTy::Intersection(_))
+            && members.len() > 2
+            && members.iter().any(|m| matches!(m, RawTy::Neg(_)))
     })
 }
 
@@ -199,12 +201,11 @@ fn annotation_set_op_order(tc: TestCase) {
     // and `a & any`.
     tc.assume(!has_top_or_bottom_member(&raw));
     // Known: with three or more members, whether a negation is absorbed
-    // (`~"" & "a" & string`) or cancelled (`~null | null | null`) depends on
-    // where it sits.
-    tc.assume(!has_negation_in_wide_set_op(&raw));
+    // (`~"" & "a" & string`) depends on where it sits.
+    tc.assume(!has_negation_in_wide_intersection(&raw));
     // Known: simplification drops a type variable from a union or
-    // intersection by position (`(b | c) -> b -> null`), and a union in a
-    // `Map` mapper loses members.
+    // intersection by position (`{ f: b | c }`), and a union in a `Map`
+    // mapper loses members.
     tc.assume(!has_var_in_set_op(&raw) && !has_union_in_mapper(&raw));
     // Known: signature member order ignores a key operator's kind and keys
     // and a map's modifiers, so `Keys(a) | Pick(a, "d")` keeps input order.
@@ -337,14 +338,12 @@ fn negated_literal_member_order() {
 }
 
 #[test]
-#[ignore = "`~null | null | null` lowers to `null`, `null | null | ~null` to `any`"]
 fn complement_union_member_order() {
     let src = |ty: &str| format!("let /** type: x :: {ty} */ x = throw \"x\"; in x");
     assert_same_signature(&src("~null | null | null"), &src("null | null | ~null"));
 }
 
 #[test]
-#[ignore = "simplification keeps the first var of a union param: `(b | c) -> b` and `(c | b) -> b` differ"]
 fn var_union_member_order() {
     let src = |ty: &str| format!("let /** type: x :: {ty} */ x = throw \"x\"; in x");
     assert_same_signature(&src("(b | c) -> b -> null"), &src("(c | b) -> b -> null"));
