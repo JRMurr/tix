@@ -835,3 +835,66 @@ fn named_members_are_kept() {
     let id = tb.union_id(&[named, string]);
     assert_eq!(tb.chain_members(id), vec![string, named]);
 }
+
+// ---------------------------------------------------------------------------
+// Regressions
+// ---------------------------------------------------------------------------
+
+/// A field whose type is an empty record: the join of two such records is ⊥.
+#[test]
+fn join_of_records_with_empty_record_fields() {
+    let mut tb = Tb::new();
+    let int = tb.int();
+    let string = tb.string();
+    let never = tb.inter(int, string);
+    let a = tb.rec(&[("g", never)], Closed);
+    let b = tb.rec(&[("h", never)], Closed);
+    let ra = tb.rec(&[("f", a)], Closed);
+    let rb = tb.rec(&[("f", b)], Closed);
+
+    let ty = tb.union(ra, rb);
+    assert!(tb.nf(ty).is_bot());
+    assert_eq!(tb.tt.mk_union(&[ra, rb]), Ext::Bot);
+}
+
+/// A record covered by a join that has no `Ty` must stay.
+#[test]
+fn mk_union_keeps_records_covered_by_unbuildable_join() {
+    let mut tb = Tb::new();
+    let int = tb.int();
+    let string = tb.string();
+    let not_int = tb.neg(int);
+    let a = tb.lit("a");
+    let r1 = tb.rec(&[("k", int), ("v", int)], Closed);
+    let r2 = tb.rec(&[("k", not_int), ("v", string)], Closed);
+    let r3 = tb.rec(&[("k", a), ("v", int)], Closed);
+
+    let id = tb.union_id(&[r1, r2, r3]);
+    let members = tb.chain_members(id);
+    assert!(
+        members.iter().any(|&m| tb.get(m) == tb.get(r3)),
+        "{members:?}"
+    );
+}
+
+#[test]
+fn mk_inter_flattens_atom_remainder() {
+    let mut tb = Tb::new();
+    let string = tb.string();
+    let a = tb.lit("a");
+    let not_a = tb.neg(a);
+    let var = tb.var();
+    let id = tb.inter_id(&[string, not_a, var]);
+    assert_eq!(tb.chain_members(id), vec![string, not_a, var]);
+}
+
+#[test]
+fn pred_is_bool_in_constructors() {
+    let mut tb = Tb::new();
+    let int = tb.int();
+    let pred = tb.ty(Ty::Pred(int));
+    let bool_ = tb.prim(PrimitiveTy::Bool);
+    let not_bool = tb.neg(bool_);
+    assert_eq!(tb.tt.mk_inter(&[pred, int]), Ext::Bot);
+    assert_eq!(tb.tt.mk_union(&[not_bool, pred]), Ext::Top);
+}

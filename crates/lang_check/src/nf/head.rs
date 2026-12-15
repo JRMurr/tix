@@ -130,9 +130,15 @@ fn merge_once<P: Comp>(tt: &mut TypeTable, comps: Vec<P>) -> Vec<P> {
             continue;
         };
         let same = merged.iter().position(|m| m.key().as_ref() == Some(&key));
-        match same {
-            Some(i) => merged[i] = merged[i].join(tt, &comp),
-            None => merged.push(comp),
+        let Some(i) = same else {
+            merged.push(comp);
+            continue;
+        };
+        match merged[i].join(tt, &comp) {
+            Some(joined) => merged[i] = joined,
+            None => {
+                merged.remove(i);
+            }
         }
     }
     merged

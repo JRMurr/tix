@@ -18,15 +18,19 @@ pub(crate) trait Comp: Clone + Ord + Debug {
 
     fn key(&self) -> Option<Self::Key>;
 
-    /// `self ∨ other`, for components with the same key.
-    fn join(&self, tt: &mut TypeTable, other: &Self) -> Self;
+    /// `self ∨ other`, for components with the same key. `None` is ⊥: both
+    /// were empty in a way only the join's canonical children show.
+    fn join(&self, tt: &mut TypeTable, other: &Self) -> Option<Self>;
 
     /// `self ∧ other`; `None` is ⊥.
     fn meet(&self, tt: &mut TypeTable, other: &Self) -> Option<Self>;
 
     /// `sub ⊆ self`, as far as joins show it.
     fn covers(&self, tt: &mut TypeTable, sub: &Self) -> bool {
-        self == sub || (self.key().is_some() && sub.key().is_some() && self.join(tt, sub) == *self)
+        self == sub
+            || (self.key().is_some()
+                && sub.key().is_some()
+                && self.join(tt, sub).as_ref() == Some(self))
     }
 
     /// Whether this is every value of the head.
@@ -53,10 +57,10 @@ impl Comp for List {
         Some(())
     }
 
-    fn join(&self, tt: &mut TypeTable, other: &Self) -> Self {
-        List {
+    fn join(&self, tt: &mut TypeTable, other: &Self) -> Option<Self> {
+        Some(List {
             elem: tt.ext_union(self.elem, other.elem),
-        }
+        })
     }
 
     fn meet(&self, tt: &mut TypeTable, other: &Self) -> Option<Self> {
@@ -88,7 +92,7 @@ impl Comp for Fun {
         (self.arrows.len() == 1).then_some(())
     }
 
-    fn join(&self, tt: &mut TypeTable, other: &Self) -> Self {
+    fn join(&self, tt: &mut TypeTable, other: &Self) -> Option<Self> {
         let [(p1, b1)] = self.arrows[..] else {
             unreachable!("only single arrows merge")
         };
@@ -96,9 +100,9 @@ impl Comp for Fun {
             unreachable!("only single arrows merge")
         };
         let arrow = (tt.ext_inter(p1, p2), tt.ext_union(b1, b2));
-        Fun {
+        Some(Fun {
             arrows: vec![arrow],
-        }
+        })
     }
 
     /// An overload set is within an arrow when one of its arrows is.
@@ -113,7 +117,7 @@ impl Comp for Fun {
             let arrow = Fun {
                 arrows: vec![arrow],
             };
-            self.join(tt, &arrow) == *self
+            self.join(tt, &arrow).as_ref() == Some(self)
         })
     }
 
@@ -303,7 +307,7 @@ impl Comp for Rec {
         Some(self.tag.clone())
     }
 
-    fn join(&self, tt: &mut TypeTable, other: &Self) -> Self {
+    fn join(&self, tt: &mut TypeTable, other: &Self) -> Option<Self> {
         let mut fields = BTreeMap::new();
         for name in self.names(other) {
             let (a, b) = (self.field(&name), other.field(&name));
@@ -321,7 +325,7 @@ impl Comp for Rec {
             (Rest::Dyn(a), Rest::Dyn(b)) => Rest::Dyn(tt.ext_union(a, b)),
         };
 
-        Rec::build(tt, fields, rest).expect("a join keeps required fields non-⊥")
+        Rec::build(tt, fields, rest)
     }
 
     fn meet(&self, tt: &mut TypeTable, other: &Self) -> Option<Self> {

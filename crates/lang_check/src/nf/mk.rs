@@ -215,7 +215,8 @@ impl TypeTable {
                     return Ext::Bot;
                 }
                 let members = self.atom_members(&rest, &sorted.reps);
-                out.extend(self.chain(SetOp::Union, members).id());
+                let atoms = self.chain(SetOp::Union, members).id();
+                out.extend(self.flatten(&Vec::from_iter(atoms), SetOp::Inter));
             }
             None if keeps_neg(HeadKind::Atoms) && !neg_atoms.is_empty() => {
                 let (negs, lits) = self.negated_atoms(&neg_atoms, &sorted.reps);
@@ -367,6 +368,10 @@ impl TypeTable {
         match ty {
             Ty::Primitive(prim) => Kind::Atom(Atoms::prim(*prim), AtomKey::Prim(*prim)),
             Ty::StrLit(text) => Kind::Atom(Atoms::lit(text.clone()), AtomKey::Lit(text.clone())),
+            Ty::Pred(_) => Kind::Atom(
+                Atoms::prim(PrimitiveTy::Bool),
+                AtomKey::Prim(PrimitiveTy::Bool),
+            ),
             Ty::List(elem) => Kind::List(*elem),
             Ty::Lambda { .. } => Kind::Fun,
             Ty::AttrSet(_) => Kind::Rec,
@@ -561,7 +566,9 @@ impl TypeTable {
         let mut joined = self.fun_comp(first);
         for &id in rest {
             let next = self.fun_comp(id);
-            joined = joined.join(self, &next);
+            joined = joined
+                .join(self, &next)
+                .expect("function joins are inhabited");
         }
         self.rebuild(&joined, funs)
     }
@@ -572,7 +579,7 @@ impl TypeTable {
         }
         let mut groups: BTreeMap<Option<Tag>, (Rec, Vec<TyId>)> = BTreeMap::new();
         let mut kept = Vec::new();
-        for &id in recs {
+        'recs: for &id in recs {
             let Some(rec) = Rec::of_id(self, id) else {
                 continue;
             };
@@ -584,20 +591,28 @@ impl TypeTable {
             // A join can change the tag: keep joining into its new group.
             let (mut rec, mut ids) = (rec, vec![id]);
             while let Some((other, other_ids)) = groups.remove(&rec.tag) {
-                rec = other.join(self, &rec);
+                let Some(joined) = other.join(self, &rec) else {
+                    continue 'recs;
+                };
+                rec = joined;
                 ids.extend(other_ids);
             }
             groups.insert(rec.tag.clone(), (rec, ids));
         }
 
-        // As `head::merge`: drop groups another group covers.
+        // As `head::merge`: drop groups another group covers, when that one
+        // is built as one type (otherwise its originals cover less).
         let mut groups: Vec<(Rec, Vec<TyId>)> = groups.into_values().collect();
         groups.sort();
         groups.dedup_by(|a, b| a.0 == b.0);
+        let built: Vec<bool> = groups
+            .iter()
+            .map(|(rec, ids)| ids.len() == 1 || rec.to_ty().is_some())
+            .collect();
         let mut covered = vec![false; groups.len()];
         for i in 0..groups.len() {
             for j in 0..groups.len() {
-                if i != j && groups[j].0.covers(self, &groups[i].0) {
+                if i != j && built[j] && groups[j].0.covers(self, &groups[i].0) {
                     covered[i] = true;
                 }
             }
