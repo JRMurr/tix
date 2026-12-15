@@ -191,6 +191,8 @@ Negation types are normalized during canonicalization using standard Boolean alg
 - **Union absorption**: `{...} | {x: int, ...}` simplifies to `{...}` — an open attrset with fewer required fields subsumes more specific open attrsets
 - **Intersection factoring**: `(A | C) & (B | C)` simplifies to `C | (A & B)` — shared members across all union terms are factored out using the distributive law
 
+A file's exported signature, which importers check against, skips the display-only steps: it keeps intersections unfactored and keeps a narrowed variable (`a & ~null`) that links a function's input to its output.
+
 ### Type variable simplification
 
 Binding and function types are canonicalized with co-occurrence analysis, so a variable linking a function's input to its output survives: `v: [v.a 3]` is `{ a: a, ... } -> [a | int]`, and `x: i x` with `val i :: r -> r` is `a -> a`. They are then simplified before display (SimpleSub §4.2, `lang_ty/src/simplify.rs`):
