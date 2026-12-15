@@ -1577,11 +1577,45 @@ impl CheckCtx<'_> {
         })
     }
 
+    /// A `//` operand. A narrowing `α ∧ T` is `α`'s one record: `T` only
+    /// says what `α` has (`x ? f` → `{ f: ⊤, ... }`), not its fields' types,
+    /// and excludes `α`'s other members. Without one, `T` with its `⊤`
+    /// fields unknown.
+    fn merge_operand(&mut self, id: TyId) -> Option<Ty<TyId>> {
+        let Some(Ty::Inter(base, _)) = self.types.find_concrete(id) else {
+            return self.resolve_operand_concrete(id);
+        };
+        if !self.types.is_var(base) {
+            return self.resolve_operand_concrete(id);
+        }
+        if let Some(record) = self.single_record(base) {
+            return Some(record);
+        }
+
+        let Ty::AttrSet(mut guard) = self.resolve_operand_concrete(id)? else {
+            return self.resolve_operand_concrete(id);
+        };
+        for field in guard.fields.values_mut() {
+            if self.types.is_top(*field) {
+                *field = self.new_var();
+            }
+        }
+        Some(Ty::AttrSet(guard))
+    }
+
+    /// The record among `ty`'s lower bounds, if exactly one.
+    fn single_record(&self, ty: TyId) -> Option<Ty<TyId>> {
+        let members = self.types.concrete_lower_bounds(ty)?;
+        let mut records = members.into_iter().filter(|m| matches!(m, Ty::AttrSet(_)));
+        let record = records.next()?;
+        records.next().is_none().then_some(record)
+    }
+
     fn try_resolve_merge(&mut self, mg: &PendingMerge) -> Result<bool, InferenceError> {
         // See resolve_operand_concrete: Inter, Named, and Frozen wrappers
         // are all looked through before the AttrSet match below.
-        let lhs_unwrapped = self.resolve_operand_concrete(mg.lhs);
-        let rhs_unwrapped = self.resolve_operand_concrete(mg.rhs);
+        let lhs_unwrapped = self.merge_operand(mg.lhs);
+        let rhs_unwrapped = self.merge_operand(mg.rhs);
 
         match (lhs_unwrapped, rhs_unwrapped) {
             (Some(Ty::AttrSet(lhs_attr)), Some(Ty::AttrSet(rhs_attr))) => {

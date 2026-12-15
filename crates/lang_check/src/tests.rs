@@ -7943,6 +7943,24 @@ test_case!(
     Int
 );
 
+// A `?` guard only says the field exists: merging the narrowed operand keeps
+// the operand's field, not the guard's `⊤`.
+#[test]
+fn merge_narrowed_operand_keeps_field() {
+    get_inferred_root(
+        r#"src: ({ a = 0; } // (if src ? outPath then src else { })).outPath + "/x""#,
+    );
+}
+
+// The guard excludes the base's non-record members (`null` here).
+#[test]
+fn merge_narrowed_operand_skips_excluded_member() {
+    let ty = get_inferred_root(
+        "a: key: let v = if builtins.hasAttr key a then a.${key} else null; in if builtins.isAttrs v then v // { x = 1; } else { }",
+    );
+    assert!(ty.to_string().contains("x: int"), "{ty}");
+}
+
 // A defaulted pattern field read through `@args` is assumed passed.
 #[test]
 fn args_select_defaulted_field() {
