@@ -7943,6 +7943,25 @@ test_case!(
     Int
 );
 
+// A defaulted pattern field read through `@args` is assumed passed.
+#[test]
+fn args_select_defaulted_field() {
+    let ty = get_inferred_root(r#"{ name ? "x", pkg ? null }@args: args.name"#);
+    assert_eq!(ty.to_string(), "{ name: a, pkg?: b = null } -> a");
+}
+
+#[test]
+fn args_defaulted_field_fits_required_pattern() {
+    get_inferred_root("{ a ? 1 }@args: ({ a }: a) args");
+}
+
+// The field reported missing isn't listed as available.
+diagnostic_msg!(
+    optional_field_missing_not_available,
+    "let /** type: r :: { a?: int, b: int } */ r = { b = 1; }; in ({ a, ... }: a) r",
+    not contains "fields: `a`"
+);
+
 // Multi-segment select: x.a.b where a exists but b doesn't.
 #[test]
 fn has_field_nested_missing() {

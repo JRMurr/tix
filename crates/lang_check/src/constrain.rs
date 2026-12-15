@@ -601,7 +601,12 @@ impl CheckCtx<'_> {
                 {
                     return Err(InferenceError::MissingField {
                         field: key.clone(),
-                        available: sub_attr.fields.keys().cloned().collect(),
+                        available: sub_attr
+                            .fields
+                            .keys()
+                            .filter(|k| *k != key)
+                            .cloned()
+                            .collect(),
                     });
                 }
                 Some(&sub_field) => pairs.push((sub_field, sup_field)),

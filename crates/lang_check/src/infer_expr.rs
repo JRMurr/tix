@@ -276,6 +276,15 @@ impl CheckCtx<'_> {
                         fields.insert(field_text, name_ty);
                     }
 
+                    // Through `@args`, a defaulted field reads as passed (Nix
+                    // throws if it wasn't): `args.name` is the field, and
+                    // callers must pass it.
+                    let passed = (param.is_some() && !optional.is_empty()).then(|| AttrSetTy {
+                        fields: fields.clone(),
+                        dyn_ty: None,
+                        open: pat.ellipsis,
+                        extras: Default::default(),
+                    });
                     let attr = self.alloc_concrete(Ty::AttrSet(AttrSetTy {
                         fields,
                         dyn_ty: None,
@@ -283,7 +292,16 @@ impl CheckCtx<'_> {
                         extras: lang_ty::Extras::new(optional, defaults),
                     }));
 
-                    if let Err(err) = self.constrain_equal(param_ty, attr) {
+                    let bound = match passed {
+                        Some(passed) => {
+                            let passed = self.alloc_concrete(Ty::AttrSet(passed));
+                            self.types.storage.record_equiv(param_ty, attr);
+                            self.constrain_at(passed, param_ty)
+                                .and_then(|()| self.constrain_at(param_ty, attr))
+                        }
+                        None => self.constrain_equal(param_ty, attr),
+                    };
+                    if let Err(err) = bound {
                         lambda_error.get_or_insert(err);
                     }
                 }

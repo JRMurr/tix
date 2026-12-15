@@ -452,9 +452,11 @@ impl CheckCtx<'_> {
                 }
                 (Presence::Absent, _) => continue,
                 (Presence::Optional, Presence::Required) if listed && sub.rest == Rest::Closed => {
+                    let mut available = present_names(sub);
+                    available.retain(|n| n != name);
                     return Err(InferenceError::MissingField {
                         field: name.clone(),
-                        available: present_names(sub),
+                        available,
                     });
                 }
                 (_, Presence::Absent) if listed => {
