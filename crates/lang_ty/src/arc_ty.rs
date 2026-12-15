@@ -325,7 +325,7 @@ impl DisplayConfig {
 impl OutputTy {
     /// Apply `f` to every direct child TyRef, producing a new OutputTy with the
     /// same variant structure.
-    pub(crate) fn map_children(&self, f: &mut impl FnMut(TyRef) -> TyRef) -> OutputTy {
+    pub fn map_children(&self, f: &mut impl FnMut(TyRef) -> TyRef) -> OutputTy {
         let mut out = self.clone();
         out.for_each_child_mut(&mut |child| *child = f(*child));
         out

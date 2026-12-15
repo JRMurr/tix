@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{AttrSetTy, OutputTy, PrimitiveTy, TyRef, TypeArena};
+use crate::{AttrSetTy, KeyOp, MapMods, OutputTy, PrimitiveTy, TyRef, TypeArena};
 use smol_str::SmolStr;
 
 #[derive(Debug, Clone, Copy)]
@@ -32,12 +32,23 @@ pub enum RawTy {
     Primitive(PrimitiveTy),
     StrLit(SmolStr),
     List(Box<RawTy>),
-    Lambda { param: Box<RawTy>, body: Box<RawTy> },
+    Lambda {
+        param: Box<RawTy>,
+        body: Box<RawTy>,
+    },
     AttrSet(BTreeMap<SmolStr, RawTy>),
     Union(Vec<RawTy>),
     Intersection(Vec<RawTy>),
     Named(SmolStr, Box<RawTy>),
     Neg(Box<RawTy>),
+    /// Predicate body: meaningful only as a `Lambda` body (`a -> a is T`).
+    Pred(Box<RawTy>),
+    Map {
+        src: Box<RawTy>,
+        mapper: Box<RawTy>,
+        mods: MapMods,
+    },
+    KeyOp(KeyOp<Box<RawTy>>),
     Bottom,
     Top,
 }
@@ -47,20 +58,35 @@ pub enum RawTy {
 // ==============================================================================
 
 impl RawTy {
-    /// Generic tree traversal: returns true if any node matches `pred`.
-    fn any_node(&self, pred: &impl Fn(&RawTy) -> bool) -> bool {
-        if pred(self) {
-            return true;
-        }
+    /// Direct children, in display order.
+    pub fn children(&self) -> Vec<&RawTy> {
         match self {
-            RawTy::List(inner) | RawTy::Neg(inner) | RawTy::Named(_, inner) => inner.any_node(pred),
-            RawTy::Lambda { param, body } => param.any_node(pred) || body.any_node(pred),
-            RawTy::AttrSet(fields) => fields.values().any(|v| v.any_node(pred)),
-            RawTy::Union(members) | RawTy::Intersection(members) => {
-                members.iter().any(|m| m.any_node(pred))
+            RawTy::List(inner)
+            | RawTy::Neg(inner)
+            | RawTy::Named(_, inner)
+            | RawTy::Pred(inner) => {
+                vec![inner]
             }
-            _ => false,
+            RawTy::Lambda { param, body } => vec![param, body],
+            RawTy::AttrSet(fields) => fields.values().collect(),
+            RawTy::Union(members) | RawTy::Intersection(members) => members.iter().collect(),
+            RawTy::Map { src, mapper, .. } => vec![src, mapper],
+            RawTy::KeyOp(op) => op.args().map(|arg| &**arg).collect(),
+            RawTy::TyVar(_)
+            | RawTy::Primitive(_)
+            | RawTy::StrLit(_)
+            | RawTy::Bottom
+            | RawTy::Top => vec![],
         }
+    }
+
+    /// Generic tree traversal: returns true if any node matches `pred`.
+    pub fn any_node(&self, pred: &impl Fn(&RawTy) -> bool) -> bool {
+        pred(self) || self.children().into_iter().any(|c| c.any_node(pred))
+    }
+
+    pub fn contains_pred_map_or_key_op(&self) -> bool {
+        self.any_node(&|ty| matches!(ty, RawTy::Pred(_) | RawTy::Map { .. } | RawTy::KeyOp(_)))
     }
 
     pub fn contains_intersection(&self) -> bool {
@@ -176,22 +202,9 @@ impl RawTy {
                         vars.push(*v);
                     }
                 }
-                RawTy::Primitive(_) | RawTy::StrLit(_) | RawTy::Bottom | RawTy::Top => {}
-                RawTy::List(inner) | RawTy::Neg(inner) | RawTy::Named(_, inner) => {
-                    collect(inner, vars, seen)
-                }
-                RawTy::Lambda { param, body } => {
-                    collect(param, vars, seen);
-                    collect(body, vars, seen);
-                }
-                RawTy::AttrSet(fields) => {
-                    for v in fields.values() {
-                        collect(v, vars, seen);
-                    }
-                }
-                RawTy::Union(m) | RawTy::Intersection(m) => {
-                    for member in m {
-                        collect(member, vars, seen);
+                other => {
+                    for child in other.children() {
+                        collect(child, vars, seen);
                     }
                 }
             }
@@ -255,6 +268,13 @@ impl RawTy {
                 RawTy::Named(name.clone(), Box::new(inner.apply_subs(subs)))
             }
             RawTy::Neg(inner) => RawTy::Neg(Box::new(inner.apply_subs(subs))),
+            RawTy::Pred(inner) => RawTy::Pred(Box::new(inner.apply_subs(subs))),
+            RawTy::Map { src, mapper, mods } => RawTy::Map {
+                src: Box::new(src.apply_subs(subs)),
+                mapper: Box::new(mapper.apply_subs(subs)),
+                mods: *mods,
+            },
+            RawTy::KeyOp(op) => RawTy::KeyOp(op.map(|arg| Box::new(arg.apply_subs(subs)))),
             RawTy::Bottom => RawTy::Bottom,
             RawTy::Top => RawTy::Top,
         }
@@ -313,6 +333,23 @@ pub fn intern_raw(arena: &mut TypeArena, raw: &RawTy) -> TyRef {
         RawTy::Neg(inner) => {
             let inner = intern_raw(arena, inner);
             arena.intern(OutputTy::Neg(inner))
+        }
+        RawTy::Pred(inner) => {
+            let inner = intern_raw(arena, inner);
+            arena.intern(OutputTy::Pred(inner))
+        }
+        RawTy::Map { src, mapper, mods } => {
+            let src = intern_raw(arena, src);
+            let mapper = intern_raw(arena, mapper);
+            arena.intern(OutputTy::Map {
+                src,
+                mapper,
+                mods: *mods,
+            })
+        }
+        RawTy::KeyOp(op) => {
+            let op = op.map(|arg| intern_raw(arena, arg));
+            arena.intern(OutputTy::KeyOp(op))
         }
         RawTy::Bottom => arena.intern(OutputTy::Bottom),
         RawTy::Top => arena.intern(OutputTy::Top),
