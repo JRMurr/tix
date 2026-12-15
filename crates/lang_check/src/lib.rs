@@ -1121,6 +1121,9 @@ struct Diagnostics {
     /// with a best-effort type rather than abort. Collected alongside the
     /// normal errors at the end of inference.
     deferred_errors: Vec<LocatedError>,
+
+    /// `(record, field)` for each record found missing a required field.
+    missing_fields: FxHashSet<(TyId, smol_str::SmolStr)>,
 }
 
 /// Pattern defaults (`{ x ? d }`) and their definition-site checks.

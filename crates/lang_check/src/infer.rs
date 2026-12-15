@@ -1411,7 +1411,15 @@ impl CheckCtx<'_> {
                     // TODO: could constrain dyn_ty <: field_ty here.
                     Ok(false)
                 } else if !attr.open {
-                    // Closed attrset without the field.
+                    // Closed attrset without the field, unless reported as
+                    // the set flowed into the select.
+                    if self
+                        .diags
+                        .missing_fields
+                        .contains(&(hf.demand, hf.field.clone()))
+                    {
+                        return Ok(true);
+                    }
                     Err(InferenceError::MissingField {
                         field: hf.field.clone(),
                         available: attr.fields.keys().cloned().collect(),

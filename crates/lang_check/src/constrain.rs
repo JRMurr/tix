@@ -198,6 +198,9 @@ impl CheckCtx<'_> {
         if result.is_err() && self.is_atom(sub) && self.is_atom(sup) {
             self.types.constrain_cache.remove(&(sub, sup));
         }
+        if let Err(InferenceError::MissingField { field, .. }) = &result {
+            self.diags.missing_fields.insert((sup, field.clone()));
+        }
         result
     }
 

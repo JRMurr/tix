@@ -13066,6 +13066,25 @@ fn function_param_not_shown_from_use_sites() {
 
 /// A default that fails its definition-site check is reported once, not
 /// again at each call omitting the field.
+// A select whose missing field fails as its record flows in is not
+// reported again by the deferred field check.
+#[test]
+fn missing_select_field_reported_once() {
+    let nix_src = indoc! {"
+        { f }:
+        let rs = [ { result = { wrong = 1; }; } ]; in
+        builtins.filter (x: f x.result.right) rs
+    "};
+    let result = crate::CheckBuilder::from_source(
+        nix_src,
+        Arc::new(TypeAliasRegistry::default()),
+        HashMap::default(),
+        Arc::default(),
+    )
+    .run();
+    assert_eq!(result.diagnostics.len(), 1, "{:#?}", result.diagnostics);
+}
+
 #[test]
 fn failed_default_reported_once() {
     let nix_src = indoc! {"

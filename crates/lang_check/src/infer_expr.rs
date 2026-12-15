@@ -480,6 +480,7 @@ impl CheckCtx<'_> {
                             .active
                             .push(super::PendingConstraint::HasField(PendingHasField {
                                 set_ty,
+                                demand: field_attr,
                                 field: opt_key,
                                 field_ty: value_ty,
                                 at_expr: self.current_expr,
@@ -1459,6 +1460,8 @@ pub struct PendingHasField {
     /// The attrset expression's type — typically a variable that may resolve
     /// to a concrete attrset.
     pub set_ty: TyId,
+    /// `{ field: field_ty, ... }`, the record the select constrains `set_ty` to.
+    pub demand: TyId,
     /// The field that must be present.
     pub field: SmolStr,
     /// The expected field type (fresh variable created at the Select site).
