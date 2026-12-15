@@ -29,7 +29,7 @@ cba71fb435c98150  overload.nix.json
 51d3446c6685f931  regress/bwrap_false_positive/bwrap.nix.json
 ce38e86412e05d9e  regress/bwrap_false_positive/network.nix.json
 c9ada0e676642d40  regress/narrow_null_guard.nix.json
-cbe4ff1b39a5b0c6  regress/null_default_call.nix.json
+55716bd3cb10071e  regress/null_default_call.nix.json
 c7ad5f88bbd94823  regress/null_default_lib.nix.json
 8889e14c20a0db6d  regress/null_interp_call.nix.json
 57d28d3e332bba3e  regress/null_interp_lib.nix.json
