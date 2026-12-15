@@ -1342,8 +1342,8 @@ impl Signature {
         // Members tied on shape differ only in vars; now that vars are
         // numbered, order those ties too. Renumbering can reorder them again,
         // so repeat until stable.
-        // TODO: ties whose vars first appear inside the tied members (e.g.
-        // `[a] | [b]` with `a`, `b` used asymmetrically later) can still settle
+        // TODO: vars colour refinement cannot tell apart without being
+        // interchangeable (rare, regular structures) can still settle
         // differently per input order; fixing that needs canonical labeling.
         for _ in 0..MAX_TIE_ROUNDS {
             let next = canonical_round(&current, SetOpOrder::ShapeThenVars);
@@ -1449,7 +1449,8 @@ fn canonical_pass(
     let mut state = CanonState {
         target,
         order,
-        colors: var_colors(source, ty),
+        root: (source, ty),
+        colors: None,
         copied: FxHashMap::default(),
         shape: FxHashMap::default(),
         var_orders: FxHashMap::default(),
@@ -1461,8 +1462,11 @@ fn canonical_pass(
 struct CanonState<'a> {
     target: &'a mut TypeArena,
     order: SetOpOrder,
-    /// Copying keeps var indices, so colors from the source apply.
-    colors: VarColors,
+    /// The type being copied, for its colors.
+    root: (&'a TypeArena, TyRef),
+    /// Copying keeps var indices, so colors from the source apply. Computed
+    /// at the first set op: only their members are sorted by color.
+    colors: Option<VarColors>,
     copied: FxHashMap<NodeKey, TyRef>,
     shape: FxHashMap<NodeKey, u64>,
     /// Memos over `target`, whose only `Extern`s are into signatures.
@@ -1527,8 +1531,14 @@ impl CanonState<'_> {
 
     /// Structure with vars by color.
     fn shape_key(&mut self, member: TyRef) -> u64 {
-        let colored = VarHash::Colored(&self.colors);
-        structural_hash(self.target, member, colored, &mut self.shape)
+        let (source, root) = self.root;
+        let colors = self.colors.get_or_insert_with(|| var_colors(source, root));
+        structural_hash(
+            self.target,
+            member,
+            VarHash::Colored(colors),
+            &mut self.shape,
+        )
     }
 
     /// Tie-break for equal shapes: var order, then a by-index hash for
@@ -1594,61 +1604,202 @@ enum VarHash<'a> {
 /// Var index → color, see [`var_colors`].
 type VarColors = FxHashMap<u32, u64>;
 
-/// Color each var by the multiset of contexts it occurs in: parent kind plus
-/// edge label (lambda side, field name), but not set-op member position. So
-/// `a` and `b` in `a | b | [a]` differ, independent of member order and
-/// numbering. One round of colour refinement; vars it cannot tell apart are
-/// left to [`SetOpOrder::ShapeThenVars`].
+/// Color each var by colour refinement over the type graph, blind to var
+/// numbering and set-op member order. Every node starts with its own label
+/// (kind and payload; all vars alike), then repeatedly folds in the colors of
+/// its children and parents, each with its edge label (lambda side, field
+/// name), until no class splits. So `a` and `b` in `[a] | [b] | (null -> [a])`
+/// differ: only `[a]` is a lambda body. Vars it cannot tell apart are left to
+/// [`SetOpOrder::ShapeThenVars`].
 fn var_colors(arena: &TypeArena, root: TyRef) -> VarColors {
-    let mut contexts: FxHashMap<u32, Vec<u64>> = FxHashMap::default();
-    let mut visited = FxHashSet::default();
-    collect_var_contexts(arena, root, 0, &mut contexts, &mut visited);
-
-    contexts
-        .into_iter()
-        .map(|(var, mut seen_in)| {
-            use std::hash::{Hash, Hasher};
-            seen_in.sort_unstable();
-            let mut hasher = rustc_hash::FxHasher::default();
-            seen_in.hash(&mut hasher);
-            (var, hasher.finish())
-        })
+    let graph = ColorGraph::build(arena, root);
+    let colors = graph.refine();
+    graph
+        .vars
+        .iter()
+        .map(|(&var, &node)| (var, colors[node]))
         .collect()
 }
 
-fn collect_var_contexts(
-    arena: &TypeArena,
-    ty: TyRef,
-    context: u64,
-    contexts: &mut FxHashMap<u32, Vec<u64>>,
-    visited: &mut FxHashSet<NodeKey>,
-) {
+/// The type as a graph for [`var_colors`]: a node per var (by index) and per
+/// distinct subterm, set-op members unordered, so `a | b` and `b | a` are one
+/// node. Non-signature `Extern`s are transparent; signature ones are leaves.
+#[derive(Default)]
+struct ColorGraph {
+    labels: Vec<u64>,
+    /// Children with edge labels.
+    children: Vec<Vec<(u64, usize)>>,
+    vars: FxHashMap<u32, usize>,
+    /// Node ids by label and children, hashed by `graph_node_hash`.
+    interned: HashTable<usize>,
+    built: FxHashMap<NodeKey, usize>,
+}
+
+impl ColorGraph {
+    fn build(arena: &TypeArena, root: TyRef) -> Self {
+        let mut graph = Self::default();
+        graph.node(arena, root);
+        graph
+    }
+
+    fn node(&mut self, arena: &TypeArena, ty: TyRef) -> usize {
+        let key = node_key(arena, ty);
+        if let Some(&id) = self.built.get(&key) {
+            return id;
+        }
+
+        let node = &arena[ty];
+        let id = match node {
+            OutputTy::Extern(owned) if !owned.in_signature() => self.node(&owned.arena, owned.root),
+            OutputTy::TyVar(var) => match self.vars.get(var) {
+                Some(&id) => id,
+                None => {
+                    let id = self.add(node_label(node), Vec::new());
+                    self.vars.insert(*var, id);
+                    id
+                }
+            },
+            _ => {
+                let mut children: Vec<(u64, usize)> = edges(node)
+                    .into_iter()
+                    .map(|(edge, child)| {
+                        (edge, crate::stack::with_stack(|| self.node(arena, child)))
+                    })
+                    .collect();
+                if matches!(node, OutputTy::Union(_) | OutputTy::Intersection(_)) {
+                    children.sort_unstable();
+                }
+                self.intern(node_label(node), children)
+            }
+        };
+
+        self.built.insert(key, id);
+        id
+    }
+
+    fn intern(&mut self, label: u64, children: Vec<(u64, usize)>) -> usize {
+        let hash = graph_node_hash(label, &children);
+        let (labels, nodes) = (&self.labels, &self.children);
+        if let Some(&id) = self
+            .interned
+            .find(hash, |&id| labels[id] == label && nodes[id] == children)
+        {
+            return id;
+        }
+
+        let id = self.add(label, children);
+        let (labels, nodes) = (&self.labels, &self.children);
+        self.interned
+            .insert_unique(hash, id, |&id| graph_node_hash(labels[id], &nodes[id]));
+        id
+    }
+
+    fn add(&mut self, label: u64, children: Vec<(u64, usize)>) -> usize {
+        self.labels.push(label);
+        self.children.push(children);
+        self.labels.len() - 1
+    }
+
+    /// Colour refinement until no class splits, or every var has a class of
+    /// its own (only var colors are used). Each round that changes anything
+    /// splits a class, so there are at most as many as nodes.
+    fn refine(&self) -> Vec<u64> {
+        use std::hash::{Hash, Hasher};
+
+        let mut parents: Vec<Vec<(u64, usize)>> = vec![Vec::new(); self.labels.len()];
+        for (parent, children) in self.children.iter().enumerate() {
+            for &(edge, child) in children {
+                parents[child].push((edge, parent));
+            }
+        }
+
+        let mut colors = self.labels.clone();
+        let mut classes = count_classes(&colors);
+        let mut seen: Vec<(u64, u64)> = Vec::new();
+        for _ in 0..self.labels.len() {
+            if self.vars_apart(&colors) {
+                break;
+            }
+
+            let mut refined = Vec::with_capacity(colors.len());
+            for node in 0..colors.len() {
+                let mut hasher = rustc_hash::FxHasher::default();
+                colors[node].hash(&mut hasher);
+                for links in [&self.children[node], &parents[node]] {
+                    seen.clear();
+                    seen.extend(links.iter().map(|&(edge, n)| (edge, colors[n])));
+                    seen.sort_unstable();
+                    seen.hash(&mut hasher);
+                }
+                refined.push(hasher.finish());
+            }
+
+            let refined_classes = count_classes(&refined);
+            if refined_classes == classes {
+                break;
+            }
+            colors = refined;
+            classes = refined_classes;
+        }
+        colors
+    }
+
+    fn vars_apart(&self, colors: &[u64]) -> bool {
+        let distinct: FxHashSet<u64> = self.vars.values().map(|&node| colors[node]).collect();
+        distinct.len() == self.vars.len()
+    }
+}
+
+fn graph_node_hash(label: u64, children: &[(u64, usize)]) -> u64 {
     use std::hash::{Hash, Hasher};
 
-    let node = &arena[ty];
+    let mut hasher = rustc_hash::FxHasher::default();
+    label.hash(&mut hasher);
+    children.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn count_classes(colors: &[u64]) -> usize {
+    colors.iter().collect::<FxHashSet<_>>().len()
+}
+
+/// A node's kind and payload for [`ColorGraph`], without its children and
+/// blind to var indices. Signature `Extern`s (imports) are all alike: hashing
+/// their targets would cost a walk of every import per signature.
+fn node_label(node: &OutputTy) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = rustc_hash::FxHasher::default();
+    std::mem::discriminant(node).hash(&mut hasher);
     match node {
-        // Kept as is, with its own vars.
-        OutputTy::Extern(owned) if owned.in_signature() => return,
-        OutputTy::Extern(owned) => {
-            return collect_var_contexts(&owned.arena, owned.root, context, contexts, visited);
+        OutputTy::Primitive(prim) => prim.hash(&mut hasher),
+        OutputTy::StrLit(text) => text.hash(&mut hasher),
+        OutputTy::Named(name, _) => name.hash(&mut hasher),
+        OutputTy::AttrSet(attr) => {
+            attr.open.hash(&mut hasher);
+            attr.optional_fields().hash(&mut hasher);
         }
-        OutputTy::TyVar(var) => {
-            contexts.entry(*var).or_default().push(context);
-            return;
+        OutputTy::Map { mods, .. } => mods.hash(&mut hasher),
+        OutputTy::KeyOp(op) => {
+            op.keyword().hash(&mut hasher);
+            op.key_set().hash(&mut hasher);
         }
         _ => {}
     }
-    if !visited.insert(node_key(arena, ty)) {
-        return;
-    }
+    hasher.finish()
+}
 
-    let edge = |label: &dyn Fn(&mut rustc_hash::FxHasher)| {
+/// A node's children with edge labels: lambda side, field name, and so on.
+/// Set-op members and other single-role children share one label.
+fn edges(node: &OutputTy) -> Vec<(u64, TyRef)> {
+    use std::hash::{Hash, Hasher};
+
+    let label = |label: &dyn Fn(&mut rustc_hash::FxHasher)| {
         let mut hasher = rustc_hash::FxHasher::default();
-        std::mem::discriminant(node).hash(&mut hasher);
         label(&mut hasher);
         hasher.finish()
     };
-    let mut children: Vec<(TyRef, u64)> = Vec::new();
+    let mut edges = Vec::new();
     match node {
         OutputTy::Lambda { param, body }
         | OutputTy::Map {
@@ -1656,35 +1807,31 @@ fn collect_var_contexts(
             mapper: body,
             ..
         } => {
-            children.push((*param, edge(&|h| 0u8.hash(h))));
-            children.push((*body, edge(&|h| 1u8.hash(h))));
+            edges.push((label(&|h| 0u8.hash(h)), *param));
+            edges.push((label(&|h| 1u8.hash(h)), *body));
         }
         OutputTy::AttrSet(attr) => {
             for (name, &field) in &attr.fields {
-                children.push((field, edge(&|h| Some(name).hash(h))));
+                edges.push((label(&|h| Some(name).hash(h)), field));
             }
             if let Some(dyn_ty) = attr.dyn_ty {
-                children.push((dyn_ty, edge(&|h| None::<&smol_str::SmolStr>.hash(h))));
+                edges.push((label(&|h| None::<&smol_str::SmolStr>.hash(h)), dyn_ty));
             }
             for (name, &default) in attr.defaults() {
-                children.push((default, edge(&|h| (name, "default").hash(h))));
+                edges.push((label(&|h| (name, "default").hash(h)), default));
             }
         }
-        OutputTy::Named(name, inner) => children.push((*inner, edge(&|h| name.hash(h)))),
         OutputTy::KeyOp(op) => {
             for (i, &arg) in op.args().enumerate() {
-                children.push((arg, edge(&|h| i.hash(h))));
+                edges.push((label(&|h| i.hash(h)), arg));
             }
         }
         _ => {
-            let unlabeled = edge(&|_| {});
-            node.for_each_child(&mut |child| children.push((child, unlabeled)));
+            let unlabeled = label(&|_| {});
+            node.for_each_child(&mut |child| edges.push((unlabeled, child)));
         }
     }
-
-    for (child, context) in children {
-        crate::stack::with_stack(|| collect_var_contexts(arena, child, context, contexts, visited));
-    }
+    edges
 }
 
 /// A node identified across arenas: its arena's address plus its index.
@@ -1756,8 +1903,17 @@ fn structural_hash(
     // matching the pairing `structurally_eq_inner` compares.
     let mut children = Vec::new();
     node.for_each_child(&mut |child| children.push(child));
-    for child in children {
-        crate::stack::with_stack(|| structural_hash(arena, child, vars, memo)).hash(&mut hasher);
+    let mut child_hash =
+        |child| crate::stack::with_stack(|| structural_hash(arena, child, vars, memo));
+    // Colors are blind to member order, so set-op members hash as a multiset.
+    if let (VarHash::Colored(_), OutputTy::Union(_) | OutputTy::Intersection(_)) = (vars, node) {
+        let mut member_hashes: Vec<u64> = children.into_iter().map(child_hash).collect();
+        member_hashes.sort_unstable();
+        member_hashes.hash(&mut hasher);
+    } else {
+        for child in children {
+            child_hash(child).hash(&mut hasher);
+        }
     }
 
     let result = hasher.finish();
@@ -2742,6 +2898,118 @@ mod hegel_tests {
         assert_same(
             &Signature::new(&owned(&raw)),
             &Signature::new(&owned(&shuffled)),
+        );
+    }
+
+    use crate::raw_ty::RawTy;
+
+    /// Each pair is one type with its set-op members in two orders.
+    fn assert_order_invariant(a: RawTy, b: RawTy) {
+        assert_same(&Signature::new(&owned(&a)), &Signature::new(&owned(&b)));
+    }
+
+    fn var(n: u32) -> RawTy {
+        RawTy::TyVar(n)
+    }
+
+    fn prim(p: PrimitiveTy) -> RawTy {
+        RawTy::Primitive(p)
+    }
+
+    fn lambda(param: RawTy, body: RawTy) -> RawTy {
+        RawTy::Lambda {
+            param: Box::new(param),
+            body: Box::new(body),
+        }
+    }
+
+    fn list(inner: RawTy) -> RawTy {
+        RawTy::List(Box::new(inner))
+    }
+
+    /// `(null -> a) | (bool -> b) | null | (null | a | b)`: `a` and `b`
+    /// occur in the same kinds of places; only the lambdas around them tell
+    /// them apart.
+    #[test]
+    fn signature_orders_vars_told_apart_by_their_context() {
+        let null = || prim(PrimitiveTy::Null);
+        let ty = |inner: [RawTy; 3]| {
+            RawTy::Union(vec![
+                lambda(null(), var(1)),
+                lambda(prim(PrimitiveTy::Bool), var(2)),
+                null(),
+                RawTy::Union(inner.to_vec()),
+            ])
+        };
+        assert_order_invariant(ty([null(), var(1), var(2)]), ty([var(2), var(1), null()]));
+    }
+
+    /// `([x] | [y]) -> x -> y -> z`: `x` and `y` differ only by which
+    /// curried param they are.
+    #[test]
+    fn signature_orders_tied_members_by_later_use() {
+        let ty = |swap: bool| {
+            let mut members = vec![list(var(1)), list(var(2))];
+            if swap {
+                members.reverse();
+            }
+            lambda(
+                RawTy::Union(members),
+                lambda(var(1), lambda(var(2), var(3))),
+            )
+        };
+        assert_order_invariant(ty(false), ty(true));
+    }
+
+    /// `[a] | [b] | (null -> [a])`: only `[a]` is also a lambda body, two
+    /// levels above `a`.
+    #[test]
+    fn signature_orders_vars_told_apart_by_distant_context() {
+        let ty = |swap: bool| {
+            let (first, second) = if swap { (2, 1) } else { (1, 2) };
+            RawTy::Union(vec![
+                list(var(first)),
+                list(var(second)),
+                lambda(prim(PrimitiveTy::Null), list(var(1))),
+            ])
+        };
+        assert_order_invariant(ty(false), ty(true));
+    }
+
+    /// `{ x: a | b, y: [a] } | [b]`: `a | b` ties `a` and `b`; their lists
+    /// sit in different places.
+    #[test]
+    fn signature_orders_vars_told_apart_by_their_lists() {
+        let ty = |swap: bool| {
+            let members = if swap {
+                vec![var(2), var(1)]
+            } else {
+                vec![var(1), var(2)]
+            };
+            let fields = [("x", RawTy::Union(members)), ("y", list(var(1)))]
+                .into_iter()
+                .map(|(name, ty)| (name.into(), ty))
+                .collect();
+            RawTy::Union(vec![RawTy::AttrSet(fields), list(var(2))])
+        };
+        assert_order_invariant(ty(false), ty(true));
+    }
+
+    /// Nested intersections whose members tie `a` and `b`.
+    #[test]
+    fn signature_orders_nested_set_op_members() {
+        let null = || prim(PrimitiveTy::Null);
+        assert_order_invariant(
+            RawTy::Intersection(vec![
+                RawTy::Intersection(vec![var(1), null(), prim(PrimitiveTy::Bool), var(2)]),
+                var(1),
+                RawTy::Intersection(vec![null(), var(2)]),
+            ]),
+            RawTy::Intersection(vec![
+                RawTy::Intersection(vec![null(), var(2)]),
+                var(1),
+                RawTy::Intersection(vec![var(2), prim(PrimitiveTy::Bool), null(), var(1)]),
+            ]),
         );
     }
 
