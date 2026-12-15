@@ -33,15 +33,17 @@ same head merge:
 | `[A] ∨ [B]` | `[A ∨ B]` |
 | `(A → B) ∨ (C → D)` | `(A ∧ C) → (B ∨ D)` |
 | `{f: A, g: B} ∨ {f: C}` (closed) | `{f: A ∨ C, g?: B}` |
-| `{f: A, ...} ∨ {g: B}` | `{f?: A, g?: B, ...}` |
+| `{f: A, ...} ∨ {g: B}` | `{f?: A, ...}` (the open member admits any `g`) |
 
 Record merge: a field's type is the union of its types in the members that
 have it. It is required iff required in every member. The result is open iff
-any member is open; a field an open member doesn't mention keeps its type
-but becomes optional.
+any member is open; a field an open member doesn't mention is `⊤` there, so
+it folds into the open rest.
 
-**Tag heads.** Two records whose field `f` has disjoint literal types
-(`type: "a"` vs `type: "b"`) don't merge. `S <: R1 ∨ R2` routes by `S.f`:
+**Tag heads.** A record's tag is its first (by name) required field typed
+by exactly one string literal. Records merge only when their tags are equal;
+tagged and untagged records never merge (a rule based on disjointness alone
+depends on member order). `S <: R1 ∨ R2` routes by `S.f`:
 - a known literal picks its member;
 - an unknown discriminant (a variable) checks against the merged record:
   weaker, so never a false error.
@@ -59,13 +61,22 @@ but becomes optional.
 Overload sets keep `(int → int) ∧ (string → string)` annotations useful.
 Applying one is an overload-resolution constraint (see "Overloads").
 
+### Top and bottom
+
+Inference needs real `⊤`/`⊥` types (`Ty::Top`, `Ty::Bottom`, interned once):
+`[int] ∨ [¬int]` is `[⊤]`, a closed record lacking a required field is `⊥`,
+and `x ? f` narrows with `¬{f: ⊤, ...}`. Constrain: `⊥ <: x`, `x <: ⊤`;
+extrude passes them through; collect maps them to `OutputTy::Top/Bottom`.
+
 ### Negation
 
 Negation stays on atoms after De Morgan, as today, plus:
 - `¬{f: ⊤}`: records that lack `f` (field presence *absent*).
 - `S ∧ ¬N` for structural `S`, `N` of the same head is empty iff `S <: N`.
 - `S ∧ ¬N1 ∧ … ∧ ¬Nk` (same head) is empty iff `S <: N1 ∨ … ∨ Nk`, which is
-  the merged `N` (or tag-routed).
+  the merged `N` (or tag-routed). So `¬N1 ∧ ¬N2` is stored as
+  `¬merge(N1, N2)`: exact under the merge axiom, coarser than set-theoretic
+  semantics (`¬[int] ∧ ¬[string] = ¬[int ∨ string]`).
 
 ## Normal form
 
