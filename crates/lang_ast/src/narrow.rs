@@ -46,10 +46,16 @@ pub enum NarrowPredicate {
     NotHasField(SmolStr),
     /// The variable is known to be an attrset (from `isAttrs x`).
     IsAttrSet,
+    /// The variable is known to NOT be an attrset.
+    IsNotAttrSet,
     /// The variable is known to be a list (from `isList x`).
     IsList,
+    /// The variable is known to NOT be a list.
+    IsNotList,
     /// The variable is known to be a function (from `isFunction x`).
     IsFunction,
+    /// The variable is known to NOT be a function.
+    IsNotFunction,
     /// `fun x` with a callee the syntax says nothing about. If `fun`'s type
     /// turns out to be a predicate (`a -> a is T`), the variable is a `T`
     /// where the call holds and not a `T` where it fails. Resolved during
@@ -124,13 +130,24 @@ const TYPE_PREDICATES: &[(&str, PrimitiveTy)] = &[
     ("isPath", PrimitiveTy::Path),
 ];
 
-/// Compound-type predicates: isAttrs, isList, isFunction.
-/// Only the then-branch gets narrowing — negating compound types (¬{..}) is
-/// not yet supported in the solver.
-const COMPOUND_PREDICATES: &[(&str, NarrowPredicate)] = &[
-    ("isAttrs", NarrowPredicate::IsAttrSet),
-    ("isList", NarrowPredicate::IsList),
-    ("isFunction", NarrowPredicate::IsFunction),
+/// Compound-type predicates: isAttrs, isList, isFunction, with the
+/// then-branch and else-branch narrowing.
+const COMPOUND_PREDICATES: &[(&str, NarrowPredicate, NarrowPredicate)] = &[
+    (
+        "isAttrs",
+        NarrowPredicate::IsAttrSet,
+        NarrowPredicate::IsNotAttrSet,
+    ),
+    (
+        "isList",
+        NarrowPredicate::IsList,
+        NarrowPredicate::IsNotList,
+    ),
+    (
+        "isFunction",
+        NarrowPredicate::IsFunction,
+        NarrowPredicate::IsNotFunction,
+    ),
 ];
 
 /// The test a builtin `is*` function performs on its argument:
@@ -144,8 +161,8 @@ pub fn builtin_type_test(builtin: &str) -> Option<NarrowPredicate> {
     on_primitive.or_else(|| {
         COMPOUND_PREDICATES
             .iter()
-            .find(|(name, _)| *name == builtin)
-            .map(|(_, test)| test.clone())
+            .find(|(name, ..)| *name == builtin)
+            .map(|(_, test, _)| test.clone())
     })
 }
 
@@ -166,14 +183,17 @@ fn narrow_info_for_predicate(leaf_name: &str, narrowed_var: NameId) -> Option<Na
             });
         }
     }
-    for &(pred_name, ref pred) in COMPOUND_PREDICATES {
-        if leaf_name == pred_name {
+    for (pred_name, holds, fails) in COMPOUND_PREDICATES {
+        if leaf_name == *pred_name {
             return Some(NarrowInfo {
                 then_branch: vec![NarrowBinding {
                     name: narrowed_var,
-                    predicate: pred.clone(),
+                    predicate: holds.clone(),
                 }],
-                else_branch: vec![],
+                else_branch: vec![NarrowBinding {
+                    name: narrowed_var,
+                    predicate: fails.clone(),
+                }],
             });
         }
     }
@@ -565,8 +585,7 @@ pub fn predicate_shape(
 /// Read a leaf condition's narrowing as an exact test on `param`.
 ///
 /// Exact means the else-branch is the negation of the then-branch
-/// (`IsType`/`IsNotType`, `HasField`/`NotHasField`), or is empty only
-/// because the negation of a compound type is not representable.
+/// (`IsType`/`IsNotType`, `HasField`/`NotHasField`, `IsList`/`IsNotList`).
 fn exact_test(info: &NarrowInfo, param: NameId) -> Option<PredShape> {
     use NarrowPredicate::*;
 
@@ -577,12 +596,11 @@ fn exact_test(info: &NarrowInfo, param: NameId) -> Option<PredShape> {
     let test = |predicate| PredShape::Test(predicate);
 
     let holds = predicate_on_param(&info.then_branch)?;
-    if info.else_branch.is_empty() {
-        return matches!(holds, IsAttrSet | IsList | IsFunction).then(|| test(holds));
-    }
-
     match (holds, predicate_on_param(&info.else_branch)?) {
         (IsType(a), IsNotType(b)) if a == b => Some(test(IsType(a))),
+        (IsAttrSet, IsNotAttrSet) => Some(test(IsAttrSet)),
+        (IsList, IsNotList) => Some(test(IsList)),
+        (IsFunction, IsNotFunction) => Some(test(IsFunction)),
         (IsStrLit(a), IsNotStrLit(b)) if a == b => Some(test(IsStrLit(a))),
         (HasField(a), NotHasField(b)) if a == b => Some(test(HasField(a))),
         // `v != "lit"`
@@ -932,7 +950,7 @@ fn callee_leaf_name(module: &Mod, fun: ExprId) -> Option<SmolStr> {
 /// Whether `name` is one of the recognized narrowing predicates.
 fn is_predicate_name(name: &str) -> bool {
     TYPE_PREDICATES.iter().any(|&(n, _)| n == name)
-        || COMPOUND_PREDICATES.iter().any(|(n, _)| *n == name)
+        || COMPOUND_PREDICATES.iter().any(|(n, ..)| *n == name)
 }
 
 /// Resolve the builtin name `expr` refers to, if any: a direct builtin
@@ -1497,44 +1515,43 @@ mod tests {
     }
 
     // ==================================================================
-    // Group 8: Compound type predicates (then-only)
+    // Group 8: Compound type predicates
     // ==================================================================
 
-    #[test]
-    fn is_attrs_then_only() {
-        let (info, module) = analyze("x: if builtins.isAttrs x then x else x");
+    #[track_caller]
+    fn assert_compound(src: &str, holds: NarrowPredicate, fails: NarrowPredicate) {
+        let (info, module) = analyze(src);
         assert_eq!(info.then_branch.len(), 1);
-        assert_binding(
-            &info.then_branch[0],
-            &module,
-            "x",
-            &NarrowPredicate::IsAttrSet,
-        );
-        assert!(
-            info.else_branch.is_empty(),
-            "negating compound types is not supported"
+        assert_binding(&info.then_branch[0], &module, "x", &holds);
+        assert_eq!(info.else_branch.len(), 1);
+        assert_binding(&info.else_branch[0], &module, "x", &fails);
+    }
+
+    #[test]
+    fn is_attrs_both_branches() {
+        assert_compound(
+            "x: if builtins.isAttrs x then x else x",
+            NarrowPredicate::IsAttrSet,
+            NarrowPredicate::IsNotAttrSet,
         );
     }
 
     #[test]
-    fn is_list_then_only() {
-        let (info, module) = analyze("x: if builtins.isList x then x else x");
-        assert_eq!(info.then_branch.len(), 1);
-        assert_binding(&info.then_branch[0], &module, "x", &NarrowPredicate::IsList);
-        assert!(info.else_branch.is_empty());
+    fn is_list_both_branches() {
+        assert_compound(
+            "x: if builtins.isList x then x else x",
+            NarrowPredicate::IsList,
+            NarrowPredicate::IsNotList,
+        );
     }
 
     #[test]
-    fn is_function_then_only() {
-        let (info, module) = analyze("x: if builtins.isFunction x then x else x");
-        assert_eq!(info.then_branch.len(), 1);
-        assert_binding(
-            &info.then_branch[0],
-            &module,
-            "x",
-            &NarrowPredicate::IsFunction,
+    fn is_function_both_branches() {
+        assert_compound(
+            "x: if builtins.isFunction x then x else x",
+            NarrowPredicate::IsFunction,
+            NarrowPredicate::IsNotFunction,
         );
-        assert!(info.else_branch.is_empty());
     }
 
     // ==================================================================

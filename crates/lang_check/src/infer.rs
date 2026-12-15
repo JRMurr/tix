@@ -492,7 +492,7 @@ impl CheckCtx<'_> {
             &Arc<rustc_hash::FxHashMap<smol_str::SmolStr, comment_parser::ParsedTy>>,
         >,
     ) -> Result<(), LocatedError> {
-        self.apply_type_annotation(name, name_ty)?;
+        self.apply_param_annotation(name, name_ty)?;
 
         let Some(ctx_args) = effective_context else {
             return Ok(());
@@ -566,16 +566,13 @@ impl CheckCtx<'_> {
             }
         };
 
-        // Named types flow through constrain_equal automatically.
-        if let Err(err) = self.constrain_equal(ty, name_slot) {
-            return (ty, Some(err));
+        if let Some(known_ty) = self.usable_annotation(name) {
+            return self.bind_annotated(name, known_ty, ty, name_slot);
         }
 
-        match self.apply_type_annotation(name, ty) {
-            Ok(Some(declared_pred)) => (declared_pred, None),
-            Ok(None) => (ty, None),
-            Err(err) => (ty, Some(err)),
-        }
+        // Named types flow through constrain_equal automatically.
+        let err = self.constrain_equal(ty, name_slot).err();
+        (ty, err)
     }
 
     /// Infer an SCC group, returning any errors that occurred. Cleanup (level
@@ -1908,6 +1905,12 @@ impl CheckCtx<'_> {
     /// preserves the alias name at usage sites.
     ///
     pub(crate) fn wrap_named_if_annotated(&mut self, name_slot: TyId, poly_ty: TyId) -> TyId {
+        if matches!(
+            self.types.storage.get(poly_ty),
+            TypeEntry::Concrete(Ty::Named(..))
+        ) {
+            return poly_ty;
+        }
         if let Some(v) = self.types.storage.get_var(name_slot) {
             for &lb in &v.lower_bounds.clone() {
                 if let TypeEntry::Concrete(Ty::Named(name, _)) = self.types.storage.get(lb) {

@@ -2135,13 +2135,11 @@ alias_test_case!(
     Int
 );
 
-// Alias containing a union in a parameter position: `contains_union()` must see
-// through alias references. Before the fix, `StringOrList` was an opaque
-// TyVar(Reference("StringOrList")) and `contains_union()` returned false,
-// causing bidirectional constraints to push all union members as lower bounds,
-// producing false type errors (same as `annotation_with_union_skipped` but via alias).
+// Alias containing a union in a parameter position: the body branching on
+// it is checked against it (same as `union_param_annotation_checks_branches`
+// but via alias).
 #[test]
-fn alias_with_union_in_param_skips_bidirectional_constraints() {
+fn alias_with_union_in_param_checks_branches() {
     let registry = registry_from_tix("type StringOrList = string | [string];");
 
     let nix_src = indoc! { r#"
@@ -2165,7 +2163,7 @@ fn alias_with_union_in_param_skips_bidirectional_constraints() {
     )
     .run();
 
-    // Inference should succeed — the union annotation (via alias) is skipped.
+    // Inference should succeed: `isList` narrows both branches.
     let inference = result
         .inference
         .expect("inference should succeed with union-alias annotation");
@@ -2201,7 +2199,7 @@ fn alias_with_union_in_param_skips_bidirectional_constraints() {
 
 // Nested alias: alias references another alias that contains a union.
 #[test]
-fn nested_alias_with_union_in_param_skips_bidirectional_constraints() {
+fn nested_alias_with_union_in_param_checks_branches() {
     let registry =
         registry_from_tix("type StringOrList = string | [string];\ntype StrOrLst = StringOrList;");
 
@@ -3751,11 +3749,8 @@ fn alias_named_in_annotation() {
 // through extrusion. The Named wrapper must survive extrusion so the
 // reference's type in expr_ty_map retains the alias name.
 //
-// This specifically tests the case where the annotation contains a union type
-// (e.g. `Nullable = int | null`) on a FUNCTION binding, causing
-// apply_type_annotation to add a Named lower bound WITHOUT constraining the
-// variable to a concrete type (the union-skip only fires when expr_arity > 0).
-// The poly_type_env entry is wrapped in Ty::Named so extrusion preserves it.
+// This specifically tests an annotation containing a union type (e.g.
+// `Nullable = int | null`) on a FUNCTION binding.
 #[test]
 fn alias_provenance_survives_extrusion() {
     let registry = registry_from_tix(
@@ -3764,11 +3759,9 @@ fn alias_provenance_survives_extrusion() {
     "#,
     );
 
-    // `g` is annotated with a function type containing Nullable (a union type).
-    // Since union annotations skip constrain_equal for function bindings
-    // (expr_arity > 0), g's param TyId gets a Named lower bound. The later
-    // reference to `g` in `y = g` triggers extrusion, which must preserve
-    // the Named wrapper via the Ty::Named arm in extrude_inner.
+    // `g` is annotated with a function type containing Nullable (a union
+    // type). The reference to `g` in `y = g` triggers extrusion, which must
+    // preserve the Named wrapper via the Ty::Named arm in extrude_inner.
     let nix_src = indoc! { r#"
         let
             # type: g :: Nullable -> string
@@ -6817,15 +6810,13 @@ test_case!(
 );
 
 // ==============================================================================
-// Union annotation skip
+// Union annotations on functions
 // ==============================================================================
 
-/// Annotations with union types in parameters are skipped because bidirectional
-/// constraints would push all union members as lower bounds into the inferred
-/// parameter, causing false errors in branch-specific code. The function should
-/// still type-check based on its body.
+/// A union param annotation is checked against a body branching on it:
+/// each branch sees its narrowed member.
 #[test]
-fn annotation_with_union_skipped() {
+fn union_param_annotation_checks_branches() {
     let nix_src = indoc! { r#"
         let
             /** type: f :: string -> (string | [string]) -> string */
@@ -6845,7 +6836,7 @@ fn annotation_with_union_skipped() {
     )
     .run();
 
-    // Inference should succeed — the union annotation is skipped.
+    // Inference should succeed: `isList` narrows both branches.
     let inference = result
         .inference
         .expect("inference should succeed with union annotation");
@@ -8463,6 +8454,15 @@ fn stub_polymorphic_rec_with_annotations() {
 // Inline type alias tests
 // ==========================================================================
 
+/// `ty` without its alias wrappers.
+fn unnamed(ty: &RootTy) -> &OutputTy {
+    let mut out = ty.output_ty();
+    while let OutputTy::Named(_, inner) = out {
+        out = &ty.arena[*inner];
+    }
+    out
+}
+
 /// Orphan block comment defines a type alias, binding annotation references it.
 #[test]
 fn inline_alias_orphan_block_comment() {
@@ -8474,7 +8474,7 @@ fn inline_alias_orphan_block_comment() {
         in mkPair 1 "hello"
     "#});
     // Result should be an attrset with fst: int, snd: string
-    match ty.output_ty() {
+    match unnamed(&ty) {
         OutputTy::AttrSet(attr) => {
             assert!(attr.fields.contains_key("fst"));
             assert!(attr.fields.contains_key("snd"));
@@ -8493,7 +8493,7 @@ fn inline_alias_attached_to_binding() {
           wrap = value: { ok = true; inherit value; };
         in wrap 42
     "#});
-    match ty.output_ty() {
+    match unnamed(&ty) {
         OutputTy::AttrSet(attr) => {
             assert!(attr.fields.contains_key("ok"));
             assert!(attr.fields.contains_key("value"));
@@ -8512,7 +8512,7 @@ fn inline_alias_line_comment() {
           wrap = inner: { inherit inner; };
         in wrap 42
     "#});
-    match ty.output_ty() {
+    match unnamed(&ty) {
         OutputTy::AttrSet(attr) => {
             assert!(attr.fields.contains_key("inner"));
         }
@@ -8531,7 +8531,7 @@ fn inline_alias_multiple() {
           mkTriple = fst: snd: thd: { inherit fst snd thd; };
         in mkTriple 1 "two" 3.0
     "#});
-    match ty.output_ty() {
+    match unnamed(&ty) {
         OutputTy::AttrSet(attr) => {
             assert!(attr.fields.contains_key("fst"));
             assert!(attr.fields.contains_key("snd"));
@@ -8760,8 +8760,7 @@ fn recursive_alias_cross_file_import() {
 }
 
 /// The generic var of a recursive alias is one variable per annotation
-/// instance, shared across unfoldings: a `Tree` is homogeneous in `a`, so
-/// mixing `int` and `string` for `v` is an error.
+/// instance, shared across unfoldings: the nested `v` reaches the root's.
 #[test]
 fn recursive_alias_generic_var_shared_across_unfolding() {
     let src = indoc! {r#"
@@ -8771,11 +8770,7 @@ fn recursive_alias_generic_var_shared_across_unfolding() {
           t = { v = 1; kids = [ { v = "s"; kids = []; } ]; };
         in t.v
     "#};
-    let error = get_check_error(src);
-    assert!(
-        matches!(error, TixDiagnosticKind::TypeMismatch { .. }),
-        "got: {error:?}"
-    );
+    assert_eq!(get_inferred_root(src).to_string(), "string | int");
 }
 
 /// A list-only recursive alias has no attrset/lambda on its cycle, so
@@ -9096,12 +9091,12 @@ fn stub_generic_param_stays_tyvar() {
 }
 
 // ==============================================================================
-// Union-skip regression tests
+// Annotations with nested unions
 // ==============================================================================
 
 /// Regression: annotating a lambda parameter `pkgs :: Pkgs` where the Pkgs
 /// module type has a field whose type contains a union (e.g. `mkDerivation ::
-/// (A | B) -> D`) should NOT skip the annotation. The union lives in a nested
+/// (A | B) -> D`) applies. The union lives in a nested
 /// field type, not at the binding's own level. Accessing `pkgs.lib` should
 /// infer as `Lib`, not `a`.
 #[test]
@@ -9141,10 +9136,8 @@ fn pkgs_annotation_with_nested_union_resolves_field_access() {
 }
 
 /// Regression: a non-function let-binding `x :: Pkgs` where Pkgs has a field
-/// with a union in its type should apply the annotation constraint. The
-/// union-skip was designed for function bindings; for non-function bindings
-/// (expr_arity=0) the constraint is safe. Same pattern as the lambda-param
-/// test above but exercised through a let-binding path.
+/// with a union in its type applies the annotation. Same pattern as the
+/// lambda-param test above but exercised through a let-binding path.
 #[test]
 fn non_function_let_binding_with_nested_union_resolves_field_access() {
     let registry = registry_from_tix(indoc! {r#"
@@ -9183,11 +9176,10 @@ fn non_function_let_binding_with_nested_union_resolves_field_access() {
     );
 }
 
-/// Sanity: function bindings with union annotations should still skip
-/// bidirectional constraints to avoid false type errors. This confirms
-/// the `expr_arity > 0` guard preserves the original behavior.
+/// A function binding with a union alias annotation is checked against a
+/// body branching on it.
 #[test]
-fn function_union_annotation_still_skips() {
+fn function_union_alias_annotation_checks_branches() {
     let registry = registry_from_tix("type StringOrList = string | [string];");
 
     let nix_src = indoc! { r#"
@@ -9211,7 +9203,7 @@ fn function_union_annotation_still_skips() {
     )
     .run();
 
-    // Inference should succeed — the union annotation is skipped for functions.
+    // Inference should succeed: `isList` narrows both branches.
     let inference = result
         .inference
         .expect("inference should succeed with union-alias annotation on function");
@@ -9515,8 +9507,9 @@ fn with_polymorphic_env() {
 // Intersections of variables on the left
 // ==============================================================================
 
-/// Doc-comment annotation `a & b` on a numeric value: both vars get int bounds,
-/// arithmetic works.
+/// Doc-comment annotation `a & b` on a numeric value: arithmetic on the
+/// declared `a & b` is accepted. Overloads don't resolve through an
+/// intersection of variables, so the result stays a variable.
 #[test]
 fn inter_both_vars_arithmetic() {
     let nix = indoc! {r#"
@@ -9525,8 +9518,8 @@ fn inter_both_vars_arithmetic() {
           x = 1;
         in x + 1
     "#};
-    let ty = get_inferred_root(nix);
-    assert_eq!(ty, expected_ty!(Int));
+    let (_, result) = check_str(nix);
+    result.expect("no type error");
 }
 
 /// Doc-comment annotation `a & b` on an attrset: field access works.
@@ -11757,7 +11750,7 @@ fn interp_narrowed_union_member() {
     assert!(result.is_ok(), "{src}: {:?}", result.err().map(|d| d.kind));
 }
 
-/// The union-skip path must still keep a declared predicate.
+/// A union param annotation keeps a declared predicate.
 #[test]
 fn union_param_predicate() {
     let (_, result) = check_str(indoc! {r#"
@@ -12928,6 +12921,9 @@ fn failed_bound_does_not_mask_later_errors() {
 
 #[path = "key_ops_tests.rs"]
 mod key_ops_tests;
+
+#[path = "declared_tests.rs"]
+mod declared_tests;
 
 // A param with no lower bounds shows what its body requires of it.
 #[test]

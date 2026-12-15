@@ -129,6 +129,7 @@ Nix source → [lang_ast::lower] Parse with rnix → Tix AST
 - **Two type representations**: `Ty<R, VarType>` during inference (includes `Neg`, `Inter`, `Union` for narrowing, `Named` for alias tracking); `OutputTy` after canonicalization (has Union/Intersection/Neg/Named).
 - **Named is fully transparent**: `Named(name, inner)` is semantically identical to `inner`. Constrain unwraps it, extrude re-wraps it, canonicalize converts it to `OutputTy::Named`. Alias names flow structurally through the type system — no side-channel needed.
 - **Set operations solve by normal forms**: `constrain` handles structural pairs itself; a constraint with `∧` on the left, `∨` on the right or `¬` becomes `nf(S) ∧ ¬nf(T)` in DNF (`nf/`), each conjunct emptied by isolating a variable (MLstruct) or checked per head (`solve.rs`). No member routing. See `docs/internal/bas-solver-design.md`.
+- **Annotations are declared types**: a binding checks `inferred <: declared` (`bind_annotated` in `annotations.rs`) and references see the declared type. Lambda params equate with theirs. Intersections of functions are display-only.
 - **Polarity-aware canonicalization**: positive positions expand to union of lower bounds; negative positions expand to intersection of upper bounds.
 - **Overload resolution is deferred**: operators like `+` and `*` are resolved after the SCC group is fully inferred.
 - **Recursive aliases tie the knot with a placeholder var**: `intern_alias_ref` hands back-references a fresh var and pins it to the finished `Named` (only when a List/Lambda/AttrSet guards the cycle; unguarded cycles degrade to `any`). Compaction can pin that var into a var-free cycle, so extrude has a placeholder for `Named` just like Lambda/AttrSet.
@@ -164,7 +165,7 @@ Tix extends SimpleSub with BAS (Boolean-Algebraic Subtyping): negation types (`N
 
 **Recognized guards (pattern-match on if-conditions):**
 - `builtins.isNull x`, `builtins.isString x`, `isInt`, `isFloat`, `isBool`, `isPath` → then: `α ∧ T`, else: `α ∧ ¬T`
-- `builtins.isAttrs x`, `isList x`, `isFunction x` → then-branch only (no `¬{..}` representation)
+- `builtins.isAttrs x`, `isList x`, `isFunction x` → then: `α ∧ {..}` / `[⊤]` / `⊥ → ⊤`, else: their negation
 - `x == null` / `null == x` → then: `α ∧ Null`, else: `α ∧ ¬Null`
 - `x == "lit"` / `"lit" == x` → then: `α ∧ "lit"`, else: `α ∧ ¬"lit"`
 - `x ? attr` / `builtins.hasAttr "attr" x` → then: `α ∧ {attr: ⊤, ...}`, else: `α ∧ ¬{attr: ⊤, ...}`

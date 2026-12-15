@@ -134,13 +134,17 @@ impl CheckCtx<'_> {
 
     /// `Map(src, mapper) <: sup` for a variable `src`: `src` gets `sup`'s
     /// field set as an upper bound, with a fresh β per field, and each mapped
-    /// β flows into `sup`'s field.
+    /// β flows into `sup`'s field. Under `Required`, `src` may omit any.
     pub(crate) fn constrain_map_attrset(
         &mut self,
-        src: TyId,
-        mapper: TyId,
+        map: MapTy,
         sup: &AttrSetTy<TyId>,
     ) -> Result<(), InferenceError> {
+        let MapTy { src, mapper, mods } = map;
+        let optional = match mods {
+            MapMods::AllRequired => sup.fields.keys().cloned().collect(),
+            _ => sup.optional_fields().clone(),
+        };
         let src_fields: BTreeMap<_, _> = sup
             .fields
             .keys()
@@ -151,7 +155,7 @@ impl CheckCtx<'_> {
             fields: src_fields.clone(),
             dyn_ty: src_dyn,
             open: sup.open,
-            extras: lang_ty::Extras::new(sup.optional_fields().clone(), Default::default()),
+            extras: lang_ty::Extras::new(optional, Default::default()),
         }));
         self.constrain(src, src_shape)?;
 
@@ -557,9 +561,8 @@ impl CheckCtx<'_> {
         }
 
         match sup {
-            // Optionality is not checked here: like `{ a?: int } <: { a: int }`,
-            // a `Partial` field meets a required one.
-            Ty::AttrSet(attr) => self.constrain_map_attrset(map.src, map.mapper, attr),
+            // Approximation: a `Partial` field meets a required one.
+            Ty::AttrSet(attr) => self.constrain_map_attrset(map, attr),
             &Ty::Map {
                 src: sup_src,
                 mapper: sup_mapper,

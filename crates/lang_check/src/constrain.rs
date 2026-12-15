@@ -592,6 +592,18 @@ impl CheckCtx<'_> {
         let mut pairs: SmallVec<[(TyId, TyId); 8]> = SmallVec::new();
         for (key, &sup_field) in &sup_attr.fields {
             match sub_attr.fields.get(key) {
+                // A closed sub that may omit the field, as a missing one.
+                Some(_)
+                    if sub_attr.is_optional(key)
+                        && !sub_attr.open
+                        && sub_attr.dyn_ty.is_none()
+                        && !sup_attr.is_optional(key) =>
+                {
+                    return Err(InferenceError::MissingField {
+                        field: key.clone(),
+                        available: sub_attr.fields.keys().cloned().collect(),
+                    });
+                }
                 Some(&sub_field) => pairs.push((sub_field, sup_field)),
                 None => {
                     // The argument may omit the field: a pattern default

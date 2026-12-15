@@ -467,6 +467,16 @@ impl<'a> Canonicalizer<'a> {
         }
     }
 
+    /// Whether `m` is filler in a union at `polarity`. A variable is kept
+    /// at negative polarity: dropping it would narrow what a function
+    /// accepts (`(a | int) -> int` is not `int -> int`).
+    fn drops_union_member(&self, m: &OutputTy, polarity: Polarity) -> bool {
+        if polarity == Negative && matches!(m, OutputTy::TyVar(_)) {
+            return false;
+        }
+        should_drop_filler(m, &self.cooccurring, self.table.len())
+    }
+
     /// Whether `m` is filler in a narrowing `Inter` at `polarity`. In
     /// positive position a narrowed var reads as its narrowed type: `a & T`
     /// widens to `T`.
@@ -536,8 +546,9 @@ impl<'a> Canonicalizer<'a> {
         let had_concrete = !concrete.is_empty();
         let concrete = match polarity {
             Positive => {
-                // Tautology detection: A ∨ ¬A = ⊤, drop both.
-                let concrete = remove_tautological_pairs(&self.arena, concrete);
+                if is_tautology(&self.arena, &concrete) {
+                    return OutputTy::Top;
+                }
                 let concrete = absorb_non_attrsets(&self.arena, concrete);
                 // Absorb open attrsets subsumed by more general open attrsets.
                 absorb_subsumed_union_members(concrete)
@@ -866,19 +877,19 @@ impl<'a> Canonicalizer<'a> {
                 let ca = self.canonicalize(*a, polarity);
                 let cb = self.canonicalize(*b, polarity);
                 let members = flatten_union(&self.arena, vec![ca, cb]);
+                if members.iter().any(|m| matches!(m, OutputTy::Top)) {
+                    return OutputTy::Top;
+                }
                 let all_members = members.clone();
                 let concrete: Vec<OutputTy> = members
                     .into_iter()
-                    .filter(|m| !should_drop_filler(m, &self.cooccurring, self.table.len()))
+                    .filter(|m| !self.drops_union_member(m, polarity))
                     .collect();
                 let had_concrete = !concrete.is_empty();
                 let concrete = absorb_non_attrsets(&self.arena, concrete);
                 let concrete = match polarity {
-                    Positive => {
-                        let c = remove_tautological_pairs(&self.arena, concrete);
-                        absorb_subsumed_union_members(c)
-                    }
-                    Negative => absorb_subsumed_union_members(concrete),
+                    Positive if is_tautology(&self.arena, &concrete) => return OutputTy::Top,
+                    _ => absorb_subsumed_union_members(concrete),
                 };
                 match concrete.len() {
                     // Tautology removal emptied a non-empty vec in positive
@@ -1103,6 +1114,15 @@ fn negate_output_ty(arena: &mut TypeArena, inner: OutputTy) -> OutputTy {
         // Leaf or compound type that isn't union/intersection/neg — just wrap.
         other => OutputTy::Neg(arena.intern(other)),
     })
+}
+
+/// Whether union `members` holds some `T` and `¬T`: `T ∨ ¬T` is ⊤.
+fn is_tautology(arena: &TypeArena, members: &[OutputTy]) -> bool {
+    let negated = members.iter().filter_map(|m| match m {
+        OutputTy::Neg(inner) => Some(&arena[*inner]),
+        _ => None,
+    });
+    negated.into_iter().any(|n| members.iter().any(|m| m == n))
 }
 
 /// Remove tautological pairs from a union: `T ∨ ¬T` = ⊤.

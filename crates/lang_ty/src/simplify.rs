@@ -88,6 +88,8 @@ struct VarInfo {
     positive_partners: Option<FxHashSet<TyRef>>,
     /// Non-var members sharing every negative site; `None` before the first.
     negative_partners: Option<FxHashSet<TyRef>>,
+    /// A direct member of a union in negative position.
+    in_negative_union: bool,
 }
 
 impl VarInfo {
@@ -130,6 +132,12 @@ impl VarInfo {
             return false;
         };
         pos.iter().any(|t| neg.contains(t))
+    }
+
+    /// Only negative, as a union member: it stands for any type there, so
+    /// dropping it would narrow the union.
+    fn widens_union(&self) -> bool {
+        self.polarity == Some(Polarity::Negative) && self.in_negative_union
     }
 
     fn is_both(&self) -> bool {
@@ -219,6 +227,9 @@ fn analyze_in(
                     false => Parent::Other,
                 };
                 for (i, m) in members.iter().enumerate() {
+                    if let (false, OutputTy::TyVar(v)) = (positive, &arena[*m]) {
+                        vars.entry(*v).or_default().in_negative_union = true;
+                    }
                     path.push(PathSegment::UnionMember(i));
                     analyze_in(arena, *m, positive, parent, path, vars);
                     path.pop();
@@ -339,6 +350,7 @@ fn removable_vars(
         .flat_map(|(&var, &rep)| [var, rep])
         .collect();
     vars.iter()
+        .filter(|(_, info)| !info.widens_union())
         .filter(|(var, info)| !info.is_both() || (info.is_sandwiched() && !merged.contains(var)))
         .map(|(&var, _)| var)
         .collect()
@@ -665,6 +677,22 @@ mod tests {
         let ty = arena.intern(OutputTy::Lambda { param, body });
         let result = simplify(&mut arena, ty);
         assert_eq!(result, arc_ty!(&mut arena, Bool -> Bool));
+    }
+
+    /// A negative-only var in a union is kept: `(a | int) -> int` accepts
+    /// anything, `int -> int` does not.
+    #[test]
+    fn simplify_keeps_negative_var_in_union() {
+        let mut arena = TypeArena::new();
+        let int_ref = arc_ty!(&mut arena, Int);
+        let var_ref = arena.intern(OutputTy::TyVar(0));
+        let param = arena.intern(OutputTy::Union(vec![var_ref, int_ref]));
+        let ty = arena.intern(OutputTy::Lambda {
+            param,
+            body: int_ref,
+        });
+        let result = simplify(&mut arena, ty);
+        assert_eq!(result, ty);
     }
 
     /// A var alone in one polarity is not sandwiched: `(a & number) -> a`.

@@ -164,7 +164,7 @@ impl CheckCtx<'_> {
 
     fn solve_conj(&mut self, conj: &Conj, t: &Nf, sub: TyId, sup: TyId) -> Solved {
         if let Some((var, sign)) = self.pick_var(conj) {
-            return self.isolate(conj, var, sign);
+            return self.isolate(conj, var, sign, sub, sup);
         }
         if conj.pos.is_empty() && conj.neg.is_empty() {
             return self.ground_empty(&conj.ground, t, sub, sup);
@@ -172,8 +172,10 @@ impl CheckCtx<'_> {
         self.opaque_empty(conj, sub, sup)
     }
 
-    /// Move member `id` of `conj` across `<:`.
-    fn isolate(&mut self, conj: &Conj, id: TyId, sign: Sign) -> Solved {
+    /// Move member `id` of `conj` across `<:`. The other side is `sub` or
+    /// `sup` itself when it has the same normal form: rebuilding it would
+    /// lose what normal forms don't keep (a literal's origin, ids).
+    fn isolate(&mut self, conj: &Conj, id: TyId, sign: Sign, sub: TyId, sup: TyId) -> Solved {
         let mut rest = conj.clone();
         match sign {
             Sign::Pos => rest.pos.remove(&id),
@@ -184,15 +186,23 @@ impl CheckCtx<'_> {
             // α ∧ R <: ⊥ ⟺ α <: ¬R
             Sign::Pos => {
                 let upper = rest.negate(&mut self.types);
-                let upper = self.types.nf_ty(&upper);
+                let upper = self.same_or_ty(upper, sup);
                 self.constrain(id, upper)
             }
             // ¬α ∧ R <: ⊥ ⟺ R <: α
             Sign::Neg => {
-                let lower = self.types.nf_ty(&rest);
+                let lower = self.same_or_ty(rest, sub);
                 self.constrain(lower, id)
             }
         }
+    }
+
+    /// `side` if its normal form is `nf`, else `nf` as a type.
+    fn same_or_ty(&mut self, nf: Nf, side: TyId) -> TyId {
+        if *self.types.nf(side) == nf {
+            return side;
+        }
+        self.types.nf_ty(&nf)
     }
 
     /// A variable-free conjunct with opaque members is empty. A frozen
@@ -208,7 +218,7 @@ impl CheckCtx<'_> {
             .iter()
             .find(|(id, _)| matches!(self.types.concrete_ref(*id), Ty::Frozen(_)));
         if let Some(&(id, sign)) = frozen {
-            return self.isolate(conj, id, sign);
+            return self.isolate(conj, id, sign, sub, sup);
         }
 
         // Approximation: opaque types are not related to each other.
@@ -441,6 +451,12 @@ impl CheckCtx<'_> {
                     });
                 }
                 (Presence::Absent, _) => continue,
+                (Presence::Optional, Presence::Required) if listed && sub.rest == Rest::Closed => {
+                    return Err(InferenceError::MissingField {
+                        field: name.clone(),
+                        available: present_names(sub),
+                    });
+                }
                 (_, Presence::Absent) if listed => {
                     return Err(InferenceError::UnexpectedField {
                         field: name.clone(),

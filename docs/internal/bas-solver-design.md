@@ -195,9 +195,12 @@ persistent constraints"). The deferred/carried overload machinery and
    laws as PBT (`nf/hegel_tests.rs`).
 2. **Solver** (`solve.rs`): the only solver; the routing heuristics are
    gone.
-3. **Annotations as declared types**: check `inferred <: declared` and use
-   the declared type; drop the union skip and `constrain_equal` for
-   annotations.
+3. **Annotations as declared types** (done): a binding checks
+   `inferred <: declared` at the binding and references see the declared
+   type; the union skip is gone. Params still equate with their
+   annotation. Trusted, unchecked: intersections of functions (shown, but
+   callers use the inferred type), predicate types, and unions whose body
+   guards a field access (narrowing doesn't reach fields).
 4. **Display**: positive unions in `collect.rs` merge per head, matching the
    solver.
 

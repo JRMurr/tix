@@ -12,7 +12,7 @@
 use lang_ast::nameres::ResolveResult;
 use lang_ast::narrow::{CallOutcome, NarrowPredicate, PredShape};
 use lang_ast::{Expr, ExprId, Literal, NameId};
-use lang_ty::{AttrSetTy, OutputTy, OwnedTy, Ty};
+use lang_ty::{OutputTy, OwnedTy, Ty};
 use smol_str::SmolStr;
 
 use super::{CheckCtx, TyId};
@@ -34,11 +34,8 @@ impl CheckCtx<'_> {
     /// as types to intersect `x` with. Empty if `fun` is not a predicate, or
     /// nothing the branch proves is usable.
     ///
-    /// Negation is only usable on primitives and on "has field `f`"
-    /// (`¬{ f: int, ... }` also admits a non-int `f`; `¬{ ... }`, `¬[a]` and
-    /// `¬(a -> b)` have no constraint rules), and unions are not usable at
-    /// all yet. Dropping a member of an intersection only weakens the
-    /// narrowing.
+    /// Unions are not usable yet. Dropping a member of an intersection
+    /// only weakens the narrowing.
     ///
     /// Alias wrappers are removed on the way: narrowing decides
     /// `x ∧ T <: U` by constructor disjointness, which treats a `Named` as
@@ -55,51 +52,7 @@ impl CheckCtx<'_> {
         if let Some(fact) = fact {
             self.usable_members(fact, 0, &mut usable);
         }
-
-        self.survive_restart(usable)
-    }
-
-    /// Reorder `facts` so that applying them in sequence loses as little as
-    /// possible to a "lacks field" fact.
-    ///
-    /// Such a narrowing restarts from the bare variable (see `narrow_by`),
-    /// discarding the facts before it — as the inline condition
-    /// `isAttrs x && !(x ? f)` loses `isAttrs`. Earlier facts on primitives
-    /// are moved after it instead: `α ∧ ¬{ f } ∧ ¬int <: U` isolates `α`
-    /// fine. Earlier structural facts stay lost: isolating `α` next to
-    /// `{ ... }` would need `¬{ ... }`.
-    fn survive_restart(&self, mut facts: Vec<TyId>) -> Vec<TyId> {
-        let Some(restart) = facts
-            .iter()
-            .rposition(|&fact| self.is_negated_attrset(fact))
-        else {
-            return facts;
-        };
-
-        let after = facts.split_off(restart + 1);
-        let lacks_field = facts.pop();
-        let on_primitives = facts
-            .into_iter()
-            .filter(|&fact| self.is_primitive_fact(fact));
-
-        lacks_field
-            .into_iter()
-            .chain(on_primitives)
-            .chain(after)
-            .collect()
-    }
-
-    /// `int` or `~int`.
-    fn is_primitive_fact(&self, fact: TyId) -> bool {
-        let atom = match *self.types.concrete_ref(fact) {
-            Ty::Neg(inner) if !self.types.is_var(inner) => inner,
-            _ => fact,
-        };
-
-        matches!(
-            self.types.concrete_ref(atom),
-            Ty::Primitive(_) | Ty::StrLit(_)
-        )
+        usable
     }
 
     /// Collect the usable members of the intersection `fact` into `out`.
@@ -125,14 +78,7 @@ impl CheckCtx<'_> {
                 let Some(inner) = self.shallow_local(inner) else {
                     return;
                 };
-                let is_usable = match self.types.concrete_ref(inner) {
-                    Ty::Primitive(_) | Ty::StrLit(_) => true,
-                    Ty::AttrSet(attr) => self.sole_untyped_field(attr).is_some(),
-                    _ => false,
-                };
-                if is_usable {
-                    out.push(self.alloc_concrete(Ty::Neg(inner)));
-                }
+                out.push(self.alloc_concrete(Ty::Neg(inner)));
             }
             _ => out.push(local),
         }
@@ -345,27 +291,6 @@ impl CheckCtx<'_> {
             }
             _ => Some(self.alloc_concrete(Ty::Neg(local))),
         }
-    }
-
-    /// The field name if `attr` says exactly "has field `f`": open, one
-    /// required field, of unconstrained type. Only then is its negation
-    /// "lacks `f`"; `¬{ f: int, ... }` also admits a non-int `f`.
-    fn sole_untyped_field(&self, attr: &AttrSetTy<TyId>) -> Option<SmolStr> {
-        if !attr.open || attr.dyn_ty.is_some() || !attr.optional_fields().is_empty() {
-            return None;
-        }
-
-        let mut fields = attr.fields.iter();
-        let (name, &field_ty) = fields.next()?;
-        if fields.next().is_some() {
-            return None;
-        }
-
-        let unconstrained = match self.types.storage.get(field_ty) {
-            TypeEntry::Variable(var) => var.lower_bounds.is_empty() && var.upper_bounds.is_empty(),
-            TypeEntry::Concrete(_) => false,
-        };
-        unconstrained.then(|| name.clone())
     }
 }
 

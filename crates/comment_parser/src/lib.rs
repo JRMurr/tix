@@ -646,31 +646,6 @@ impl ParsedTy {
         arity
     }
 
-    /// Whether a function annotation has a union the body might branch on:
-    /// in a return position, inside a param, or in a direct field of a record
-    /// param. Unions deeper inside a record param's record fields (e.g.
-    /// `{ script: Derivation }` with `Derivation.builder: path | string`)
-    /// don't count, so such annotations are still checked against the body.
-    pub fn has_branchable_union<'a, F>(&self, lookup: &F) -> bool
-    where
-        F: Fn(&str) -> Option<&'a ParsedTy>,
-    {
-        let mut ty = self.clone();
-        for _ in 0..ALIAS_DEPTH_LIMIT {
-            let ParsedTy::Lambda { param, body } = ty.resolve_alias(lookup).into_owned() else {
-                return ty.contains_union_resolving(lookup);
-            };
-            if param_has_union(&param.0, lookup) {
-                return true;
-            }
-            ty = (*body.0).clone();
-        }
-
-        // Recursive function alias (`Stream = int -> Stream`): no union found
-        // on the first `ALIAS_DEPTH_LIMIT` arrows.
-        false
-    }
-
     /// Like `contains_union`, but expands alias references via a lookup closure.
     /// This catches unions hidden behind type aliases (e.g. `Nullable = int | null`).
     pub fn contains_union_resolving<'a, F>(&self, lookup: &F) -> bool
@@ -678,14 +653,6 @@ impl ParsedTy {
         F: Fn(&str) -> Option<&'a ParsedTy>,
     {
         self.contains_resolving(lookup, &|ty| matches!(ty, ParsedTy::Union(_)), 0)
-    }
-
-    /// Whether a predicate (`_ is T`) appears anywhere, expanding aliases.
-    pub fn contains_pred_resolving<'a, F>(&self, lookup: &F) -> bool
-    where
-        F: Fn(&str) -> Option<&'a ParsedTy>,
-    {
-        self.contains_resolving(lookup, &|ty| matches!(ty, ParsedTy::Pred(_)), 0)
     }
 
     /// Whether some node matches `target`, expanding aliases. A predicate's
@@ -753,25 +720,6 @@ impl ParsedTy {
 
 /// Max alias expansions when resolving a reference chain.
 const ALIAS_DEPTH_LIMIT: usize = 20;
-
-/// See [`ParsedTy::has_branchable_union`]: a union anywhere in the param,
-/// except inside a record nested in a record param.
-fn param_has_union<'a, F>(param: &ParsedTy, lookup: &F) -> bool
-where
-    F: Fn(&str) -> Option<&'a ParsedTy>,
-{
-    let ParsedTy::AttrSet(attr) = &*param.resolve_alias(lookup) else {
-        return param.contains_union_resolving(lookup);
-    };
-
-    attr.fields
-        .values()
-        .chain(attr.dyn_ty.as_ref())
-        .any(|field| match &*field.0.resolve_alias(lookup) {
-            ParsedTy::AttrSet(_) => false,
-            _ => field.0.contains_union_resolving(lookup),
-        })
-}
 
 // TODO: Structurally duplicated from `arc_ty!` in `lang_ty`. If more variants
 // are added, consider extracting a shared `impl_ty_macro!` helper.

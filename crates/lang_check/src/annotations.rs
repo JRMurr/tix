@@ -218,135 +218,133 @@ impl CheckCtx<'_> {
         result
     }
 
-    /// If `name_id` has a doc comment type annotation (e.g. `/** type: x :: int */`),
-    /// constrain `ty` to match the declared type.
-    ///
-    /// Returns the declared type when it is a predicate (`a -> a is T`): it
-    /// then stands in for the inferred type of the binding.
-    pub(crate) fn apply_type_annotation(
+    /// `name_id`'s doc comment annotation (e.g. `/** type: x :: int */`),
+    /// unless it has fewer arrows than the bound lambda (a warning).
+    pub(crate) fn usable_annotation(&mut self, name_id: NameId) -> Option<ParsedTy> {
+        let known_ty = self.syntax.module.annotations.name_ty(name_id).cloned()?;
+        let name_str = self.syntax.module[name_id].text.clone();
+        self.report_alias_app_errors(&known_ty, &name_str);
+
+        // An intersection's top-level arity is 0 (it's not a Lambda node),
+        // which would fail the arity guard below.
+        if known_ty.is_intersection_of_lambdas() {
+            return Some(known_ty);
+        }
+
+        // An annotation claiming fewer arguments than the expression's
+        // visible lambda depth (`foo :: a -> a` on `x: y: ...`) can't
+        // describe it. More arrows are fine: the body may return a function
+        // (`escape :: [string] -> string -> string` on `escape = list: ...`).
+        // Alias lookups go by name; imported aliases are inlined first.
+        let view = self.inline_imported_aliases(&known_ty);
+        let annot_arity = view.arity_resolving(&|name| self.type_aliases.get(name));
+        let expr_arity = self
+            .syntax
+            .binding_exprs
+            .get(&name_id)
+            .map(|&e| self.expr_lambda_arity(e))
+            .unwrap_or(0);
+        if annot_arity < expr_arity && expr_arity > 0 {
+            self.emit_warning(Warning::AnnotationArityMismatch {
+                name: name_str,
+                annotation_arity: annot_arity,
+                expression_arity: expr_arity,
+            });
+            return None;
+        }
+
+        Some(known_ty)
+    }
+
+    /// An intersection-of-lambda annotation declares overloads. Verifying
+    /// each against the body requires re-inference (not yet supported), so
+    /// it is only shown for `name_id`: neither checked nor seen by
+    /// references.
+    fn show_overloads(&mut self, name_id: NameId, known_ty: ParsedTy) {
+        let annotation_ty = self.intern_declared(name_id, known_ty);
+        // The name slot is always a variable; the bound type may not be.
+        let name_slot = self.ty_for_name_direct(name_id);
+        self.types.storage.add_lower_bound(name_slot, annotation_ty);
+        self.propagate_annotation_bounds(annotation_ty, name_id);
+        self.emit_warning(Warning::AnnotationUnchecked {
+            name: self.syntax.module[name_id].text.clone(),
+            reason: "intersection-of-function annotations are accepted as declared types \
+                     but not verified against the body"
+                .into(),
+        });
+    }
+
+    /// A param's annotation: the param `ty` is its declared type.
+    pub(crate) fn apply_param_annotation(
         &mut self,
         name_id: NameId,
         ty: TyId,
-    ) -> Result<Option<TyId>, LocatedError> {
-        let type_annotation = self.syntax.module.annotations.name_ty(name_id).cloned();
-        let name_str = self.syntax.module[name_id].text.clone();
-
-        if let Some(known_ty) = type_annotation {
-            self.report_alias_app_errors(&known_ty, &name_str);
-
-            // Intersection-of-lambda annotations declare overloaded function types.
-            // Verifying each component against the body separately requires
-            // re-inference (not yet supported). Accept the annotation as the
-            // declared type for callers without constraining the body.
-            // This check runs before the arity guard because an intersection's
-            // top-level arity is 0 (it's not a Lambda node), which would
-            // incorrectly trigger the arity mismatch.
-            if known_ty.is_intersection_of_lambdas() {
-                let annotation_ty = self.intern_declared(name_id, known_ty);
-                // Add annotation as lower bound of the name slot for display
-                // (no constraint propagation — avoids the false errors that
-                // caused the skip). Use the name slot (always a variable),
-                // not `ty` which may be concrete from infer_expr.
-                let name_slot = self.ty_for_name_direct(name_id);
-                self.types.storage.add_lower_bound(name_slot, annotation_ty);
-                self.propagate_annotation_bounds(annotation_ty, name_id);
-                self.emit_warning(Warning::AnnotationUnchecked {
-                    name: self.syntax.module[name_id].text.clone(),
-                    reason: "intersection-of-function annotations are accepted as declared types \
-                             but not verified against the body"
-                        .into(),
-                });
-                return Ok(None);
-            }
-
-            // Guard: skip annotations whose arity is LESS than the expression's
-            // visible lambda depth. This means the doc comment claims fewer
-            // arguments than the function actually has (e.g. `foo :: a -> a` on
-            // a two-argument function `x: y: ...`). Applying such an annotation
-            // would partially constrain the type table before failing, corrupting
-            // downstream inference. Emit a warning instead.
-            //
-            // An annotation with MORE arrows than visible lambdas is fine — the
-            // function body may return a function (eta-reduction), e.g.
-            // `escape :: [string] -> string -> string` on `escape = list: ...`
-            // where the body returns `string -> string`.
-            // Alias lookups go by name; imported aliases are inlined first.
-            let view = self.inline_imported_aliases(&known_ty);
-            let annot_arity = view.arity_resolving(&|name| self.type_aliases.get(name));
-            let expr_arity = self
-                .syntax
-                .binding_exprs
-                .get(&name_id)
-                .map(|&e| self.expr_lambda_arity(e))
-                .unwrap_or(0);
-            if annot_arity < expr_arity && expr_arity > 0 {
-                self.emit_warning(Warning::AnnotationArityMismatch {
-                    name: self.syntax.module[name_id].text.clone(),
-                    annotation_arity: annot_arity,
-                    expression_arity: expr_arity,
-                });
-                return Ok(None);
-            }
-
-            // Annotations that contain union types in function parameters can't
-            // be verified without full narrowing support (e.g. `isAttrs`/`isList`
-            // branching). Applying bidirectional constraints on such annotations
-            // pushes all union members as lower bounds into the inferred param,
-            // causing false type errors. Skip these with a warning.
-            //
-            // Only skip for actual function bindings (expr_arity > 0). For
-            // non-function bindings (lambda params, simple let-bindings), there's
-            // no body-vs-annotation conflict — the constraint is safe. This
-            // prevents over-skipping where a nested union in a field type (e.g.
-            // `module pkgs { val mkDerivation :: (A | B) -> D; }`) would
-            // incorrectly cause the entire annotation to be dropped.
-            //
-            // Expand alias references to detect unions hidden behind type aliases
-            // (e.g. `Nullable = int | null`). Unions nested in a record inside a
-            // record param (e.g. `Derivation.builder`) don't skip unless the
-            // body type-guards a field access, which narrowing can't follow.
-            let lookup = |name: &str| self.type_aliases.get(name);
-            let guards_field = || {
-                self.syntax
-                    .binding_exprs
-                    .get(&name_id)
-                    .is_some_and(|&e| lang_ast::narrow::guards_field_access(self.syntax.module, e))
-            };
-            let has_union = view.has_branchable_union(&lookup)
-                || (view.contains_union_resolving(&lookup) && guards_field());
-
-            // The body only ever infers `bool` for a test tix cannot read
-            // (`v.type or null == "derivation"`), and `constrain` reads
-            // `Pred` as `bool`, so a declared predicate anywhere in the
-            // annotation (`{ isDrv: a -> a is Drv }`) would be lost: the
-            // declared type replaces the inferred one.
-            let declares_pred = view.contains_pred_resolving(&lookup);
-            if has_union && expr_arity > 0 {
-                // Still intern for display purposes, but don't apply constraints.
-                // Add annotation as lower bound of the name slot so
-                // canonicalization shows the alias.
-                let annotation_ty = self.intern_declared(name_id, known_ty);
-                let name_slot = self.ty_for_name_direct(name_id);
-                self.types.storage.add_lower_bound(name_slot, annotation_ty);
-                self.propagate_annotation_bounds(annotation_ty, name_id);
-                return Ok(declares_pred.then_some(annotation_ty));
-            }
-
-            let annotation_ty = self.intern_declared(name_id, known_ty);
-            self.constrain_equal(ty, annotation_ty)?;
-            // constrain_equal unwraps Named transparently, so the Named
-            // wrapper doesn't flow into bounds. Add it explicitly as a
-            // lower bound on the name slot for display.
-            let name_slot = self.ty_for_name_direct(name_id);
-            self.types.storage.add_lower_bound(name_slot, annotation_ty);
-            self.propagate_annotation_bounds(annotation_ty, name_id);
-
-            if declares_pred {
-                return Ok(Some(annotation_ty));
-            }
+    ) -> Result<(), LocatedError> {
+        let Some(known_ty) = self.usable_annotation(name_id) else {
+            return Ok(());
+        };
+        if known_ty.is_intersection_of_lambdas() {
+            self.show_overloads(name_id, known_ty);
+            return Ok(());
         }
 
-        Ok(None)
+        let annotation_ty = self.intern_declared(name_id, known_ty);
+        self.constrain_equal(ty, annotation_ty)?;
+        // constrain_equal unwraps Named transparently, so the Named
+        // wrapper doesn't flow into bounds. Add it explicitly as a
+        // lower bound on the name slot for display.
+        let name_slot = self.ty_for_name_direct(name_id);
+        self.types.storage.add_lower_bound(name_slot, annotation_ty);
+        Ok(())
+    }
+
+    /// Bind `ty` to annotated `name_id`, linked to `name_slot`. Returns the
+    /// binding's type: the declared one, unless the annotation declares
+    /// overloads. The error, located at the binding, is for a value whose
+    /// type `ty` is not within the declared one. Declared predicates
+    /// (`a -> a is T`) are trusted: `constrain` reads `Pred` as `bool`. So
+    /// is a union annotation on a body that guards a field.
+    pub(crate) fn bind_annotated(
+        &mut self,
+        name_id: NameId,
+        known_ty: ParsedTy,
+        ty: TyId,
+        name_slot: TyId,
+    ) -> (TyId, Option<LocatedError>) {
+        if known_ty.is_intersection_of_lambdas() {
+            let err = self.constrain_equal(ty, name_slot).err();
+            self.show_overloads(name_id, known_ty);
+            return (ty, err);
+        }
+
+        let unchecked = self.guards_union_field(name_id, &known_ty);
+        let declared = self.intern_declared(name_id, known_ty);
+        self.propagate_annotation_bounds(declared, name_id);
+
+        let err = match unchecked {
+            true => None,
+            false => {
+                if let Some(&expr) = self.syntax.binding_exprs.get(&name_id) {
+                    self.current_expr = expr;
+                }
+                self.constrain_at(ty, declared).err()
+            }
+        };
+        let link = self.constrain_equal(declared, name_slot).err();
+        (declared, err.or(link))
+    }
+
+    /// Whether `name_id`'s body type-guards a field access (`isPath
+    /// s.builder`) while its annotation has a union. Narrowing doesn't
+    /// follow field paths, so checking the body would be a false error.
+    fn guards_union_field(&self, name_id: NameId, known_ty: &ParsedTy) -> bool {
+        let Some(&expr) = self.syntax.binding_exprs.get(&name_id) else {
+            return false;
+        };
+        let view = self.inline_imported_aliases(known_ty);
+        let lookup = |name: &str| self.type_aliases.get(name);
+        view.contains_union_resolving(&lookup)
+            && lang_ast::narrow::guards_field_access(self.syntax.module, expr)
     }
 
     /// `ty` with each plain imported alias (`import("x").T`) replaced by its
@@ -783,6 +781,12 @@ impl CheckCtx<'_> {
                 if name == "Any" && self.type_aliases.get("Any").is_none() {
                     return self.new_var();
                 }
+                // Nixpkgs doc comments conventionally use uppercase primitive
+                // names (String, Bool, Int, etc.). They win over a module's
+                // alias (`module path` makes `Path`).
+                if let Some(prim) = uppercase_primitive_alias(name) {
+                    return self.alloc_prim(prim);
+                }
                 // Borrow the body through our own handle on the registry:
                 // stub aliases like `Pkgs` are large to clone.
                 let aliases = Arc::clone(&self.type_aliases);
@@ -794,12 +798,6 @@ impl CheckCtx<'_> {
                     }
                     let key = AliasKey::Local(SmolStr::from(name.as_str()));
                     return self.intern_alias_ref(key, body, st, memo);
-                }
-                // Nixpkgs doc comments conventionally use uppercase primitive
-                // names (String, Bool, Int, etc.). Map them to the
-                // corresponding lowercase primitive type.
-                if let Some(prim) = uppercase_primitive_alias(name) {
-                    return self.alloc_prim(prim);
                 }
                 // Unknown reference — degrade to fresh variable.
                 self.new_var()

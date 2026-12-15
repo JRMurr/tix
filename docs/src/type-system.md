@@ -123,7 +123,7 @@ dispatch = x:
 # each branch sees x as the appropriate type
 ```
 
-Structural predicates (`isAttrs`, `isList`, `isFunction`) narrow in the then-branch only — `isAttrs x` narrows `x` to an attrset, etc. Else-branch narrowing for these is not yet supported.
+Structural predicates (`isAttrs`, `isList`, `isFunction`) narrow both branches too: `isList x` narrows `x` to a list in the then-branch and excludes lists (`~[any]`) in the else-branch.
 
 ### Supported narrowing conditions
 
@@ -176,7 +176,7 @@ Tix infers a predicate type when the whole body is a test on the parameter:
 ```nix
 # tree.nix
 {
-  isCommand = v: builtins.isAttrs v && v ? _nargs;   # … -> _ is { _nargs: a, ... }
+  isCommand = v: builtins.isAttrs v && v ? _nargs;   # … -> _ is { _nargs: any, ... }
   notNull   = v: v != null;                          # a -> a is ~null
   isScalar  = v: builtins.isInt v || builtins.isString v;  # a -> a is int | string
   isShort   = v: builtins.isString v && builtins.stringLength v < 8;  # … -> bool
@@ -215,7 +215,7 @@ Declared predicates are trusted; the body is not checked against them. An annota
 What each branch gets:
 
 - **then**: the argument is narrowed to `T`. Not for a union `T` (`int | string`).
-- **else**: `T` is excluded when that is expressible — primitives (`a is string` excludes `string`), unions of them, and "has field" (`a is { f: b, ... }` excludes values with `f`). A record alias like `Command` leaves the else-branch unchanged.
+- **else**: `T` is excluded (`a is string` excludes `string`; `a is { f: any, ... }` excludes values with `f`).
 
 ### Conditional library functions
 
@@ -292,6 +292,8 @@ f = { x ? null }: x;
 f { }          # null
 f { x = 1; }   # int, not int | null
 ```
+
+A closed record whose field is optional may lack it, so it doesn't fit where the field is required: `{ a?: int }` is not a `{ a: int }`, and `/** type: f :: { a?: int } -> int */ f = { a }: a;` is an error. An open record (`{ a?: int, ... }`) is accepted, like an open record that doesn't list `a`.
 
 The default is checked once, where it is written, against how the body uses the field. An error there is not repeated at each call that omits the field.
 

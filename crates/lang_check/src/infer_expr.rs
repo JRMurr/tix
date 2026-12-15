@@ -922,19 +922,8 @@ impl CheckCtx<'_> {
         self.alloc_concrete(Ty::Inter(base_var, combined))
     }
 
-    pub(crate) fn is_negated_attrset(&self, ty: TyId) -> bool {
-        if self.types.is_var(ty) {
-            return false;
-        }
-        let Ty::Neg(inner) = *self.types.concrete_ref(ty) else {
-            return false;
-        };
-
-        !self.types.is_var(inner) && matches!(self.types.concrete_ref(inner), Ty::AttrSet(_))
-    }
-
     /// The type a syntactic test intersects the tested variable with:
-    /// `isString x` → `string`, `x ? f` → `{ f: β, ... }`.
+    /// `isString x` → `string`, `x ? f` → `{ f: ⊤, ... }`.
     ///
     /// Shared by branch narrowing and by predicate synthesis, where it is
     /// the `T` of `a -> a is T`. `lit` is the origin of `x == "a"`'s `"a"`;
@@ -968,22 +957,37 @@ impl CheckCtx<'_> {
                 self.alloc_concrete(Ty::Neg(has_field_ty))
             }
             NarrowPredicate::IsAttrSet => self.alloc_empty_open_attrset(),
-            NarrowPredicate::IsList => {
-                let elem_var = self.new_var();
-                self.alloc_concrete(Ty::List(elem_var))
+            NarrowPredicate::IsNotAttrSet => {
+                let any_attrset = self.alloc_empty_open_attrset();
+                self.alloc_concrete(Ty::Neg(any_attrset))
             }
-            NarrowPredicate::IsFunction => {
-                let param_var = self.new_var();
-                let body_var = self.new_var();
-                self.alloc_concrete(Ty::Lambda {
-                    param: param_var,
-                    body: body_var,
-                })
+            NarrowPredicate::IsList => self.alloc_any_list(),
+            NarrowPredicate::IsNotList => {
+                let any_list = self.alloc_any_list();
+                self.alloc_concrete(Ty::Neg(any_list))
+            }
+            NarrowPredicate::IsFunction => self.alloc_any_function(),
+            NarrowPredicate::IsNotFunction => {
+                let any_function = self.alloc_any_function();
+                self.alloc_concrete(Ty::Neg(any_function))
             }
             NarrowPredicate::ByCallee { .. } => {
                 unreachable!("ByCallee is resolved from the callee's type, not the syntax")
             }
         }
+    }
+
+    /// `[⊤]`: every list.
+    fn alloc_any_list(&mut self) -> TyId {
+        let elem = self.types.alloc_top();
+        self.alloc_concrete(Ty::List(elem))
+    }
+
+    /// `⊥ -> ⊤`: every function.
+    fn alloc_any_function(&mut self) -> TyId {
+        let param = self.types.alloc_bottom();
+        let body = self.types.alloc_top();
+        self.alloc_concrete(Ty::Lambda { param, body })
     }
 
     /// Constrain the operands of `<`, `<=`, `>`, `>=` to the same type.

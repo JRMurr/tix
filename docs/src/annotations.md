@@ -203,13 +203,22 @@ in withOverride (x: x + 1)
 
 ## Annotation safety
 
-Tix checks that annotations are compatible with the inferred types. In a few cases, annotations are accepted without full verification — a warning is emitted so you know the annotation is trusted rather than checked:
+An annotation is the binding's declared type. Tix checks that the inferred type fits it (a value of type `int` fits `int | null`; a function fits `A -> B` if it accepts every `A` and returns a `B`), reports a mismatch at the binding, and uses the declared type wherever the binding is referenced:
+
+```nix
+let
+  /** type: port :: int | null */
+  port = 8080;
+in port   # int | null
+```
+
+In a few cases, annotations are accepted without full verification — a warning is emitted so you know the annotation is trusted rather than checked:
 
 **Arity mismatch.** If the annotation has fewer arrows than the function's visible lambda parameters (e.g. `foo :: string -> string` on a two-argument function `x: y: ...`), the annotation is skipped. An annotation with *more* arrows than visible lambdas is fine — the body may return a function. Aliases are expanded when counting arrows, so `type Wrapper = Input -> string;` has one.
 
-**Union types.** Function annotations with a union the body might branch on (e.g. `f :: string -> (string | [string]) -> string`) are currently trusted without verification. The function is still type-checked based on its body alone. This covers unions in a parameter, in a direct field of a record parameter, or in the return type. A union nested deeper inside a record parameter (e.g. `{ script: Derivation } -> string`, where `Derivation.builder` is `path | string`) does not count: the annotation is checked, unless the body type-guards a field access (e.g. `if builtins.isPath script.builder`), since narrowing does not apply to field accesses.
+**Unions guarded through a field.** Narrowing does not apply to field accesses, so an annotation with a union is trusted, not checked (without a warning), when the body type-guards a field access (e.g. `if builtins.isPath script.builder`, with `script: Derivation` and `Derivation.builder: path | string`). The declared type is still used for references.
 
-**Intersection types (overloaded functions).** Annotations with intersection function types (e.g. `(int -> int) & (string -> string)`) are accepted as declared types for callers but the individual overloads aren't verified against the body. This is useful for declaring overloaded APIs where the implementation dispatches with type guards (`builtins.isInt`, etc.).
+**Intersection types (overloaded functions).** Annotations with intersection function types (e.g. `(int -> int) & (string -> string)`) are shown for the binding, but the individual overloads aren't verified against the body, and callers use the type inferred from the body. This is useful for declaring overloaded APIs where the implementation dispatches with type guards (`builtins.isInt`, etc.).
 
 ## Named alias display in functions
 

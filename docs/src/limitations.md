@@ -30,7 +30,6 @@ Dynamic attrset field access (`x.${name}`) uses a general dynamic field type but
 
 Narrowing works well for most common patterns (see [Type System](./type-system.md#type-narrowing)), but has some gaps:
 
-- **Structural predicates** (`isAttrs`, `isList`, `isFunction`) only narrow in the then-branch. The else-branch doesn't exclude these types.
 - **Multi-element attrpaths**: `x ? a.b.c` doesn't narrow — only single-key `x ? field` works.
 - **Predicate types** (`a -> a is T`, see [Type System](./type-system.md#predicate-types)):
   - Inferred only for bodies made entirely of recognized tests. `v: isString v && f v` is `bool` across files; declare the type or test at the call site.
