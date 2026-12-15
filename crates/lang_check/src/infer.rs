@@ -1633,6 +1633,9 @@ impl CheckCtx<'_> {
                 self.constrain(mg.ret, merged_id)?;
                 Ok(true)
             }
+            // One of several types (an imported union), like a var with
+            // several lower bounds: unresolved.
+            (Some(Ty::Union(..)), _) | (_, Some(Ty::Union(..))) => Ok(false),
             (Some(lhs), Some(rhs)) => Err(InferenceError::InvalidAttrMerge(Box::new((
                 lhs.clone(),
                 rhs.clone(),

@@ -160,6 +160,15 @@ fn imported_big_lambda_keeps_param_body_link() {
     assert_eq!(out.root, "string");
 }
 
+/// An imported function returning one of several records merges like a
+/// local one.
+#[test]
+fn imported_record_union_merges() {
+    let lib = r#"p: if p.a then { gcc = { arch = "x"; }; } else { }"#;
+    let main = "final: ({ gcc = { }; } // (import ./lib.nix) final).gcc";
+    assert_eq!(check_with_lib(lib, main).errors, Vec::<&str>::new());
+}
+
 #[test]
 #[ignore = "frozen import fields are materialized with separate var maps"]
 fn imported_record_fields_share_vars() {
