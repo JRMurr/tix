@@ -1,0 +1,176 @@
+//! Multi-file regressions: a file used through `import` must check like the
+//! same code used locally.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use indoc::indoc;
+
+use crate::aliases::TypeAliasRegistry;
+use crate::coordinator::{InferenceCoordinator, SyntaxProvider};
+use crate::diagnostic::Severity;
+use crate::SyntaxBundle;
+
+const MAIN: &str = "main.nix";
+
+/// Files of one project, `(name, source)`.
+struct Project {
+    dir: tempfile::TempDir,
+}
+
+/// What checking the main file gives.
+struct Outcome {
+    root: String,
+    errors: Vec<&'static str>,
+}
+
+impl Project {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, src) in files {
+            std::fs::write(dir.path().join(name), src).expect("write source");
+        }
+        Self { dir }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir
+            .path()
+            .join(name)
+            .canonicalize()
+            .expect("canonicalize")
+    }
+
+    /// Exported signature of `name`, displayed.
+    fn signature(&self, name: &str) -> String {
+        self.check(name).root
+    }
+
+    fn check(&self, name: &str) -> Outcome {
+        let result = InferenceCoordinator::new()
+            .demand_file(&self.path(name), &Provider)
+            .expect("file infers");
+        let errors = result
+            .check_result
+            .diagnostics
+            .iter()
+            .filter(|d| d.kind.severity() == Severity::Error)
+            .map(|d| d.kind.name())
+            .collect();
+        let root = result
+            .signature
+            .map(|sig| sig.root_ty.to_string())
+            .unwrap_or_default();
+        Outcome { root, errors }
+    }
+}
+
+/// `main.nix` = `main`, plus `lib.nix` = `lib`.
+fn check_with_lib(lib: &str, main: &str) -> Outcome {
+    Project::new(&[("lib.nix", lib), (MAIN, main)]).check(MAIN)
+}
+
+struct Provider;
+
+impl SyntaxProvider for Provider {
+    fn syntax_for_file(&self, path: &Path) -> Option<SyntaxBundle> {
+        let contents = std::fs::read_to_string(path).ok()?;
+        let r = lang_ast::run_syntax_pipeline_for_file(path, &contents);
+        Some(SyntaxBundle::new(
+            path,
+            r,
+            Arc::new(TypeAliasRegistry::default()),
+            Arc::default(),
+        ))
+    }
+}
+
+/// `{ a, b }: { inherit a b; f1 = 1; ... }` with `n` result fields.
+fn big_pattern_fn(n: usize) -> String {
+    let body: String = (1..n - 1).map(|i| format!("f{i} = {i}; ")).collect();
+    format!("{{ a, b }}: {{ inherit a b; {body}}}")
+}
+
+/// `x: { f0 = x; f1 = 1; ... }` with `n` result fields.
+fn big_lambda(n: usize) -> String {
+    let body: String = (1..n).map(|i| format!(" f{i} = {i};")).collect();
+    format!("x: {{ f0 = x;{body} }}")
+}
+
+/// Above the frozen-import field cutoff.
+const BIG: usize = 65;
+
+#[test]
+#[ignore = "an imported union param is interned as a lower-bounded var, so args are unchecked"]
+fn imported_union_param_rejects_null() {
+    let lib = "x: if builtins.isInt x then x + 1 else builtins.stringLength x";
+    assert_eq!(
+        Project::new(&[("lib.nix", lib)]).signature("lib.nix"),
+        "(string | int) -> int"
+    );
+
+    let out = check_with_lib(lib, "(import ./lib.nix) null");
+    assert_eq!(out.errors, ["type-mismatch"]);
+}
+
+#[test]
+#[ignore = "an imported `never` param is interned as a fresh var, so args are unchecked"]
+fn imported_never_param_rejects_int() {
+    let lib = "x: [ (builtins.stringLength x) (builtins.length x) ]";
+    assert_eq!(
+        Project::new(&[("lib.nix", lib)]).signature("lib.nix"),
+        "never -> [int]"
+    );
+
+    let out = check_with_lib(lib, "(import ./lib.nix) 1");
+    assert!(!out.errors.is_empty(), "no error, root {}", out.root);
+}
+
+#[test]
+fn imported_small_pattern_fn_checks_fields() {
+    let lib = big_pattern_fn(BIG - 1);
+    assert_eq!(
+        check_with_lib(&lib, "(import ./lib.nix) { a = 1; }").errors,
+        ["missing-field"]
+    );
+    let extra = check_with_lib(&lib, "(import ./lib.nix) { a = 1; b = 2; c = 3; }");
+    assert_eq!(extra.errors, ["unexpected-field"]);
+}
+
+#[test]
+#[ignore = "frozen imports skip pattern-field checks when the result has more than 64 fields"]
+fn imported_big_pattern_fn_checks_fields() {
+    let lib = big_pattern_fn(BIG);
+    assert_eq!(
+        check_with_lib(&lib, "(import ./lib.nix) { a = 1; }").errors,
+        ["missing-field"]
+    );
+    let extra = check_with_lib(&lib, "(import ./lib.nix) { a = 1; b = 2; c = 3; }");
+    assert_eq!(extra.errors, ["unexpected-field"]);
+}
+
+#[test]
+fn imported_small_lambda_keeps_param_body_link() {
+    let out = check_with_lib(&big_lambda(BIG - 1), r#"((import ./lib.nix) "s").f0"#);
+    assert_eq!(out.root, "string");
+}
+
+#[test]
+#[ignore = "frozen imports split param and body vars when the result has more than 64 fields"]
+fn imported_big_lambda_keeps_param_body_link() {
+    let out = check_with_lib(&big_lambda(BIG), r#"((import ./lib.nix) "s").f0"#);
+    assert_eq!(out.root, "string");
+}
+
+#[test]
+#[ignore = "frozen import fields are materialized with separate var maps"]
+fn imported_record_fields_share_vars() {
+    let lib = indoc! {r#"
+        let
+          /** type: r :: { get: a -> b, put: b -> a } */
+          r = throw "r";
+        in r
+    "#};
+    let out = check_with_lib(lib, "(i: i.put (i.get 1)) (import ./lib.nix)");
+    assert_eq!(out.root, "int");
+}

@@ -58,7 +58,7 @@ fn assert_same_type(src: &str, use_: &str) {
     );
 }
 
-#[hegel::test(test_cases = 50)]
+#[hegel::test(test_cases = 200)]
 fn import_preserves_type(tc: TestCase) {
     // Known: an exported narrowed param loses its var (`a -> a & string | null`
     // exports as `a -> string | null`), exported unresolved overloads lose
@@ -71,7 +71,7 @@ fn import_preserves_type(tc: TestCase) {
 
 /// For an error-free `v`, a use is an error locally iff it is through
 /// `import`.
-#[hegel::test(test_cases = 50)]
+#[hegel::test(test_cases = 200)]
 fn import_preserves_errors(tc: TestCase) {
     // Known: a let-bound if/else keeps only its first branch, so applying
     // one of lambdas checks only the first; see the ignored test below.

@@ -31,6 +31,9 @@ mod tests;
 mod pbt;
 
 #[cfg(test)]
+mod multi_file_tests;
+
+#[cfg(test)]
 mod signature_tests;
 
 #[cfg(test)]
