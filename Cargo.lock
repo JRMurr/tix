@@ -1053,6 +1053,7 @@ dependencies = [
  "rnix",
  "rowan",
  "rustc-hash 2.1.0",
+ "serde_json",
  "smallvec",
  "smol_str",
  "stacker",
