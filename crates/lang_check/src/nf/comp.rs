@@ -18,6 +18,11 @@ pub(crate) trait Comp: Clone + Ord + Debug {
 
     fn key(&self) -> Option<Self::Key>;
 
+    /// Whether `self ∨ other` (same key) merges into one component.
+    fn merges_with(&self, _other: &Self) -> bool {
+        true
+    }
+
     /// `self ∨ other`, for components with the same key. `None` is ⊥: both
     /// were empty in a way only the join's canonical children show.
     fn join(&self, tt: &mut TypeTable, other: &Self) -> Option<Self>;
@@ -41,8 +46,13 @@ pub(crate) trait Comp: Clone + Ord + Debug {
         None
     }
 
+    /// `¬self` within the head as one component, when it is one.
+    fn complement(&self) -> Option<Self> {
+        None
+    }
+
     /// The component as one `Ty`, when expressible.
-    fn to_ty(&self) -> Option<Ty<TyId>>;
+    fn to_ty(&self, tt: &mut TypeTable) -> Option<Ty<TyId>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -73,8 +83,8 @@ impl Comp for List {
         self.elem == Ext::Top
     }
 
-    fn to_ty(&self) -> Option<Ty<TyId>> {
-        Some(Ty::List(self.elem.id()?))
+    fn to_ty(&self, tt: &mut TypeTable) -> Option<Ty<TyId>> {
+        Some(Ty::List(tt.ext_ty(self.elem)))
     }
 }
 
@@ -132,13 +142,13 @@ impl Comp for Fun {
         self.arrows == [(Ext::Bot, Ext::Top)]
     }
 
-    fn to_ty(&self) -> Option<Ty<TyId>> {
+    fn to_ty(&self, tt: &mut TypeTable) -> Option<Ty<TyId>> {
         let [(param, body)] = self.arrows[..] else {
             return None;
         };
         Some(Ty::Lambda {
-            param: param.id()?,
-            body: body.id()?,
+            param: tt.ext_ty(param),
+            body: tt.ext_ty(body),
         })
     }
 }
@@ -267,7 +277,7 @@ impl Rec {
         }
     }
 
-    fn field(&self, name: &SmolStr) -> Field {
+    pub(crate) fn field(&self, name: &SmolStr) -> Field {
         self.fields
             .get(name)
             .cloned()
@@ -305,6 +315,17 @@ impl Comp for Rec {
 
     fn key(&self) -> Option<Option<Tag>> {
         Some(self.tag.clone())
+    }
+
+    /// Not when an open record lacks a field the other lists: the join's
+    /// field would be `⊤`, losing the other's field type (and the flow into
+    /// its variables): `{ a: A, ... } ∨ { b: B, ... }` would be `{ ... }`.
+    fn merges_with(&self, other: &Self) -> bool {
+        let widens = |a: &Rec, b: &Rec| {
+            a.rest == Rest::Dyn(Ext::Top)
+                && b.fields.keys().any(|name| !a.fields.contains_key(name))
+        };
+        !widens(self, other) && !widens(other, self)
     }
 
     fn join(&self, tt: &mut TypeTable, other: &Self) -> Option<Self> {
@@ -371,15 +392,27 @@ impl Comp for Rec {
         })
     }
 
+    /// `{f: ⊤, ...}` is `¬{f absent, ...}`.
+    fn complement(&self) -> Option<Self> {
+        let (name, Presence::Required) = self.presence_test()? else {
+            return None;
+        };
+        Some(Rec {
+            tag: None,
+            fields: BTreeMap::from([(name.clone(), ABSENT)]),
+            rest: self.rest,
+        })
+    }
+
     fn is_full(&self) -> bool {
         self.fields.is_empty() && self.rest == Rest::Dyn(Ext::Top)
     }
 
-    fn to_ty(&self) -> Option<Ty<TyId>> {
+    fn to_ty(&self, tt: &mut TypeTable) -> Option<Ty<TyId>> {
         let (dyn_ty, open) = match self.rest {
             Rest::Closed => (None, false),
             Rest::Dyn(Ext::Top) => (None, true),
-            Rest::Dyn(ty) => (Some(ty.id()?), false),
+            Rest::Dyn(ty) => (Some(tt.ext_ty(ty)), false),
         };
 
         let mut attr = AttrSetTy::new();
@@ -391,7 +424,7 @@ impl Comp for Rec {
                 Presence::Optional => attr.insert_optional(name.clone()),
                 Presence::Required => {}
             }
-            attr.fields.insert(name.clone(), field.ty.id()?);
+            attr.fields.insert(name.clone(), tt.ext_ty(field.ty));
         }
         Some(Ty::AttrSet(attr))
     }

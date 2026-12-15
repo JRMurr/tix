@@ -898,18 +898,6 @@ impl CheckCtx<'_> {
 
     /// `name`'s type under one more fact, given its current override.
     fn narrow_by(&mut self, name: NameId, current: Option<TyId>, fact: TyId) -> TyId {
-        // α ∧ ¬{field: β, ...} — the variable does NOT have this field.
-        //
-        // Always use the raw name slot as the base (not the existing
-        // override) to ensure variable isolation works in
-        // constrain_lhs_inter. The poly_type_env entry may have been
-        // resolved to a concrete type (e.g. a closed attrset), which
-        // lacks the variable needed for MLstruct-style isolation.
-        if self.is_negated_attrset(fact) {
-            let var_ty = self.ty_for_name_direct(name);
-            return self.alloc_concrete(Ty::Inter(var_ty, fact));
-        }
-
         // For narrowing, use the pre-allocated name slot (raw variable) rather
         // than the poly_type_env entry. The name slot variable retains all
         // lower bounds, so `Inter(name_slot, ~Null)` correctly represents
@@ -921,10 +909,6 @@ impl CheckCtx<'_> {
         // base variable at the top level of the Inter:
         //
         //   Inter(base_var, Inter(existing_constraint, new_constraint))
-        //
-        // This avoids creating Inter(Inter(var, C1), C2) which causes
-        // MLstruct variable isolation in constrain_lhs_inter to recursively
-        // unwrap and add spurious negation constraints to the base variable.
         let (base_var, existing_constraint) = match current {
             Some(overridden) => self.decompose_narrow_inter(overridden),
             None => (self.ty_for_name_direct(name), None),
@@ -974,13 +958,13 @@ impl CheckCtx<'_> {
                 self.alloc_concrete(Ty::Neg(prim_ty))
             }
             NarrowPredicate::HasField(field_name) => {
-                let fresh_field_var = self.new_var();
-                self.alloc_single_field_open_attrset(field_name.clone(), fresh_field_var)
+                let field_ty = self.types.alloc_top();
+                self.alloc_single_field_open_attrset(field_name.clone(), field_ty)
             }
             NarrowPredicate::NotHasField(field_name) => {
-                let fresh_field_var = self.new_var();
+                let field_ty = self.types.alloc_top();
                 let has_field_ty =
-                    self.alloc_single_field_open_attrset(field_name.clone(), fresh_field_var);
+                    self.alloc_single_field_open_attrset(field_name.clone(), field_ty);
                 self.alloc_concrete(Ty::Neg(has_field_ty))
             }
             NarrowPredicate::IsAttrSet => self.alloc_empty_open_attrset(),

@@ -84,8 +84,6 @@ impl TypeHead {
 /// | `constrain_cache`   | `(TyId, TyId)`         | On failure (pair)    | Safe: all constraints already propagated through the pinned variable |
 /// | `neg_cache`         | `TyId → TyId`          | Never (per-file life) | Unaffected: keys are inner TyIds, not compacted variables |
 /// | `prim_cache`        | `PrimitiveTy → TyId`   | Never (per-file life) | Unaffected: keys are primitives, not variables             |
-/// | `inter_var_cache`   | `TyId → bool`          | Never (per-file life) | Conservative: may treat concrete as variable (false positive), sound but over-constraining |
-/// | `union_member_cache`| `(TyId, TyId)`         | Never (per-file life) | Unaffected: union structure is immutable once allocated    |
 /// | `variable_free`     | `TyId`                 | Explicitly updated    | Updated during compaction via `try_mark_variable_free`    |
 #[derive(Debug, Clone)]
 pub(crate) struct TypeTable {
@@ -101,9 +99,7 @@ pub(crate) struct TypeTable {
 
     /// Negation type cache for deduplication. Maps inner TyId → Neg(inner) TyId.
     /// Ensures that `alloc_concrete(Neg(x))` returns the same TyId for the same
-    /// `x`, which is critical for union absorption in constrain_lhs_inter:
-    /// the absorption check uses TyId equality, so identical Neg types must share
-    /// a TyId.
+    /// `x`.
     pub(crate) neg_cache: FxHashMap<TyId, TyId>,
 
     /// Primitive type cache for deduplication.
@@ -116,16 +112,6 @@ pub(crate) struct TypeTable {
     /// bypass `prim_cache` so each gets its own TyId that can be marked as a
     /// default value without marking every use of that primitive.
     pub(crate) default_depth: u32,
-
-    /// Cache for `inter_contains_var`: maps TyId → whether it contains a
-    /// variable (directly or through nested Inter). Valid for the lifetime
-    /// of the inference run since type entries are append-only.
-    pub(crate) inter_var_cache: FxHashMap<TyId, bool>,
-
-    /// Cache for `union_contains_member`: stores (union_id, target_id) pairs
-    /// that returned true. Valid for the lifetime of the inference run since
-    /// Union structure is immutable once allocated.
-    pub(crate) union_member_cache: FxHashSet<(TyId, TyId)>,
 
     /// TyIds whose entire reachable subtree contains no type variables —
     /// only concrete types and primitives. This is a structural property
@@ -158,8 +144,6 @@ impl TypeTable {
             prim_cache: FxHashMap::default(),
             lit_cache: FxHashMap::default(),
             default_depth: 0,
-            inter_var_cache: FxHashMap::default(),
-            union_member_cache: FxHashSet::default(),
             variable_free: FxHashSet::default(),
             nf_cache: FxHashMap::default(),
             cons_cache: FxHashMap::default(),

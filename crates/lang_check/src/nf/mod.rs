@@ -6,13 +6,11 @@
 //! records. Structural unions merge per head (an over-approximation, as in
 //! MLstruct); intersections and negations are exact.
 
-// Wired into constrain by the normal-form solver; until then only tests use it.
-#![allow(dead_code)]
-
 mod atoms;
 mod comp;
 mod head;
 mod mk;
+mod ty;
 
 #[cfg(test)]
 mod hegel_tests;
@@ -25,15 +23,17 @@ use std::sync::Arc;
 use lang_ty::{PrimitiveTy, Ty};
 use smol_str::SmolStr;
 
-pub(crate) use atoms::Atoms;
-pub(crate) use comp::{Fun, List, Rec};
+pub(crate) use atoms::{Atoms, Strs};
+pub(crate) use comp::{Comp, Fun, List, Presence, Rec, Rest};
 pub(crate) use head::Head;
+pub(crate) use mk::SetOp;
 
 use crate::storage::TypeEntry;
 use crate::type_table::TypeTable;
 use crate::TyId;
 
-/// A child type. Inference has no `Ty` for ⊤ or ⊥, so they live here.
+/// A child type, with ⊤ and ⊥ apart so components compare and test them
+/// without a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Ext {
     Bot,
@@ -96,6 +96,19 @@ impl Ground {
         self.atoms.is_all() && self.lists.is_full() && self.funs.is_full() && self.recs.is_full()
     }
 
+    /// How many heads have values.
+    fn head_count(&self) -> usize {
+        [
+            self.atoms.is_empty(),
+            self.lists.is_empty(),
+            self.funs.is_empty(),
+            self.recs.is_empty(),
+        ]
+        .iter()
+        .filter(|empty| !**empty)
+        .count()
+    }
+
     fn union(&self, tt: &mut TypeTable, other: &Self) -> Self {
         Ground {
             atoms: self.atoms.union(&other.atoms),
@@ -114,7 +127,7 @@ impl Ground {
         }
     }
 
-    fn negate(&self, tt: &mut TypeTable) -> Self {
+    pub(crate) fn negate(&self, tt: &mut TypeTable) -> Self {
         Ground {
             atoms: self.atoms.complement(),
             lists: self.lists.negate(tt),
@@ -162,7 +175,7 @@ impl Nf {
         Nf::of_ground(Ground::full())
     }
 
-    fn of_ground(ground: Ground) -> Self {
+    pub(crate) fn of_ground(ground: Ground) -> Self {
         Nf {
             conjs: vec![Conj::ground(ground)],
         }
@@ -181,6 +194,7 @@ impl Nf {
         self.conjs.is_empty()
     }
 
+    #[cfg(test)]
     pub(crate) fn is_top(&self) -> bool {
         matches!(&self.conjs[..], [c] if c.pos.is_empty() && c.neg.is_empty() && c.ground.is_full())
     }
@@ -338,8 +352,13 @@ impl TypeTable {
         if let Some(nf) = self.nf_cache.get(&id) {
             return nf.clone();
         }
+        // A cycle without a structural guard (compaction can pin one): opaque.
+        if !self.nf_active.insert(id) {
+            return Arc::new(Nf::atom(id, AtomSign::Pos));
+        }
 
         let nf = Arc::new(lang_ast::stack::with_stack(|| self.compute_nf(id)));
+        self.nf_active.remove(&id);
         self.nf_cache.insert(id, nf.clone());
         nf
     }
@@ -352,6 +371,8 @@ impl TypeTable {
 
         match ty {
             Ty::TyVar(_) => unreachable!("TyVar is not stored as a concrete type"),
+            Ty::Top => Nf::top(),
+            Ty::Bottom => Nf::bot(),
             Ty::Primitive(prim) => Nf::of_ground(Ground::of_atoms(Atoms::prim(*prim))),
             Ty::Pred(_) => Nf::of_ground(Ground::of_atoms(Atoms::prim(PrimitiveTy::Bool))),
             Ty::StrLit(text) => Nf::of_ground(Ground::of_atoms(Atoms::lit(text.clone()))),
@@ -417,6 +438,15 @@ impl TypeTable {
         }
     }
 
+    /// `ext` as a type.
+    pub(crate) fn ext_ty(&mut self, ext: Ext) -> TyId {
+        match ext {
+            Ext::Bot => self.alloc_bottom(),
+            Ext::Ty(id) => id,
+            Ext::Top => self.alloc_top(),
+        }
+    }
+
     /// `id` without its `Named` wrappers.
     pub(crate) fn peel(&self, mut id: TyId) -> TyId {
         while let TypeEntry::Concrete(Ty::Named(_, inner)) = self.storage.get(id) {
@@ -428,6 +458,8 @@ impl TypeTable {
     /// `id` as `mk_union` builds it, so equal types share an id.
     pub(crate) fn canon(&mut self, id: TyId) -> Ext {
         match self.storage.get(self.peel(id)) {
+            TypeEntry::Concrete(Ty::Top) => Ext::Top,
+            TypeEntry::Concrete(Ty::Bottom) => Ext::Bot,
             TypeEntry::Concrete(Ty::Union(..) | Ty::Inter(..) | Ty::Neg(_)) => self.mk_union(&[id]),
             _ => Ext::Ty(id),
         }

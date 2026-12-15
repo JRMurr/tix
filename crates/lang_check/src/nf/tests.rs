@@ -373,17 +373,11 @@ fn list_inter_meets_elements() {
     // [int ∧ string] = [⊥]: the empty list, not ⊥.
     let lists = tb.ground(ty).lists;
     assert_eq!(lists, Head::of(List { elem: Ext::Bot }));
-    // No Ty for [⊥]: the members stay.
     let id = tb.inter_id(&[strings, ints]);
-    let mut elems: Vec<_> = tb
-        .chain_members(id)
-        .into_iter()
-        .map(|list| tb.get(list))
-        .collect();
-    elems.sort_by_key(|ty| format!("{ty:?}"));
-    let mut expected = vec![Ty::List(int), Ty::List(string)];
-    expected.sort_by_key(|ty| format!("{ty:?}"));
-    assert_eq!(elems, expected);
+    let Ty::List(elem) = tb.get(id) else {
+        panic!("expected a list, got {:?}", tb.get(id));
+    };
+    assert_eq!(tb.get(elem), Ty::Bottom);
 }
 
 #[test]
@@ -465,10 +459,11 @@ fn closed_record_union_makes_missing_fields_optional() {
     assert_eq!(attr.fields["f"], f_ty);
 }
 
-/// The design merges `{f: A, ...} ∨ {g: B}` to `{f?: A, g?: B, ...}`, but the
-/// open member admits any `g`, so `g` is `⊤`: same as the open rest.
+/// `{f: A, ...} ∨ {g: B}` would merge to `{f?: A, ...}`: the open member
+/// admits any `g`, so `B` is lost, and with it the flow into its variables.
+/// The members stay apart.
 #[test]
-fn open_record_union_keeps_unmentioned_fields_unconstrained() {
+fn open_record_union_with_other_fields_stays_apart() {
     let mut tb = Tb::new();
     let int = tb.int();
     let string = tb.string();
@@ -476,12 +471,14 @@ fn open_record_union_keeps_unmentioned_fields_unconstrained() {
     let b = tb.rec(&[("g", string)], Closed);
 
     let ty = tb.union(a, b);
+    assert_eq!(tb.ground(ty).recs.parts.len(), 2);
+
+    // Fields both list still merge.
+    let c = tb.rec(&[("f", string)], Open);
+    let ty = tb.union(a, c);
     let rec = only_rec(&tb.ground(ty));
     assert_eq!(rec.rest, Rest::Dyn(Ext::Top));
-    assert_eq!(
-        rec.fields,
-        BTreeMap::from([("f".into(), field(int, Presence::Optional))])
-    );
+    assert_eq!(rec.fields.keys().collect::<Vec<_>>(), ["f"]);
 }
 
 #[test]
@@ -859,7 +856,7 @@ fn join_of_records_with_empty_record_fields() {
 
 /// A record covered by a join that has no `Ty` must stay.
 #[test]
-fn mk_union_keeps_records_covered_by_unbuildable_join() {
+fn mk_union_drops_records_covered_by_top_field_join() {
     let mut tb = Tb::new();
     let int = tb.int();
     let string = tb.string();
@@ -869,12 +866,12 @@ fn mk_union_keeps_records_covered_by_unbuildable_join() {
     let r2 = tb.rec(&[("k", not_int), ("v", string)], Closed);
     let r3 = tb.rec(&[("k", a), ("v", int)], Closed);
 
+    // r1 ∨ r2 = {k: ⊤, v: int ∨ string}, which covers r3.
     let id = tb.union_id(&[r1, r2, r3]);
-    let members = tb.chain_members(id);
-    assert!(
-        members.iter().any(|&m| tb.get(m) == tb.get(r3)),
-        "{members:?}"
-    );
+    let Ty::AttrSet(attr) = tb.get(id) else {
+        panic!("expected one record, got {:?}", tb.get(id));
+    };
+    assert_eq!(tb.get(attr.fields["k"]), Ty::Top);
 }
 
 #[test]
@@ -897,4 +894,35 @@ fn pred_is_bool_in_constructors() {
     let not_bool = tb.neg(bool_);
     assert_eq!(tb.tt.mk_inter(&[pred, int]), Ext::Bot);
     assert_eq!(tb.tt.mk_union(&[not_bool, pred]), Ext::Top);
+}
+
+#[test]
+fn presence_negation_does_not_merge_with_other_negations() {
+    let mut tb = Tb::new();
+    let int = tb.int();
+    let string = tb.string();
+    let top = tb.ty(Ty::Top);
+    let has_a = tb.rec(&[("a", top)], Open);
+    let lacks_a = tb.neg(has_a);
+    let with_b = tb.rec(&[("b", int)], Open);
+    let b_string = tb.rec(&[("b", string)], Open);
+    let not_b_string = tb.neg(b_string);
+
+    // {b: int, ...} ∧ ¬{a: ⊤, ...} ∧ ¬{b: string, ...} = {b: int, a absent, ...}:
+    // merging ¬{a: ⊤, ...} with ¬{b: string, ...} would give ¬{...} = ⊥.
+    let narrowed = tb.inter(with_b, lacks_a);
+    let ty = tb.inter(narrowed, not_b_string);
+    assert!(!tb.nf(ty).is_bot());
+}
+
+#[test]
+fn top_and_bottom_normalize() {
+    let mut tb = Tb::new();
+    let top = tb.ty(Ty::Top);
+    let bottom = tb.ty(Ty::Bottom);
+    assert!(tb.nf(top).is_top());
+    assert!(tb.nf(bottom).is_bot());
+    let int = tb.int();
+    assert_eq!(tb.tt.mk_union(&[int, top]), Ext::Top);
+    assert_eq!(tb.tt.mk_inter(&[int, bottom]), Ext::Bot);
 }

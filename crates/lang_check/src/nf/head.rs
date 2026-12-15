@@ -75,8 +75,12 @@ impl<P: Comp> Head<P> {
                         None => continue,
                     },
                 };
-                let neg = merge(tt, a.neg.iter().chain(&b.neg).cloned().collect());
-                parts.push(Part { pos, neg });
+                let neg = a.neg.iter().chain(&b.neg).cloned().collect();
+                let Some(part) = fold_complements(tt, pos, neg) else {
+                    continue;
+                };
+                let neg = merge(tt, part.neg);
+                parts.push(Part { pos: part.pos, neg });
             }
         }
         normalize(tt, parts)
@@ -94,9 +98,15 @@ impl<P: Comp> Head<P> {
                 })
                 .collect();
             if let Some(pos) = &part.pos {
-                negated.push(Part {
-                    pos: None,
-                    neg: vec![pos.clone()],
+                negated.push(match pos.as_negation() {
+                    Some(negation) => Part {
+                        pos: Some(negation),
+                        neg: Vec::new(),
+                    },
+                    None => Part {
+                        pos: None,
+                        neg: vec![pos.clone()],
+                    },
                 });
             }
             let negated = normalize(tt, negated);
@@ -106,19 +116,36 @@ impl<P: Comp> Head<P> {
     }
 }
 
+/// Fold negations that are components (`¬{f: ⊤, ...}`) into `pos`, so they
+/// don't merge with the other negations. `None` when the part is empty.
+fn fold_complements<P: Comp>(tt: &mut TypeTable, pos: Option<P>, neg: Vec<P>) -> Option<Part<P>> {
+    let mut pos = pos;
+    let mut kept = Vec::new();
+    for n in neg {
+        let Some(complement) = n.complement() else {
+            kept.push(n);
+            continue;
+        };
+        pos = Some(match pos {
+            None => complement,
+            Some(pos) => pos.meet(tt, &complement)?,
+        });
+    }
+    Some(Part { pos, neg: kept })
+}
+
 /// Merge union members per key; keyless members stay apart.
 pub(crate) fn merge<P: Comp>(tt: &mut TypeTable, mut comps: Vec<P>) -> Vec<P> {
-    // A join can change a key (a record's tag); merge again until none do.
+    // Not every pair merges, so which merge happens first matters: go in a
+    // canonical order.
+    comps.sort();
+    // A join can change a key (a record's tag); merge again until nothing does.
     loop {
-        let merged = merge_once(tt, comps);
-        let mut keys: Vec<_> = merged.iter().filter_map(P::key).collect();
-        let count = keys.len();
-        keys.sort();
-        keys.dedup();
-        if keys.len() == count {
-            return absorb(tt, merged);
+        let count = comps.len();
+        comps = merge_once(tt, comps);
+        if comps.len() == count {
+            return absorb(tt, comps);
         }
-        comps = merged;
     }
 }
 
@@ -129,7 +156,9 @@ fn merge_once<P: Comp>(tt: &mut TypeTable, comps: Vec<P>) -> Vec<P> {
             merged.push(comp);
             continue;
         };
-        let same = merged.iter().position(|m| m.key().as_ref() == Some(&key));
+        let same = merged
+            .iter()
+            .position(|m| m.key().as_ref() == Some(&key) && m.merges_with(&comp));
         let Some(i) = same else {
             merged.push(comp);
             continue;
@@ -184,9 +213,10 @@ fn normalize<P: Comp>(tt: &mut TypeTable, parts: Vec<Part<P>>) -> Head<P> {
         }
         let mut neg = part.neg;
         let mut pos = part.pos.filter(|pos| !pos.is_full());
-        if let Some(negation) = pos.as_ref().and_then(P::as_negation) {
-            neg.push(negation);
-            neg = merge(tt, neg);
+        // Kept positive beside other negations, which would merge with it.
+        let negation = pos.as_ref().and_then(P::as_negation);
+        if let (Some(negation), true) = (negation, neg.is_empty()) {
+            neg = vec![negation];
             pos = None;
         }
         let part = Part { pos, neg };

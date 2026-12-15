@@ -6,11 +6,13 @@ use lang_ty::{PrimitiveTy, Ty};
 use smol_str::SmolStr;
 
 use super::atoms::{Atoms, Strs, NUMBER, PRIM_BITS};
-use super::comp::{Comp, Rec, Tag};
+use super::comp::{Comp, Rec};
 use super::Ext;
 use crate::storage::TypeEntry;
 use crate::type_table::{LitOrigin, TypeTable};
 use crate::TyId;
+
+const MAX_MK_DEPTH: u32 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SetOp {
@@ -102,12 +104,61 @@ impl TypeTable {
     /// flattened, duplicates and absorbed members dropped, same-head members
     /// merged, sorted by `(head rank, TyId)`.
     pub(crate) fn mk_union(&mut self, members: &[TyId]) -> Ext {
-        lang_ast::stack::with_stack(|| self.mk_union_inner(members))
+        self.mk(members, SetOp::Union)
     }
 
     /// `m₁ ∧ … ∧ mₙ`, canonical like `mk_union`; same-head members intersect.
     pub(crate) fn mk_inter(&mut self, members: &[TyId]) -> Ext {
-        lang_ast::stack::with_stack(|| self.mk_inter_inner(members))
+        self.mk(members, SetOp::Inter)
+    }
+
+    /// Past `MAX_MK_DEPTH` nested merges (a cyclic type after compaction),
+    /// members are chained without merging.
+    fn mk(&mut self, members: &[TyId], op: SetOp) -> Ext {
+        if self.mk_depth >= MAX_MK_DEPTH {
+            let flat = self.flatten(members, op);
+            return self.chain(op, flat);
+        }
+
+        self.mk_depth += 1;
+        let out = lang_ast::stack::with_stack(|| match op {
+            SetOp::Union => self.mk_union_inner(members),
+            SetOp::Inter => self.mk_inter_inner(members),
+        });
+        self.mk_depth -= 1;
+        out
+    }
+
+    /// `m₁ op … op mₙ` without merging members: flattened, ⊤ and ⊥
+    /// absorbed, sorted like `mk_union`. Merging records loses fields
+    /// (`{ a: A, ... } ∨ { b: B, ... }` is `{ ... }`) and with them the flow
+    /// into their variables.
+    pub(crate) fn mk_plain(&mut self, members: &[TyId], op: SetOp) -> TyId {
+        let (absorbing, identity) = match op {
+            SetOp::Union => (Ty::Top, Ty::Bottom),
+            SetOp::Inter => (Ty::Bottom, Ty::Top),
+        };
+
+        let mut out = Vec::new();
+        for member in self.flatten(members, op) {
+            let TypeEntry::Concrete(ty) = self.storage.get(self.peel(member)) else {
+                out.push(member);
+                continue;
+            };
+            if *ty == absorbing {
+                return self.alloc_concrete(absorbing);
+            }
+            if *ty != identity {
+                out.push(member);
+            }
+        }
+        let chained = self.chain(op, out);
+        self.ext_ty(chained)
+    }
+
+    /// Atoms as union members.
+    pub(crate) fn atoms_members(&mut self, atoms: &Atoms) -> Vec<TyId> {
+        self.atom_members(atoms, &BTreeMap::new())
     }
 
     fn mk_union_inner(&mut self, members: &[TyId]) -> Ext {
@@ -303,7 +354,7 @@ impl TypeTable {
 
     /// Members of nested `op` nodes, in order. Aliases are transparent, as in
     /// normal forms, so an aliased set operation loses its name.
-    fn flatten(&self, members: &[TyId], op: SetOp) -> Vec<TyId> {
+    pub(crate) fn flatten(&self, members: &[TyId], op: SetOp) -> Vec<TyId> {
         let mut out = Vec::new();
         let mut stack: Vec<TyId> = members.iter().rev().copied().collect();
         while let Some(id) = stack.pop() {
@@ -331,6 +382,8 @@ impl TypeTable {
         let mut out = Vec::new();
         for member in members {
             let canon = match (op, self.storage.get(self.peel(member))) {
+                (_, TypeEntry::Concrete(Ty::Top)) => Ext::Top,
+                (_, TypeEntry::Concrete(Ty::Bottom)) => Ext::Bot,
                 (SetOp::Union, TypeEntry::Concrete(Ty::Inter(..))) => self.mk_inter(&[member]),
                 (SetOp::Inter, TypeEntry::Concrete(Ty::Union(..))) => self.mk_union(&[member]),
                 _ => Ext::Ty(member),
@@ -530,33 +583,23 @@ impl TypeTable {
     }
 
     fn join_lists(&mut self, lists: &[(TyId, TyId)]) -> Vec<TyId> {
-        let originals = || lists.iter().map(|(id, _)| *id).collect();
         if lists.len() < 2 {
-            return originals();
+            return lists.iter().map(|(id, _)| *id).collect();
         }
         let elems: Vec<TyId> = lists.iter().map(|(_, elem)| *elem).collect();
-        match self.mk_union(&elems) {
-            Ext::Ty(elem) => vec![self.cons(Ty::List(elem))],
-            _ => {
-                let ids: Vec<TyId> = originals();
-                self.interned(&ids)
-            }
-        }
+        let elem = self.mk_union(&elems);
+        let elem = self.ext_ty(elem);
+        vec![self.cons(Ty::List(elem))]
     }
 
     fn meet_lists(&mut self, lists: &[(TyId, TyId)]) -> Vec<TyId> {
-        let originals = || lists.iter().map(|(id, _)| *id).collect();
         if lists.len() < 2 {
-            return originals();
+            return lists.iter().map(|(id, _)| *id).collect();
         }
         let elems: Vec<TyId> = lists.iter().map(|(_, elem)| *elem).collect();
-        match self.mk_inter(&elems) {
-            Ext::Ty(elem) => vec![self.cons(Ty::List(elem))],
-            _ => {
-                let ids: Vec<TyId> = originals();
-                self.interned(&ids)
-            }
-        }
+        let elem = self.mk_inter(&elems);
+        let elem = self.ext_ty(elem);
+        vec![self.cons(Ty::List(elem))]
     }
 
     fn join_funs(&mut self, funs: &[TyId]) -> Vec<TyId> {
@@ -577,12 +620,17 @@ impl TypeTable {
         if recs.len() < 2 {
             return recs.to_vec();
         }
-        let mut groups: BTreeMap<Option<Tag>, (Rec, Vec<TyId>)> = BTreeMap::new();
+        // Not every pair merges, so which merge happens first matters: go in
+        // a canonical order.
+        let mut members: Vec<(Rec, TyId)> = recs
+            .iter()
+            .filter_map(|&id| Some((Rec::of_id(self, id)?, id)))
+            .collect();
+        members.sort();
+
+        let mut groups: Vec<(Rec, Vec<TyId>)> = Vec::new();
         let mut kept = Vec::new();
-        'recs: for &id in recs {
-            let Some(rec) = Rec::of_id(self, id) else {
-                continue;
-            };
+        'recs: for (rec, id) in members {
             // `{f absent, ...}` is a negation in normal forms; it doesn't merge.
             if rec.as_negation().is_some() {
                 kept.push(id);
@@ -590,24 +638,27 @@ impl TypeTable {
             }
             // A join can change the tag: keep joining into its new group.
             let (mut rec, mut ids) = (rec, vec![id]);
-            while let Some((other, other_ids)) = groups.remove(&rec.tag) {
+            while let Some(i) = groups
+                .iter()
+                .position(|(other, _)| other.tag == rec.tag && other.merges_with(&rec))
+            {
+                let (other, other_ids) = groups.remove(i);
                 let Some(joined) = other.join(self, &rec) else {
                     continue 'recs;
                 };
                 rec = joined;
                 ids.extend(other_ids);
             }
-            groups.insert(rec.tag.clone(), (rec, ids));
+            groups.push((rec, ids));
         }
 
         // As `head::merge`: drop groups another group covers, when that one
         // is built as one type (otherwise its originals cover less).
-        let mut groups: Vec<(Rec, Vec<TyId>)> = groups.into_values().collect();
         groups.sort();
         groups.dedup_by(|a, b| a.0 == b.0);
         let built: Vec<bool> = groups
             .iter()
-            .map(|(rec, ids)| ids.len() == 1 || rec.to_ty().is_some())
+            .map(|(rec, ids)| ids.len() == 1 || rec.to_ty(self).is_some())
             .collect();
         let mut covered = vec![false; groups.len()];
         for i in 0..groups.len() {
@@ -620,8 +671,17 @@ impl TypeTable {
 
         let mut out = kept;
         for ((rec, ids), covered) in groups.into_iter().zip(covered) {
-            if !covered {
-                out.extend(self.rebuild(&rec, &ids));
+            if covered {
+                continue;
+            }
+            // A member the join equals stands for the group, whatever order
+            // they joined in.
+            let same = ids
+                .iter()
+                .find(|&&id| Rec::of_id(self, id).as_ref() == Some(&rec));
+            match same {
+                Some(&id) => out.push(id),
+                None => out.extend(self.rebuild(&rec, &ids)),
             }
         }
         out
@@ -642,12 +702,12 @@ impl TypeTable {
     }
 
     /// The combined component as one type, or the originals when it has no
-    /// `Ty` (a ⊤/⊥ child, an absent field) or nothing was combined.
+    /// `Ty` (an absent field, an overload set) or nothing was combined.
     fn rebuild<P: Comp>(&mut self, comp: &P, originals: &[TyId]) -> Vec<TyId> {
         if let [single] = originals {
             return vec![*single];
         }
-        match comp.to_ty() {
+        match comp.to_ty(self) {
             Some(ty) => vec![self.cons(ty)],
             None => self.interned(originals),
         }
@@ -719,12 +779,13 @@ impl TypeTable {
             Ty::Union(..) => LIT + 7,
             Ty::Named(..) => LIT + 8,
             Ty::Map { .. } | Ty::KeyOp(_) | Ty::Frozen(_) => LIT + 9,
+            Ty::Top | Ty::Bottom => LIT + 10,
             Ty::TyVar(_) => VAR,
         }
     }
 
     /// Allocate `ty`, reusing the id of an equal type built here before.
-    fn cons(&mut self, ty: Ty<TyId>) -> TyId {
+    pub(crate) fn cons(&mut self, ty: Ty<TyId>) -> TyId {
         if let Some(&id) = self.cons_cache.get(&ty) {
             return id;
         }

@@ -573,7 +573,6 @@ impl CheckCtx<'_> {
                 // mappers can't be compared), so this never rejects.
                 Ok(())
             }
-            Ty::Union(a, b) => self.constrain_rhs_union(&map.ty(), *a, *b, sub_id),
             // A Map is a record: not a function, list or primitive.
             _ => Err(InferenceError::TypeMismatch(Box::new((
                 map.ty(),

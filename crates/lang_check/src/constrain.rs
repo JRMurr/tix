@@ -48,7 +48,7 @@ const FROZEN_LAMBDA_FIELD_THRESHOLD: usize = 64;
 
 /// What union routing counts as ruling a member out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Disjointness {
+pub(crate) enum Disjointness {
     /// Any provable disjointness, including missing or extra record fields.
     Full,
     /// Only a shared record field with disjoint types (the union's tag) or
@@ -115,6 +115,12 @@ impl CheckCtx<'_> {
 
         // Reflexivity: identical ids are trivially subtypes.
         if sub == sup {
+            return Ok(());
+        }
+        // ⊥ <: x, x <: ⊤.
+        if matches!(self.types.storage.get(sub), TypeEntry::Concrete(Ty::Bottom))
+            || matches!(self.types.storage.get(sup), TypeEntry::Concrete(Ty::Top))
+        {
             return Ok(());
         }
 
@@ -223,6 +229,10 @@ impl CheckCtx<'_> {
     /// needs (or clones only what it must) before making `&mut self` calls.
     /// This is the hottest function in inference — no unconditional clones.
     fn constrain_concrete(&mut self, sub_id: TyId, sup_id: TyId) -> Result<(), InferenceError> {
+        if self.wants_nf(sub_id, sup_id) {
+            return self.constrain_nf(sub_id, sup_id);
+        }
+
         match (
             self.types.concrete_ref(sub_id),
             self.types.concrete_ref(sup_id),
@@ -343,36 +353,10 @@ impl CheckCtx<'_> {
             (Ty::StrLit(a), Ty::StrLit(b)) if a == b => Ok(()),
             (Ty::StrLit(_), Ty::Primitive(PrimitiveTy::String)) => Ok(()),
 
-            // ── Negation rules (BAS) ────────────────────────────────────────
-            //
-            // Neg(A) <: Neg(B) iff B <: A (contravariant flip).
-            (Ty::Neg(a), Ty::Neg(b)) => {
-                let (a, b) = (*a, *b);
-                self.constrain(b, a)
-            }
-
-            // Concrete <: Neg(inner): succeeds when the concrete type is
-            // provably disjoint from the negated type. Handles all constructor
-            // kinds — primitives, attrsets, lists, lambdas — not just primitives.
-            // E.g. AttrSet <: ¬Null succeeds because attrsets and null are
-            // disjoint constructors; Int <: ¬Null succeeds because Int ≠ Null.
-            (sub, Ty::Neg(inner)) if !matches!(sub, Ty::Inter(..) | Ty::Union(..)) => {
-                // Check disjointness without cloning the inner entry.
-                let disjoint = matches!(
-                    self.types.storage.get(*inner),
-                    TypeEntry::Concrete(inner_ty) if are_types_disjoint(sub, inner_ty)
-                );
-                if disjoint {
-                    Ok(())
-                } else {
-                    Err(InferenceError::TypeMismatch(Box::new((
-                        sub.clone(),
-                        Ty::Neg(*inner),
-                    ))))
-                }
-            }
-
             // ── Intersection / Union rules (MLstruct-style) ─────────────────
+            //
+            // The rest (`∧` on the left, `∨` on the right, `¬`) go through
+            // normal forms above.
 
             // Intersection on RHS: V <: A ∧ B → V <: A and V <: B
             // Always decomposable regardless of what the sub-type is.
@@ -396,46 +380,26 @@ impl CheckCtx<'_> {
             // Same placement as Map below: after set-op decomposition.
             (Ty::KeyOp(op), sup) => {
                 let (op, sup) = (op.clone(), sup.clone());
-                self.constrain_key_op_sub(sub_id, &op, sup_id, &sup)
+                self.constrain_key_op_sub(&op, sup_id, &sup)
             }
-            (sub, Ty::KeyOp(op)) if !matches!(sub, Ty::Inter(..)) => {
+            (sub, Ty::KeyOp(op)) => {
                 let (sub, op) = (sub.clone(), op.clone());
                 self.constrain_key_op_sup(&sub, sub_id, &op)
             }
 
             // ── Mapped types ────────────────────────────────────────────────
             //
-            // After set-op decomposition: a Map sub meets a record, Map, union
-            // or constructor; a Map sup meets anything but an intersection
-            // (variable isolation below handles that).
+            // After set-op decomposition: a Map sub meets a record, Map or
+            // constructor; a Map sup meets anything but a set operation.
             (Ty::Map { src, mapper, mods }, sup) => {
                 let map = MapTy::new(*src, *mapper, *mods);
                 let sup = sup.clone();
                 self.constrain_map_sub(sub_id, map, sup_id, &sup)
             }
-            (sub, Ty::Map { src, mapper, mods }) if !matches!(sub, Ty::Inter(..)) => {
+            (sub, Ty::Map { src, mapper, mods }) => {
                 let map = MapTy::new(*src, *mapper, *mods);
                 let sub = sub.clone();
                 self.constrain_map_sup(&sub, sub_id, map)
-            }
-
-            // Intersection on LHS — the "annoying" case (MLstruct-style).
-            // Variable isolation: when one member is a variable, move the
-            // other across the <: boundary with negation flipped.
-            //   α ∧ C <: U → α <: U ∨ ¬C
-            (Ty::Inter(a, b), sup) => {
-                let (a, b) = (*a, *b);
-                // Clone only here: the helper needs the sup value for
-                // disjointness checks and error reporting.
-                let sup = sup.clone();
-                self.constrain_lhs_inter(a, b, sup_id, &sup)
-            }
-
-            // Union on RHS: route concrete sub to the appropriate member.
-            (sub, Ty::Union(a, b)) => {
-                let (a, b) = (*a, *b);
-                let sub = sub.clone();
-                self.constrain_rhs_union(&sub, a, b, sub_id)
             }
 
             // ── __functor calling convention ──────────────────────────────
@@ -467,299 +431,6 @@ impl CheckCtx<'_> {
         }
     }
 
-    /// `Inter(a, b) <: sup` — the "annoying" case. Use variable isolation
-    /// (MLstruct-style) when one member is a variable.
-    ///
-    /// Before applying variable isolation, we check if the concrete member is
-    /// provably disjoint from the super-type. If so, the intersection is
-    /// uninhabitable and we fail immediately. This catches cases like
-    /// `Inter(α, Null) <: String` where Null and String are disjoint.
-    fn constrain_lhs_inter(
-        &mut self,
-        a: TyId,
-        b: TyId,
-        sup_id: TyId,
-        sup: &Ty<TyId>,
-    ) -> Result<(), InferenceError> {
-        // Determine if each side contains a variable (possibly nested in Inter).
-        let a_has_var = self.inter_contains_var(a);
-        let b_has_var = self.inter_contains_var(b);
-        let a_is_var = self.types.is_var(a);
-        let b_is_var = self.types.is_var(b);
-
-        match (
-            a_is_var || (a_has_var && !b_has_var),
-            b_is_var || (b_has_var && !a_has_var),
-        ) {
-            (true, false) => {
-                // Check: if b is concrete and provably disjoint from sup.
-                // For composed narrowing constraints (Inter(C1, C2)), check
-                // recursively — if any leaf of the intersection is disjoint
-                // from sup, the whole intersection is disjoint.
-                if self.is_disjoint_from_sup(b, sup) {
-                    return Err(InferenceError::TypeMismatch(Box::new((
-                        Ty::Inter(a, b),
-                        sup.clone(),
-                    ))));
-                }
-                // C <: U already gives α ∧ C <: U, whatever α is.
-                if self.is_prim_below_sup(b, sup) {
-                    return Ok(());
-                }
-                // α ∧ C <: U → α <: U ∨ ¬C (α side absorbs the constraint)
-                let neg_b = self.alloc_concrete(Ty::Neg(b));
-                // Union absorption: (A ∨ B) ∨ B = A ∨ B. If sup_id's union
-                // tree already contains neg_b, skip wrapping — the constraint
-                // is already captured. This prevents infinite growth when two
-                // mutually-lower-bounded variables both carry Inter wrappers
-                // (e.g. from narrowing), which would otherwise create ever-deeper
-                // Union nesting with fresh TyIds that defeat the constrain_cache.
-                let target = if self.union_contains_member(sup_id, neg_b) {
-                    sup_id
-                } else {
-                    self.alloc_concrete(Ty::Union(sup_id, neg_b))
-                };
-                self.constrain(a, target)
-            }
-            (false, true) => {
-                if self.is_disjoint_from_sup(a, sup) {
-                    return Err(InferenceError::TypeMismatch(Box::new((
-                        Ty::Inter(a, b),
-                        sup.clone(),
-                    ))));
-                }
-                if self.is_prim_below_sup(a, sup) {
-                    return Ok(());
-                }
-                // C ∧ α <: U → α <: U ∨ ¬C
-                let neg_a = self.alloc_concrete(Ty::Neg(a));
-                let target = if self.union_contains_member(sup_id, neg_a) {
-                    sup_id
-                } else {
-                    self.alloc_concrete(Ty::Union(sup_id, neg_a))
-                };
-                self.constrain(b, target)
-            }
-            _ => {
-                // Both have variables or neither — can't isolate cleanly.
-                // Constrain each member individually. This is conservative
-                // (over-constraining): it skips the disjointness check that
-                // the variable-isolation paths perform. For example,
-                // `Inter(α, String) <: Int` going through this path would
-                // over-constrain α rather than detecting the disjointness.
-                // This only triggers for nested Inter trees with variables
-                // on both sides, which is rare in practice.
-                // TODO: handle both-variable case with DNF decomposition.
-                self.constrain(a, sup_id)?;
-                self.constrain(b, sup_id)
-            }
-        }
-    }
-
-    /// Check if a TyId (possibly a composed Inter from narrowing) is provably
-    /// disjoint from a super-type. For `Inter(A, B)`, if EITHER member is
-    /// disjoint from sup, the intersection is disjoint (since `A ∧ B ⊆ A`).
-    fn is_disjoint_from_sup(&self, id: TyId, sup: &Ty<TyId>) -> bool {
-        match self.types.storage.get(id) {
-            TypeEntry::Concrete(ty @ Ty::Inter(a, b)) => {
-                let (a, b) = (*a, *b);
-                // Check the Inter itself first (unlikely to match, but handles
-                // exotic cases). Then recurse into members.
-                are_types_disjoint(ty, sup)
-                    || lang_ast::stack::with_stack(|| {
-                        self.is_disjoint_from_sup(a, sup) || self.is_disjoint_from_sup(b, sup)
-                    })
-            }
-            TypeEntry::Concrete(ty) => are_types_disjoint(ty, sup),
-            _ => false,
-        }
-    }
-
-    /// Whether a concrete (possibly composed `Inter`) narrowing `id` has a
-    /// primitive member that is a subtype of a primitive `sup`. Then `id <: sup`,
-    /// since `A ∧ B ⊆ A`.
-    fn is_prim_below_sup(&self, id: TyId, sup: &Ty<TyId>) -> bool {
-        let Ty::Primitive(sup_prim) = sup else {
-            return false;
-        };
-
-        match self.types.storage.get(id) {
-            TypeEntry::Concrete(Ty::Inter(a, b)) => {
-                let (a, b) = (*a, *b);
-                lang_ast::stack::with_stack(|| {
-                    self.is_prim_below_sup(a, sup) || self.is_prim_below_sup(b, sup)
-                })
-            }
-            TypeEntry::Concrete(Ty::Primitive(prim)) => {
-                prim == sup_prim || prim.is_subtype_of(sup_prim)
-            }
-            TypeEntry::Concrete(Ty::StrLit(_)) => *sup_prim == PrimitiveTy::String,
-            _ => false,
-        }
-    }
-
-    /// Check if a TyId is or transitively contains a type variable
-    /// (through Inter nesting). Used to find the variable side for
-    /// MLstruct-style variable isolation. Results are cached since type
-    /// entries are append-only (immutable once allocated).
-    fn inter_contains_var(&mut self, id: TyId) -> bool {
-        if let Some(&cached) = self.types.inter_var_cache.get(&id) {
-            return cached;
-        }
-        let result = match self.types.storage.get(id) {
-            TypeEntry::Variable(_) => true,
-            TypeEntry::Concrete(Ty::Inter(a, b)) => {
-                let (a, b) = (*a, *b);
-                lang_ast::stack::with_stack(|| {
-                    self.inter_contains_var(a) || self.inter_contains_var(b)
-                })
-            }
-            TypeEntry::Concrete(Ty::Named(_, inner)) => {
-                let inner = *inner;
-                self.inter_contains_var(inner)
-            }
-            _ => false,
-        };
-        self.types.inter_var_cache.insert(id, result);
-        result
-    }
-
-    /// Check if a Union type tree contains a specific TyId as a leaf member.
-    /// Used for union absorption: `(A ∨ B) ∨ B = A ∨ B`. When variable
-    /// isolation creates `Union(sup, neg_c)` and sup already contains neg_c,
-    /// wrapping would be redundant and cause infinite growth in cyclic variable
-    /// chains.
-    ///
-    /// Only checks TyId equality (not structural equivalence), which is
-    /// sufficient because `alloc_concrete(Neg(x))` is deduplicated via
-    /// `neg_cache` — the same `Neg(x)` always returns the same TyId.
-    /// Results are cached since Union structure is immutable once allocated.
-    fn union_contains_member(&mut self, id: TyId, target: TyId) -> bool {
-        if id == target {
-            return true;
-        }
-        if self.types.union_member_cache.contains(&(id, target)) {
-            return true;
-        }
-        let result = match self.types.storage.get(id) {
-            TypeEntry::Concrete(Ty::Union(a, b)) => {
-                let (a, b) = (*a, *b);
-                lang_ast::stack::with_stack(|| {
-                    self.union_contains_member(a, target) || self.union_contains_member(b, target)
-                })
-            }
-            TypeEntry::Concrete(Ty::Named(_, inner)) => {
-                let inner = *inner;
-                self.union_contains_member(inner, target)
-            }
-            _ => false,
-        };
-        if result {
-            self.types.union_member_cache.insert((id, target));
-        }
-        result
-    }
-
-    /// `sub <: Union(a, b)` — route the sub-type to the correct union member.
-    ///
-    /// Uses a two-phase approach: try concrete match first, fall to variable.
-    /// This avoids speculative constraint tries which would cause spurious
-    /// bounds (the constrain_cache is non-rollbackable).
-    pub(crate) fn constrain_rhs_union(
-        &mut self,
-        sub: &Ty<TyId>,
-        a: TyId,
-        b: TyId,
-        sub_id: TyId,
-    ) -> Result<(), InferenceError> {
-        let a_is_var = self.types.is_var(a);
-        let b_is_var = self.types.is_var(b);
-
-        match (a_is_var, b_is_var) {
-            // One variable, one concrete: route to concrete if compatible, else variable.
-            (false, true) => {
-                if is_concrete_compatible(sub, self.types.storage.get(a)) {
-                    self.constrain(sub_id, a)
-                } else {
-                    self.constrain(sub_id, b)
-                }
-            }
-            (true, false) => {
-                if is_concrete_compatible(sub, self.types.storage.get(b)) {
-                    self.constrain(sub_id, b)
-                } else {
-                    self.constrain(sub_id, a)
-                }
-            }
-            // Both concrete: use disjointness analysis.
-            (false, false) => {
-                let disjoint_a = self.is_disjoint_from_member(sub, a, Disjointness::Full, 0);
-                let disjoint_b = self.is_disjoint_from_member(sub, b, Disjointness::Full, 0);
-
-                // Borrow both entries just long enough to compute the
-                // tiebreak predicates — no clones.
-                let (a_ty, b_ty) = (
-                    self.types.concrete_ref(self.unwrap_named(a)),
-                    self.types.concrete_ref(self.unwrap_named(b)),
-                );
-                let disc_a = discriminant_matches(sub, a_ty);
-                let disc_b = discriminant_matches(sub, b_ty);
-                let neg_a = matches!(a_ty, Ty::Neg(_));
-                let neg_b = matches!(b_ty, Ty::Neg(_));
-
-                match (disjoint_a, disjoint_b) {
-                    (true, false) => self.constrain(sub_id, b),
-                    (false, true) => self.constrain(sub_id, a),
-                    (true, true) => {
-                        // Nothing fits. If one member is the intended one,
-                        // report against it (`unexpected field default`)
-                        // rather than against the whole union.
-                        let tag_a = self.is_disjoint_from_member(sub, a, Disjointness::Intended, 0);
-                        let tag_b = self.is_disjoint_from_member(sub, b, Disjointness::Intended, 0);
-                        match (tag_a, tag_b) {
-                            (false, true) => self.constrain(sub_id, a),
-                            (true, false) => self.constrain(sub_id, b),
-                            _ => Err(InferenceError::TypeMismatch(Box::new((
-                                sub.clone(),
-                                Ty::Union(a, b),
-                            )))),
-                        }
-                    }
-                    (false, false) => {
-                        // Tiebreaker: same-constructor match.
-                        if disc_a && !disc_b {
-                            self.constrain(sub_id, a)
-                        } else if disc_b && !disc_a {
-                            self.constrain(sub_id, b)
-                        } else if !disc_a && !disc_b && neg_a != neg_b {
-                            // Prefer the positive side: in
-                            // `({ d?: e, ... } | ~{ ... }) | ~{ d: f, ... }`
-                            // (an `or` select under `? d`), a record fits the
-                            // left. One member is never stricter than both.
-                            if neg_b {
-                                self.constrain(sub_id, a)
-                            } else {
-                                self.constrain(sub_id, b)
-                            }
-                        } else {
-                            // Can't route deterministically — constrain to both.
-                            // Sound but over-constraining.
-                            // TODO: snapshot/rollback for full DNF generality.
-                            self.constrain(sub_id, a)?;
-                            self.constrain(sub_id, b)
-                        }
-                    }
-                }
-            }
-            // Both variables: can't route deterministically.
-            (true, true) => {
-                // Conservative: constrain to both.
-                self.constrain(sub_id, a)?;
-                self.constrain(sub_id, b)
-            }
-        }
-    }
-
     /// An interned leaf type: a primitive or a literal string.
     fn is_atom(&self, ty: TyId) -> bool {
         matches!(
@@ -780,7 +451,7 @@ impl CheckCtx<'_> {
     /// `member`. Sees through aliases and nested unions, and treats records
     /// as disjoint when a shared field's types are (`type: "bool"` vs
     /// `type?: "string"`), so discriminated unions route by their tag.
-    fn is_disjoint_from_member(
+    pub(crate) fn is_disjoint_from_member(
         &self,
         sub: &Ty<TyId>,
         member: TyId,
@@ -1222,33 +893,6 @@ impl CheckCtx<'_> {
     }
 }
 
-/// Check if sub could be a subtype of target based on constructor shape.
-/// Read-only — no side effects. Used by `constrain_rhs_union` to decide
-/// which union member to route a concrete sub-type to.
-fn is_concrete_compatible(sub: &Ty<TyId>, target: &TypeEntry) -> bool {
-    // Named and Frozen are transparent/opaque — conservatively compatible.
-    let sub = match sub {
-        Ty::Named(_, _) | Ty::Frozen(_) => return true,
-        other => other,
-    };
-    match target {
-        TypeEntry::Variable(_) => true,
-        TypeEntry::Concrete(Ty::Named(_, _) | Ty::Frozen(_)) => true, // conservative
-        TypeEntry::Concrete(target_ty) => {
-            discriminant_matches(sub, target_ty)
-                || matches!(
-                    (sub, target_ty),
-                    (Ty::Primitive(p1), Ty::Primitive(p2)) if p1.is_subtype_of(p2)
-                )
-                // __functor attrsets are compatible with Lambda targets.
-                || matches!(
-                    (sub, target_ty),
-                    (Ty::AttrSet(attr), Ty::Lambda { .. }) if attr.fields.contains_key("__functor")
-                )
-        }
-    }
-}
-
 /// A record, a Map or a key operator producing a record.
 fn is_record_like(ty: &Ty<TyId>) -> bool {
     match ty {
@@ -1256,20 +900,6 @@ fn is_record_like(ty: &Ty<TyId>) -> bool {
         Ty::KeyOp(op) => op.is_record(),
         _ => false,
     }
-}
-
-/// Check if two types have the same top-level constructor (discriminant).
-/// A Map is a record; a literal string and `Keys(..)` are primitives.
-fn discriminant_matches(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
-    let prim_or_lit = |ty: &Ty<TyId>| {
-        matches!(
-            ty,
-            Ty::Primitive(_) | Ty::StrLit(_) | Ty::KeyOp(KeyOp::Keys(_))
-        )
-    };
-    std::mem::discriminant(a) == std::mem::discriminant(b)
-        || (is_record_like(a) && is_record_like(b))
-        || (prim_or_lit(a) && prim_or_lit(b))
 }
 
 /// Check whether two concrete types are provably disjoint (their intersection

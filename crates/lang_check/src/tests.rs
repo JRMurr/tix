@@ -5419,7 +5419,7 @@ fn unwrap_lambda(ty: &RootTy) -> (RootTy, RootTy) {
 fn narrow_null_eq_else_field_access() {
     let nix = r#"x: if x == null then null else x.name"#;
     let ty = get_inferred_root(nix);
-    assert_eq!(ty.to_string(), "({ name: a, ... } | null) -> a | null");
+    assert_eq!(ty.to_string(), "(null | { name: a, ... }) -> a | null");
 }
 
 /// `if x != null then x.name else "default"` — then-branch narrows x to
@@ -5429,7 +5429,7 @@ fn narrow_null_eq_else_field_access() {
 fn narrow_null_neq_then_field_access() {
     let nix = r#"x: if x != null then x.name else "default""#;
     let ty = get_inferred_root(nix);
-    assert_eq!(ty.to_string(), "({ name: a, ... } | null) -> a | string");
+    assert_eq!(ty.to_string(), "(null | { name: a, ... }) -> a | string");
 }
 
 /// `if isNull x then 0 else x.y` — isNull builtin narrowing.
@@ -5438,7 +5438,7 @@ fn narrow_null_neq_then_field_access() {
 fn narrow_isnull_builtin() {
     let nix = "x: if isNull x then 0 else x.y";
     let ty = get_inferred_root(nix);
-    assert_eq!(ty.to_string(), "({ y: a, ... } | null) -> a | int");
+    assert_eq!(ty.to_string(), "(null | { y: a, ... }) -> a | int");
 }
 
 /// `if builtins.isNull x then 0 else x.y` — qualified builtin.
@@ -5447,7 +5447,7 @@ fn narrow_isnull_builtin() {
 fn narrow_builtins_isnull() {
     let nix = "x: if builtins.isNull x then 0 else x.y";
     let ty = get_inferred_root(nix);
-    assert_eq!(ty.to_string(), "({ y: a, ... } | null) -> a | int");
+    assert_eq!(ty.to_string(), "(null | { y: a, ... }) -> a | int");
 }
 
 /// `if !isNull x then x.y else 0` — negation flips narrowing.
@@ -5456,7 +5456,7 @@ fn narrow_builtins_isnull() {
 fn narrow_negated_isnull() {
     let nix = "x: if !(isNull x) then x.y else 0";
     let ty = get_inferred_root(nix);
-    assert_eq!(ty.to_string(), "({ y: a, ... } | null) -> a | int");
+    assert_eq!(ty.to_string(), "(null | { y: a, ... }) -> a | int");
 }
 
 /// `assert x != null; x.name` — assert narrows body so field access on
@@ -5620,7 +5620,7 @@ fn narrow_nested_same_var() {
 fn narrow_null_on_lhs() {
     let nix = "x: if null == x then 0 else x.y";
     let ty = get_inferred_root(nix);
-    assert_eq!(ty.to_string(), "({ y: a, ... } | null) -> a | int");
+    assert_eq!(ty.to_string(), "(null | { y: a, ... }) -> a | int");
 }
 
 /// Both branches produce concrete types: `if x == null then "was null" else 42`.
@@ -6121,7 +6121,7 @@ fn narrow_hasattr_then_field_access() {
     let ty = get_inferred_root(nix);
     assert_eq!(
         ty.to_string(),
-        "({ name: a, ... } | ~{ name: b, ... }) -> a | string"
+        "({ name: a, ... } | ~{ name: any, ... }) -> a | string"
     );
 }
 
@@ -6132,7 +6132,7 @@ fn narrow_hasattr_chained() {
     let nix = r#"x: if x ? a then x.a else if x ? b then x.b else null"#;
     let ty = get_inferred_root(nix);
     // Both field vars read into the result, so they merge.
-    assert_eq!(ty.to_string(), "(({ a: a, ... } | ~{ a: b, ... }) & ({ b: a, ... } | { a: c, ... } | ~{ b: d, ... })) -> a | null");
+    assert_eq!(ty.to_string(), "(({ a: a, ... } | ~{ a: any, ... }) & ({ a: any, ... } | { b: a, ... } | ~{ b: any, ... })) -> a | null");
 }
 
 /// `if !(x ? name) then "default" else x.name` — negation flips narrowing,
@@ -6143,7 +6143,7 @@ fn narrow_hasattr_negated() {
     let ty = get_inferred_root(nix);
     assert_eq!(
         ty.to_string(),
-        "({ name: a, ... } | ~{ name: b, ... }) -> a | string"
+        "({ name: a, ... } | ~{ name: any, ... }) -> a | string"
     );
 }
 
@@ -6260,7 +6260,7 @@ fn narrow_not_hasfield_negated_flip() {
     // else-branch has HasField narrowing (flipped), so x.name succeeds.
     assert_eq!(
         ty.to_string(),
-        "({ name: a, ... } | ~{ name: b, ... }) -> a | string"
+        "({ name: a, ... } | ~{ name: any, ... }) -> a | string"
     );
 }
 
@@ -6278,7 +6278,7 @@ fn narrow_not_hasfield_chained_on_param() {
           "default"
     "#};
     let ty = get_inferred_root(nix);
-    assert_eq!(ty.to_string(), "(({ escaped: a, ... } | ~{ escaped: b, ... }) & ({ unescaped: a, ... } | { escaped: c, ... } | ~{ unescaped: d, ... })) -> a | string");
+    assert_eq!(ty.to_string(), "(({ escaped: a, ... } | ~{ escaped: any, ... }) & ({ escaped: any, ... } | { unescaped: a, ... } | ~{ unescaped: any, ... })) -> a | string");
 }
 
 /// `builtins.hasAttr "field" x` else-branch should also produce
@@ -7431,7 +7431,7 @@ fn narrow_let_binding_under_null_guard() {
     // Should succeed without error — x is narrowed to non-null in the let.
     assert_eq!(
         ty.to_string(),
-        "{ x?: { name: a, ... } | null = null } -> a | string"
+        "{ x?: null | { name: a, ... } = null } -> a | string"
     );
 }
 
@@ -7463,7 +7463,7 @@ fn narrow_nested_let_bindings() {
     // Should succeed: x is narrowed to non-null and has `name` field.
     assert_eq!(
         ty.to_string(),
-        "({ name: a, ... } | null | ~{ name: b, ... }) -> a | string"
+        "({ name: a, ... } | ~{ name: any, ... }) -> a | string"
     );
 }
 
@@ -7848,11 +7848,9 @@ fn narrow_and_hasattr_at_pattern() {
 ///
 /// The pattern `{ pasta ? null }: ... if pasta != null then pasta.field ...`
 /// creates `Inter(α, ¬Null)` which, combined with mutually-lower-bounded
-/// variables from `isString` narrowing, previously caused infinite growth of
-/// Union types in `constrain_lhs_inter` (each iteration wrapped the previous
-/// Union, creating fresh TyIds that defeated the constrain_cache).
-///
-/// Fixed by: neg_cache deduplication + union absorption in constrain_lhs_inter.
+/// variables from `isString` narrowing, once caused infinite growth of Union
+/// types in intersection solving (each iteration wrapped the previous Union,
+/// creating fresh TyIds that defeated the constrain_cache).
 #[test]
 fn narrow_cyclic_inter_no_stack_overflow() {
     let nix = indoc! {r#"
@@ -9514,7 +9512,7 @@ fn with_polymorphic_env() {
 }
 
 // ==============================================================================
-// constrain_lhs_inter both-variable path
+// Intersections of variables on the left
 // ==============================================================================
 
 /// Doc-comment annotation `a & b` on a numeric value: both vars get int bounds,
@@ -11258,18 +11256,18 @@ fn has_field_lambda_infers_predicate() {
     // `v ? f` accepts any value (`null ? f` is `false`).
     assert_eq!(
         inferred_predicate("v: v ? _nargs"),
-        "a -> a is { _nargs: b, ... }"
+        "a -> a is { _nargs: any, ... }"
     );
 }
 
 #[test]
 fn conjunction_lambda_infers_intersection_predicate() {
     let ty = inferred_predicate("v: builtins.isAttrs v && v ? _nargs");
-    assert!(ty.ends_with("-> a is { _nargs: b, ... }"), "{ty}");
+    assert!(ty.ends_with("-> a is { _nargs: any, ... }"), "{ty}");
 
     let ty = inferred_predicate("v: v ? a && v ? b");
     assert!(
-        ty.ends_with("-> a is { a: b, ... } & { b: c, ... }"),
+        ty.ends_with("-> a is { a: any, ... } & { b: any, ... }"),
         "{ty}"
     );
 }
@@ -12939,7 +12937,7 @@ fn param_shows_body_requirement() {
     assert!(arg.contains("foo") && arg.contains("bar"), "{arg}");
 
     let src = "let f = x: if x != null then builtins.stringLength x else 0; in f";
-    assert_eq!(get_name_type(src, "x").to_string(), "string | null");
+    assert_eq!(get_name_type(src, "x").to_string(), "null | string");
 }
 
 // A function param's upper bounds carry use-site types: it keeps its vars.

@@ -156,6 +156,7 @@ impl CheckCtx<'_> {
             TypeEntry::Variable(_) => None,
             TypeEntry::Concrete(concrete) => match concrete {
                 Ty::StrLit(text) => Some(RecordKeys::Named(KeySet::from([text.clone()]))),
+                Ty::Bottom => Some(RecordKeys::Named(KeySet::new())),
                 Ty::Primitive(PrimitiveTy::String) => Some(RecordKeys::Any),
                 Ty::Primitive(_) | Ty::Pred(_) => match non_string {
                     NonString::NoKeys => Some(RecordKeys::Named(KeySet::new())),
@@ -194,7 +195,6 @@ impl CheckCtx<'_> {
     /// `op <: sup`, `sup` not an intersection.
     pub(crate) fn constrain_key_op_sub(
         &mut self,
-        sub_id: TyId,
         op: &KeyOp<TyId>,
         sup_id: TyId,
         sup: &Ty<TyId>,
@@ -211,9 +211,6 @@ impl CheckCtx<'_> {
         };
 
         match (op, sup) {
-            (_, &Ty::Union(a, b)) if self.key_bound(sup_id, NonString::NoKeys).is_none() => {
-                self.constrain_rhs_union(&Ty::KeyOp(op.clone()), a, b, sub_id)
-            }
             (&KeyOp::Keys(src), _) => match self.key_bound(sup_id, NonString::NoKeys) {
                 Some(bound) => self.constrain_keys_within(src, bound),
                 // Keys of two non-concrete records can't be compared.

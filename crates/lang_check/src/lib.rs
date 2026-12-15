@@ -20,6 +20,7 @@ mod narrow;
 mod nf;
 mod operators;
 mod predicate;
+mod solve;
 pub(crate) mod storage;
 pub(crate) mod type_table;
 
@@ -31,6 +32,9 @@ mod pbt;
 
 #[cfg(test)]
 mod signature_tests;
+
+#[cfg(test)]
+mod solve_tests;
 
 #[cfg(test)]
 mod alias_app_tests;

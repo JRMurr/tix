@@ -115,6 +115,7 @@ Nix source → [lang_ast::lower] Parse with rnix → Tix AST
                ├─ Per SCC group:
                │   ├─ [infer_expr] Single-pass AST walk, constrain() inline
                │   ├─ [constrain] Directional subtyping constraint recording
+               │   │   └─ [solve] Set operations (∧ left, ∨ right, ¬) by normal forms
                │   ├─ Resolve deferred overloads/merges
                │   └─ [extrude] Level-based generalization
                └─ [collect::Collector] Canonicalize to OutputTy
@@ -127,6 +128,7 @@ Nix source → [lang_ast::lower] Parse with rnix → Tix AST
 - **Extrude replaces instantiate/generalize**: a reference copies the variables at or above the scheme's level (`PolyTy`) to fresh variables with both bound sets, and links original <: copy; copies skip those links. Nested groups get deeper levels so enclosing params stay shared.
 - **Two type representations**: `Ty<R, VarType>` during inference (includes `Neg`, `Inter`, `Union` for narrowing, `Named` for alias tracking); `OutputTy` after canonicalization (has Union/Intersection/Neg/Named).
 - **Named is fully transparent**: `Named(name, inner)` is semantically identical to `inner`. Constrain unwraps it, extrude re-wraps it, canonicalize converts it to `OutputTy::Named`. Alias names flow structurally through the type system — no side-channel needed.
+- **Set operations solve by normal forms**: `constrain` handles structural pairs itself; a constraint with `∧` on the left, `∨` on the right or `¬` becomes `nf(S) ∧ ¬nf(T)` in DNF (`nf/`), each conjunct emptied by isolating a variable (MLstruct) or checked per head (`solve.rs`). No member routing. See `docs/internal/bas-solver-design.md`.
 - **Polarity-aware canonicalization**: positive positions expand to union of lower bounds; negative positions expand to intersection of upper bounds.
 - **Overload resolution is deferred**: operators like `+` and `*` are resolved after the SCC group is fully inferred.
 - **Recursive aliases tie the knot with a placeholder var**: `intern_alias_ref` hands back-references a fresh var and pins it to the finished `Named` (only when a List/Lambda/AttrSet guards the cycle; unguarded cycles degrade to `any`). Compaction can pin that var into a var-free cycle, so extrude has a placeholder for `Named` just like Lambda/AttrSet.
@@ -143,6 +145,8 @@ Nix source → [lang_ast::lower] Parse with rnix → Tix AST
 - `lang_check/src/infer.rs` — orchestration, SCC iteration, extrude, generalization
 - `lang_check/src/infer_expr.rs` — single-pass AST inference walk
 - `lang_check/src/constrain.rs` — core subtyping constraint function
+- `lang_check/src/solve.rs` — normal-form solving of set operations
+- `lang_check/src/nf/` — normal forms and canonical `Union`/`Inter` constructors (`mk_union`, `mk_inter`)
 - `lang_check/src/collect.rs` — canonicalization from bounds to OutputTy
 - `lang_check/src/storage.rs` — bounds-based type variable storage
 - `lang_check/src/builtins.rs` — builtin types, declared in `lang_check/src/builtins.tix` (compiled in, not a stub dir file)
@@ -163,7 +167,7 @@ Tix extends SimpleSub with BAS (Boolean-Algebraic Subtyping): negation types (`N
 - `builtins.isAttrs x`, `isList x`, `isFunction x` → then-branch only (no `¬{..}` representation)
 - `x == null` / `null == x` → then: `α ∧ Null`, else: `α ∧ ¬Null`
 - `x == "lit"` / `"lit" == x` → then: `α ∧ "lit"`, else: `α ∧ ¬"lit"`
-- `x ? attr` / `builtins.hasAttr "attr" x` → then: `α ∧ {attr: β_fresh}`, else: `α ∧ ¬{attr: ⊤}`
+- `x ? attr` / `builtins.hasAttr "attr" x` → then: `α ∧ {attr: ⊤, ...}`, else: `α ∧ ¬{attr: ⊤, ...}`
 - `!cond` → flips then/else narrowings
 - `a && b` → combines then-branch narrowings; `a || b` → combines else-branch narrowings
 - `f x` with `f :: a -> a is T` (predicate type) → then: `α ∧ T`, else: `α ∧ ¬T` where usable. Inferred for lambdas whose body is exactly a test on the param; declared in stubs/annotations (trusted)
@@ -173,7 +177,7 @@ Tix extends SimpleSub with BAS (Boolean-Algebraic Subtyping): negation types (`N
 - `lang_ast/src/narrow.rs` — guard recognition, `NarrowPredicate` enum, `analyze_condition()`
 - `lang_check/src/infer_expr.rs` — `infer_with_narrowing()`, `compute_narrow_override()`
 - `lang_check/src/predicate.rs` — predicate types: synthesis from `predicate_shape`, call-site facts
-- `lang_check/src/constrain.rs` — `are_types_disjoint()`, negation constraint rules
+- `lang_check/src/solve.rs` — negation and narrowing constraints (`narrowed_away` for dead branches); `constrain.rs` — `are_types_disjoint()`
 
 **Key references:**
 - `github.com/fo5for/sebas` — BAS reference impl (POPL 2026 artifact)
