@@ -256,19 +256,25 @@ impl CheckCtx<'_> {
                         // The default is kept on the param record, not added
                         // to the field: it applies only where a call omits
                         // the field. Checked against the body once the group
-                        // is inferred.
+                        // is inferred, unless a context passes the field: then
+                        // it never applies, and the field's type is the context's.
+                        let field_text = self.syntax.module[name].text.clone();
+                        let from_context = effective_context
+                            .as_ref()
+                            .is_some_and(|ctx| ctx.contains_key(&field_text));
                         if let (Some(default_ty), Some(at)) = (default_ty, default_expr) {
-                            defaults.insert(self.syntax.module[name].text.clone(), default_ty);
-                            self.defaults.pending.push(crate::PendingDefault {
-                                field: name_ty,
-                                default: default_ty,
-                                at,
-                            });
+                            defaults.insert(field_text.clone(), default_ty);
+                            if !from_context {
+                                self.defaults.pending.push(crate::PendingDefault {
+                                    field: name_ty,
+                                    default: default_ty,
+                                    at,
+                                });
+                            }
                         }
                         // Apply doc comment type annotations and context args, unless
                         // this name was already pre-annotated before SCC groups
                         // (to avoid double-applying and creating redundant constraint paths).
-                        let field_text = self.syntax.module[name].text.clone();
                         if !self.pre_annotated_params.contains(&name) {
                             if let Err(err) = self.apply_param_annotations(
                                 name,

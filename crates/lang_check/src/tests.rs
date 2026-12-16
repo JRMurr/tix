@@ -4523,6 +4523,20 @@ fn context_args_config_is_open_attrset() {
     }
 }
 
+/// A context always passes its args, so a context arg's default never
+/// applies and is not checked against the context type.
+#[test]
+fn context_arg_default_not_checked() {
+    let registry = registry_from_tix("type Config = { appstream: { enable: bool }, ... };");
+    let config = ParsedTy::TyVar(comment_parser::TypeVarValue::Reference("Config".into()));
+    let ctx: HashMap<SmolStr, ParsedTy> = [(SmolStr::from("config"), config)].into_iter().collect();
+    let src = "{ config ? { }, ... }: { inherit config; }";
+
+    let (_, result) = check_str_with_aliases_and_context(src, &registry, ctx);
+    let errors: Vec<_> = result.diagnostics.iter().map(|d| d.kind.name()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 /// @callpackage context should type `pkgs` as `Pkgs` when the parameter
 /// name matches the module name (nixpkgs exposes `pkgs.pkgs` as a self-reference).
 #[test]
