@@ -124,6 +124,64 @@ fn dynamic_key_has_attr_narrows_prefix() {
 }
 
 // ==============================================================================
+// `x.a or d`
+// ==============================================================================
+
+#[test]
+fn select_default_sees_missing_field() {
+    assert_checks(indoc! {"
+        c: let r = if c then { value = 1; } else { error = \"e\"; };
+        in r.value or (throw r.error)
+    "});
+}
+
+#[test]
+fn select_default_null_comparison() {
+    assert_checks(
+        r#"let f = r: if r.e or null != null then r.e.message else "ok"; in f { e = null; }"#,
+    );
+}
+
+#[test]
+fn select_default_null_eq_else() {
+    assert_checks(indoc! {"
+        c: let s = if c then { readers = [ 1 ]; } else { };
+        in if (s.readers or null) == null then [ ] else s.readers
+    "});
+}
+
+// ==============================================================================
+// Tags
+// ==============================================================================
+
+#[test]
+fn string_tag_narrows_record() {
+    assert_root(
+        indoc! {r#"
+            c: let r = if c then { type = "a"; value = 1; } else { type = "b"; error = "e"; };
+            in if r.type == "a" then r.value else r.error
+        "#},
+        "bool -> int | string",
+    );
+}
+
+#[test]
+fn string_tag_with_default() {
+    assert_checks(indoc! {r#"
+        let load = m: if m._type or "module" == "module" then 1 else if m._type == "if" then 2 else 3;
+        in load { }
+    "#});
+}
+
+#[test]
+fn string_tag_in_list_elements() {
+    assert_checks(indoc! {r#"
+        let ls = [ { kind = "endpoint"; path = "/p"; } { kind = "port"; port = 1; } ];
+        in map (l: if l.kind == "endpoint" then l.path else toString l.port) ls
+    "#});
+}
+
+// ==============================================================================
 // Composed conditions
 // ==============================================================================
 
@@ -133,4 +191,14 @@ fn field_guard_survives_and_not_nesting() {
         let f = x: if !(x.a == null) && x.b != null then x.a.c + x.b.d else 0;
         in f { a = null; b = null; }
     "});
+}
+
+#[test]
+fn string_tag_narrows_declared_union_param() {
+    assert_checks(indoc! {r#"
+        let
+          /** type: area :: { type: "circle", radius: int } | { type: "rect", width: int } -> int */
+          area = shape: if shape.type == "circle" then shape.radius else shape.width;
+        in area { type = "rect"; width = 2; }
+    "#});
 }

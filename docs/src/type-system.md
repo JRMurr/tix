@@ -121,6 +121,19 @@ show = cfg:
 # show :: { port: null | { number: a, ... }, ... } -> string
 ```
 
+### Tags
+
+Comparing a field with a string literal also narrows the record holding it, so the members of a union with another tag drop out:
+
+```nix
+shape: if shape.type == "circle" then shape.radius else shape.width
+# with shape :: { type: "circle", radius: int } | { type: "rect", width: int }
+```
+
+### Defaults (`or`)
+
+The default of `x.a or d` sees `x` without `a`. A defaulted field compared with a literal narrows where the result differs from the default: in `if m._type or "module" == "module" then … else …`, the else-branch has `m._type` present and not `"module"`.
+
 ### Type predicate guards
 
 All `is*` builtins are recognized as narrowing guards, whether called directly (`isString x`), qualified (`builtins.isString x`), or through a select chain (`lib.isString x`). In the then-branch, the variable is narrowed to the corresponding type. In the else-branch, the checked type is excluded:
@@ -143,7 +156,8 @@ Structural predicates (`isAttrs`, `isList`, `isFunction`) narrow both branches t
 In this list `x` is a name or a field path (`x.a.b`).
 
 - `x == null` / `null == x` / `x != null` / `null != x`
-- `x == "lit"` / `"lit" == x` (and `!=`) — narrows x to `"lit"` in the then-branch, `~"lit"` in the else-branch
+- `x == "lit"` / `"lit" == x` (and `!=`) — narrows x to `"lit"` in the then-branch, `~"lit"` in the else-branch; on a field, also narrows the record by that tag
+- `x.a or d == lit` — narrows where the result differs from `d`
 - `isNull x` / `builtins.isNull x`
 - `isString x` / `builtins.isString x` / `lib.isString x` (and similarly for all `is*` builtins)
 - `x ? field` / `x ? a.b` / `builtins.hasAttr "field" x` — narrows x to have the field in then-branch, not have it in else-branch

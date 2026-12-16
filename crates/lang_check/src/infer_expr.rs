@@ -416,6 +416,7 @@ impl CheckCtx<'_> {
                 ref attrpath,
                 default_expr,
             } => {
+                let attrpath_all = &attrpath[..];
                 // The path read so far, while branch facts may be about it.
                 let mut path = match self.narrow_paths.is_empty() {
                     true => None,
@@ -522,7 +523,17 @@ impl CheckCtx<'_> {
                 })?;
 
                 if let Some(default_expr) = default_expr {
-                    let default_ty = self.infer_default(default_expr)?;
+                    // `x.a or d`: `d` runs only where `x` lacks `a`.
+                    let facts = lang_ast::narrow::select_default_facts(
+                        self.syntax.module,
+                        self.syntax.name_res,
+                        set,
+                        attrpath_all,
+                    );
+                    let saved = self.install_narrow_overrides(&facts);
+                    let default_ty = self.infer_default(default_expr);
+                    self.restore_narrow_overrides(saved);
+                    let default_ty = default_ty?;
                     // The result is the union of the field type and the default type.
                     let union_var = self.new_var();
                     self.constrain_at(ret_ty, union_var)?;

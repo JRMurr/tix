@@ -127,6 +127,16 @@ impl Subject {
         }
     }
 
+    /// `x.a` and `b` for `x.a.b`.
+    fn split_last(&self) -> Option<(Subject, SmolStr)> {
+        let (last, parent) = self.path.split_last()?;
+        let parent = Subject {
+            name: self.name,
+            path: parent.to_vec(),
+        };
+        Some((parent, last.clone()))
+    }
+
     /// Facts that every field on the path is present: `x: { a: ⊤ }` and
     /// `x.a: { b: ⊤ }` for `x.a.b`.
     fn presence(&self) -> Vec<NarrowBinding> {
@@ -732,12 +742,25 @@ impl ComparedLit {
             )?)),
         }
     }
+
+    /// Whether two literals are the same value; `None` if the syntax can't
+    /// tell (`1` and `2` are both `Prim(Int)`).
+    fn same_value(&self, other: &Self) -> Option<bool> {
+        use ComparedLit::*;
+        match (self, other) {
+            (Str(a), Str(b)) => Some(a == b),
+            (Prim(PrimitiveTy::Null), Prim(PrimitiveTy::Null)) => Some(true),
+            (Prim(PrimitiveTy::Null), Str(_)) | (Str(_), Prim(PrimitiveTy::Null)) => Some(false),
+            _ => None,
+        }
+    }
 }
 
 /// Facts of `subject == lit`.
 ///
 /// Only singleton types (null, a string literal) let `p == lit` being false
 /// prove `p` is not one: `x == 1` being false doesn't mean `x` isn't an int.
+/// A string literal compared on a field is also the parent's tag.
 fn equality_facts(subject: &Subject, lit: ComparedLit) -> NarrowInfo {
     let (is_lit, is_not_lit) = match lit {
         ComparedLit::Str(text) => (
@@ -750,13 +773,24 @@ fn equality_facts(subject: &Subject, lit: ComparedLit) -> NarrowInfo {
         ),
     };
 
-    NarrowInfo {
-        then_branch: vec![subject.bind(is_lit)],
+    let mut info = NarrowInfo {
+        then_branch: vec![subject.bind(is_lit.clone())],
         else_branch: is_not_lit.iter().map(|p| subject.bind(p.clone())).collect(),
+    };
+
+    if let (NarrowPredicate::IsStrLit(_), Some((parent, key))) = (&is_lit, subject.split_last()) {
+        info.then_branch.push(parent.bind(NarrowPredicate::Field(
+            key.clone(),
+            Box::new(is_lit.clone()),
+        )));
+        info.else_branch
+            .push(parent.bind(NarrowPredicate::NotField(key, Box::new(is_lit))));
     }
+    info
 }
 
-/// Facts of `subject_expr == literal_expr`, where the subject is a path.
+/// Facts of `subject_expr == literal_expr`, where the subject is a path or
+/// a defaulted select `p.f or D` with a literal `D`.
 fn literal_comparison(
     module: &Mod,
     name_res: &NameRes,
@@ -764,8 +798,39 @@ fn literal_comparison(
     literal_expr: ExprId,
 ) -> Option<NarrowInfo> {
     let lit = ComparedLit::parse(module, name_res, literal_expr)?;
-    let subject = subject(module, name_res, subject_expr)?;
-    Some(equality_facts(&subject, lit))
+    if let Some(subject) = subject(module, name_res, subject_expr) {
+        return Some(equality_facts(&subject, lit));
+    }
+
+    // `p.f or D == lit`: where the result differs from `D`, `p.f` exists
+    // and is what was compared.
+    let Expr::Select {
+        set,
+        attrpath,
+        default_expr: Some(default),
+    } = &module[subject_expr]
+    else {
+        return None;
+    };
+    let keys = static_keys(module, attrpath)?;
+    let subject = subject(module, name_res, *set)?.field_chain(&keys);
+    let default = ComparedLit::parse(module, name_res, *default)?;
+
+    let facts = equality_facts(&subject, lit.clone());
+    let with_presence = |mut facts: Vec<NarrowBinding>| {
+        facts.extend(subject.presence());
+        facts
+    };
+    match default.same_value(&lit)? {
+        true => Some(NarrowInfo {
+            then_branch: vec![],
+            else_branch: with_presence(facts.else_branch),
+        }),
+        false => Some(NarrowInfo {
+            then_branch: with_presence(facts.then_branch),
+            else_branch: vec![],
+        }),
+    }
 }
 
 /// If the expression is a literal (or a keyword like null/true/false that
@@ -834,6 +899,24 @@ fn subject(module: &Mod, name_res: &NameRes, expr: ExprId) -> Option<Subject> {
 pub fn path_of(module: &Mod, name_res: &NameRes, expr: ExprId) -> Option<(NameId, Vec<SmolStr>)> {
     let Subject { name, path } = subject(module, name_res, expr)?;
     Some((name, path))
+}
+
+/// `x.a or d`: facts for `d`, which is reached only if `x` lacks `a` (or
+/// is not an attrset). Single static keys only: with more, any of them may
+/// be the missing one.
+pub fn select_default_facts(
+    module: &Mod,
+    name_res: &NameRes,
+    set: ExprId,
+    attrpath: &[ExprId],
+) -> Vec<NarrowBinding> {
+    let (Some(subject), [key]) = (subject(module, name_res, set), attrpath) else {
+        return vec![];
+    };
+    let Some(key) = static_key(module, *key) else {
+        return vec![];
+    };
+    vec![subject.bind(NarrowPredicate::NotHasField(key))]
 }
 
 fn static_key(module: &Mod, key: ExprId) -> Option<SmolStr> {
@@ -1409,6 +1492,31 @@ mod tests {
             &NarrowPredicate::IsType(PrimitiveTy::String),
         );
         assert_eq!(info.then_branch[0].path, ["a", "b"]);
+    }
+
+    #[test]
+    fn string_tag_narrows_parent() {
+        let (info, _) = analyze(r#"x: if x.type == "a" then x else x"#);
+        let lit = || Box::new(NarrowPredicate::IsStrLit("a".into()));
+        assert_eq!(
+            info.then_branch[1].predicate,
+            NarrowPredicate::Field("type".into(), lit())
+        );
+        assert_eq!(
+            info.else_branch[1].predicate,
+            NarrowPredicate::NotField("type".into(), lit())
+        );
+        assert!(info.then_branch[1].path.is_empty());
+    }
+
+    #[test]
+    fn defaulted_select_compared_to_its_default() {
+        // `x.t or "m" == "m"` is false only if `x.t` exists and isn't "m".
+        let (info, _) = analyze(r#"x: if x.t or "m" == "m" then x else x"#);
+        assert!(info.then_branch.is_empty());
+        let preds: Vec<_> = info.else_branch.iter().map(|b| &b.predicate).collect();
+        assert!(preds.contains(&&NarrowPredicate::IsNotStrLit("m".into())));
+        assert!(preds.contains(&&NarrowPredicate::HasField("t".into())));
     }
 
     // ==================================================================
