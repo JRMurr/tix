@@ -245,3 +245,14 @@ fn string_tag_narrows_declared_union_param() {
         in area { type = "rect"; width = 2; }
     "#});
 }
+
+#[test]
+fn string_tag_else_on_open_record() {
+    assert_checks(indoc! {r#"
+        let
+          /** type: user :: { ... } */
+          user = { };
+        in
+        if user.name != "root" then user.home else null
+    "#});
+}

@@ -277,6 +277,15 @@ impl Rec {
         }
     }
 
+    /// `{ ... }`.
+    pub(crate) fn any() -> Self {
+        Rec {
+            tag: None,
+            fields: BTreeMap::new(),
+            rest: Rest::Dyn(Ext::Top),
+        }
+    }
+
     pub(crate) fn field(&self, name: &SmolStr) -> Field {
         self.fields
             .get(name)

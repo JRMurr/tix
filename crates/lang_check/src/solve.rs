@@ -339,9 +339,8 @@ impl CheckCtx<'_> {
         }
 
         for part in &ground.recs.parts {
-            let Some(pos) = &part.pos else {
-                return Err(self.mismatch(sub, sup));
-            };
+            // `{ ... }`: leniently, any record.
+            let pos = &part.pos.clone().unwrap_or_else(Rec::any);
             if let Some(solved) = self.functor_into(pos, t) {
                 solved?;
                 continue;
