@@ -3,7 +3,7 @@
 //! Types come from two sources: `printable_raw_tys` (the printable fragment,
 //! including predicates, mapped types and key operators) and inference over
 //! generated programs (what `tix stubs infer` prints). The printed text is
-//! parsed back in both annotation grammars and compared by `Signature`.
+//! parsed back in both annotation grammars and compared by `Scheme`.
 
 use comment_parser::{parse_and_collect, parse_tix_file, ParsedTy, TixDeclaration};
 use hegel::TestCase;

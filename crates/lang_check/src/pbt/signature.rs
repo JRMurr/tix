@@ -4,7 +4,7 @@
 //
 // Salsa backdates `file_signature` when the new value `Eq`s the old one. Two
 // inferences of the same source, or of a source whose export is untouched,
-// must therefore yield equal `Signature`s with equal hashes.
+// must therefore yield equal `Scheme`s with equal hashes.
 
 use super::gen::combined;
 use crate::signature_tests::{hash_of, try_signature_of};

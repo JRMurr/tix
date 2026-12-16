@@ -6,7 +6,7 @@
 // as import types; `check_file` runs Full inference for open files only.
 // Both demand other files' signatures recursively through salsa, so an edit
 // to any file in the import graph invalidates exactly the dependents whose
-// inputs changed, and `Signature` equality cuts off propagation when an
+// inputs changed, and `Scheme` equality cuts off propagation when an
 // edit leaves a file's exported type unchanged.
 //
 // Cycles (A imports B imports A) are solved by salsa's fixpoint iteration:
@@ -29,7 +29,7 @@ use lang_check::imports::{
 };
 use lang_check::{CheckResult, InferOutcome, InferenceInputs, InferenceMode};
 use lang_ty::stack::with_stack;
-use lang_ty::Signature;
+use lang_ty::Scheme;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use smol_str::SmolStr;
@@ -50,7 +50,7 @@ pub enum FileSig {
     Cycle,
     /// Inference produced no root type.
     Untyped,
-    Typed(Signature),
+    Typed(Scheme),
 }
 
 /// Fixpoint rounds before a cycle falls back to ⊤. Cycles whose types don't
@@ -84,7 +84,7 @@ pub fn file_signature(db: &dyn Db, file: SourceFile) -> FileSig {
 
 fn sig_of_result(result: &CheckResult, entry: lang_ast::ExprId) -> FileSig {
     match lang_check::extract_file_signature(result, entry) {
-        Some(sig) => FileSig::Typed(Signature::new(&sig.root_ty)),
+        Some(sig) => FileSig::Typed(Scheme::new(&sig.root_ty)),
         None => FileSig::Untyped,
     }
 }
@@ -367,7 +367,7 @@ fn value_imports(db: &dyn Db, file: SourceFile, table: &ImportTable) -> ImportRe
     )
 }
 
-/// Signature of the file at `path`. Grows the stack: the query recursion is
+/// Scheme of the file at `path`. Grows the stack: the query recursion is
 /// as deep as the import chain.
 fn signature_of<'db>(db: &'db dyn Db, path: &Path) -> &'db FileSig {
     let target = db.file(path);

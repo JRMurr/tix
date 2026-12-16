@@ -5,7 +5,7 @@
 // Whole-bug-class properties, the baseline for architecture work:
 //
 // - `order`: permuting let bindings, attrset fields, set-op members in
-//   annotations, or the order files are checked in gives an equal `Signature`.
+//   annotations, or the order files are checked in gives an equal `Scheme`.
 // - `print_parse`: printing a type and parsing the text back (`.tix` `val`
 //   and doc-comment `type:` grammars) gives an equal type, for generated
 //   types and for inferred ones (what `tix stubs infer` emits).
@@ -37,7 +37,7 @@ mod project;
 
 use std::sync::Arc;
 
-use lang_ty::{OutputTy, OwnedTy, Signature, TyRef, TypeArena};
+use lang_ty::{OutputTy, OwnedTy, Scheme, TyRef, TypeArena};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::aliases::TypeAliasRegistry;
@@ -108,10 +108,10 @@ fn inline_externs(ty: &OwnedTy) -> OwnedTy {
     ty.inline_externs()
 }
 
-/// Signature with union/intersection members flattened and deduplicated, so
+/// Scheme with union/intersection members flattened and deduplicated, so
 /// `(a | b) | c` and `a | b | c` compare equal.
-fn flat_signature(arena: &TypeArena, root: TyRef) -> Signature {
+fn flat_signature(arena: &TypeArena, root: TyRef) -> Scheme {
     let mut arena = arena.clone();
     let root = arena.normalize_set_ops(root);
-    Signature::new(&OwnedTy::new(Arc::new(arena), root))
+    Scheme::new(&OwnedTy::new(Arc::new(arena), root))
 }

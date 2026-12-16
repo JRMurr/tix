@@ -1,10 +1,10 @@
 // ==============================================================================
-// Signature equality across independent inferences
+// Scheme equality across independent inferences
 // ==============================================================================
 //
 // Salsa backdates a query whose new value `Eq`s the old one. For
 // `file_signature` that needs two inferences of the same (or export-equivalent)
-// source to produce equal `Signature`s, even though the arenas, TyRef indices
+// source to produce equal `Scheme`s, even though the arenas, TyRef indices
 // and inference-time var ids differ.
 
 use std::collections::hash_map::DefaultHasher;
@@ -13,12 +13,12 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use indoc::indoc;
-use lang_ty::Signature;
+use lang_ty::Scheme;
 
 use crate::aliases::TypeAliasRegistry;
 use crate::{extract_file_signature, CheckBuilder};
 
-pub(crate) fn try_signature_of(src: &str) -> Option<Signature> {
+pub(crate) fn try_signature_of(src: &str) -> Option<Scheme> {
     let entry = lang_ast::run_syntax_pipeline(src).module.entry_expr;
     let result = CheckBuilder::from_source(
         src,
@@ -28,14 +28,14 @@ pub(crate) fn try_signature_of(src: &str) -> Option<Signature> {
     )
     .run();
     let sig = extract_file_signature(&result, entry)?;
-    Some(Signature::new(&sig.root_ty))
+    Some(Scheme::new(&sig.root_ty))
 }
 
-fn signature_of(src: &str) -> Signature {
+fn signature_of(src: &str) -> Scheme {
     try_signature_of(src).expect("signature")
 }
 
-pub(crate) fn hash_of(sig: &Signature) -> u64 {
+pub(crate) fn hash_of(sig: &Scheme) -> u64 {
     let mut hasher = DefaultHasher::new();
     sig.hash(&mut hasher);
     hasher.finish()

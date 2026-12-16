@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lang_ty::Signature;
+use lang_ty::Scheme;
 use tempfile::TempDir;
 
 use crate::aliases::TypeAliasRegistry;
@@ -15,7 +15,7 @@ use crate::SyntaxBundle;
 /// What checking one file gives.
 #[derive(Debug, PartialEq)]
 pub(super) struct FileOutcome {
-    pub signature: Option<Signature>,
+    pub signature: Option<Scheme>,
     pub has_error: bool,
 }
 
@@ -47,14 +47,14 @@ impl Project {
 
     /// Signatures of every file, demanded in `order` on a fresh
     /// coordinator; indexed by file.
-    pub fn signatures(&self, order: &[usize]) -> Vec<Option<Signature>> {
+    pub fn signatures(&self, order: &[usize]) -> Vec<Option<Scheme>> {
         let coordinator = InferenceCoordinator::new();
         let mut signatures = vec![None; self.paths.len()];
         for &i in order {
             let result = coordinator
                 .demand_file(&self.paths[i], &Provider)
                 .expect("file infers");
-            signatures[i] = result.signature.map(|sig| Signature::new(&sig.root_ty));
+            signatures[i] = result.signature.map(|sig| Scheme::new(&sig.root_ty));
         }
         signatures
     }
@@ -74,7 +74,7 @@ impl Project {
         FileOutcome {
             signature: result
                 .signature
-                .map(|sig| Signature::new(&super::inline_externs(&sig.root_ty))),
+                .map(|sig| Scheme::new(&super::inline_externs(&sig.root_ty))),
             has_error,
         }
     }

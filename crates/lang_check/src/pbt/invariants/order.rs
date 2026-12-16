@@ -1,4 +1,4 @@
-//! Order independence: the file `Signature` doesn't depend on the order of
+//! Order independence: the file `Scheme` doesn't depend on the order of
 //! let bindings, attrset fields, union/intersection members in annotations,
 //! or the order files are checked in.
 
