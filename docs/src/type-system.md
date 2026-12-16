@@ -80,7 +80,7 @@ area "circle"   # ok
 area "square"   # error: type mismatch
 ```
 
-Every string literal expression has its literal type, so the check above is exact, also for a value imported from another file. Inferred types still show it as `string` (`{ name = "hi"; }` is `{ name: string }`); literal types written in annotations and stubs show as written.
+Every string literal expression has its literal type, so the check above is exact, also for a value imported from another file. A literal a file passes to a function parameter (`{ build }: build { pname = "foo"; }`) is exported as `string`. Inferred types still show it as `string` (`{ name = "hi"; }` is `{ name: string }`); literal types written in annotations and stubs show as written.
 
 A string with interpolation (`"${x}"`) is a `string`. Comparing against a literal [narrows](#type-narrowing): in `if x == "circle" then a else b`, `x` is `"circle"` in `a` and `~"circle"` in `b`.
 

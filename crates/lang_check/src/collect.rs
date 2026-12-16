@@ -2633,6 +2633,7 @@ impl<'db> Collector<'db> {
         let entry_ty = self.ctx.ty_for_expr(self.ctx.syntax.module.entry_expr);
         let mut arena = SArena::new();
         let linked = self.canonicalize_linked(&mut arena, entry_ty, deadline, CanonMode::Export);
+        let linked = widen_param_lits(&mut arena, linked, Under::Value, &mut FxHashMap::default());
         let root = arena.normalize_vars(linked);
         Owned::new(Arc::new(arena), root).compact()
     }
@@ -2673,6 +2674,64 @@ impl<'db> Collector<'db> {
         let mut import_cache = FxHashMap::default();
         import_from_arena(arena, &src_arena, src_ref, &mut import_cache)
     }
+}
+
+/// Where a node sits in an exported type.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Under {
+    /// Reached without passing a function's parameter.
+    Value,
+    /// Under a function's parameter.
+    Param,
+}
+
+/// `ty` with value literals under a function's parameter widened to
+/// `string`: what a file passes to its arguments is rarely what an
+/// importer checks, and keeping each literal costs a node.
+fn widen_param_lits(
+    arena: &mut SArena,
+    ty: SRef,
+    under: Under,
+    memo: &mut FxHashMap<(SRef, Under), SRef>,
+) -> SRef {
+    if let Some(&done) = memo.get(&(ty, under)) {
+        return done;
+    }
+    let node = arena[ty].clone();
+    let widened = match (&node, under) {
+        (SNode::StrLit(_, LitOrigin::Value), Under::Param) => {
+            arena.intern(SNode::Primitive(PrimitiveTy::String))
+        }
+        (SNode::Import(..), _) => ty,
+        // Widening can make members alike.
+        (SNode::Union(members), _) => {
+            let mut seen = FxHashSet::default();
+            let members: Vec<SRef> = members
+                .iter()
+                .map(|&m| lang_ty::stack::with_stack(|| widen_param_lits(arena, m, under, memo)))
+                .filter(|&m| seen.insert(m))
+                .collect();
+            match members[..] {
+                [only] => only,
+                _ => arena.intern(SNode::Union(members)),
+            }
+        }
+        (SNode::Lambda { param, body }, _) => {
+            let (param, body) = (*param, *body);
+            let param =
+                lang_ty::stack::with_stack(|| widen_param_lits(arena, param, Under::Param, memo));
+            let body = lang_ty::stack::with_stack(|| widen_param_lits(arena, body, under, memo));
+            arena.intern(SNode::Lambda { param, body })
+        }
+        _ => {
+            let mapped = node.map_children(&mut |child| {
+                lang_ty::stack::with_stack(|| widen_param_lits(arena, child, under, memo))
+            });
+            arena.intern(mapped)
+        }
+    };
+    memo.insert((ty, under), widened);
+    widened
 }
 
 /// `map`'s types of `arena`, rendered.

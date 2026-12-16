@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use indoc::indoc;
+use lang_ty::TyNode;
 
 use crate::aliases::TypeAliasRegistry;
 use crate::coordinator::{InferenceCoordinator, SyntaxProvider};
@@ -412,4 +413,29 @@ fn imported_value_lit_displays_widened() {
         "let v = (import ./lib.nix).v; in [ v true ]",
     );
     assert_eq!(out.root, "[string | bool]");
+}
+
+/// What a file passes to a function parameter exports as `string`: few
+/// importers check it, and each literal costs a scheme node.
+#[test]
+fn param_value_lits_export_widened() {
+    let src =
+        r#"{ build }: build { pname = "foo"; version = if build == null then "1" else "2"; }"#;
+    let project = Project::new(&[(MAIN, src)]);
+    let sig = InferenceCoordinator::new()
+        .demand_file(&project.path(MAIN), &Provider)
+        .expect("file infers")
+        .signature
+        .expect("signature");
+    let scheme = sig.scheme.ty();
+    let arena = &scheme.arena;
+    let mut lits = 0;
+    let mut stack = vec![scheme.root];
+    while let Some(node) = stack.pop() {
+        if let lang_ty::SNode::StrLit(..) = arena[node] {
+            lits += 1;
+        }
+        arena[node].for_each_child(&mut |child| stack.push(child));
+    }
+    assert_eq!(lits, 0);
 }
