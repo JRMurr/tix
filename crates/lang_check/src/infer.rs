@@ -1693,8 +1693,8 @@ impl CheckCtx<'_> {
             return self.resolve_operand_concrete(materialized);
         }
         if let Ty::Map { src, mapper, mods } = current {
-            // The mapped record once `src` has a concrete record.
-            let src = self.types.resolve_to_concrete_id(src)?;
+            // The mapped record once `src` is one concrete record.
+            let src = self.types.resolve_to_single_concrete_id(src)?;
             let record = self.map_src_record(src)?;
             let mapped = self.map_record(&record, mapper, mods).ok()?;
             return self.types.find_concrete(mapped);
@@ -1808,8 +1808,9 @@ impl CheckCtx<'_> {
     }
 
     /// The concrete types an operand may be: its lower bounds through
-    /// variables, unions, aliases and imports, without duplicates. Other
-    /// wrappers (narrowings, mapped records) are read whole by `whole`.
+    /// variables, unions, aliases, imports and mapped records' sources,
+    /// without duplicates. Other wrappers (narrowings, key operations) are
+    /// read whole by `whole`.
     pub(crate) fn operand_members(
         &mut self,
         id: TyId,
@@ -1841,7 +1842,14 @@ impl CheckCtx<'_> {
                         stack.push(self.materialize(&frozen));
                         continue;
                     }
-                    Ty::Inter(..) | Ty::Map { .. } | Ty::KeyOp(_) => whole(self, ty),
+                    &Ty::Map { src, mapper, mods } => match self.map_members(src, mapper, mods) {
+                        Some(mapped) => {
+                            stack.extend(mapped.into_iter().rev());
+                            continue;
+                        }
+                        None => whole(self, ty),
+                    },
+                    Ty::Inter(..) | Ty::KeyOp(_) => whole(self, ty),
                     entry => Some(entry.clone().demote_lit()),
                 },
             };

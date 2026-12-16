@@ -12234,6 +12234,22 @@ fn map_per_field_precision() {
     assert_eq!(ty.to_string(), "{ a: [int], b: [string] }");
 }
 
+/// Merging a Map over a union of records maps every member, whatever
+/// their order.
+#[test]
+fn map_union_src_merge() {
+    let registry = registry_from_tix("val wrap :: f -> Map(f, k -> a -> [a]);");
+    for (then, other) in [
+        ("{ a = 1; }", "{ b = \"s\"; }"),
+        ("{ b = \"s\"; }", "{ a = 1; }"),
+    ] {
+        let nix = format!("c: (wrap (if c then {then} else {other})) // {{ z = 1; }}");
+        let ty = get_inferred_root_with_aliases(&nix, &registry).to_string();
+        assert!(ty.contains("a: [int], z: int"), "{ty}");
+        assert!(ty.contains("b: [string], z: int"), "{ty}");
+    }
+}
+
 /// Vars shared with the rest of the signature are not copied per field.
 #[test]
 fn map_shared_var() {

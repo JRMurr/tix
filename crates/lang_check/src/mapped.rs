@@ -84,6 +84,28 @@ impl CheckCtx<'_> {
             })
     }
 
+    /// `Map(src, mapper)` for each record `src` may be. `None` unless `src`
+    /// has members and all are records.
+    pub(crate) fn map_members(
+        &mut self,
+        src: TyId,
+        mapper: TyId,
+        mods: MapMods,
+    ) -> Option<Vec<TyId>> {
+        let members = self.operand_members(src, Self::resolve_operand_concrete);
+        if members.is_empty() {
+            return None;
+        }
+
+        members
+            .into_iter()
+            .map(|member| match member {
+                Ty::AttrSet(record) => self.map_record(&record, mapper, mods).ok(),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// `src` as a concrete record, following aliases and materializing
     /// frozen imports. `None` while it is a variable or a set operation.
     pub(crate) fn map_src_record(&mut self, src: TyId) -> Option<AttrSetTy<TyId>> {
