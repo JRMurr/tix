@@ -100,7 +100,7 @@ pub(crate) fn display_binding(
     scratch: &mut DisplayScratch,
 ) -> String {
     // An `Extern` root stands for a node of a frozen arena.
-    let src = ty_at(arena, ty).through_externs().inline_scoped();
+    let src = ty_at(arena, ty).through_externs();
     if matches!(names, VarNames::Keep) || !src.arena.needs_var_normalization(src.root) {
         return src.arena.display_truncated(src.root, dc);
     }
