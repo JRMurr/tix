@@ -163,6 +163,7 @@ In this list `x` is a name or a field path (`x.a.b`).
 - `x ? field` / `x ? a.b` / `builtins.hasAttr "field" x` — narrows x to have the field in then-branch, not have it in else-branch
 - `!cond` — flips the narrowing
 - `assert cond; body` — narrows in the body
+- `{ ${if cond then "name" else null} = value; }` — narrows `value` like a then-branch (`if cond then null else "name"`: like an else-branch). A binding named `null` is omitted, so its value is only evaluated when `cond` holds
 - `cond1 && cond2` — both narrowings apply in the then-branch; in the else-branch one of them fails (for guards on one variable)
 - `cond1 || cond2` — both narrowings apply in the else-branch; in the then-branch one of them holds (for guards on one variable: `isInt x || isString x` gives `int | string`)
 - `cond || throw "…"` (or `abort`) — narrows like `cond`

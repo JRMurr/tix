@@ -1526,7 +1526,16 @@ impl CheckCtx<'_> {
             // but don't track dynamic keys in the attrset type.
             for &(key_expr, value_expr) in bindings.dynamics.iter() {
                 self.infer_deferring(key_expr);
+
+                let facts = lang_ast::narrow::dynamic_key_facts(
+                    self.syntax.module,
+                    self.syntax.name_res,
+                    self.syntax.binding_exprs,
+                    key_expr,
+                );
+                let saved = self.install_narrow_overrides(&facts);
                 self.infer_deferring(value_expr);
+                self.restore_narrow_overrides(saved);
             }
             None
         } else {

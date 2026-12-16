@@ -172,6 +172,7 @@ Tix extends SimpleSub with BAS (Boolean-Algebraic Subtyping): negation types (`N
 - `x == "lit"` / `"lit" == x` → then: `α ∧ "lit"`, else: `α ∧ ¬"lit"`
 - `x ? attr` / `builtins.hasAttr "attr" x` → then: `α ∧ {attr: ⊤, ...}`, else: `α ∧ ¬{attr: ⊤, ...}`
 - `!cond` → flips then/else narrowings
+- `{ ${if c then "n" else null} = v; }` → `v` under `c`'s then-narrowings (else-narrowings for `if c then null else "n"`): a binding named `null` is omitted (`narrow::dynamic_key_facts`)
 - `a && b` → combines then-branch narrowings; `a || b` → combines else-branch narrowings
 - `f x` with `f :: a -> a is T` (predicate type) → then: `α ∧ T`, else: `α ∧ ¬T` where usable. Inferred for lambdas whose body is exactly a test on the param or a field of it; declared in stubs/annotations (trusted)
 - `filter p xs` → `[α ∧ T]` for a predicate `p :: a -> a is T`: `filter :: (a -> a is t) -> [a] -> [a & t]`, and a predicate flowing into `_ is t` (a variable) binds `t` (`⊤` for a plain `bool`; `constrain.rs` `bind_pred_var`)

@@ -535,14 +535,53 @@ impl NameDependencies {
                             .extend(bindings.statics.iter().map(|&(name, _)| (curr, name)));
                     }
                 } else {
-                    bindings.walk_child_exprs(|e| {
-                        self.traverse_expr(module, name_res, binding_exprs, e, curr_binding, active)
-                    });
+                    self.traverse_set_fields(
+                        module,
+                        name_res,
+                        binding_exprs,
+                        bindings,
+                        curr_binding,
+                        active,
+                    );
                 }
             }
             expr => expr.walk_child_exprs(|e| {
                 self.traverse_expr(module, name_res, binding_exprs, e, curr_binding, active)
             }),
+        }
+    }
+
+    /// The values of a non-`rec` set: no names of their own, but a value
+    /// under a conditional name is narrowed by it.
+    fn traverse_set_fields(
+        &mut self,
+        module: &Module,
+        name_res: &NameResolution,
+        binding_exprs: &HashMap<NameId, ExprId>,
+        bindings: &Bindings,
+        curr_binding: Option<NameId>,
+        active: &mut Vec<crate::narrow::NarrowBinding>,
+    ) {
+        for (_, value) in bindings.statics.iter() {
+            if let BindingValue::Inherit(e) | BindingValue::Expr(e) = value {
+                self.traverse_expr(module, name_res, binding_exprs, *e, curr_binding, active);
+            }
+        }
+        for &e in bindings.inherit_froms.iter() {
+            self.traverse_expr(module, name_res, binding_exprs, e, curr_binding, active);
+        }
+        for &(key, value) in bindings.dynamics.iter() {
+            self.traverse_expr(module, name_res, binding_exprs, key, curr_binding, active);
+            let facts = crate::narrow::dynamic_key_facts(module, name_res, binding_exprs, key);
+            self.traverse_narrowed(
+                module,
+                name_res,
+                binding_exprs,
+                value,
+                curr_binding,
+                active,
+                facts,
+            );
         }
     }
 
@@ -590,7 +629,17 @@ impl NameDependencies {
             // to record dependency edges for. Traverse sub-expressions so
             // any references they contain are still captured.
             self.traverse_expr(module, name_res, binding_exprs, name_expr, None, active);
-            self.traverse_expr(module, name_res, binding_exprs, value_expr, None, active);
+            let facts =
+                crate::narrow::dynamic_key_facts(module, name_res, binding_exprs, name_expr);
+            self.traverse_narrowed(
+                module,
+                name_res,
+                binding_exprs,
+                value_expr,
+                None,
+                active,
+                facts,
+            );
         }
     }
 }

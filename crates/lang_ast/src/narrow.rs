@@ -826,6 +826,35 @@ pub fn detect_conditional_apply_narrowing(
     Some(info)
 }
 
+/// The facts that hold wherever a binding with dynamic name `key` is
+/// evaluated. A binding named `null` is omitted, so in
+/// `{ ${if c then "n" else null} = v; }` the value `v` is only evaluated
+/// under `c`'s then-facts.
+pub fn dynamic_key_facts(
+    module: &Mod,
+    name_res: &NameRes,
+    binding_exprs: &BindingExprs,
+    key: ExprId,
+) -> Vec<NarrowBinding> {
+    let Expr::IfThenElse {
+        cond,
+        then_body,
+        else_body,
+    } = &module[key]
+    else {
+        return Vec::new();
+    };
+    let is_null =
+        |e: ExprId| expr_literal_primitive(module, name_res, e) == Some(PrimitiveTy::Null);
+
+    let info = || analyze_condition(module, name_res, binding_exprs, *cond);
+    match (is_null(*then_body), is_null(*else_body)) {
+        (false, true) => info().then_branch,
+        (true, false) => info().else_branch,
+        _ => Vec::new(),
+    }
+}
+
 // ==============================================================================
 // Internal helpers
 // ==============================================================================

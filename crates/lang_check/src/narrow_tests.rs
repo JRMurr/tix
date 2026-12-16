@@ -316,3 +316,32 @@ fn field_test_is_a_record_predicate() {
         "{ config: a, ... } -> _ is { config: ~null, ... }",
     );
 }
+
+// ==============================================================================
+// Conditional attribute names
+// ==============================================================================
+
+// A binding whose name is `null` is omitted, its value never evaluated.
+#[test]
+fn null_key_guard_narrows_value() {
+    assert_checks(indoc! {r#"
+        let f = p: { ${if p ? override then "override" else null} = p.override; };
+        in f { }
+    "#});
+}
+
+#[test]
+fn null_key_in_then_narrows_by_else() {
+    assert_checks(indoc! {r#"
+        let f = p: { ${if p.x == null then null else "x"} = p.x + 1; };
+        in f { x = null; }
+    "#});
+}
+
+#[test]
+fn null_key_guard_narrows_nested_let() {
+    assert_checks(indoc! {r#"
+        let f = p: { ${if p ? o then "o" else null} = let o = p.o; in o; };
+        in f { }
+    "#});
+}
