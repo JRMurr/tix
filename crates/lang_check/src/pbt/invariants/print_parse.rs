@@ -222,13 +222,11 @@ fn uri_roundtrips() {
 }
 
 #[test]
-#[ignore = "non-identifier field names print bare: `{ a.b: int }`"]
 fn quoted_field_roundtrips() {
     assert_source_roundtrips(r#"{ "a.b" = 1; }"#);
 }
 
 #[test]
-#[ignore = "a field named `_` prints as `_: int`, which reads back as a dynamic field"]
 fn underscore_field_roundtrips() {
     assert_source_roundtrips(r#"{ "_" = 1; }"#);
 }

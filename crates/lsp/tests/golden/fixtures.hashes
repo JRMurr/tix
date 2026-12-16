@@ -12,7 +12,7 @@ d73f153f86c4ca28  inherit_from.nix.json
 270fedea940a3245  jump.nix.json
 aa937d7206bce44c  merge.nix.json
 3f584de413ff88b1  mutual.nix.json
-41afdff423e4dcd8  nesting.nix.json
+4fbc68ac9dc84bb8  nesting.nix.json
 38fc87dbbcf3701f  nixos_fixture/common/audio.nix.json
 68bf76c5b7ff51de  nixos_fixture/common/homemanager/default.nix.json
 1b67e13a6abda73a  nixos_fixture/common/programs.nix.json

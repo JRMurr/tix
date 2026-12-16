@@ -2148,6 +2148,7 @@ dependencies = [
  "indexmap",
  "lang_ast",
  "lang_check",
+ "lang_ty",
  "log",
  "rustc-hash 2.1.0",
  "serde",

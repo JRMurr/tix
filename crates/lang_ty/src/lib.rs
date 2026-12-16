@@ -17,7 +17,10 @@ pub mod hegel_gen;
 #[cfg(any(test, feature = "hegel_support"))]
 pub mod raw_ty;
 
-pub use arc_ty::{quote_str_lit, DisplayConfig, OutputTy, Substitutions, TyRef, PRED_ANON_SUBJECT};
+pub use arc_ty::{
+    field_name, needs_quoting, quote_str_lit, DisplayConfig, OutputTy, Substitutions, TyRef,
+    PRED_ANON_SUBJECT,
+};
 pub use arena::{
     import_from_arena, import_node_from_arena, NodeArena, Occurs, Owned, OwnedTy, TyNode,
     TypeArena, TypeDisplay,

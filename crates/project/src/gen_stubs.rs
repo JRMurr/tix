@@ -12,6 +12,8 @@ use std::process::Command;
 
 use serde::Deserialize;
 
+use lang_ty::needs_quoting;
+
 // =============================================================================
 // @source annotation helpers
 // =============================================================================
@@ -319,44 +321,6 @@ fn type_to_tix_prec(ty: &NixosTypeInfo, ctx: Prec) -> String {
 // indentation. Namespaces become nested open attrsets, options become typed
 // fields.
 
-/// Check whether a field name is a valid bare identifier in .tix syntax.
-/// If not, it needs to be quoted.
-fn needs_quoting(name: &str) -> bool {
-    if name.is_empty() {
-        return true;
-    }
-    // Must match the `identifier` rule in tix_decl.pest:
-    //   ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_" | "'" | "-")*
-    // | "_" ~ (ASCII_ALPHANUMERIC | "_" | "'" | "-")+
-    // | ASCII_DIGIT ~ (ASCII_ALPHANUMERIC | "_" | "'" | "-")*
-    // Also must not be bare `_` (reserved for dyn_field).
-    if name == "_" {
-        return true;
-    }
-    let first = name.as_bytes()[0];
-    let valid_first = first.is_ascii_alphabetic() || first == b'_' || first.is_ascii_digit();
-    if !valid_first {
-        return true;
-    }
-    // Underscore-led names need at least one continuation character.
-    if first == b'_' && name.len() == 1 {
-        return true;
-    }
-    name.bytes()
-        .skip(1)
-        .any(|b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'\'' && b != b'-')
-}
-
-/// Format a field name, quoting it if it contains characters not valid
-/// as bare identifiers (e.g. dots in `net.core.rmem_max`).
-fn format_field_name(name: &str) -> String {
-    if needs_quoting(name) {
-        format!("\"{}\"", name)
-    } else {
-        name.to_string()
-    }
-}
-
 /// Convert an option tree (BTreeMap from the JSON) to a .tix attrset type string.
 /// When `emit_docs` is true, option descriptions are emitted as `##` doc comments.
 pub fn options_to_attrset_ty(
@@ -392,7 +356,7 @@ fn options_to_attrset_ty_inner(
     let mut fields = Vec::new();
 
     for (name, node) in options {
-        let field_name = format_field_name(name);
+        let field_name = lang_ty::field_name(name);
         match node {
             OptionNode::Option(leaf) => {
                 // Heuristic: for `nullOr` wrapping a set-like inner type

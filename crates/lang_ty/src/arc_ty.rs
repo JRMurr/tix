@@ -119,6 +119,31 @@ pub(crate) fn tyvar_name(idx: u32) -> String {
     }
 }
 
+/// Whether a field name must be quoted in type syntax: it doesn't match the
+/// grammar's `identifier` rule, or is `_` (the dynamic field).
+pub fn needs_quoting(name: &str) -> bool {
+    if name.is_empty() || name == "_" {
+        return true;
+    }
+    let first = name.as_bytes()[0];
+    let valid_first = first.is_ascii_alphabetic() || first == b'_' || first.is_ascii_digit();
+    if !valid_first {
+        return true;
+    }
+    name.bytes()
+        .skip(1)
+        .any(|b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'\'' && b != b'-')
+}
+
+/// A field name as written in type syntax, quoted when it isn't an identifier.
+pub fn field_name(name: &str) -> String {
+    if needs_quoting(name) {
+        format!("\"{name}\"")
+    } else {
+        name.to_string()
+    }
+}
+
 /// `"a\"b"`: a literal string type as written in type syntax.
 pub fn quote_str_lit(text: &str) -> String {
     let mut quoted = String::with_capacity(text.len() + 2);

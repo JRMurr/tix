@@ -3,9 +3,9 @@
 // ==============================================================================
 
 use crate::arc_ty::{
-    needs_parens_in_intersection_member, needs_parens_in_lambda_param, needs_parens_in_neg,
-    needs_parens_in_pred, needs_parens_in_union_member, quote_str_lit, tyvar_name, DisplayConfig,
-    PRED_ANON_SUBJECT,
+    field_name, needs_parens_in_intersection_member, needs_parens_in_lambda_param,
+    needs_parens_in_neg, needs_parens_in_pred, needs_parens_in_union_member, quote_str_lit,
+    tyvar_name, DisplayConfig, PRED_ANON_SUBJECT,
 };
 use crate::arena::{TyRef, TypeArena};
 use crate::{OutputTy, PrimitiveTy};
@@ -185,7 +185,7 @@ impl<'a, 'c> Writer<'a, 'c> {
                         self.push(", ");
                     }
                     let opt = if attr.is_optional(k) { "?" } else { "" };
-                    self.push(&format!("{k}{opt}: "));
+                    self.push(&format!("{}{opt}: ", field_name(k)));
                     self.write(v, depth + 1);
                     // A default flows into its field, like an argument.
                     if let Some(default) = attr.shown_default(k) {
