@@ -893,16 +893,13 @@ impl CheckCtx<'_> {
 
     /// A copy of the field at `keys` in `name`'s scheme, and how many keys it
     /// went through. It equals that field of a full instance, without copying
-    /// the rest of the record. `None` if no key resolves statically.
+    /// the rest of the record or the carried overloads it doesn't reach.
+    /// `None` if no key resolves statically.
     pub(crate) fn instantiate_field(
         &mut self,
         name: lang_ast::NameId,
         keys: &[smol_str::SmolStr],
     ) -> Option<(TyId, usize)> {
-        // Only a full instance re-creates the name's deferred overloads.
-        if self.deferred.carried.contains_key(&name) {
-            return None;
-        }
         let poly = *self.poly_type_env.get(name)?;
 
         let mut field = poly.ty;
@@ -918,7 +915,7 @@ impl CheckCtx<'_> {
             return None;
         }
 
-        let copy = self.extrude_above(field, poly.level, poly.end, None);
+        let copy = self.extrude_above(field, poly.level, poly.end, Some(name));
         Some((copy, depth))
     }
 

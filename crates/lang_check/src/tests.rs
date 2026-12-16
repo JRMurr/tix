@@ -553,6 +553,26 @@ test_case!(
     }
 );
 
+// A select copies only the field, with the overloads it reaches.
+test_case!(
+    select_resolves_carried_overload,
+    "
+    let
+        lib = { add = a: b: a + b; id = x: x; };
+    in
+        {
+            int = lib.add 1 2;
+            str = lib.add \"hi\" ./test.nix;
+            id = lib.id true;
+        }
+    ",
+    {
+        "int": (Int),
+        "str": (String),
+        "id": (Bool)
+    }
+);
+
 test_case!(
     mutual_def,
     "

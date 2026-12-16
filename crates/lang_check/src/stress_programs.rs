@@ -142,6 +142,17 @@ pub const SCENARIOS: &[Scenario] = &[
         },
     },
     Scenario {
+        name: "poly_record_selects",
+        base: BASE,
+        build: |n| {
+            let fields: String = (0..n).map(|i| format!("f{i} = x: x; ")).collect();
+            format!(
+                "let lib = {{ add = a: b: a + b; {fields}}}; in {}",
+                list(n, |i| format!("(lib.f{i} {i})"))
+            )
+        },
+    },
+    Scenario {
         name: "wide_param_selects",
         base: CHEAP_BASE,
         build: |n| {
