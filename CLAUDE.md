@@ -132,6 +132,7 @@ Nix source → [lang_ast::lower] Parse with rnix → Tix AST
 - **Annotations are declared types**: a binding checks `inferred <: declared` (`bind_annotated` in `annotations.rs`) and references see the declared type. Lambda params equate with theirs. Intersections of functions are display-only.
 - **Polarity-aware canonicalization**: positive positions expand to union of lower bounds; negative positions expand to intersection of upper bounds.
 - **Overload resolution is deferred**: operators like `+` and `*` are resolved after the SCC group is fully inferred.
+- **Imports stay frozen**: an import is `Ty::Frozen { ty, inst }`, a node of the imported signature plus an instance (`storage.rs` `Instance`) holding the variables materialized so far; extrude copies instances like variables. Canonicalized, it is `OutputTy::Extern(ExternTy { ty, slot, args })`: same-slot `Extern`s share vars, `args` give each materialized var's bounds (`pos`/`neg`). `OwnedTy::inline_scoped` inlines them for display/navigation.
 - **Recursive aliases tie the knot with a placeholder var**: `intern_alias_ref` hands back-references a fresh var and pins it to the finished `Named` (only when a List/Lambda/AttrSet guards the cycle; unguarded cycles degrade to `any`). Compaction can pin that var into a var-free cycle, so extrude has a placeholder for `Named` just like Lambda/AttrSet.
 
 ### LSP architecture
