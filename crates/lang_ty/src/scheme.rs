@@ -18,6 +18,27 @@ use crate::{AttrSetTy, KeyOp, MapMods, PrimitiveTy, Substitutions};
 // SNode — a node of a canonical type graph
 // ==============================================================================
 
+/// Where a literal string type comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum LitOrigin {
+    /// Written in a type (an annotation, a stub), a record key under `Map`,
+    /// or a test whose result is shown (`~"a"`, `a -> a is "a"`). Displayed
+    /// as written.
+    Declared,
+    /// The type of a string literal expression, or of `x` where `x == "a"`
+    /// holds. Displayed as `string`.
+    Value,
+}
+
+/// How a literal string type of [`LitOrigin::Value`] displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ValueLits {
+    /// As `string`, the default: the exact text is rarely what a type says.
+    Widened,
+    /// As written, for diagnostics where the expected type is made of literals.
+    Exact,
+}
+
 /// A node of a canonical type: what canonicalization makes of inference
 /// types. A [`Scheme`] is a graph of them; display types
 /// ([`OutputTy`](crate::OutputTy)) are rendered from them. Variants are
@@ -71,8 +92,8 @@ pub enum SNode {
         mods: MapMods,
     },
 
-    #[debug("StrLit({_0:?})")]
-    StrLit(SmolStr),
+    #[debug("StrLit({_0:?}, {_1:?})")]
+    StrLit(SmolStr, LitOrigin),
 
     /// Key operator whose arguments are not concrete.
     #[debug("{_0:?}")]
@@ -106,7 +127,7 @@ impl TyNode for SNode {
         match self {
             SNode::TyVar(_)
             | SNode::Primitive(_)
-            | SNode::StrLit(_)
+            | SNode::StrLit(..)
             | SNode::Rec(_)
             | SNode::Import(..)
             | SNode::Bottom
@@ -135,7 +156,7 @@ impl TyNode for SNode {
         match self {
             SNode::TyVar(_)
             | SNode::Primitive(_)
-            | SNode::StrLit(_)
+            | SNode::StrLit(..)
             | SNode::Rec(_)
             | SNode::Import(..)
             | SNode::Bottom
@@ -229,7 +250,7 @@ impl SArena {
         let node = match &source[ty] {
             OutputTy::TyVar(var) => SNode::TyVar(*var),
             OutputTy::Primitive(prim) => SNode::Primitive(*prim),
-            OutputTy::StrLit(text) => SNode::StrLit(text.clone()),
+            OutputTy::StrLit(text) => SNode::StrLit(text.clone(), LitOrigin::Declared),
             OutputTy::Rec(name) => SNode::Rec(name.clone()),
             OutputTy::Bottom => SNode::Bottom,
             OutputTy::Top => SNode::Top,
@@ -675,7 +696,11 @@ fn fingerprint(arena: &SArena, ty: SRef, memo: &mut FxHashMap<NodeKey<SNode>, u1
     match node {
         SNode::TyVar(var) => hasher.add(var),
         SNode::Primitive(prim) => hasher.add(prim),
-        SNode::StrLit(text) | SNode::Rec(text) => hasher.add(text),
+        SNode::StrLit(text, origin) => {
+            hasher.add(text);
+            hasher.add(origin);
+        }
+        SNode::Rec(text) => hasher.add(text),
         SNode::Named(name, _) => hasher.add(name),
         SNode::AttrSet(attr) => {
             hasher.add(attr.open);
@@ -1138,7 +1163,8 @@ fn node_label(node: &SNode) -> u64 {
     std::mem::discriminant(node).hash(&mut hasher);
     match node {
         SNode::Primitive(prim) => prim.hash(&mut hasher),
-        SNode::StrLit(text) | SNode::Rec(text) => text.hash(&mut hasher),
+        SNode::StrLit(text, origin) => (text, origin).hash(&mut hasher),
+        SNode::Rec(text) => text.hash(&mut hasher),
         SNode::Named(name, _) => name.hash(&mut hasher),
         SNode::AttrSet(attr) => {
             attr.open.hash(&mut hasher);
@@ -1246,7 +1272,8 @@ fn structural_hash(
             VarHash::ByIndex => var.hash(&mut hasher),
         },
         SNode::Primitive(prim) => prim.hash(&mut hasher),
-        SNode::StrLit(text) | SNode::Rec(text) => text.hash(&mut hasher),
+        SNode::StrLit(text, origin) => (text, origin).hash(&mut hasher),
+        SNode::Rec(text) => text.hash(&mut hasher),
         SNode::Named(name, _) => name.hash(&mut hasher),
         SNode::AttrSet(attr) => {
             attr.open.hash(&mut hasher);

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use comment_parser::{ParsedTy, ParsedTyRef, SourceLocation, TixDeclFile, TixDeclaration};
-use lang_ty::{AttrSetTy, SArena};
+use lang_ty::{AttrSetTy, LitOrigin, SArena};
 use smol_str::SmolStr;
 
 const BUILTIN_STUBS: &str = include_str!("../../../stubs/lib.tix");
@@ -1358,7 +1358,7 @@ fn parsed_ty_to_snode_inner(
 
     match ty {
         ParsedTy::Primitive(p) => SNode::Primitive(*p),
-        ParsedTy::StrLit(text) => SNode::StrLit(text.clone()),
+        ParsedTy::StrLit(text) => SNode::StrLit(text.clone(), LitOrigin::Declared),
         ParsedTy::TyVar(TypeVarValue::Reference(name)) => {
             if st.in_progress.contains(name) {
                 let hole = {

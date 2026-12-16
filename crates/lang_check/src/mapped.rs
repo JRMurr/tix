@@ -502,7 +502,7 @@ fn map_output_src(arena: &mut SArena, src: SRef, mapper: OutputMapper) -> Option
                 let mut subst = FxHashMap::default();
                 if let SNode::TyVar(k) = arena[key] {
                     let key_ty = match name {
-                        Some(name) => SNode::StrLit(name.clone()),
+                        Some(name) => SNode::StrLit(name.clone(), LitOrigin::Declared),
                         None => SNode::Primitive(PrimitiveTy::String),
                     };
                     subst.insert(k, arena.intern(key_ty));

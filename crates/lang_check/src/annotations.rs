@@ -200,7 +200,7 @@ impl CheckCtx<'_> {
                 .entry(*n)
                 .or_insert_with(|| self.types.storage.new_var_at(level)),
             SNode::Primitive(prim) => self.alloc_prim(*prim),
-            SNode::StrLit(text) => self.types.alloc_str_lit(text.clone(), LitOrigin::Declared),
+            SNode::StrLit(text, origin) => self.types.alloc_str_lit(text.clone(), *origin),
             SNode::List(inner) => {
                 let inner = *inner;
                 let elem = self.intern_output_ty_inner(part, inner, iv, level);

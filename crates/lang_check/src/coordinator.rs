@@ -980,17 +980,12 @@ mod tests {
             });
         }
 
-        // b.nix and c.nix should both be `string` (from d.nix).
+        // b.nix and c.nix should both be `"hello"` (from d.nix).
+        let hello = SNode::StrLit("hello".into(), lang_ty::LitOrigin::Value);
         let b_ty = coord.get_signature(&b_path).expect("b.nix cached");
-        assert!(owned_ty_eq(
-            &b_ty,
-            &SNode::Primitive(lang_ty::PrimitiveTy::String)
-        ));
+        assert!(owned_ty_eq(&b_ty, &hello));
         let c_ty = coord.get_signature(&c_path).expect("c.nix cached");
-        assert!(owned_ty_eq(
-            &c_ty,
-            &SNode::Primitive(lang_ty::PrimitiveTy::String)
-        ));
+        assert!(owned_ty_eq(&c_ty, &hello));
     }
 
     /// Cycle: A ↔ B doesn't deadlock. Files complete with ⊤ for back-edges.

@@ -14,11 +14,12 @@ use std::sync::Arc;
 use lang_ast::lint::Lint;
 use lang_ast::{AstPtr, Expr, ExprId, Module, OverloadBinOp};
 use lang_ty::{
-    DisplayConfig, OutputTy, OwnedTy, Renderer, SArena, SNode, SRef, TyNode, TyRef, TypeArena,
+    DisplayConfig, LitOrigin, OutputTy, OwnedTy, Renderer, SArena, SNode, SRef, TyNode, TyRef,
+    TypeArena, ValueLits,
 };
 use smol_str::SmolStr;
 
-use crate::collect::{canonicalize_standalone_lits, ValueLits};
+use crate::collect::canonicalize_standalone_lits;
 use crate::storage::TypeStorage;
 use crate::{InferenceError, Located, LocatedError, LocatedWarning, Polarity, TyId, Warning};
 
@@ -640,11 +641,8 @@ fn canonicalize_ty_structural(
     // and return `TyRef` directly, remove the `arena.intern(...)` wrapper here.
     macro_rules! child {
         ($ty_id:expr, $pol:expr) => {{
-            let value_lits = match lit {
-                LitDisplay::Exact => ValueLits::Exact,
-                LitDisplay::Widened => ValueLits::Widened,
-            };
-            let (src_arena, src_ty) = canonicalize_standalone_lits(table, $ty_id, $pol, value_lits);
+            let (src_arena, src_ty) =
+                canonicalize_standalone_lits(table, $ty_id, $pol, lit.value_lits());
             let mut cache = rustc_hash::FxHashMap::default();
             lang_ty::arena::import_from_arena(arena, &src_arena, src_ty, &mut cache)
         }};
@@ -655,7 +653,7 @@ fn canonicalize_ty_structural(
         lang_ty::Ty::Top => arena.intern(SNode::Top),
         lang_ty::Ty::Bottom => arena.intern(SNode::Bottom),
         lang_ty::Ty::StrLit(text) => match lit {
-            LitDisplay::Exact => arena.intern(SNode::StrLit(text.clone())),
+            LitDisplay::Exact => arena.intern(SNode::StrLit(text.clone(), LitOrigin::Declared)),
             LitDisplay::Widened => arena.intern(SNode::Primitive(lang_ty::PrimitiveTy::String)),
         },
         lang_ty::Ty::TyVar(x) => arena.intern(SNode::TyVar(*x)),
@@ -737,9 +735,18 @@ enum LitDisplay {
     Widened,
 }
 
+impl LitDisplay {
+    fn value_lits(self) -> ValueLits {
+        match self {
+            LitDisplay::Exact => ValueLits::Exact,
+            LitDisplay::Widened => ValueLits::Widened,
+        }
+    }
+}
+
 /// Whether a literal string type occurs in `ty`.
 fn mentions_str_lit(arena: &SArena, ty: SRef) -> bool {
-    if matches!(arena.get(ty), SNode::StrLit(_)) {
+    if matches!(arena.get(ty), SNode::StrLit(..)) {
         return true;
     }
 
@@ -750,10 +757,17 @@ fn mentions_str_lit(arena: &SArena, ty: SRef) -> bool {
     found
 }
 
-/// `a` and `b` of `arena`, rendered into one display arena.
-fn render_pair(arena: &SArena, a: SRef, b: SRef) -> (Arc<TypeArena>, TyRef, TyRef) {
+/// `a` and `b` of `arena`, rendered into one display arena, value literals
+/// shown as `lits` says for each.
+fn render_pair(
+    arena: &SArena,
+    a: SRef,
+    b: SRef,
+    lits: [LitDisplay; 2],
+) -> (Arc<TypeArena>, TyRef, TyRef) {
     let mut renderer = Renderer::new(arena);
-    let (a, b) = (renderer.render(arena, a), renderer.render(arena, b));
+    let a = renderer.render_lits(arena, a, lits[0].value_lits());
+    let b = renderer.render_lits(arena, b, lits[1].value_lits());
     (Arc::new(renderer.finish()), a, b)
 }
 
@@ -869,7 +883,8 @@ fn error_to_diagnostic(
                 LitDisplay::Widened
             };
             let actual = canonicalize_ty_structural(&pair.0, table, &mut arena, actual_lit);
-            let (arena, expected, actual) = render_pair(&arena, expected, actual);
+            let (arena, expected, actual) =
+                render_pair(&arena, expected, actual, [LitDisplay::Exact, actual_lit]);
 
             // When expected=path and actual=string, check if the expression is
             // a StringInterpolation — suggest using path concatenation instead.
@@ -903,7 +918,8 @@ fn error_to_diagnostic(
                 canonicalize_ty_structural(&triple.1, table, &mut arena, LitDisplay::Widened);
             let rhs_ty =
                 canonicalize_ty_structural(&triple.2, table, &mut arena, LitDisplay::Widened);
-            let (arena, lhs_ty, rhs_ty) = render_pair(&arena, lhs_ty, rhs_ty);
+            let (arena, lhs_ty, rhs_ty) =
+                render_pair(&arena, lhs_ty, rhs_ty, [LitDisplay::Widened; 2]);
             TixDiagnosticKind::InvalidBinOp {
                 op: triple.0,
                 lhs_ty: make_diag_ty(Arc::clone(&arena), lhs_ty),
@@ -916,7 +932,8 @@ fn error_to_diagnostic(
                 canonicalize_ty_structural(&pair.0, table, &mut arena, LitDisplay::Widened);
             let rhs_ty =
                 canonicalize_ty_structural(&pair.1, table, &mut arena, LitDisplay::Widened);
-            let (arena, lhs_ty, rhs_ty) = render_pair(&arena, lhs_ty, rhs_ty);
+            let (arena, lhs_ty, rhs_ty) =
+                render_pair(&arena, lhs_ty, rhs_ty, [LitDisplay::Widened; 2]);
             TixDiagnosticKind::InvalidAttrMerge {
                 lhs_ty: make_diag_ty(Arc::clone(&arena), lhs_ty),
                 rhs_ty: make_diag_ty(Arc::clone(&arena), rhs_ty),

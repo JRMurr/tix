@@ -452,7 +452,7 @@ fn output_record_keys(arena: &mut SArena, keys: &RecordKeys) -> SRef {
     };
     let lits: Vec<SRef> = names
         .iter()
-        .map(|name| arena.intern(SNode::StrLit(name.clone())))
+        .map(|name| arena.intern(SNode::StrLit(name.clone(), LitOrigin::Declared)))
         .collect();
     match lits.as_slice() {
         [] => arena.intern(SNode::Bottom),

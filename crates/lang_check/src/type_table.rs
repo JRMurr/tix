@@ -17,17 +17,7 @@ use crate::storage::{TypeEntry, TypeStorage, TypeVariable};
 use lang_ty::{PrimitiveTy, Ty};
 use smol_str::SmolStr;
 
-/// Where a literal string type comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum LitOrigin {
-    /// Written in a type (an annotation, a stub), a record key under `Map`,
-    /// or a test whose result is shown (`~"a"`, `a -> a is "a"`). Displayed
-    /// as written.
-    Declared,
-    /// The type of a string literal expression, or of `x` where `x == "a"`
-    /// holds. Displayed as `string`.
-    Value,
-}
+pub(crate) use lang_ty::LitOrigin;
 
 /// Storage layer for type allocation, caching, and resolution.
 ///

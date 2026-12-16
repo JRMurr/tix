@@ -159,7 +159,7 @@ impl Analysis {
         crate::stack::with_stack(|| match &arena[ty] {
             SNode::TyVar(_)
             | SNode::Primitive(_)
-            | SNode::StrLit(_)
+            | SNode::StrLit(..)
             | SNode::Rec(_)
             | SNode::Import(..)
             | SNode::Bottom
@@ -374,7 +374,7 @@ fn apply_simplification_uncached(
             arena.intern(SNode::TyVar(resolved))
         }
         SNode::Primitive(_)
-        | SNode::StrLit(_)
+        | SNode::StrLit(..)
         | SNode::Rec(_)
         | SNode::Import(..)
         | SNode::Bottom

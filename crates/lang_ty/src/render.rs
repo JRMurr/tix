@@ -1,10 +1,10 @@
 //! Display types from scheme nodes: [`Renderer`].
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::arena::{node_key, NodeKey, TyNode};
-use crate::scheme::{SArena, SNode, SRef, OWN_SLOT};
-use crate::{OutputTy, OwnedTy, TyRef, TypeArena};
+use crate::scheme::{LitOrigin, SArena, SNode, SRef, ValueLits, OWN_SLOT};
+use crate::{OutputTy, OwnedTy, PrimitiveTy, TyRef, TypeArena};
 
 /// Renders [`SNode`] graphs as display types, `Import`s copied in. Each
 /// `Import` occurrence is a var scope, shared by the `Import`s of its slot;
@@ -22,8 +22,11 @@ pub struct Renderer {
     slots: FxHashMap<(u32, Slot), u32>,
     /// `OWN_SLOT` occurrences met so far in the current root.
     rank: u32,
-    /// Copies by scope, node and `rank` before it, with the ranks it takes.
-    done: FxHashMap<(u32, NodeKey<SNode>, u32), (TyRef, u32)>,
+    /// How the current root shows value literals.
+    lits: ValueLits,
+    /// Copies by scope, node, `rank` before it and `lits`, with the ranks it
+    /// takes.
+    done: FxHashMap<CopyKey, (TyRef, u32)>,
     /// New ids of imported vars by scope.
     vars: FxHashMap<(u32, u32), u32>,
     /// Whether a node has no `Import` under it.
@@ -32,6 +35,9 @@ pub struct Renderer {
     closed: FxHashMap<NodeKey<SNode>, bool>,
     next_var: u32,
 }
+
+/// A copy's scope, node, `rank` before it and value literal display.
+type CopyKey = (u32, NodeKey<SNode>, u32, ValueLits);
 
 const ROOT_SCOPE: u32 = 0;
 
@@ -50,6 +56,7 @@ impl Renderer {
             scopes: ROOT_SCOPE,
             slots: FxHashMap::default(),
             rank: 0,
+            lits: ValueLits::Widened,
             done: FxHashMap::default(),
             vars: FxHashMap::default(),
             import_free: FxHashMap::default(),
@@ -60,7 +67,13 @@ impl Renderer {
 
     /// `ty` of the arena given to [`Renderer::new`].
     pub fn render(&mut self, arena: &SArena, ty: SRef) -> TyRef {
+        self.render_lits(arena, ty, ValueLits::Widened)
+    }
+
+    /// `render`, value literals shown as `lits` says.
+    pub fn render_lits(&mut self, arena: &SArena, ty: SRef, lits: ValueLits) -> TyRef {
         self.rank = 0;
+        self.lits = lits;
         self.copy(arena, ROOT_SCOPE, ty)
     }
 
@@ -76,7 +89,7 @@ impl Renderer {
             true => 0,
             false => before,
         };
-        let key = (scope, node_key(arena, ty), rank);
+        let key = (scope, node_key(arena, ty), rank, self.lits);
         if let Some(&(done, taken)) = self.done.get(&key) {
             self.rank += taken;
             return done;
@@ -114,6 +127,14 @@ impl Renderer {
         })
     }
 
+    /// Whether a member of a union is a value literal to show as `string`.
+    fn widens_any(&self, arena: &SArena, members: &[SRef]) -> bool {
+        self.lits == ValueLits::Widened
+            && members
+                .iter()
+                .any(|&m| matches!(arena[m], SNode::StrLit(_, LitOrigin::Value)))
+    }
+
     fn copy_node(&mut self, arena: &SArena, scope: u32, ty: SRef) -> TyRef {
         let child = |this: &mut Self, child| this.copy(arena, scope, child);
         let node = match &arena[ty] {
@@ -136,7 +157,10 @@ impl Renderer {
             }
             SNode::TyVar(var) => OutputTy::TyVar(*var),
             SNode::Primitive(prim) => OutputTy::Primitive(*prim),
-            SNode::StrLit(text) => OutputTy::StrLit(text.clone()),
+            SNode::StrLit(_, LitOrigin::Value) if self.lits == ValueLits::Widened => {
+                OutputTy::Primitive(PrimitiveTy::String)
+            }
+            SNode::StrLit(text, _) => OutputTy::StrLit(text.clone()),
             SNode::Rec(name) => OutputTy::Rec(name.clone()),
             SNode::Bottom => OutputTy::Bottom,
             SNode::Top => OutputTy::Top,
@@ -154,6 +178,19 @@ impl Renderer {
                 mods: *mods,
             },
             SNode::AttrSet(attr) => OutputTy::AttrSet(attr.map(|c| child(self, c))),
+            SNode::Union(members) if self.widens_any(arena, members) => {
+                // Widened value literals can repeat a member.
+                let mut seen = FxHashSet::default();
+                let copies: Vec<TyRef> = members
+                    .iter()
+                    .map(|&m| child(self, m))
+                    .filter(|&copy| seen.insert(copy))
+                    .collect();
+                if let [only] = copies[..] {
+                    return only;
+                }
+                OutputTy::Union(copies)
+            }
             SNode::Union(members) => {
                 OutputTy::Union(members.iter().map(|&m| child(self, m)).collect())
             }

@@ -25,8 +25,8 @@ use lang_ty::TyNode;
 use lang_ty::{
     arena::import_from_arena,
     disjoint::{are_shapes_disjoint, ConstructorShape},
-    AttrSetTy, Frozen, KeyOp, Owned, PrimitiveTy, Renderer, SArena, SNode, SRef, Ty, TyRef,
-    TypeArena, OWN_SLOT,
+    AttrSetTy, Frozen, KeyOp, LitOrigin, Owned, PrimitiveTy, Renderer, SArena, SNode, SRef, Ty,
+    TyRef, TypeArena, ValueLits, OWN_SLOT,
 };
 
 use Polarity::{Negative, Positive};
@@ -559,7 +559,7 @@ impl<'a> Canonicalizer<'a> {
     /// simplify with local ones (`string | string`), the rest referenced.
     fn import(&mut self, frozen: &Frozen, node: SRef, slot: u32) -> SRef {
         let ty = match &frozen.ty.arena()[node] {
-            leaf @ (SNode::Primitive(_) | SNode::StrLit(_) | SNode::Top | SNode::Bottom) => {
+            leaf @ (SNode::Primitive(_) | SNode::StrLit(..) | SNode::Top | SNode::Bottom) => {
                 leaf.clone()
             }
             _ => SNode::Import(frozen.ty.at(node), slot),
@@ -1061,6 +1061,13 @@ impl<'a> Canonicalizer<'a> {
         SNode::TyVar(self.rep(var_id).0)
     }
 
+    fn lit_origin(&self, ty_id: TyId) -> LitOrigin {
+        match self.table.is_value_lit(ty_id) {
+            true => LitOrigin::Value,
+            false => LitOrigin::Declared,
+        }
+    }
+
     fn canonicalize_concrete(&mut self, ty_id: TyId, ty: &Ty<TyId>, polarity: Polarity) -> SNode {
         match ty {
             Ty::Primitive(p) => SNode::Primitive(*p),
@@ -1072,7 +1079,7 @@ impl<'a> Canonicalizer<'a> {
             {
                 SNode::Primitive(PrimitiveTy::String)
             }
-            Ty::StrLit(text) => SNode::StrLit(text.clone()),
+            Ty::StrLit(text) => SNode::StrLit(text.clone(), self.lit_origin(ty_id)),
             Ty::TyVar(x) => SNode::TyVar(self.rep(TyId(*x)).0),
             // Structural children use canonicalize_child to get shared TyRefs.
             Ty::List(elem) => SNode::List(self.canonicalize_child(*elem, polarity)),
@@ -1322,15 +1329,6 @@ pub fn canonicalize_standalone(
     polarity: Polarity,
 ) -> (SArena, SRef) {
     canonicalize_standalone_with_deadline(table, ty_id, polarity, None, None)
-}
-
-/// How canonicalization shows the type of a string literal expression.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ValueLits {
-    /// As `string`, the default: the exact text is rarely what a type says.
-    Widened,
-    /// As written, for diagnostics where the expected type is made of literals.
-    Exact,
 }
 
 /// `canonicalize_standalone` with a choice of how value literals display.
@@ -1642,7 +1640,7 @@ fn mark_subsumed(members: &[SNode]) -> Vec<bool> {
         .any(|m| matches!(m, SNode::Primitive(PrimitiveTy::String)));
     let mut subsumed: Vec<bool> = members
         .iter()
-        .map(|m| has_string && matches!(m, SNode::StrLit(_)))
+        .map(|m| has_string && matches!(m, SNode::StrLit(..)))
         .collect();
 
     // Only open attrsets take part (closed ones assert exact fields), so a
@@ -1847,7 +1845,7 @@ fn has_type_contradiction(arena: &SArena, members: &[SNode]) -> bool {
         let all_same_non_primitive = positives
             .windows(2)
             .all(|w| std::mem::discriminant(w[0]) == std::mem::discriminant(w[1]))
-            && !matches!(positives[0], SNode::Primitive(_) | SNode::StrLit(_));
+            && !matches!(positives[0], SNode::Primitive(_) | SNode::StrLit(..));
 
         if !all_same_non_primitive {
             for i in 0..positives.len() {
@@ -1876,7 +1874,7 @@ fn has_type_contradiction(arena: &SArena, members: &[SNode]) -> bool {
 fn is_output_subtype_or_equal(sub: &SNode, sup: &SNode) -> bool {
     match (sub, sup) {
         (SNode::Primitive(p1), SNode::Primitive(p2)) => p1 == p2 || p1.is_subtype_of(p2),
-        (SNode::StrLit(_), SNode::Primitive(PrimitiveTy::String)) => true,
+        (SNode::StrLit(..), SNode::Primitive(PrimitiveTy::String)) => true,
         // Same structural compound types → equal (conservative).
         (a, b) if a == b => true,
         // Different constructors or non-trivially-comparable → not a subtype.
@@ -1905,7 +1903,7 @@ fn are_output_types_disjoint(a: &SNode, b: &SNode) -> bool {
 
     let a_shape = match a {
         SNode::Primitive(p) => ConstructorShape::Primitive(*p),
-        SNode::StrLit(text) => ConstructorShape::StrLit(text),
+        SNode::StrLit(text, _) => ConstructorShape::StrLit(text),
         SNode::KeyOp(KeyOp::Keys(_)) => ConstructorShape::Primitive(PrimitiveTy::String),
         SNode::Map { .. } | SNode::KeyOp(_) => map_shape(),
         SNode::AttrSet(attr) => {
@@ -1923,7 +1921,7 @@ fn are_output_types_disjoint(a: &SNode, b: &SNode) -> bool {
 
     let b_shape = match b {
         SNode::Primitive(p) => ConstructorShape::Primitive(*p),
-        SNode::StrLit(text) => ConstructorShape::StrLit(text),
+        SNode::StrLit(text, _) => ConstructorShape::StrLit(text),
         SNode::KeyOp(KeyOp::Keys(_)) => ConstructorShape::Primitive(PrimitiveTy::String),
         SNode::Map { .. } | SNode::KeyOp(_) => map_shape(),
         SNode::AttrSet(attr) => {
@@ -1961,7 +1959,7 @@ fn remove_redundant_negations(arena: &SArena, members: Vec<SNode>) -> Vec<SNode>
         matches!(
             m,
             SNode::Primitive(_)
-                | SNode::StrLit(_)
+                | SNode::StrLit(..)
                 | SNode::AttrSet(_)
                 | SNode::List(_)
                 | SNode::Lambda { .. }
@@ -1980,7 +1978,7 @@ fn remove_redundant_negations(arena: &SArena, members: Vec<SNode>) -> Vec<SNode>
             matches!(
                 m,
                 SNode::Primitive(_)
-                    | SNode::StrLit(_)
+                    | SNode::StrLit(..)
                     | SNode::AttrSet(_)
                     | SNode::List(_)
                     | SNode::Lambda { .. }
@@ -2177,7 +2175,7 @@ fn known_non_attrsets(arena: &SArena, ty: &SNode) -> Option<Vec<SNode>> {
             SNode::AttrSet(_) | SNode::Map { .. } => {}
             SNode::KeyOp(op) if op.is_record() => {}
             SNode::KeyOp(_) => non_attrsets.push(m.clone()),
-            SNode::Primitive(_) | SNode::StrLit(_) | SNode::List(_) | SNode::Lambda { .. } => {
+            SNode::Primitive(_) | SNode::StrLit(..) | SNode::List(_) | SNode::Lambda { .. } => {
                 non_attrsets.push(m.clone())
             }
             _ => return None,
@@ -2653,13 +2651,18 @@ impl<'db> Collector<'db> {
             .linked_equiv
             .take()
             .unwrap_or_else(|| EquivDsu::from_storage(storage));
+        // Widening value literals is a display heuristic; importers need them exact.
+        let value_lits = match mode {
+            CanonMode::Display => ValueLits::Widened,
+            CanonMode::Export => ValueLits::Exact,
+        };
         let (mut src_arena, mut src_ref, equiv) = canonicalize_two_pass_with(
             storage,
             ty,
             Positive,
             deadline,
             self.ctx.budget.cancel_check().cloned(),
-            ValueLits::Widened,
+            value_lits,
             mode,
             equiv,
         );

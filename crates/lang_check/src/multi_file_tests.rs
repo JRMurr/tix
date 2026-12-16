@@ -388,3 +388,28 @@ fn imported_mul_on_default_is_int() {
     let out = check_with_lib(lib, main);
     assert!(out.errors.is_empty(), "errors {:?}", out.errors);
 }
+
+/// An imported string literal field keeps its literal type.
+#[test]
+fn imported_value_lit_keeps_literal() {
+    let lib = r#"{ e = { _type = "fileset"; }; }"#;
+    let main = indoc! {r#"
+        let
+          inherit (import ./lib.nix) e;
+          /** type: x :: { _type: "fileset" } */
+          x = e;
+        in x
+    "#};
+    let out = check_with_lib(lib, main);
+    assert!(out.errors.is_empty(), "errors {:?}", out.errors);
+}
+
+/// An imported string literal expression displays as `string`, like a local one.
+#[test]
+fn imported_value_lit_displays_widened() {
+    let out = check_with_lib(
+        r#"{ v = "a"; }"#,
+        "let v = (import ./lib.nix).v; in [ v true ]",
+    );
+    assert_eq!(out.root, "[string | bool]");
+}

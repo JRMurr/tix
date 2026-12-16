@@ -76,7 +76,7 @@ pub fn display_prim(arena: &SArena, op: &OpTy<SRef>) -> Option<PrimitiveTy> {
     }
     let prim = |ty: SRef| match &arena[arena.unwrap_named(ty)] {
         SNode::Primitive(prim) => Some(*prim),
-        SNode::StrLit(_) => Some(PrimitiveTy::String),
+        SNode::StrLit(..) => Some(PrimitiveTy::String),
         _ => None,
     };
     match (prim(op.args[0]), prim(op.args[1])) {

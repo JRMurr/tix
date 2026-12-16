@@ -32,7 +32,9 @@ pub use key_op::{display_key_set, KeyOp, KeySet, RecordKeys};
 pub use op::{OpKind, OpTy};
 pub use primitive::PrimitiveTy;
 pub use render::{render, Renderer};
-pub use scheme::{Occurrences, SArena, SNode, SRef, Scheme, SchemeRef, OWN_SLOT};
+pub use scheme::{
+    LitOrigin, Occurrences, SArena, SNode, SRef, Scheme, SchemeRef, ValueLits, OWN_SLOT,
+};
 
 mod primitive;
 
