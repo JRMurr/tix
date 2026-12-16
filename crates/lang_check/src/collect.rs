@@ -183,7 +183,7 @@ struct Canonicalizer<'a> {
     /// The `Import` slot of each split instance.
     slots: FxHashMap<u32, u32>,
     /// Import nodes rebuilt by instance.
-    frozen_nodes: FxHashMap<(u32, TyRef, Polarity), TyRef>,
+    frozen_nodes: FxHashMap<(u32, TyRef, Polarity, u64), TyRef>,
     /// Whether an import node has an `Import` under it.
     has_import: FxHashMap<(*const TypeArena, TyRef), bool>,
 }
@@ -323,17 +323,30 @@ impl<'a> Canonicalizer<'a> {
     /// rebuilt here.
     fn canonicalize_frozen(&mut self, frozen: &Frozen, polarity: Polarity) -> TyRef {
         let mut binders = Vec::new();
-        self.frozen_node(frozen, frozen.ty.node, polarity, &mut binders)
+        let node = frozen.ty.node;
+        // A part's vars may occur in the rest of its instance.
+        let outside = match self.table.instance(frozen.inst).root == node {
+            true => Vec::new(),
+            false => self.vars_of(frozen, node),
+        };
+        self.frozen_node(frozen, node, polarity, &mut binders, &outside)
+    }
+
+    fn vars_of(&self, frozen: &Frozen, node: TyRef) -> Vec<u32> {
+        let occurrences = frozen.ty.scheme.occurrences(node);
+        occurrences.iter().map(|&(var, _)| var).collect()
     }
 
     /// `node` of `frozen`'s scheme at `polarity`. `binders` are the
-    /// recursive aliases being rebuilt around it.
+    /// recursive aliases being rebuilt around it; `outside` (sorted) are
+    /// its vars that occur elsewhere in the instance too.
     fn frozen_node(
         &mut self,
         frozen: &Frozen,
         node: TyRef,
         polarity: Polarity,
         binders: &mut Vec<SmolStr>,
+        outside: &[u32],
     ) -> TyRef {
         let table = self.table;
         // Never split into parts: its vars are its own.
@@ -347,23 +360,44 @@ impl<'a> Canonicalizer<'a> {
         // A predicate stays under its lambda: display reads it there.
         let pred = matches!(arena[node], OutputTy::Pred(_));
         let nested = !iv.nested.is_empty() && self.has_import(&arena, node);
+        // Sharing no var or import with the rest of the instance, a part
+        // is of its own slot: one node for every instance.
+        let shares = !outside.is_empty() || self.has_import(&arena, node);
+        let part_slot = if shares { slot } else { OWN_SLOT };
         if !pred && !nested && !self.materialized_under(frozen, node, iv) {
-            return self.import(frozen, node, slot);
+            return self.import(frozen, node, part_slot);
         }
-        let key = (frozen.inst, node, polarity);
+        let key = (frozen.inst, node, polarity, outside_key(outside));
         if let Some(&done) = self.frozen_nodes.get(&key) {
             return done;
         }
 
+        // A child's var is outside it if outside `node` or in a sibling.
+        let mut children = SmallVec::<[TyRef; 4]>::new();
+        arena[node].for_each_child(&mut |child| children.push(child));
+        let mut in_children: FxHashMap<u32, u32> = FxHashMap::default();
+        for &child in &children {
+            for &(var, _) in scheme.occurrences(child).iter() {
+                *in_children.entry(var).or_default() += 1;
+            }
+        }
+        let child_outside = |child: TyRef| -> Vec<u32> {
+            let vars = scheme.occurrences(child);
+            vars.iter()
+                .map(|&(var, _)| var)
+                .filter(|var| outside.binary_search(var).is_ok() || in_children[var] > 1)
+                .collect()
+        };
+
         let built = lang_ast::stack::with_stack(|| {
             let walk = |this: &mut Self, child, polarity, binders: &mut Vec<SmolStr>| {
-                this.frozen_node(frozen, child, polarity, binders)
+                this.frozen_node(frozen, child, polarity, binders, &child_outside(child))
             };
             let out = match &arena[node] {
                 OutputTy::TyVar(var) => {
                     return match self.materialized(iv, *var) {
                         Some(id) => self.canonicalize_child(id, polarity),
-                        None => self.import(frozen, node, slot),
+                        None => self.import(frozen, node, part_slot),
                     };
                 }
                 OutputTy::Import(target, nested_slot) => {
@@ -379,7 +413,10 @@ impl<'a> Canonicalizer<'a> {
                 }
                 OutputTy::Rec(name) if !binders.contains(name) => {
                     return match scheme.rec_binder(name) {
-                        Some(binder) => walk(self, binder, polarity, binders),
+                        Some(binder) => {
+                            let outside = self.vars_of(frozen, binder);
+                            self.frozen_node(frozen, binder, polarity, binders, &outside)
+                        }
                         None => self.arena.intern(OutputTy::Top),
                     };
                 }
@@ -2155,6 +2192,14 @@ fn flatten_composite(
 /// it is an external var (frozen stub) that can never be cooccurring — same
 /// guard as `EquivDsu::find`, without it a colliding external id would be
 /// spuriously kept.
+/// Memo key part for a sorted var set.
+fn outside_key(vars: &[u32]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = rustc_hash::FxHasher::default();
+    vars.hash(&mut hasher);
+    hasher.finish()
+}
+
 fn should_drop_filler(m: &OutputTy, cooccurring: &FxHashSet<TyId>, storage_len: usize) -> bool {
     match m {
         OutputTy::TyVar(n) => *n as usize >= storage_len || !cooccurring.contains(&TyId::from(*n)),

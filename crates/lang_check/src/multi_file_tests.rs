@@ -300,3 +300,45 @@ fn imported_recursive_alias_follows_back_edge() {
     assert_eq!(project.signature("lib.nix"), "Node");
     assert_eq!(project.signature("main.nix"), "int");
 }
+
+/// Display arena nodes per binding that uses `h`, an imported record of
+/// helpers bound once per binding: var-free parts of each instance must
+/// be shared, not referenced per instance.
+#[test]
+fn import_parts_shared_across_instances() {
+    const BLOCKS: usize = 40;
+
+    let helpers = indoc! {"
+        {
+          /** type: flagsOf :: { _: a, ... } -> { _: { value: a, description?: string } } */
+          flagsOf = builtins.mapAttrs (k: v: { value = v; });
+          /** type: withDefaults :: { ... } -> { ... } -> { ... } */
+          withDefaults = defaults: given: defaults // given;
+          /** type: pickAB :: { a: int, b: int, ... } -> { a: int, b: int } */
+          pickAB = r: { inherit (r) a b; };
+          /** type: names :: { ... } -> [string] */
+          names = builtins.attrNames;
+        }
+    "};
+    let nodes = |blocks: usize| {
+        let body: String = (0..blocks)
+            .map(|i| {
+                format!(
+                    "v{i} = let h = helpers; r = {{ a = {i}; b = 1; c{i} = \"x\"; }}; in {{ \
+                     flags = h.flagsOf r; merged = h.withDefaults r {{ a = 2; }}; \
+                     ab = h.pickAB r; keys = h.names r; \
+                     use = (h.flagsOf r).a.value + (h.pickAB r).b; }};\n"
+                )
+            })
+            .collect();
+        let main = format!("let helpers = import ./lib.nix; in {{\n{body}}}");
+        let project = Project::new(&[("lib.nix", helpers), (MAIN, &main)]);
+        let result = InferenceCoordinator::new()
+            .demand_file(&project.path(MAIN), &Provider)
+            .expect("file infers");
+        result.check_result.inference.expect("inferred").arena.len()
+    };
+
+    let per_block = (nodes(2 * BLOCKS) - nodes(BLOCKS)) / BLOCKS;
+    assert_eq!(per_block, 0, "display nodes per block");
+}
