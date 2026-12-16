@@ -256,3 +256,17 @@ fn string_tag_else_on_open_record() {
         if user.name != "root" then user.home else null
     "#});
 }
+
+// ==============================================================================
+// Let-bound values
+// ==============================================================================
+
+// A param flows into the binding's expression slot, the narrowed branch
+// constrains its name slot: the signature must read both.
+#[test]
+fn narrowed_let_keeps_param_flowing_in() {
+    assert_root(
+        "x: a: let v = if x then a else null; in if v != null then v.foo else 0",
+        "bool -> (null | { foo: a, ... }) -> a | int",
+    );
+}

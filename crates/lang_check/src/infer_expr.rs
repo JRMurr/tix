@@ -1007,6 +1007,7 @@ impl CheckCtx<'_> {
             Some(overridden) => self.decompose_narrow_inter(overridden),
             None => (self.ty_for_name_direct(name), None),
         };
+        self.types.storage.narrowed.insert(base_var);
 
         // Compose: Inter(base_var, Inter(existing, new)) or Inter(base_var, new)
         let combined = match existing_constraint {

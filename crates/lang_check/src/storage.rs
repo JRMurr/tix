@@ -120,6 +120,9 @@ pub struct TypeStorage {
     link_sources: FxHashMap<TyId, TyId>,
     /// Instances of imported types, by `Frozen::inst`.
     pub(crate) instances: Vec<Instance>,
+    /// Name slots a narrowing intersects: their uses under a guard bound
+    /// them, not the expression slot `constrain_equal` linked them to.
+    pub(crate) narrowed: FxHashSet<TyId>,
 }
 
 impl TypeStorage {
@@ -133,6 +136,7 @@ impl TypeStorage {
             value_lits: FxHashSet::default(),
             own_upper: FxHashMap::default(),
             link_sources: FxHashMap::default(),
+            narrowed: FxHashSet::default(),
             instances: Vec::new(),
         }
     }
@@ -147,6 +151,7 @@ impl TypeStorage {
             value_lits: FxHashSet::default(),
             own_upper: FxHashMap::default(),
             link_sources: FxHashMap::default(),
+            narrowed: FxHashSet::default(),
             instances: Vec::new(),
         }
     }

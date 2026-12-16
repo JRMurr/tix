@@ -187,6 +187,9 @@ struct Canonicalizer<'a> {
     frozen_nodes: FxHashMap<(u32, SRef, Polarity, u64), SRef>,
     /// Whether an import node has an `Import` under it.
     has_import: FxHashMap<(*const SArena, SRef), bool>,
+    /// `class_bounds` of each class, by representative.
+    /// `None` for a class no narrowing splits.
+    class_bounds: FxHashMap<(TyId, Polarity), Option<SmallVec<[TyId; 4]>>>,
 }
 
 /// Members from which a `Union` or `Inter` chain is canonicalized at once.
@@ -217,6 +220,7 @@ impl<'a> Canonicalizer<'a> {
             slots: FxHashMap::default(),
             frozen_nodes: FxHashMap::default(),
             has_import: FxHashMap::default(),
+            class_bounds: FxHashMap::default(),
         }
     }
 
@@ -762,18 +766,7 @@ impl<'a> Canonicalizer<'a> {
 
             let is_cooccurring = self.cooccurring.contains(&rep_id);
 
-            let bounds = match (polarity, self.mode) {
-                (Positive, _) => v.lower_bounds.clone(),
-                // A display shows the generic type: instantiation links
-                // lead to use sites.
-                (Negative, CanonMode::Display) => self
-                    .table
-                    .upper_bounds_below(ty_id, 0)
-                    .iter()
-                    .copied()
-                    .collect(),
-                (Negative, CanonMode::Export) => v.upper_bounds.clone(),
-            };
+            let bounds = self.class_bounds(ty_id, rep_id, polarity);
 
             // Filter out variable bounds: infer_expr links every expression
             // result to a pre-allocated expr-slot variable via
@@ -846,6 +839,82 @@ impl<'a> Canonicalizer<'a> {
             };
             self.canonicalize_concrete(ty_id, &ty, polarity)
         }
+    }
+
+    /// `id`'s own bounds at `polarity`.
+    fn own_bounds(&self, id: TyId, polarity: Polarity) -> SmallVec<[TyId; 4]> {
+        let Some(v) = self.table.get_var(id) else {
+            return SmallVec::new();
+        };
+        match (polarity, self.mode) {
+            (Positive, _) => v.lower_bounds.iter().copied().collect(),
+            // A display shows the generic type: instantiation links
+            // lead to use sites.
+            (Negative, CanonMode::Display) => self
+                .table
+                .upper_bounds_below(id, 0)
+                .iter()
+                .copied()
+                .collect(),
+            (Negative, CanonMode::Export) => v.upper_bounds.iter().copied().collect(),
+        }
+    }
+
+    /// The bounds at `polarity` of `id` and of the variables `constrain_equal`
+    /// linked it to (class `rep`). They are one type, but a constraint is
+    /// recorded on whichever member it reached: a narrowed let-binding's
+    /// name slot gets the bounds its branch adds, while a param flows into
+    /// the binding's expression slot (`x: a: let v = if x then a else
+    /// null; in if v != null then v.foo else 0`).
+    fn class_bounds(&mut self, id: TyId, rep: TyId, polarity: Polarity) -> SmallVec<[TyId; 4]> {
+        let own = self.own_bounds(id, polarity);
+        let Some(v) = self.table.get_var(id) else {
+            return own;
+        };
+        let linked = v
+            .upper_bounds
+            .iter()
+            .any(|&b| b != id && self.table.get_var(b).is_some() && self.equiv.find(b) == rep);
+        if !linked {
+            return own;
+        }
+
+        if let Some(class) = self.class_bounds.get(&(rep, polarity)) {
+            return class.clone().unwrap_or(own);
+        }
+        let mut bounds = own.clone();
+        let mut seen: FxHashSet<TyId> = FxHashSet::default();
+        seen.insert(id);
+        let mut todo = vec![id];
+        while let Some(member) = todo.pop() {
+            let Some(v) = self.table.get_var(member) else {
+                continue;
+            };
+            // Equal members are linked both ways, so the class is connected
+            // through upper bounds alone.
+            let linked: SmallVec<[TyId; 4]> = v
+                .upper_bounds
+                .iter()
+                .copied()
+                .filter(|&b| self.table.get_var(b).is_some())
+                .collect();
+            for b in linked {
+                if self.rep(b) != rep || !seen.insert(b) {
+                    continue;
+                }
+                todo.push(b);
+                bounds.extend(self.own_bounds(b, polarity));
+            }
+        }
+        // Only a narrowing splits a class's bounds: elsewhere they agree
+        // (`constrain_equal` links both ways), and merging costs.
+        if !seen.iter().any(|m| self.table.narrowed.contains(m)) {
+            self.class_bounds.insert((rep, polarity), None);
+            return own;
+        }
+        self.class_bounds
+            .insert((rep, polarity), Some(bounds.clone()));
+        bounds
     }
 
     /// Whether `m` is filler in a union at `polarity`. A variable is kept

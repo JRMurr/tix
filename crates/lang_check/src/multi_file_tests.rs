@@ -439,3 +439,18 @@ fn param_value_lits_export_widened() {
     }
     assert_eq!(lits, 0);
 }
+
+#[test]
+fn narrowed_let_of_param_accepts_caller_value() {
+    let lib = indoc! {"
+        { get = a: key: let v = if builtins.hasAttr key a then a.${key} else null;
+          in if builtins.isList v then v ++ [ 0 ] else null; }
+    "};
+    assert_eq!(
+        Project::new(&[("lib.nix", lib)]).signature("lib.nix"),
+        "{ get: { _: [a] | ~[any], ... } -> string -> [a | int] | null }"
+    );
+
+    let out = check_with_lib(lib, r#"(import ./lib.nix).get { k = [ 1 ]; } "k""#);
+    assert!(out.errors.is_empty(), "errors {:?}", out.errors);
+}
