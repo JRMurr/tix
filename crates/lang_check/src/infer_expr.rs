@@ -59,7 +59,7 @@ impl CheckCtx<'_> {
     /// Allocate an empty open attrset type `{ ... }`.
     pub(crate) fn alloc_empty_open_attrset(&mut self) -> TyId {
         self.alloc_concrete(Ty::AttrSet(AttrSetTy {
-            fields: BTreeMap::new(),
+            fields: Default::default(),
             dyn_ty: None,
             open: true,
             extras: Default::default(),
@@ -236,7 +236,7 @@ impl CheckCtx<'_> {
                         self.resolve_doc_comment_context(e)
                     };
 
-                    let mut fields = BTreeMap::new();
+                    let mut fields = lang_ty::FieldMap::new();
                     let mut optional = BTreeSet::new();
                     let mut defaults = BTreeMap::new();
 
@@ -473,7 +473,7 @@ impl CheckCtx<'_> {
                             // have a dynamic field type and return that as the result.
                             let dyn_ty = self.new_var();
                             let dyn_attr = self.alloc_concrete(Ty::AttrSet(AttrSetTy {
-                                fields: BTreeMap::new(),
+                                fields: Default::default(),
                                 dyn_ty: Some(dyn_ty),
                                 open: true,
                                 extras: Default::default(),
@@ -1473,7 +1473,7 @@ impl CheckCtx<'_> {
             self.infer_deferring(from_expr);
         }
 
-        let mut fields = BTreeMap::new();
+        let mut fields = lang_ty::FieldMap::new();
         for &(name, value) in bindings.statics.iter() {
             let name_text = self.syntax.module[name].text.clone();
 

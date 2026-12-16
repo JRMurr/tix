@@ -5,11 +5,12 @@ use derive_more::Debug;
 use smol_str::SmolStr;
 
 use crate::arc_ty::TyRef;
+use crate::field_map::FieldMap;
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 pub struct AttrSetTy<RefType> {
-    pub fields: BTreeMap<SmolStr, RefType>,
+    pub fields: FieldMap<RefType>,
 
     // TODO: this only allows for one dynamic field
     // once type level literals work we should support a map of these
@@ -130,7 +131,7 @@ impl<RefType> AttrSetTy<RefType> {
         }
     }
 
-    pub fn from_fields(fields: BTreeMap<SmolStr, RefType>) -> Self {
+    pub fn from_fields(fields: FieldMap<RefType>) -> Self {
         Self {
             fields,
             dyn_ty: None,
@@ -139,7 +140,7 @@ impl<RefType> AttrSetTy<RefType> {
         }
     }
 
-    pub fn keys(&self) -> std::collections::btree_map::Keys<'_, SmolStr, RefType> {
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &SmolStr> + ExactSizeIterator + Clone {
         self.fields.keys()
     }
 
@@ -295,7 +296,7 @@ impl AttrSetTy<TyRef> {
 
     /// Build an AttrSetTy from pre-interned TyRef children.
     pub fn from_internal<'a>(iter: impl IntoIterator<Item = (&'a str, TyRef)>, open: bool) -> Self {
-        let fields: BTreeMap<SmolStr, TyRef> = iter
+        let fields: FieldMap<TyRef> = iter
             .into_iter()
             .map(|(name, ty)| (SmolStr::from(name), ty))
             .collect();
@@ -315,7 +316,7 @@ mod tests {
 
     /// Helper: build a simple closed AttrSetTy from field name-type pairs using an arena.
     fn make_attrset(arena: &mut TypeArena, fields: &[(&str, crate::OutputTy)]) -> AttrSetTy<TyRef> {
-        let map: BTreeMap<SmolStr, TyRef> = fields
+        let map: FieldMap<TyRef> = fields
             .iter()
             .map(|(k, v)| (SmolStr::from(*k), arena.intern(v.clone())))
             .collect();
@@ -516,7 +517,7 @@ mod hegel_tests {
                 .max_size(MAX_FIELDS)
                 .unique(true),
         );
-        let mut fields = BTreeMap::new();
+        let mut fields = FieldMap::new();
         let mut optional_fields = BTreeSet::new();
         for k in keys {
             fields.insert(SmolStr::from(k), tc.draw(generators::integers::<u32>()));

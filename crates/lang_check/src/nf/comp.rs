@@ -281,7 +281,7 @@ impl Rec {
     pub(crate) fn any() -> Self {
         Rec {
             tag: None,
-            fields: BTreeMap::new(),
+            fields: Default::default(),
             rest: Rest::Dyn(Ext::Top),
         }
     }

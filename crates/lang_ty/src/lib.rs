@@ -4,6 +4,7 @@ mod attrset;
 mod children;
 pub mod disjoint;
 mod display;
+mod field_map;
 mod key_op;
 pub mod scheme;
 pub mod simplify;
@@ -22,6 +23,7 @@ pub use arena::{
 };
 pub use attrset::{AttrSetTy, Extras, MapMods};
 use derive_more::Debug;
+pub use field_map::FieldMap;
 pub use key_op::{display_key_set, KeyOp, KeySet, RecordKeys};
 pub use primitive::PrimitiveTy;
 pub use scheme::{Occurrences, Scheme, SchemeRef};

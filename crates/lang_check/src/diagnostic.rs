@@ -673,7 +673,7 @@ fn canonicalize_ty_structural(
             // Canonicalize each field and the dynamic field type before interning
             // the attrset node, since intern() requires all children to already
             // be valid indices in this arena.
-            let fields: std::collections::BTreeMap<_, _> = attr
+            let fields: lang_ty::FieldMap<_> = attr
                 .fields
                 .iter()
                 .map(|(k, &v)| (k.clone(), child!(v, Polarity::Positive)))

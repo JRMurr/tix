@@ -9,7 +9,6 @@
 // Lambda params flip polarity.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -1020,7 +1019,7 @@ impl<'a> Canonicalizer<'a> {
                 }
             }
             Ty::AttrSet(attr) => {
-                let mut new_fields = BTreeMap::new();
+                let mut new_fields = lang_ty::FieldMap::new();
                 for (k, &v) in &attr.fields {
                     new_fields.insert(k.clone(), self.canonicalize_child(v, polarity));
                 }
@@ -2242,7 +2241,7 @@ fn merge_attrset_intersection(arena: &mut TypeArena, members: Vec<OutputTy>) -> 
 
     // Merge all attrsets. For overlapping fields, if both have concrete types
     // that differ, produce an Intersection for that field.
-    let mut merged_fields: BTreeMap<smol_str::SmolStr, TyRef> = BTreeMap::new();
+    let mut merged_fields: lang_ty::FieldMap<TyRef> = lang_ty::FieldMap::new();
     // Intersection of attrsets is open only if ALL inputs are open: a closed
     // attrset asserts "exactly these fields", so intersecting with it closes
     // the result.
@@ -2261,16 +2260,15 @@ fn merge_attrset_intersection(arena: &mut TypeArena, members: Vec<OutputTy>) -> 
             _ => {}
         }
         for (k, v) in &attr.fields {
-            merged_fields
-                .entry(k.clone())
-                .and_modify(|existing| {
-                    if matches!(arena[*existing], OutputTy::TyVar(_)) {
-                        *existing = *v;
-                    } else if *existing != *v {
-                        *existing = arena.intern(OutputTy::Intersection(vec![*existing, *v]));
-                    }
-                })
-                .or_insert(*v);
+            let Some(existing) = merged_fields.get_mut(k) else {
+                merged_fields.insert(k.clone(), *v);
+                continue;
+            };
+            if matches!(arena[*existing], OutputTy::TyVar(_)) {
+                *existing = *v;
+            } else if *existing != *v {
+                *existing = arena.intern(OutputTy::Intersection(vec![*existing, *v]));
+            }
         }
     }
 
@@ -3373,7 +3371,7 @@ mod tests {
         let members: Vec<OutputTy> = (0..MEMBERS)
             .map(|i| {
                 OutputTy::AttrSet(AttrSetTy {
-                    fields: BTreeMap::from([(SmolStr::from(format!("f{i}")), int_ref)]),
+                    fields: lang_ty::FieldMap::from([(SmolStr::from(format!("f{i}")), int_ref)]),
                     dyn_ty: None,
                     open: false,
                     extras: Default::default(),
@@ -3797,7 +3795,7 @@ mod hegel_tests {
     }
 
     fn draw_attrset(tc: &TestCase, arena: &mut TypeArena) -> OutputTy {
-        let mut fields = BTreeMap::new();
+        let mut fields = lang_ty::FieldMap::new();
         let mut optional_fields = std::collections::BTreeSet::new();
         for name in FIELD_NAMES {
             if !tc.draw(generators::booleans()) {

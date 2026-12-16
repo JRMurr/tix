@@ -1719,14 +1719,14 @@ mod tests {
     #[test]
     fn compare_types_attrset_missing_field() {
         let (ia, ir) = make_arena(OutputTy::AttrSet(AttrSetTy {
-            fields: std::collections::BTreeMap::new(),
+            fields: Default::default(),
             dyn_ty: None,
             open: false,
             extras: Default::default(),
         }));
         let mut decl_arena = TypeArena::new();
         let x_int = decl_arena.intern(oty_int());
-        let mut decl_fields = std::collections::BTreeMap::new();
+        let mut decl_fields = lang_ty::FieldMap::new();
         decl_fields.insert(smol_str::SmolStr::from("x"), x_int);
         let dr = decl_arena.intern(OutputTy::AttrSet(AttrSetTy {
             fields: decl_fields,

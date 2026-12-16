@@ -13,8 +13,6 @@
 // derivation). Since callPackage applies the dependency-injection argument, we
 // peel one Lambda layer to get the return type.
 
-use std::collections::BTreeMap;
-
 use rustc_hash::FxHashMap as HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -273,7 +271,7 @@ fn resolve_angle_bracket_type(path: &str, registry: &TypeAliasRegistry) -> Optio
             registry.get("Pkgs")?; // Only resolve if Pkgs alias is loaded
             ParsedTy::Lambda {
                 param: ParsedTyRef::from(ParsedTy::AttrSet(AttrSetTy {
-                    fields: BTreeMap::new(),
+                    fields: Default::default(),
                     dyn_ty: None,
                     open: true,
                     extras: Default::default(),

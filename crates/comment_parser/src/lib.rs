@@ -745,7 +745,7 @@ macro_rules! known_ty {
     // -- Dyn attrset: dyn_attrset!(dyn_ty) --------------------------------
     (dyn_attrset!($dyn_ty:tt)) => {{
         $crate::ParsedTy::AttrSet(::lang_ty::AttrSetTy {
-            fields: std::collections::BTreeMap::new(),
+            fields: Default::default(),
             dyn_ty: Some($crate::ParsedTyRef::from($crate::known_ty!($dyn_ty))),
             open: false,
             extras: Default::default(),

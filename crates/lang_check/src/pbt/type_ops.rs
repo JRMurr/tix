@@ -171,7 +171,7 @@ fn attrset_with_typeof(tc: &TestCase) -> (ParsedTy, Vec<SmolStr>) {
             .max_size(3)
             .unique(true),
     );
-    let mut fields = std::collections::BTreeMap::new();
+    let mut fields = lang_ty::FieldMap::new();
     let mut typeof_names = Vec::new();
     for field_key in keys {
         let (ty, maybe_name) = leaf_with_typeof(tc);

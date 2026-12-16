@@ -102,7 +102,7 @@ enum OverloadProgress {
 fn extract_lambda_param_fields(
     arena: &TypeArena,
     func_ty: TyRef,
-) -> Option<std::collections::BTreeMap<smol_str::SmolStr, TyRef>> {
+) -> Option<lang_ty::FieldMap<TyRef>> {
     let mut ty = &arena[func_ty];
     // Unwrap Named wrappers
     while let OutputTy::Named(_, inner) = ty {

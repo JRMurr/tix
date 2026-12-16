@@ -3,7 +3,6 @@
 //! simplification, and inference on synthetic programs that stress one
 //! mechanism each. Run with `cargo bench -p lang_check`.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use lang_check::aliases::TypeAliasRegistry;
@@ -274,7 +273,7 @@ fn wide_lambda_union(arena: &mut TypeArena) -> TyRef {
             let prim = arena.intern(OutputTy::Primitive(PRIMS[i % PRIMS.len()]));
             let param = arena.intern(OutputTy::Intersection(vec![var_a, prim]));
             let field = arena.intern(OutputTy::Union(vec![var_a, var_b]));
-            let fields = BTreeMap::from([("field".into(), field)]);
+            let fields = lang_ty::FieldMap::from([("field".into(), field)]);
             let body = arena.intern(OutputTy::AttrSet(AttrSetTy::from_fields(fields)));
             arena.intern(OutputTy::Lambda { param, body })
         })

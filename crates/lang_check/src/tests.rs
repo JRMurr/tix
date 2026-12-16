@@ -10521,11 +10521,10 @@ fn owned_ty_to_parsed_ty_primitive() {
 
 #[test]
 fn owned_ty_to_parsed_ty_attrset() {
-    use std::collections::BTreeMap;
     let mut arena = TypeArena::new();
     let int_ty = arena.intern(OutputTy::Primitive(PrimitiveTy::Int));
     let str_ty = arena.intern(OutputTy::Primitive(PrimitiveTy::String));
-    let mut fields = BTreeMap::new();
+    let mut fields = lang_ty::FieldMap::new();
     fields.insert(smol_str::SmolStr::from("x"), int_ty);
     fields.insert(smol_str::SmolStr::from("y"), str_ty);
     let attrset = lang_ty::AttrSetTy {
@@ -10615,7 +10614,7 @@ fn resolve_export_typeof_nested() {
     use smol_str::SmolStr;
 
     // type Pair = { x: typeof a, y: typeof b }
-    let mut fields = std::collections::BTreeMap::new();
+    let mut fields = lang_ty::FieldMap::new();
     fields.insert(
         SmolStr::from("x"),
         ParsedTyRef::from(ParsedTy::TypeOf(SmolStr::from("a"))),

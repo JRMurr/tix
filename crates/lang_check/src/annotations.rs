@@ -219,7 +219,7 @@ impl CheckCtx<'_> {
                 let optional_fields = attr.optional_fields().clone();
                 let defaults_vec: Vec<_> = attr.defaults().map(|(k, &v)| (k.clone(), v)).collect();
 
-                let mut fields = std::collections::BTreeMap::new();
+                let mut fields = lang_ty::FieldMap::new();
                 for (k, v) in fields_vec {
                     let field_ty = self.intern_output_ty_inner(part, v, iv, level);
                     fields.insert(k, field_ty);
@@ -968,7 +968,7 @@ impl CheckCtx<'_> {
             ParsedTy::Abs { .. } => self.new_var(),
             ParsedTy::AttrSet(attr) => {
                 st.guard_depth += 1;
-                let mut fields = std::collections::BTreeMap::new();
+                let mut fields = lang_ty::FieldMap::new();
                 for (k, v) in &attr.fields {
                     let new_v = self.intern_parsed_ty(&v.0, substitutions, st, memo);
                     fields.insert(k.clone(), new_v);

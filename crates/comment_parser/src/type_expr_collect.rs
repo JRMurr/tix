@@ -501,8 +501,7 @@ macro_rules! impl_type_expr_collection {
             pairs: Pairs<Rule>,
             ctx: &mut $crate::collect_shared::CollectCtx,
         ) -> Result<ParsedTy, CollectError> {
-            let mut fields: std::collections::BTreeMap<SmolStr, ParsedTyRef> =
-                std::collections::BTreeMap::new();
+            let mut fields: lang_ty::FieldMap<ParsedTyRef> = lang_ty::FieldMap::new();
             let mut dyn_ty: Option<ParsedTyRef> = None;
             let mut open = false;
             let mut optional_fields = std::collections::BTreeSet::new();

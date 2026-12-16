@@ -1316,7 +1316,7 @@ mod tests {
     fn truncated_display_multibyte_no_panic() {
         let mut arena = TypeArena::new();
         let int = arena.intern(OutputTy::Primitive(PrimitiveTy::Int));
-        let fields: std::collections::BTreeMap<smol_str::SmolStr, TyRef> = (0..30)
+        let fields: crate::FieldMap<TyRef> = (0..30)
             .map(|i| (smol_str::SmolStr::from(format!("héllø_wörld_{i}")), int))
             .collect();
         let attrs = arena.intern(OutputTy::AttrSet(crate::AttrSetTy {

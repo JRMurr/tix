@@ -19,8 +19,6 @@
 // node only survives while `R` is (or contains) a type variable; `constrain`
 // then relates it to record supertypes through `R`'s upper bound.
 
-use std::collections::BTreeMap;
-
 use comment_parser::{ParsedTy, TypeVarValue};
 use lang_ty::{AttrSetTy, MapMods, OutputTy, PrimitiveTy, Ty, TyRef, TypeArena};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -115,7 +113,7 @@ impl CheckCtx<'_> {
         mapper: TyId,
         mods: MapMods,
     ) -> Result<TyId, InferenceError> {
-        let mut fields = BTreeMap::new();
+        let mut fields = lang_ty::FieldMap::new();
         for (key, &field) in &record.fields {
             fields.insert(key.clone(), self.apply_mapper(mapper, Some(key), field)?);
         }
@@ -145,7 +143,7 @@ impl CheckCtx<'_> {
             MapMods::AllRequired => sup.fields.keys().cloned().collect(),
             _ => sup.optional_fields().clone(),
         };
-        let src_fields: BTreeMap<_, _> = sup
+        let src_fields: lang_ty::FieldMap<_> = sup
             .fields
             .keys()
             .map(|key| (key.clone(), self.new_var()))

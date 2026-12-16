@@ -1128,7 +1128,7 @@ fn module_to_attrset(declarations: &[TixDeclaration]) -> ParsedTy {
 }
 
 fn module_to_attrset_inner(declarations: &[TixDeclaration], counter: &mut usize) -> ParsedTy {
-    let mut fields = std::collections::BTreeMap::new();
+    let mut fields = lang_ty::FieldMap::new();
 
     for decl in declarations {
         match decl {
