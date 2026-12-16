@@ -366,6 +366,7 @@ impl TypeArena {
             OutputTy::TyVar(_)
             | OutputTy::Primitive(_)
             | OutputTy::StrLit(_)
+            | OutputTy::Rec(_)
             | OutputTy::Bottom
             | OutputTy::Top => false,
             node => node
@@ -488,6 +489,7 @@ impl TypeArena {
             OutputTy::TyVar(_)
             | OutputTy::Primitive(_)
             | OutputTy::StrLit(_)
+            | OutputTy::Rec(_)
             | OutputTy::Top
             | OutputTy::Bottom => ty,
             _ => {
@@ -1050,7 +1052,7 @@ pub(crate) fn structurally_eq_inner(
     match (a_node, b_node) {
         (OutputTy::TyVar(x), OutputTy::TyVar(y)) => x == y,
         (OutputTy::Primitive(x), OutputTy::Primitive(y)) => x == y,
-        (OutputTy::StrLit(x), OutputTy::StrLit(y)) => x == y,
+        (OutputTy::StrLit(x), OutputTy::StrLit(y)) | (OutputTy::Rec(x), OutputTy::Rec(y)) => x == y,
         (OutputTy::Bottom, OutputTy::Bottom) | (OutputTy::Top, OutputTy::Top) => true,
         (OutputTy::List(a_inner), OutputTy::List(b_inner)) => {
             structurally_eq_inner(a_arena, *a_inner, b_arena, *b_inner, visited)

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use hashbrown::HashTable;
 use rustc_hash::{FxHashMap, FxHashSet};
+use smol_str::SmolStr;
 
 use crate::arena::{node_key, scopes_in_scheme, NodeKey, Occurs};
 use crate::{ExternTy, OutputTy, OwnedTy, Substitutions, TyRef, TypeArena};
@@ -25,7 +26,6 @@ use crate::{ExternTy, OutputTy, OwnedTy, Substitutions, TyRef, TypeArena};
 ///
 /// `Extern`s into other schemes (imports) are kept, not copied, and are var
 /// scopes of their own: inference instantiates them fresh at each use.
-#[derive(Debug)]
 pub struct Scheme {
     ty: OwnedTy,
     canonical: bool,
@@ -34,6 +34,55 @@ pub struct Scheme {
     /// (imports, context args) compute each once.
     occurrences: Mutex<FxHashMap<TyRef, Occurrences>>,
     mapper_locals: Mutex<FxHashMap<TyRef, Arc<[u32]>>>,
+    /// [`Scheme::rec_binder`] by alias name.
+    rec_binders: OnceLock<FxHashMap<SmolStr, Option<TyRef>>>,
+}
+
+/// The `Rec` names free under `ty`, memoized in `free`. Records each
+/// `Named` that binds one in `binders`: `None` once two differ.
+fn free_recs(
+    arena: &TypeArena,
+    ty: TyRef,
+    free: &mut FxHashMap<TyRef, Vec<SmolStr>>,
+    binders: &mut FxHashMap<SmolStr, Option<TyRef>>,
+) -> Vec<SmolStr> {
+    if let Some(done) = free.get(&ty) {
+        return done.clone();
+    }
+    // Externs are other schemes: their back-edges are their own.
+    let names: Vec<SmolStr> = crate::stack::with_stack(|| match &arena[ty] {
+        OutputTy::Rec(name) => vec![name.clone()],
+        OutputTy::Extern(_) => Vec::new(),
+        OutputTy::Named(name, inner) => {
+            // `Named(n, Rec(n))` stands for nothing: not a binder.
+            let degenerate = matches!(&arena[*inner], OutputTy::Rec(rec) if rec == name);
+            let inner = free_recs(arena, *inner, free, binders);
+            if inner.contains(name) && !degenerate {
+                binders
+                    .entry(name.clone())
+                    .and_modify(|found| {
+                        if *found != Some(ty) {
+                            *found = None;
+                        }
+                    })
+                    .or_insert(Some(ty));
+            }
+            inner.iter().filter(|n| *n != name).cloned().collect()
+        }
+        node => {
+            let mut names = Vec::new();
+            node.for_each_child(&mut |child| {
+                for name in free_recs(arena, child, free, binders).iter() {
+                    if !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
+            });
+            names
+        }
+    });
+    free.insert(ty, names.clone());
+    names
 }
 
 /// Vars under a node, sorted, with where they occur.
@@ -63,6 +112,7 @@ impl Scheme {
             fingerprint,
             occurrences: Mutex::default(),
             mapper_locals: Mutex::default(),
+            rec_binders: OnceLock::new(),
         }
     }
 
@@ -89,6 +139,18 @@ impl Scheme {
             let ty = canonical(&self.ty);
             fingerprint(&ty.arena, ty.root, &mut FxHashMap::default())
         })
+    }
+
+    /// The `Named` node a `Rec(name)` of this scheme refers back to. `None`
+    /// if no `Named` binds one, or several different ones do.
+    pub fn rec_binder(&self, name: &str) -> Option<TyRef> {
+        let binders = self.rec_binders.get_or_init(|| {
+            let mut binders = FxHashMap::default();
+            let mut free = FxHashMap::default();
+            free_recs(&self.ty.arena, self.ty.root, &mut free, &mut binders);
+            binders
+        });
+        binders.get(name).copied().flatten()
     }
 
     /// `locals()`, the vars of `ty` local to a `Map` mapper, cached.
@@ -294,6 +356,12 @@ impl std::hash::Hash for Scheme {
     }
 }
 
+impl fmt::Debug for Scheme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Scheme({})", self.ty)
+    }
+}
+
 impl fmt::Display for Scheme {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.ty.fmt(f)
@@ -345,7 +413,7 @@ fn fingerprint(arena: &TypeArena, ty: TyRef, memo: &mut FxHashMap<NodeKey, u128>
     match node {
         OutputTy::TyVar(var) => hasher.add(var),
         OutputTy::Primitive(prim) => hasher.add(prim),
-        OutputTy::StrLit(text) => hasher.add(text),
+        OutputTy::StrLit(text) | OutputTy::Rec(text) => hasher.add(text),
         OutputTy::Named(name, _) => hasher.add(name),
         OutputTy::AttrSet(attr) => {
             hasher.add(attr.open);
@@ -813,7 +881,7 @@ fn node_label(node: &OutputTy) -> u64 {
     std::mem::discriminant(node).hash(&mut hasher);
     match node {
         OutputTy::Primitive(prim) => prim.hash(&mut hasher),
-        OutputTy::StrLit(text) => text.hash(&mut hasher),
+        OutputTy::StrLit(text) | OutputTy::Rec(text) => text.hash(&mut hasher),
         OutputTy::Named(name, _) => name.hash(&mut hasher),
         OutputTy::AttrSet(attr) => {
             attr.open.hash(&mut hasher);
@@ -922,7 +990,7 @@ fn structural_hash(
             VarHash::ByIndex => var.hash(&mut hasher),
         },
         OutputTy::Primitive(prim) => prim.hash(&mut hasher),
-        OutputTy::StrLit(text) => text.hash(&mut hasher),
+        OutputTy::StrLit(text) | OutputTy::Rec(text) => text.hash(&mut hasher),
         OutputTy::Named(name, _) => name.hash(&mut hasher),
         OutputTy::AttrSet(attr) => {
             attr.open.hash(&mut hasher);

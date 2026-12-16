@@ -262,6 +262,7 @@ impl<'c> Writer<'c> {
             },
             OutputTy::Primitive(p) => self.push(&p.to_string()),
             OutputTy::StrLit(text) => self.push(&quote_str_lit(text)),
+            OutputTy::Rec(name) => self.push(name),
             OutputTy::Bottom => self.push("never"),
             OutputTy::Top => self.push("any"),
             OutputTy::Named(name, _) => self.push(name),

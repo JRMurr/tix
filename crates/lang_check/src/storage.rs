@@ -53,6 +53,9 @@ pub(crate) struct InstanceVars {
     pub(crate) nodes: FxHashMap<TyRef, TyId>,
     /// Instances of the imports inside it.
     pub(crate) nested: FxHashMap<Nested, NestedInstance>,
+    /// Recursive aliases by node, frozen: their back-edges reach the same
+    /// part.
+    pub(crate) aliases: FxHashMap<TyRef, TyId>,
 }
 
 /// Which instance an `Extern` of an imported arena stands for.

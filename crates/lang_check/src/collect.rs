@@ -151,6 +151,8 @@ struct Canonicalizer<'a> {
     /// initial-packages.nix (560K cache entries, 11+ GB RSS).
     cache: FxHashMap<(TyId, Polarity), TyRef>,
     in_progress: FxHashSet<(TyId, Polarity)>,
+    /// `in_progress` in visiting order.
+    progress: Vec<(TyId, Polarity)>,
     /// Optional deadline for canonicalization. When exceeded, remaining
     /// types degrade to TyVar (same as inference bailed_out).
     deadline: Option<Instant>,
@@ -202,6 +204,7 @@ impl<'a> Canonicalizer<'a> {
             arena: TypeArena::new(),
             cache: FxHashMap::default(),
             in_progress: FxHashSet::default(),
+            progress: Vec::new(),
             deadline: None,
             op_counter: 0,
             bailed_out: false,
@@ -558,6 +561,9 @@ impl<'a> Canonicalizer<'a> {
         }
 
         if self.in_progress.contains(&key) {
+            if let Some(name) = self.recursive_alias(key) {
+                return self.arena.intern(OutputTy::Rec(name));
+            }
             let rep = self.rep(ty_id);
             return self.arena.intern(OutputTy::TyVar(rep.0));
         }
@@ -568,13 +574,31 @@ impl<'a> Canonicalizer<'a> {
         // all recurse through here.
         lang_ast::stack::with_stack(|| {
             self.in_progress.insert(key);
+            self.progress.push(key);
             let result = self.canonicalize_inner(ty_id, polarity);
+            self.progress.pop();
             self.in_progress.remove(&key);
 
             let tyref = self.arena.intern(result);
             self.cache.insert(key, tyref);
             tyref
         })
+    }
+
+    /// The alias `key`, in progress, is or expands: reaching it again is a
+    /// back-edge to the alias.
+    fn recursive_alias(&self, key: (TyId, Polarity)) -> Option<SmolStr> {
+        let at = self.progress.iter().rposition(|&k| k == key)?;
+        let alias = match self.table.get(key.0) {
+            TypeEntry::Concrete(Ty::Named(..)) => key.0,
+            _ => self.progress[..at].last()?.0,
+        };
+        match self.table.get(alias) {
+            TypeEntry::Concrete(Ty::Named(name, inner)) if alias == key.0 || *inner == key.0 => {
+                Some(name.clone())
+            }
+            _ => None,
+        }
     }
 
     /// Canonicalize and return an owned OutputTy. Looks up the arena-interned
@@ -1011,7 +1035,13 @@ impl<'a> Canonicalizer<'a> {
 
             // Named: canonicalize the inner type and wrap in OutputTy::Named.
             Ty::Named(name, inner) => {
-                OutputTy::Named(name.clone(), self.canonicalize_child(*inner, polarity))
+                let inner = self.canonicalize_child(*inner, polarity);
+                // Another instance of the alias being expanded: the
+                // back-edge alone.
+                if matches!(&self.arena[inner], OutputTy::Rec(rec) if rec == name) {
+                    return self.arena[inner].clone();
+                }
+                OutputTy::Named(name.clone(), inner)
             }
 
             // A zero-copy reference to the imported arena, with what this

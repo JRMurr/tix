@@ -62,6 +62,11 @@ pub enum OutputTy {
     #[debug("Pred({_0:?})")]
     Pred(TyRef),
 
+    /// Back-edge of a recursive alias: the nearest enclosing `Named` of
+    /// this name. Displayed as the name.
+    #[debug("Rec({_0:?})")]
+    Rec(smol_str::SmolStr),
+
     /// The uninhabited (bottom) type. Displayed as `never`.
     #[debug("Bottom")]
     Bottom,
@@ -164,6 +169,7 @@ impl Ord for OutputTy {
                 OutputTy::Map { .. } => 13,
                 OutputTy::StrLit(_) => 14,
                 OutputTy::KeyOp(_) => 15,
+                OutputTy::Rec(_) => 16,
             }
         }
 
@@ -177,7 +183,9 @@ impl Ord for OutputTy {
                 Ordering::Equal
             }
             (OutputTy::Primitive(a), OutputTy::Primitive(b)) => a.cmp(b),
-            (OutputTy::StrLit(a), OutputTy::StrLit(b)) => a.cmp(b),
+            (OutputTy::StrLit(a), OutputTy::StrLit(b)) | (OutputTy::Rec(a), OutputTy::Rec(b)) => {
+                a.cmp(b)
+            }
             (OutputTy::TyVar(a), OutputTy::TyVar(b)) => a.cmp(b),
             (OutputTy::List(a), OutputTy::List(b)) => a.cmp(b),
             (
@@ -391,6 +399,7 @@ impl OutputTy {
             OutputTy::TyVar(_)
             | OutputTy::Primitive(_)
             | OutputTy::StrLit(_)
+            | OutputTy::Rec(_)
             | OutputTy::Bottom
             | OutputTy::Top => ControlFlow::Continue(()),
             OutputTy::Extern(ext) => ext.args.iter().try_for_each(|arg| {
@@ -422,6 +431,7 @@ impl OutputTy {
             OutputTy::TyVar(_)
             | OutputTy::Primitive(_)
             | OutputTy::StrLit(_)
+            | OutputTy::Rec(_)
             | OutputTy::Bottom
             | OutputTy::Top => {}
             OutputTy::Extern(ext) => ext.args.iter_mut().for_each(|arg| {

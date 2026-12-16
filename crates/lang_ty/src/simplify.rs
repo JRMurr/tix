@@ -161,6 +161,7 @@ impl Analysis {
             OutputTy::TyVar(_)
             | OutputTy::Primitive(_)
             | OutputTy::StrLit(_)
+            | OutputTy::Rec(_)
             | OutputTy::Bottom
             | OutputTy::Top => {}
             // An arg's side is its polarity: `pos` stands in for its var
@@ -374,7 +375,11 @@ fn apply_simplification_uncached(
             let resolved = substitution.get(v).copied().unwrap_or(*v);
             arena.intern(OutputTy::TyVar(resolved))
         }
-        OutputTy::Primitive(_) | OutputTy::StrLit(_) | OutputTy::Bottom | OutputTy::Top => ty,
+        OutputTy::Primitive(_)
+        | OutputTy::StrLit(_)
+        | OutputTy::Rec(_)
+        | OutputTy::Bottom
+        | OutputTy::Top => ty,
         OutputTy::Extern(_) => {
             let node = node.map_children(&mut |child| {
                 apply_simplification(arena, child, substitution, removable, cache)

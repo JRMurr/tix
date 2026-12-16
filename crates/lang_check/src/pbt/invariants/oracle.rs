@@ -287,7 +287,12 @@ fn check(src: &str) -> Checked {
 /// types, key operators) accept every value.
 fn inhabits(arena: &TypeArena, ty: TyRef, value: &Value) -> bool {
     match &arena[ty] {
-        OutputTy::TyVar(_) | OutputTy::Top | OutputTy::Map { .. } | OutputTy::KeyOp(_) => true,
+        // A back-edge needs the enclosing alias: accept.
+        OutputTy::TyVar(_)
+        | OutputTy::Top
+        | OutputTy::Rec(_)
+        | OutputTy::Map { .. }
+        | OutputTy::KeyOp(_) => true,
         OutputTy::Bottom | OutputTy::Lambda { .. } => false,
         OutputTy::Extern(ext) => inhabits(ext.ty.arena(), ext.ty.node, value),
         OutputTy::Named(_, inner) => inhabits(arena, *inner, value),

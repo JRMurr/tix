@@ -281,3 +281,22 @@ fn imported_predicate_subject_named_like_param() {
     ]);
     assert_eq!(project.signature(MAIN), "{ g: a -> a, p: b -> b is int }");
 }
+
+/// A recursive alias exports with a back-edge; importers follow it back to
+/// the alias.
+#[test]
+fn imported_recursive_alias_follows_back_edge() {
+    let lib = indoc! {"
+        # type Node = { next: Node, v: int };
+        let
+          # type: n :: Node
+          n = let self = { next = self; v = 1; }; in self;
+        in n
+    "};
+    let project = Project::new(&[
+        ("lib.nix", lib),
+        ("main.nix", "(import ./lib.nix).next.next.v"),
+    ]);
+    assert_eq!(project.signature("lib.nix"), "Node");
+    assert_eq!(project.signature("main.nix"), "int");
+}

@@ -225,6 +225,8 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
                 .collect(),
         ),
         OutputTy::Named(_, inner) => output_ty_to_parsed_ty(arena, *inner),
+        // The alias by name: its expansion is the enclosing one.
+        OutputTy::Rec(name) => ParsedTy::TyVar(TypeVarValue::Reference(name.clone())),
         OutputTy::Neg(inner) => {
             ParsedTy::Neg(ParsedTyRef::from(output_ty_to_parsed_ty(arena, *inner)))
         }

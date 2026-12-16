@@ -4594,17 +4594,18 @@ fn callpackage_context_resolves_pkgs_self_reference() {
         .unwrap()
         .unwrap();
 
-    // Nested self-references (`pkgs.pkgs.hello`) stay untyped: freezing the
-    // context type to an `OutputTy` cuts the alias cycle to a variable.
-    for src in [
-        "{ pkgs, ... }: pkgs.hello",
-        "{ buildPackages, ... }: buildPackages.hello",
+    for (src, expected) in [
+        ("{ pkgs, ... }: pkgs.hello", "Derivation"),
+        ("{ buildPackages, ... }: buildPackages.hello", "Derivation"),
+        ("{ pkgs, ... }: pkgs.pkgs.hello", "Derivation"),
+        ("{ pkgs, ... }: pkgs.buildPackages.pkgs.hello", "Derivation"),
+        ("{ pkgs, ... }: pkgs.pkgs", "Pkgs"),
     ] {
         let ty = get_inferred_root_with_aliases_and_context(src, &registry, (*ctx).clone());
         let OutputTy::Lambda { body, .. } = ty.output_ty() else {
             panic!("expected lambda for {src}, got: {ty}");
         };
-        assert_eq!(ty.arena.display(*body).to_string(), "Derivation", "{src}");
+        assert_eq!(ty.arena.display(*body).to_string(), expected, "{src}");
     }
 }
 

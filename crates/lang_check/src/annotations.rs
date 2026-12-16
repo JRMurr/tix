@@ -13,7 +13,7 @@ use std::sync::Arc;
 use comment_parser::{ParsedTy, ParsedTyRef, TypeVarValue};
 
 use lang_ast::{Expr, ExprId, NameId};
-use lang_ty::{ExternTy, Frozen, OutputTy, SchemeRef, TyRef, TypeArena};
+use lang_ty::{ExternTy, Frozen, OutputTy, SchemeRef, TyRef};
 use rustc_hash::FxHashMap as HashMap;
 use smol_str::SmolStr;
 
@@ -90,6 +90,16 @@ impl CheckCtx<'_> {
             inst: frozen.inst,
         };
         match part.ty.get() {
+            OutputTy::Rec(name) => match frozen.ty.scheme.rec_binder(name) {
+                Some(binder) => {
+                    let inst = self.types.storage.instance_mut(frozen.inst);
+                    let mut iv = inst.vars.take().unwrap_or_default();
+                    let alias = self.frozen_alias(frozen, binder, &mut iv);
+                    self.types.storage.instance_mut(frozen.inst).vars = Some(iv);
+                    alias
+                }
+                None => self.new_var(),
+            },
             OutputTy::AttrSet(_)
             | OutputTy::Lambda { .. }
             | OutputTy::Named(..)
@@ -110,7 +120,7 @@ impl CheckCtx<'_> {
         let (level, inst_root) = (inst.level, inst.root);
         let mut iv = inst.vars.take().unwrap_or_default();
 
-        let (arena, root) = (frozen.ty.arena(), frozen.ty.node);
+        let root = frozen.ty.node;
         // Mapper-local vars only occur in their mapper, so binding them here
         // is the same as binding them at the Map. Local to the whole type: a
         // part's var may occur outside a mapper elsewhere in it.
@@ -120,7 +130,7 @@ impl CheckCtx<'_> {
                 slot.insert(self.new_mapper_local());
             }
         }
-        let id = self.intern_output_ty_inner(arena, root, &mut iv, level);
+        let id = self.intern_output_ty_inner(frozen, root, &mut iv, level);
 
         let slot = &mut self.types.storage.instance_mut(frozen.inst).vars;
         debug_assert!(slot.is_none(), "instance materialized re-entrantly");
@@ -134,11 +144,25 @@ impl CheckCtx<'_> {
         id
     }
 
+    /// Alias `node` of `frozen`'s scheme, frozen: one part per instance, so
+    /// that back-edges to it close the cycle.
+    fn frozen_alias(&mut self, frozen: &Frozen, node: TyRef, iv: &mut InstanceVars) -> TyId {
+        if let Some(&done) = iv.aliases.get(&node) {
+            return done;
+        }
+        let alias = self.alloc_concrete(Ty::Frozen(Frozen {
+            ty: frozen.ty.at(node),
+            inst: frozen.inst,
+        }));
+        iv.aliases.insert(node, alias);
+        alias
+    }
+
     /// The instance `ext`, node `node` of an imported arena, stands for in
     /// the instance `iv` of that arena: one per slot.
     fn nested_frozen(
         &mut self,
-        arena: &TypeArena,
+        part: &Frozen,
         node: TyRef,
         ext: &ExternTy,
         iv: &mut InstanceVars,
@@ -160,7 +184,7 @@ impl CheckCtx<'_> {
         iv.nested.insert(key, NestedInstance { bound, ..nested });
 
         if !nested.bound && !ext.args.is_empty() {
-            self.bind_args(arena, ext, nested.inst, iv, level);
+            self.bind_args(part, ext, nested.inst, iv, level);
         }
         self.alloc_concrete(Ty::Frozen(Frozen {
             ty,
@@ -189,15 +213,15 @@ impl CheckCtx<'_> {
     /// its args (materialized in `iv`, the instance around it).
     fn bind_args(
         &mut self,
-        arena: &TypeArena,
+        part: &Frozen,
         ext: &ExternTy,
         inst: u32,
         iv: &mut InstanceVars,
         level: u32,
     ) {
         for arg in ext.args.iter() {
-            let pos = self.intern_output_ty_inner(arena, arg.pos, iv, level);
-            let neg = self.intern_output_ty_inner(arena, arg.neg, iv, level);
+            let pos = self.intern_output_ty_inner(part, arg.pos, iv, level);
+            let neg = self.intern_output_ty_inner(part, arg.neg, iv, level);
             let var = self.instance_var(inst, arg.var, level);
             self.scratch.arg_bounds.push((var, neg));
             self.scratch.arg_bounds.push((pos, var));
@@ -206,7 +230,7 @@ impl CheckCtx<'_> {
 
     fn intern_output_ty_inner(
         &mut self,
-        arena: &TypeArena,
+        part: &Frozen,
         ty: TyRef,
         iv: &mut InstanceVars,
         level: u32,
@@ -218,17 +242,17 @@ impl CheckCtx<'_> {
         if let Some(&cached) = iv.nodes.get(&ty) {
             return cached;
         }
-        lang_ast::stack::with_stack(|| self.intern_output_ty_guarded(arena, ty, iv, level))
+        lang_ast::stack::with_stack(|| self.intern_output_ty_guarded(part, ty, iv, level))
     }
 
     fn intern_output_ty_guarded(
         &mut self,
-        arena: &TypeArena,
+        part: &Frozen,
         ty: TyRef,
         iv: &mut InstanceVars,
         level: u32,
     ) -> TyId {
-        let result = match &arena[ty] {
+        let result = match &part.ty.arena()[ty] {
             OutputTy::TyVar(n) => *iv
                 .vars
                 .entry(*n)
@@ -237,13 +261,13 @@ impl CheckCtx<'_> {
             OutputTy::StrLit(text) => self.types.alloc_str_lit(text.clone(), LitOrigin::Declared),
             OutputTy::List(inner) => {
                 let inner = *inner;
-                let elem = self.intern_output_ty_inner(arena, inner, iv, level);
+                let elem = self.intern_output_ty_inner(part, inner, iv, level);
                 self.alloc_concrete(Ty::List(elem))
             }
             OutputTy::Lambda { param, body } => {
                 let (param, body) = (*param, *body);
-                let p = self.intern_output_ty_inner(arena, param, iv, level);
-                let b = self.intern_output_ty_inner(arena, body, iv, level);
+                let p = self.intern_output_ty_inner(part, param, iv, level);
+                let b = self.intern_output_ty_inner(part, body, iv, level);
                 self.alloc_concrete(Ty::Lambda { param: p, body: b })
             }
             OutputTy::AttrSet(attr) => {
@@ -255,13 +279,13 @@ impl CheckCtx<'_> {
 
                 let mut fields = std::collections::BTreeMap::new();
                 for (k, v) in fields_vec {
-                    let field_ty = self.intern_output_ty_inner(arena, v, iv, level);
+                    let field_ty = self.intern_output_ty_inner(part, v, iv, level);
                     fields.insert(k, field_ty);
                 }
-                let dyn_ty = dyn_ty.map(|d| self.intern_output_ty_inner(arena, d, iv, level));
+                let dyn_ty = dyn_ty.map(|d| self.intern_output_ty_inner(part, d, iv, level));
                 let defaults = defaults_vec
                     .into_iter()
-                    .map(|(k, v)| (k, self.intern_output_ty_inner(arena, v, iv, level)))
+                    .map(|(k, v)| (k, self.intern_output_ty_inner(part, v, iv, level)))
                     .collect();
                 self.alloc_concrete(Ty::AttrSet(lang_ty::AttrSetTy {
                     fields,
@@ -272,11 +296,11 @@ impl CheckCtx<'_> {
             }
             OutputTy::Union(members) => {
                 let members = members.clone();
-                self.intern_output_set_op(arena, &members, SetOp::Union, iv, level)
+                self.intern_output_set_op(part, &members, SetOp::Union, iv, level)
             }
             OutputTy::Intersection(members) => {
                 let members = members.clone();
-                self.intern_output_set_op(arena, &members, SetOp::Inter, iv, level)
+                self.intern_output_set_op(part, &members, SetOp::Inter, iv, level)
             }
             // Named: if the alias registry has a definition for this name,
             // re-instantiate from the alias definition (with fresh generic
@@ -289,35 +313,40 @@ impl CheckCtx<'_> {
                     let fresh_inner = self.intern_fresh_ty(alias_body);
                     self.alloc_concrete(Ty::Named(name, fresh_inner))
                 } else {
-                    let inner_id = self.intern_output_ty_inner(arena, inner, iv, level);
+                    let inner_id = self.intern_output_ty_inner(part, inner, iv, level);
                     self.alloc_concrete(Ty::Named(name, inner_id))
                 }
             }
             // Negation: intern the inner type and wrap in Ty::Neg.
             OutputTy::Neg(inner) => {
                 let inner = *inner;
-                let inner_id = self.intern_output_ty_inner(arena, inner, iv, level);
+                let inner_id = self.intern_output_ty_inner(part, inner, iv, level);
                 self.alloc_concrete(Ty::Neg(inner_id))
             }
             OutputTy::Bottom => self.types.alloc_bottom(),
             OutputTy::Top => self.types.alloc_top(),
+            // The alias it refers back to, frozen: materialized on demand.
+            OutputTy::Rec(name) => match part.ty.scheme.rec_binder(name) {
+                Some(binder) => self.frozen_alias(part, binder, iv),
+                None => self.types.storage.new_var_at(level),
+            },
             OutputTy::Extern(ext) => {
                 let ext = ext.clone();
-                self.nested_frozen(arena, ty, &ext, iv, level)
+                self.nested_frozen(part, ty, &ext, iv, level)
             }
             OutputTy::Pred(asserted) => {
-                let asserted = self.intern_output_ty_guarded(arena, *asserted, iv, level);
+                let asserted = self.intern_output_ty_guarded(part, *asserted, iv, level);
                 self.alloc_concrete(Ty::Pred(asserted))
             }
             OutputTy::Map { src, mapper, mods } => {
                 let (src, mapper, mods) = (*src, *mapper, *mods);
-                let src = self.intern_output_ty_inner(arena, src, iv, level);
-                let mapper = self.intern_output_ty_inner(arena, mapper, iv, level);
+                let src = self.intern_output_ty_inner(part, src, iv, level);
+                let mapper = self.intern_output_ty_inner(part, mapper, iv, level);
                 self.intern_map(src, mapper, mods)
             }
             OutputTy::KeyOp(op) => {
                 let op = op.clone();
-                let op = op.map(|&arg| self.intern_output_ty_inner(arena, arg, iv, level));
+                let op = op.map(|&arg| self.intern_output_ty_inner(part, arg, iv, level));
                 match self.reduce_key_op(&op) {
                     Some(reduced) => reduced,
                     None => self.alloc_concrete(Ty::KeyOp(op)),
@@ -327,7 +356,7 @@ impl CheckCtx<'_> {
 
         // Variables are kept by `vars`; primitives are shared already.
         if !matches!(
-            arena[ty],
+            part.ty.arena()[ty],
             OutputTy::TyVar(_) | OutputTy::Primitive(_) | OutputTy::Top | OutputTy::Bottom
         ) {
             iv.nodes.insert(ty, result);
@@ -339,7 +368,7 @@ impl CheckCtx<'_> {
     /// merging records loses the flow into their fields' variables.
     fn intern_output_set_op(
         &mut self,
-        arena: &TypeArena,
+        part: &Frozen,
         members: &[TyRef],
         op: SetOp,
         iv: &mut InstanceVars,
@@ -347,7 +376,7 @@ impl CheckCtx<'_> {
     ) -> TyId {
         let members: Vec<TyId> = members
             .iter()
-            .map(|&m| self.intern_output_ty_inner(arena, m, iv, level))
+            .map(|&m| self.intern_output_ty_inner(part, m, iv, level))
             .collect();
         self.types.mk_plain(&members, op)
     }
