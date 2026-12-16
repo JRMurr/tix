@@ -41,47 +41,30 @@ impl Polarity {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct TypePath(Vec<PathSegment>);
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum PathSegment {
-    LambdaParam,
-    LambdaBody,
-    ListElem,
-    AttrField(smol_str::SmolStr),
-    AttrDyn,
-    AttrDefault(smol_str::SmolStr),
-    UnionMember(usize),
-    IntersectionMember(usize),
-    MapSrc,
-    MapMapper,
-    KeyOpArg(usize),
-}
-
-/// Where a variable occurs, for polar co-occurrence.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Where a variable occurs, for polar co-occurrence. Nodes stand for the
+/// paths reaching them: two vars share every site path iff they share every
+/// site node, so the DAG needn't be unfolded into paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Site {
-    /// A direct member of the union (positive) or intersection (negative)
-    /// at this path, shared with its other members.
-    Shared(TypePath),
-    /// Anywhere else: this var's own occurrence path.
-    Alone(TypePath),
+    /// A direct member of this union (positive) or intersection (negative),
+    /// shared with its other members.
+    Shared(TyRef),
+    /// Anywhere else. No other var occurs at the same spot.
+    Alone,
 }
 
 /// Whether a node is a direct member of a union in positive position or an
 /// intersection in negative position.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Parent<'a> {
-    /// Holds all members of the set op.
-    PolarSetOp(&'a [TyRef]),
+    /// The set op and all its members.
+    PolarSetOp(TyRef, &'a [TyRef]),
     Other,
 }
 
 #[derive(Debug, Default)]
 struct VarInfo {
     polarity: Option<Polarity>,
-    occurrences: BTreeSet<TypePath>,
     positive_sites: BTreeSet<Site>,
     negative_sites: BTreeSet<Site>,
     /// Non-var members sharing every positive site; `None` before the first.
@@ -93,26 +76,19 @@ struct VarInfo {
 }
 
 impl VarInfo {
-    fn record(
-        &mut self,
-        arena: &TypeArena,
-        pol: Polarity,
-        path: &[PathSegment],
-        parent: Parent<'_>,
-    ) {
+    fn record(&mut self, arena: &TypeArena, pol: Polarity, parent: Parent<'_>) {
         self.polarity = Some(self.polarity.map_or(pol, |p| p.merge(pol)));
-        self.occurrences.insert(TypePath(path.to_vec()));
 
         let (site, partners) = match parent {
-            Parent::PolarSetOp(members) => (
-                Site::Shared(TypePath(path[..path.len() - 1].to_vec())),
+            Parent::PolarSetOp(node, members) => (
+                Site::Shared(node),
                 members
                     .iter()
                     .copied()
                     .filter(|&m| !matches!(arena[m], OutputTy::TyVar(_)))
                     .collect(),
             ),
-            Parent::Other => (Site::Alone(TypePath(path.to_vec())), FxHashSet::default()),
+            Parent::Other => (Site::Alone, FxHashSet::default()),
         };
         let (sites, common) = match pol {
             Polarity::Positive => (&mut self.positive_sites, &mut self.positive_partners),
@@ -123,6 +99,11 @@ impl VarInfo {
             Some(prev) => prev.intersection(&partners).copied().collect(),
             None => partners,
         });
+    }
+
+    /// Sites no other var can share all of.
+    fn groupable(sites: &BTreeSet<Site>) -> bool {
+        !sites.contains(&Site::Alone)
     }
 
     /// Occurs in both polarities, always beside one same type `T` (`a | T`
@@ -149,140 +130,100 @@ impl VarInfo {
 // Analysis pass
 // ==============================================================================
 
-fn analyze(
-    arena: &TypeArena,
-    ty: TyRef,
-    positive: bool,
-    path: &mut Vec<PathSegment>,
-    vars: &mut FxHashMap<u32, VarInfo>,
-) {
-    analyze_in(arena, ty, positive, Parent::Other, path, vars);
+/// Var facts gathered over a type. Each node is visited once per polarity:
+/// a revisit records the same facts again.
+#[derive(Default)]
+struct Analysis {
+    vars: FxHashMap<u32, VarInfo>,
+    visited: FxHashSet<(TyRef, bool)>,
 }
 
-fn analyze_in(
-    arena: &TypeArena,
-    ty: TyRef,
-    positive: bool,
-    parent: Parent<'_>,
-    path: &mut Vec<PathSegment>,
-    vars: &mut FxHashMap<u32, VarInfo>,
-) {
-    crate::stack::with_stack(|| {
+impl Analysis {
+    fn visit(&mut self, arena: &TypeArena, ty: TyRef, positive: bool) {
+        self.visit_in(arena, ty, positive, Parent::Other);
+    }
+
+    fn visit_in(&mut self, arena: &TypeArena, ty: TyRef, positive: bool, parent: Parent<'_>) {
         let pol = if positive {
             Polarity::Positive
         } else {
             Polarity::Negative
         };
+        if let OutputTy::TyVar(v) = &arena[ty] {
+            self.vars.entry(*v).or_default().record(arena, pol, parent);
+            return;
+        }
+        if !self.visited.insert((ty, positive)) {
+            return;
+        }
 
-        match &arena[ty] {
-            OutputTy::TyVar(v) => {
-                vars.entry(*v).or_default().record(arena, pol, path, parent);
-            }
-            OutputTy::Primitive(_)
+        crate::stack::with_stack(|| match &arena[ty] {
+            OutputTy::TyVar(_)
+            | OutputTy::Primitive(_)
             | OutputTy::StrLit(_)
             | OutputTy::Bottom
             | OutputTy::Top
             | OutputTy::Extern(_) => {}
-            OutputTy::List(inner) => {
-                let inner = *inner;
-                path.push(PathSegment::ListElem);
-                analyze(arena, inner, positive, path, vars);
-                path.pop();
-            }
+            OutputTy::List(inner) => self.visit(arena, *inner, positive),
             OutputTy::Lambda { param, body } => {
-                let (param, body) = (*param, *body);
-                path.push(PathSegment::LambdaParam);
-                analyze(arena, param, !positive, path, vars);
-                path.pop();
-
-                path.push(PathSegment::LambdaBody);
-                analyze(arena, body, positive, path, vars);
-                path.pop();
+                self.visit(arena, *param, !positive);
+                self.visit(arena, *body, positive);
             }
             OutputTy::AttrSet(attr) => {
-                let fields: Vec<_> = attr.fields.iter().map(|(k, &v)| (k.clone(), v)).collect();
-                let dyn_ty = attr.dyn_ty;
-                let defaults: Vec<_> = attr.defaults().map(|(k, &v)| (k.clone(), v)).collect();
-                for (k, v) in fields {
-                    path.push(PathSegment::AttrField(k));
-                    analyze(arena, v, positive, path, vars);
-                    path.pop();
+                for &v in attr.fields.values() {
+                    self.visit(arena, v, positive);
                 }
-                if let Some(dyn_ty) = dyn_ty {
-                    path.push(PathSegment::AttrDyn);
-                    analyze(arena, dyn_ty, positive, path, vars);
-                    path.pop();
+                if let Some(dyn_ty) = attr.dyn_ty {
+                    self.visit(arena, dyn_ty, positive);
                 }
                 // A default flows into its field: flipped like a lambda param.
-                for (k, v) in defaults {
-                    path.push(PathSegment::AttrDefault(k));
-                    analyze(arena, v, !positive, path, vars);
-                    path.pop();
+                for (_, &v) in attr.defaults() {
+                    self.visit(arena, v, !positive);
                 }
             }
             OutputTy::Union(members) => {
-                let members: Vec<_> = members.clone();
                 let parent = match positive {
-                    true => Parent::PolarSetOp(&members),
+                    true => Parent::PolarSetOp(ty, members),
                     false => Parent::Other,
                 };
-                for (i, m) in members.iter().enumerate() {
-                    if let (false, OutputTy::TyVar(v)) = (positive, &arena[*m]) {
-                        vars.entry(*v).or_default().in_negative_union = true;
+                for &m in members {
+                    if let (false, OutputTy::TyVar(v)) = (positive, &arena[m]) {
+                        self.vars.entry(*v).or_default().in_negative_union = true;
                     }
-                    path.push(PathSegment::UnionMember(i));
-                    analyze_in(arena, *m, positive, parent, path, vars);
-                    path.pop();
+                    self.visit_in(arena, m, positive, parent);
                 }
             }
             OutputTy::Intersection(members) => {
-                let members: Vec<_> = members.clone();
                 let parent = match positive {
                     true => Parent::Other,
-                    false => Parent::PolarSetOp(&members),
+                    false => Parent::PolarSetOp(ty, members),
                 };
-                for (i, m) in members.iter().enumerate() {
-                    path.push(PathSegment::IntersectionMember(i));
-                    analyze_in(arena, *m, positive, parent, path, vars);
-                    path.pop();
+                for &m in members {
+                    self.visit_in(arena, m, positive, parent);
                 }
             }
             // An alias displays as its name: vars inside it are not seen, so
             // they neither keep a var nor get rewritten.
             OutputTy::Named(..) => {}
-            OutputTy::Pred(inner) => {
-                let inner = *inner;
-                analyze(arena, inner, positive, path, vars);
-            }
-            OutputTy::Neg(inner) => {
-                let inner = *inner;
-                analyze(arena, inner, !positive, path, vars);
-            }
+            OutputTy::Pred(inner) => self.visit(arena, *inner, positive),
+            OutputTy::Neg(inner) => self.visit(arena, *inner, !positive),
             // The mapper is applied like a function in the Map's position.
             OutputTy::Map { src, mapper, .. } => {
-                let (src, mapper) = (*src, *mapper);
-                path.push(PathSegment::MapSrc);
-                analyze(arena, src, positive, path, vars);
-                path.pop();
-
-                path.push(PathSegment::MapMapper);
-                analyze(arena, mapper, positive, path, vars);
-                path.pop();
+                self.visit(arena, *src, positive);
+                self.visit(arena, *mapper, positive);
             }
             // `Record`'s keys are invariant: both polarities.
             OutputTy::KeyOp(op) => {
                 let invariant_keys = matches!(op, KeyOp::Record { .. });
                 for (i, &arg) in op.args().enumerate() {
-                    path.push(PathSegment::KeyOpArg(i));
-                    analyze(arena, arg, positive, path, vars);
+                    self.visit(arena, arg, positive);
                     if invariant_keys && i == 0 {
-                        analyze(arena, arg, !positive, path, vars);
+                        self.visit(arena, arg, !positive);
                     }
-                    path.pop();
                 }
             }
-        }
-    });
+        });
+    }
 }
 
 // ==============================================================================
@@ -293,9 +234,13 @@ fn build_cooccurrence_substitution(vars: &FxHashMap<u32, VarInfo>) -> FxHashMap<
     let both = || vars.iter().filter(|(_, info)| info.is_both());
 
     let mut groups = Vec::new();
-    groups.extend(group_by(both().map(|(&v, info)| (v, &info.occurrences))));
-    groups.extend(group_by(both().map(|(&v, info)| (v, &info.negative_sites))));
-    groups.extend(group_by(both().map(|(&v, info)| (v, &info.positive_sites))));
+    let sites = |pick: fn(&VarInfo) -> &BTreeSet<Site>| {
+        both()
+            .filter(move |(_, info)| VarInfo::groupable(pick(info)))
+            .map(move |(&v, info)| (v, pick(info)))
+    };
+    groups.extend(group_by(sites(|info| &info.negative_sites)));
+    groups.extend(group_by(sites(|info| &info.positive_sites)));
     groups.sort();
 
     // A var merges in at most one group per round: merges of overlapping
@@ -623,9 +568,9 @@ pub fn simplify(arena: &mut TypeArena, ty: TyRef) -> TyRef {
 }
 
 fn simplify_once(arena: &mut TypeArena, ty: TyRef) -> TyRef {
-    let mut vars = FxHashMap::default();
-    let mut path = Vec::new();
-    analyze(arena, ty, true, &mut path, &mut vars);
+    let mut analysis = Analysis::default();
+    analysis.visit(arena, ty, true);
+    let vars = analysis.vars;
 
     let substitution = if vars.is_empty() {
         FxHashMap::default()
@@ -898,6 +843,36 @@ mod tests {
 
         let before = arena.display(ty).to_string();
         assert_eq!(show(&mut arena, ty), before);
+    }
+
+    /// `t(n+1) = t(n) -> t(n)`: `n` distinct nodes, `2^n` paths.
+    fn shared_lambdas(depth: usize) -> (TypeArena, TyRef) {
+        let mut arena = TypeArena::new();
+        let mut ty = var(&mut arena, 0);
+        for _ in 0..depth {
+            ty = lambda(&mut arena, ty, ty);
+        }
+        (arena, ty)
+    }
+
+    fn simplify_time(depth: usize) -> std::time::Duration {
+        let (mut arena, ty) = shared_lambdas(depth);
+        let start = std::time::Instant::now();
+        simplify(&mut arena, ty);
+        start.elapsed()
+    }
+
+    /// Work grows with distinct nodes, not paths through the DAG: doubling
+    /// the depth squares the path count.
+    #[test]
+    fn shared_dag_simplifies_in_linear_time() {
+        const DEPTH: usize = 8;
+        const MAX_GROWTH: f64 = 8.0;
+
+        let small = simplify_time(DEPTH).max(std::time::Duration::from_micros(100));
+        let large = simplify_time(2 * DEPTH);
+        let ratio = large.as_secs_f64() / small.as_secs_f64();
+        assert!(ratio <= MAX_GROWTH, "{small:?} -> {large:?} ({ratio:.1}x)");
     }
 }
 
