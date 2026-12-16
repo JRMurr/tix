@@ -1,7 +1,7 @@
 af7ef534618658ac  ascii-table.nix.json
 be806f981651eded  basic.nix.json
-8949b7c6eaee2e86  basic_let.nix.json
-5d0d10960dab23c6  hasattr_narrowing.nix.json
+5c68aa4bfeebd97c  basic_let.nix.json
+485c0ec0db099bec  hasattr_narrowing.nix.json
 cbc6ee1607ad0315  ignore.nix.json
 246d1ad98c775ccd  import/barrel.nix.json
 ea0f279cfb50d08e  import/default.nix.json
@@ -26,7 +26,7 @@ a18b6fb6218f7553  nocheck.nix.json
 cba71fb435c98150  overload.nix.json
 1fa97dd0cbdbc6ee  rec.nix.json
 5d99ecb2c6c78cf0  rec_fun.nix.json
-7d7079391748eb36  regress/bwrap_false_positive/bwrap.nix.json
+bcf52ddc80cdd62a  regress/bwrap_false_positive/bwrap.nix.json
 ce38e86412e05d9e  regress/bwrap_false_positive/network.nix.json
 566ebfd9c06d2571  regress/narrow_null_guard.nix.json
 164d12ac64c2ec3b  regress/null_default_call.nix.json
@@ -47,6 +47,6 @@ d63658338f3524c3  stubs_test.nix.json
 68aa853d9e053626  type_imports/multi_export.nix.json
 986e5857d0f767e7  type_imports/operators.nix.json
 cd406b21eb97927e  type_imports/package.nix.json
-8d2e7499bf949e0d  type_imports/scope.nix.json
+48a1a8e7952304a6  type_imports/scope.nix.json
 ef099d8eb6aebcfb  type_imports/typeof_import.nix.json
 cbc40a06d56e27fe  union_if_else.nix.json

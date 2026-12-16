@@ -384,6 +384,8 @@ in {
 
 Each use of `id` gets a fresh copy of the type, so `id` can be applied to both `int` and `string` without conflict.
 
+Hover and inlay hints show a function's own parameters at their generic type: in `let f = a: b: a + b; in f 1 2`, `a` shows as `a`, not as the `int` passed at the call.
+
 ## Recursive bindings
 
 Tix handles recursive and mutually recursive definitions by analyzing dependency structure and inferring each group together.

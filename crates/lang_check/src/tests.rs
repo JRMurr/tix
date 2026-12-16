@@ -996,6 +996,13 @@ fn wrapper_chain_shows_one_var() {
     );
 }
 
+/// A param shows its generic type, not what call sites pass.
+#[test]
+fn param_display_ignores_use_sites() {
+    let src = "let f = a: b: a + b; in f 1 2";
+    assert_eq!(get_name_type(src, "a").to_string(), "a");
+}
+
 /// Early canonicalization captures the polymorphic type of `apply` before
 /// use-site extrusions add concrete bounds (`int`, `string`) from call sites
 /// like `apply add 2` or `apply (x: x + "hi") "foo"`.

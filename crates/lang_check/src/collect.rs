@@ -700,9 +700,17 @@ impl<'a> Canonicalizer<'a> {
 
             let is_cooccurring = self.cooccurring.contains(&rep_id);
 
-            let bounds = match polarity {
-                Positive => v.lower_bounds.clone(),
-                Negative => v.upper_bounds.clone(),
+            let bounds = match (polarity, self.mode) {
+                (Positive, _) => v.lower_bounds.clone(),
+                // A display shows the generic type: instantiation links
+                // lead to use sites.
+                (Negative, CanonMode::Display) => self
+                    .table
+                    .upper_bounds_below(ty_id, 0)
+                    .iter()
+                    .copied()
+                    .collect(),
+                (Negative, CanonMode::Export) => v.upper_bounds.clone(),
             };
 
             // Filter out variable bounds: infer_expr links every expression
