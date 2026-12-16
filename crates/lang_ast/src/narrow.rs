@@ -62,6 +62,10 @@ pub enum NarrowPredicate {
     /// The variable is not an attrset whose field passes the inner test
     /// (`¬{ f: T, ... }`): the else-branch of `x ? a.b`.
     NotField(SmolStr, Box<NarrowPredicate>),
+    /// Both tests hold (`T ∧ U`): one side's facts in a disjunction.
+    Both(Box<NarrowPredicate>, Box<NarrowPredicate>),
+    /// Either test holds (`T ∨ U`): the then-branch of `isInt x || isString x`.
+    Either(Box<NarrowPredicate>, Box<NarrowPredicate>),
     /// `fun x` with a callee the syntax says nothing about. If `fun`'s type
     /// turns out to be a predicate (`a -> a is T`), the variable is a `T`
     /// where the call holds and not a `T` where it fails. Resolved during
@@ -359,10 +363,13 @@ fn analyze_condition_inner(
             lhs,
             rhs,
             op: BinOP::Normal(NormalBinOp::Bool(crate::BoolBinOp::And)),
-        } => NarrowInfo {
-            then_branch: [analyze(*lhs).then_branch, analyze(*rhs).then_branch].concat(),
-            else_branch: vec![], // can't determine which guard failed
-        },
+        } => {
+            let (a, b) = (analyze(*lhs), analyze(*rhs));
+            NarrowInfo {
+                else_branch: either(&a.else_branch, &b.else_branch),
+                then_branch: [a.then_branch, b.then_branch].concat(),
+            }
+        }
 
         // ── a || b — both fail in else-branch ────────────────────────
         Expr::BinOp {
@@ -375,9 +382,10 @@ fn analyze_condition_inner(
             if diverges(module, name_res, binding_exprs, *rhs) {
                 return a;
             }
+            let b = analyze(*rhs);
             NarrowInfo {
-                then_branch: vec![], // can't determine which guard holds
-                else_branch: [a.else_branch, analyze(*rhs).else_branch].concat(),
+                then_branch: either(&a.then_branch, &b.then_branch),
+                else_branch: [a.else_branch, b.else_branch].concat(),
             }
         }
 
@@ -386,10 +394,13 @@ fn analyze_condition_inner(
             lhs,
             rhs,
             op: BinOP::Normal(NormalBinOp::Bool(crate::BoolBinOp::Implication)),
-        } => NarrowInfo {
-            then_branch: vec![],
-            else_branch: [analyze(*lhs).then_branch, analyze(*rhs).else_branch].concat(),
-        },
+        } => {
+            let (a, b) = (analyze(*lhs), analyze(*rhs));
+            NarrowInfo {
+                then_branch: either(&a.else_branch, &b.then_branch),
+                else_branch: [a.then_branch, b.else_branch].concat(),
+            }
+        }
 
         // ── c, let-bound to a condition ─────────────────────────────
         Expr::Reference(_) => {
@@ -442,13 +453,19 @@ fn analyze_condition_inner(
                 }
             }
 
+            // A branch the inlined body says nothing about (the then-branch
+            // of `v: isInt v || isString v`) reads the callee's type.
             let inlined = inline_user_predicate(module, name_res, binding_exprs, *fun, *arg, depth)
                 .unwrap_or_default();
-            if !inlined.then_branch.is_empty() || !inlined.else_branch.is_empty() {
-                return inlined;
+            let callee = by_callee(module, name_res, *fun, *arg).unwrap_or_default();
+            let or_callee = |inlined: Vec<NarrowBinding>, callee| match inlined.is_empty() {
+                true => callee,
+                false => inlined,
+            };
+            NarrowInfo {
+                then_branch: or_callee(inlined.then_branch, callee.then_branch),
+                else_branch: or_callee(inlined.else_branch, callee.else_branch),
             }
-
-            by_callee(module, name_res, *fun, *arg).unwrap_or_default()
         }
 
         _ => NarrowInfo::default(),
@@ -491,6 +508,33 @@ fn has_attr(module: &Mod, subject: &Subject, attrpath: &[ExprId]) -> NarrowInfo 
         then_branch,
         else_branch,
     }
+}
+
+/// Facts of "`a` or `b` hold", where each is a list of facts. Expressible
+/// only when all are about one path and come from the syntax: one fact
+/// `T₁ ∧ … ∨ U₁ ∧ …`.
+fn either(a: &[NarrowBinding], b: &[NarrowBinding]) -> Vec<NarrowBinding> {
+    let (Some(first), Some(_)) = (a.first(), b.first()) else {
+        return vec![];
+    };
+    let same_path = |f: &NarrowBinding| f.name == first.name && f.path == first.path;
+    let syntactic = |f: &NarrowBinding| !matches!(f.predicate, NarrowPredicate::ByCallee { .. });
+    if !a.iter().chain(b).all(|f| same_path(f) && syntactic(f)) {
+        return vec![];
+    }
+
+    let all = |facts: &[NarrowBinding]| {
+        facts
+            .iter()
+            .map(|f| f.predicate.clone())
+            .reduce(|t, u| NarrowPredicate::Both(Box::new(t), Box::new(u)))
+            .expect("non-empty")
+    };
+    vec![NarrowBinding {
+        name: first.name,
+        path: first.path.clone(),
+        predicate: NarrowPredicate::Either(Box::new(all(a)), Box::new(all(b))),
+    }]
 }
 
 /// `throw …` or `abort …`: never returns.
@@ -1668,9 +1712,15 @@ mod tests {
             "x",
             &NarrowPredicate::HasField("name".into()),
         );
-        assert!(
-            info.else_branch.is_empty(),
-            "AND can't determine which guard failed"
+        // Either guard failed.
+        assert_binding(
+            &info.else_branch[0],
+            &module,
+            "x",
+            &NarrowPredicate::Either(
+                Box::new(NarrowPredicate::IsType(PrimitiveTy::Null)),
+                Box::new(NarrowPredicate::NotHasField("name".into())),
+            ),
         );
     }
 
@@ -2166,7 +2216,15 @@ mod tests {
             "node",
             &NarrowPredicate::HasField("_nargs".into()),
         );
-        assert!(info.else_branch.is_empty());
+        assert_binding(
+            &info.else_branch[0],
+            &module,
+            "node",
+            &NarrowPredicate::Either(
+                Box::new(NarrowPredicate::IsNotAttrSet),
+                Box::new(NarrowPredicate::NotHasField("_nargs".into())),
+            ),
+        );
     }
 
     #[test]

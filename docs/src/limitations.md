@@ -31,10 +31,10 @@ Dynamic attrset field access (`x.${name}`) selects one field only when `name` is
 Narrowing works well for most common patterns (see [Type System](./type-system.md#type-narrowing)), but has some gaps:
 
 - **Derived values**: `let n = x.a; in if n != null then x.a.b` narrows `n`, not `x.a`.
+- **Disjunctions over several variables**: `x == null || y == null` narrows nothing in the then-branch.
 - **Predicate types** (`a -> a is T`, see [Type System](./type-system.md#predicate-types)):
   - Inferred only for bodies made entirely of recognized tests. `v: isString v && f v` is `bool` across files; declare the type or test at the call site.
   - Declared predicates are trusted, not checked against the body.
-  - A union predicate (`a is int | string`) narrows the else-branch only.
   - Curried predicates (`isType "option" v`) don't narrow.
   - Negated records, lists and functions (e.g. the inferred `~{ x: a, ... }` from `!(v ? x)`) can't be written in an annotation; `~T` works only on primitives, literal strings and type variables.
 - **Value equality**: only string literals narrow both branches; `x == 1` narrows `x` to `int` in the then-branch only.

@@ -1528,6 +1528,9 @@ impl CheckCtx<'_> {
     /// wrappers for a concrete type, unwrap transparent Named layers, and
     /// intern Frozen imports so the caller's match sees the real constructor.
     fn resolve_operand_concrete(&mut self, id: TyId) -> Option<Ty<TyId>> {
+        if let Some(prim) = self.types.narrowed_prim(id) {
+            return Some(Ty::Primitive(prim));
+        }
         let mut current = self.types.find_concrete_through_inter(id)?;
         while let Ty::Named(_, inner) = current {
             current = self.types.find_concrete_through_inter(inner)?;

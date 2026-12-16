@@ -485,6 +485,46 @@ impl TypeTable {
         }
     }
 
+    /// The primitive a narrowed `α ∧ F` is within, read from its
+    /// variable-free members: `α ∧ (int ∨ string) ∧ ¬string` is an `int`.
+    pub(crate) fn narrowed_prim(&mut self, id: TyId) -> Option<PrimitiveTy> {
+        let TypeEntry::Concrete(Ty::Inter(..)) = self.storage.get(id) else {
+            return None;
+        };
+
+        let mut members = Vec::new();
+        self.inter_members(id, &mut members);
+        let mut meet = Nf::top();
+        for member in members {
+            if self.is_var(member) {
+                continue;
+            }
+            let nf = self.nf(member);
+            meet = meet.inter(self, &nf);
+        }
+
+        let [conj] = &meet.conjs[..] else {
+            return None;
+        };
+        let ground = &conj.ground;
+        if !conj.pos.is_empty() || !conj.neg.is_empty() || ground.head_count() != 1 {
+            return None;
+        }
+        ground.atoms.single_prim()
+    }
+
+    /// The members of a nested `Inter` chain.
+    fn inter_members(&self, id: TyId, out: &mut Vec<TyId>) {
+        match self.storage.get(id) {
+            TypeEntry::Concrete(Ty::Inter(a, b)) => {
+                let (a, b) = (*a, *b);
+                self.inter_members(a, out);
+                self.inter_members(b, out);
+            }
+            _ => out.push(id),
+        }
+    }
+
     /// The text of `id` when it is one literal string type, through aliases
     /// and unions of that literal.
     pub(crate) fn single_lit(&self, id: TyId) -> Option<SmolStr> {

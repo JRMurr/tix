@@ -73,7 +73,7 @@ impl CheckCtx<'_> {
             // `isString x` or `x + 1` gives false errors: constrain has no
             // rule distributing an intersection over a union member, and
             // overloads do not resolve on `int | string`.
-            Ty::Union(..) => {}
+            Ty::Union(..) => out.push(local),
             Ty::Neg(inner) => {
                 let Some(inner) = self.shallow_local(inner) else {
                     return;

@@ -223,6 +223,19 @@ fn field_guard_survives_and_not_nesting() {
     "});
 }
 
+// ==============================================================================
+// Narrowing by a union
+// ==============================================================================
+
+#[test]
+fn union_predicate_narrows_then() {
+    assert_checks(indoc! {"
+        let inherit (builtins) isInt isString;
+        p = v: isInt v || isString v;
+        f = x: if p x then (if isString x then x else x + 1) else 0; in f true
+    "});
+}
+
 #[test]
 fn string_tag_narrows_declared_union_param() {
     assert_checks(indoc! {r#"

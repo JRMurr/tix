@@ -1063,6 +1063,14 @@ impl CheckCtx<'_> {
                 let record = self.alloc_single_field_open_attrset(key.clone(), field_ty);
                 self.alloc_concrete(Ty::Neg(record))
             }
+            NarrowPredicate::Both(a, b) => {
+                let (a, b) = (self.test_ty(a, lit), self.test_ty(b, lit));
+                self.alloc_concrete(Ty::Inter(a, b))
+            }
+            NarrowPredicate::Either(a, b) => {
+                let (a, b) = (self.test_ty(a, lit), self.test_ty(b, lit));
+                self.alloc_concrete(Ty::Union(a, b))
+            }
             NarrowPredicate::ByCallee { .. } => {
                 unreachable!("ByCallee is resolved from the callee's type, not the syntax")
             }
@@ -1279,6 +1287,17 @@ impl CheckCtx<'_> {
         Ok(bool_ty)
     }
 
+    /// An operand's concrete type for eager overload resolution, through
+    /// narrowings (`x ∧ (int ∨ string) ∧ ¬string` is an `int`).
+    fn operand_concrete(&mut self, ty: TyId) -> Option<Ty<TyId>> {
+        if let Some(prim) = self.types.narrowed_prim(ty) {
+            return Some(Ty::Primitive(prim));
+        }
+        self.types
+            .find_concrete_through_inter(ty)
+            .map(Ty::demote_lit)
+    }
+
     fn infer_bin_op(&mut self, lhs: ExprId, rhs: ExprId, op: &BinOP) -> Result<TyId, LocatedError> {
         let lhs_ty = self.infer_expr(lhs)?;
         let rhs_ty = self.infer_expr(rhs)?;
@@ -1305,14 +1324,8 @@ impl CheckCtx<'_> {
                 // entries from accumulating and being carried across SCC
                 // groups — the main cause of exponential blowup in files
                 // like generators.nix and fileset/internal.nix.
-                let lhs_concrete = self
-                    .types
-                    .find_concrete_through_inter(lhs_ty)
-                    .map(Ty::demote_lit);
-                let rhs_concrete = self
-                    .types
-                    .find_concrete_through_inter(rhs_ty)
-                    .map(Ty::demote_lit);
+                let lhs_concrete = self.operand_concrete(lhs_ty);
+                let rhs_concrete = self.operand_concrete(rhs_ty);
 
                 if let (Some(Ty::Primitive(lhs_prim)), Some(Ty::Primitive(rhs_prim))) =
                     (&lhs_concrete, &rhs_concrete)

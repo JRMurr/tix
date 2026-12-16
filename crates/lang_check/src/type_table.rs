@@ -557,7 +557,9 @@ fn unwrap_inter_concrete(storage: &TypeStorage, ty: &Ty<TyId>) -> Option<Ty<TyId
                     TypeEntry::Variable(_) => None,
                 }
             }
-            TypeEntry::Concrete(Ty::Neg(_)) => None, // skip negations
+            // Negations are facts, not types to resolve on; a union is
+            // resolved by `narrowed_prim` or not at all.
+            TypeEntry::Concrete(Ty::Neg(_) | Ty::Union(..)) => None,
             TypeEntry::Concrete(c) => Some(c.clone()),
             TypeEntry::Variable(_) => None,
         }

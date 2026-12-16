@@ -163,8 +163,8 @@ In this list `x` is a name or a field path (`x.a.b`).
 - `x ? field` / `x ? a.b` / `builtins.hasAttr "field" x` — narrows x to have the field in then-branch, not have it in else-branch
 - `!cond` — flips the narrowing
 - `assert cond; body` — narrows in the body
-- `cond1 && cond2` — both narrowings apply in the then-branch
-- `cond1 || cond2` — both narrowings apply in the else-branch
+- `cond1 && cond2` — both narrowings apply in the then-branch; in the else-branch one of them fails (for guards on one variable)
+- `cond1 || cond2` — both narrowings apply in the else-branch; in the then-branch one of them holds (for guards on one variable: `isInt x || isString x` gives `int | string`)
 - `cond || throw "…"` (or `abort`) — narrows like `cond`
 - `cond1 -> cond2` — in the else-branch `cond1` holds and `cond2` fails
 - `ok`, a `let` binding of a condition (`ok = x != null;`) — narrows like the condition
@@ -246,7 +246,7 @@ Declared predicates are trusted; the body is not checked against them. An annota
 
 What each branch gets:
 
-- **then**: the argument is narrowed to `T`. Not for a union `T` (`int | string`).
+- **then**: the argument is narrowed to `T`.
 - **else**: `T` is excluded (`a is string` excludes `string`; `a is { f: any, ... }` excludes values with `f`).
 
 ### Conditional library functions

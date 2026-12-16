@@ -154,4 +154,19 @@ impl Atoms {
     pub(crate) fn is_all(&self) -> bool {
         *self == Self::all()
     }
+
+    /// The one primitive these atoms are within: `string` for any strings,
+    /// `number` for ints and floats.
+    pub(crate) fn single_prim(&self) -> Option<PrimitiveTy> {
+        if !self.strs.is_empty() {
+            return (self.prims == 0).then_some(PrimitiveTy::String);
+        }
+        if self.prims == NUMBER {
+            return Some(PrimitiveTy::Number);
+        }
+        PRIM_BITS
+            .iter()
+            .find(|(bit, _)| *bit == self.prims)
+            .map(|&(_, prim)| prim)
+    }
 }
