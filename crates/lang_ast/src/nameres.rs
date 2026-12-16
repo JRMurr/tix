@@ -527,7 +527,13 @@ impl NameDependencies {
                 // if its not recursive we wont do generalization on each key
                 // TODO: this might be weird but seems like a good approach for now
                 if *is_rec {
-                    self.traverse_bindings(module, name_res, binding_exprs, bindings, active)
+                    self.traverse_bindings(module, name_res, binding_exprs, bindings, active);
+                    // The set's value is its fields: the enclosing binding
+                    // is inferred after them, as after a `let` body's refs.
+                    if let Some(curr) = curr_binding {
+                        self.edges
+                            .extend(bindings.statics.iter().map(|&(name, _)| (curr, name)));
+                    }
                 } else {
                     bindings.walk_child_exprs(|e| {
                         self.traverse_expr(module, name_res, binding_exprs, e, curr_binding, active)

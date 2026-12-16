@@ -342,3 +342,25 @@ fn import_parts_shared_across_instances() {
     let per_block = (nodes(2 * BLOCKS) - nodes(BLOCKS)) / BLOCKS;
     assert_eq!(per_block, 0, "display nodes per block");
 }
+
+/// A `rec` set nested in a binding is inferred before that binding, so its
+/// functions stay polymorphic for siblings and importers alike.
+#[test]
+fn nested_rec_set_stays_polymorphic_through_import() {
+    let lib = indoc! {r#"
+        rec {
+          top = inner.b;
+          inner = rec {
+            id = x: x;
+            a = id 1;
+            b = id "s";
+          };
+        }
+    "#};
+    let project = Project::new(&[("lib.nix", lib), (MAIN, "(import ./lib.nix).inner.id true")]);
+    assert_eq!(
+        project.signature("lib.nix"),
+        "{ inner: { a: int, b: string, id: a -> a }, top: string }"
+    );
+    assert_eq!(project.signature(MAIN), "bool");
+}
