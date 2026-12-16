@@ -51,28 +51,29 @@ pub(crate) struct InstanceVars {
     pub(crate) vars: FxHashMap<u32, TyId>,
     /// Materialized nodes of the imported arena.
     pub(crate) nodes: FxHashMap<TyRef, TyId>,
-    /// Instances of the imports inside it.
-    pub(crate) nested: FxHashMap<Nested, NestedInstance>,
+    /// Instances of the `Import`s inside it.
+    pub(crate) nested: FxHashMap<Nested, u32>,
     /// Recursive aliases by node, frozen: their back-edges reach the same
     /// part.
     pub(crate) aliases: FxHashMap<TyRef, TyId>,
 }
 
-/// Which instance an `Extern` of an imported arena stands for.
+/// Which instance an `Import` of an imported arena stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Nested {
-    /// Shared by the `Extern`s of a slot.
+    /// Shared by the `Import`s of a slot.
     Slot(u32),
-    /// An `Extern` of its own slot.
+    /// An `Import` of its own slot.
     Node(TyRef),
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct NestedInstance {
-    pub(crate) inst: u32,
-    /// Whether the `Extern` args have bound its variables yet: back
-    /// references inside its own args come without them.
-    pub(crate) bound: bool,
+impl Nested {
+    pub(crate) fn of(node: TyRef, slot: u32) -> Self {
+        match slot {
+            lang_ty::OWN_SLOT => Nested::Node(node),
+            slot => Nested::Slot(slot),
+        }
+    }
 }
 
 /// A variable's upper bounds other than its instantiation links.
@@ -228,7 +229,7 @@ impl TypeStorage {
                 continue;
             };
             vars.extend(iv.vars.values());
-            stack.extend(iv.nested.values().map(|nested| nested.inst));
+            stack.extend(iv.nested.values().copied());
         }
     }
 

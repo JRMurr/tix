@@ -71,7 +71,7 @@ async fn signature_help_curried() {
     h.shutdown().await;
 }
 
-/// An imported function's type lives in the import's arena (`Extern`).
+/// An imported function's type lives in the import's arena (`Import`).
 #[tokio::test]
 async fn signature_help_imported_function() {
     let mut h = LspTestHarness::new(&[

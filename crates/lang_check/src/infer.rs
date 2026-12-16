@@ -35,7 +35,7 @@ use crate::diagnostic::TixDiagnostic;
 use crate::infer_expr::{
     BinConstraint, PendingHasField, PendingMerge, PendingOverload, PendingWithFallback,
 };
-use crate::storage::{InstanceVars, NestedInstance, TypeEntry};
+use crate::storage::{InstanceVars, TypeEntry};
 use lang_ast::nameres::{DependentGroup, GroupedDefs};
 use lang_ast::Expr;
 use lang_ty::simplify::simplify;
@@ -1183,8 +1183,8 @@ impl CheckCtx<'_> {
             copied.vars.insert(n, var);
         }
         for (key, nested) in nested {
-            let inst = self.extrude_instance(nested.inst, ex);
-            copied.nested.insert(key, NestedInstance { inst, ..nested });
+            let inst = self.extrude_instance(nested, ex);
+            copied.nested.insert(key, inst);
         }
         self.types.storage.instance_mut(copy).vars = Some(Box::new(copied));
         copy
@@ -1565,7 +1565,7 @@ impl CheckCtx<'_> {
                 closed: !attr.open && attr.dyn_ty.is_none(),
             },
             Ty::Frozen(frozen) => {
-                let owned = frozen.ty.through_externs();
+                let owned = frozen.ty.through_imports();
                 let root = owned.arena().unwrap_named(owned.node);
                 match owned.arena().get(root) {
                     lang_ty::OutputTy::AttrSet(attr) => WithEnvKeys {

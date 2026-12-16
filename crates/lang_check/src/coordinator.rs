@@ -644,7 +644,7 @@ mod tests {
     fn owned_ty_eq(scheme: &Scheme, expected: &OutputTy) -> bool {
         let ty = scheme.ty().get();
         match ty {
-            OutputTy::Extern(ext) => ext.ty.get() == expected,
+            OutputTy::Import(target, _) => target.get() == expected,
             other => other == expected,
         }
     }

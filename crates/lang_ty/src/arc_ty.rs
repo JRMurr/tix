@@ -14,7 +14,7 @@ pub use crate::arena::TyRef;
 //
 // During inference we use `Ty<TyId>`, whose binary `Inter`/`Union` nodes and
 // type variables live in a bounds graph. Canonicalization produces `OutputTy`:
-// n-ary `Union`/`Intersection`, `Top`/`Bottom`, and imports as `Extern`.
+// n-ary `Union`/`Intersection`, `Top`/`Bottom`, and imports as `Import`.
 //
 // TyRef is now `la_arena::Idx<OutputTy>` — a 4-byte Copy index into a TypeArena.
 // All TyRef children are meaningless without their owning arena.
@@ -75,10 +75,10 @@ pub enum OutputTy {
     #[debug("Top")]
     Top,
 
-    /// A node of another file's arena (zero-copy import), see [`ExternTy`].
-    /// Its only children in the owning arena are its args.
-    #[debug("Extern({_0:?})")]
-    Extern(ExternTy),
+    /// A node of another file's scheme, zero-copy. `Import`s of one slot
+    /// (per arena) share its variables; those of [`OWN_SLOT`] have their own.
+    #[debug("Import({_0:?}, {_1})")]
+    Import(crate::scheme::SchemeRef, u32),
 
     /// Mapped type `Map(src, k -> a -> T)` whose `src` is not a record.
     /// Type variables only in `mapper` are its own (fresh per field).
@@ -92,52 +92,6 @@ pub enum OutputTy {
     /// Key operator whose arguments are not concrete.
     #[debug("{_0:?}")]
     KeyOp(crate::KeyOp<TyRef>),
-}
-
-/// Node `ty.root` of another arena, as instance `slot` of that arena's
-/// type. `Extern`s of one slot in a type share the instance's variables;
-/// other slots have their own. `args` are the variables this type
-/// constrained, sorted by `var`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[debug("{ty:?}#{slot}{args:?}")]
-pub struct ExternTy {
-    pub ty: crate::scheme::SchemeRef,
-    pub slot: u32,
-    pub args: Box<[ExternArg]>,
-}
-
-/// Variable `var` of an [`ExternTy`]'s arena: `pos` where it occurs
-/// positively, `neg` where negatively. Both are in the owning arena.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[debug("{var}: {pos:?}/{neg:?}")]
-pub struct ExternArg {
-    pub var: u32,
-    pub pos: TyRef,
-    pub neg: TyRef,
-}
-
-impl ExternTy {
-    /// The slot of an `Extern` that shares variables with no other.
-    pub const OWN_SLOT: u32 = u32::MAX;
-
-    /// `ty` as a type of its own: no variable shared or substituted.
-    pub fn whole(ty: impl Into<crate::scheme::SchemeRef>) -> Self {
-        Self {
-            ty: ty.into(),
-            slot: Self::OWN_SLOT,
-            args: Box::default(),
-        }
-    }
-
-    /// Neither shares nor substitutes a variable: the type it points to.
-    pub fn is_whole(&self) -> bool {
-        self.slot == Self::OWN_SLOT && self.args.is_empty()
-    }
-
-    pub fn arg(&self, var: u32) -> Option<&ExternArg> {
-        let i = self.args.binary_search_by_key(&var, |arg| arg.var).ok()?;
-        Some(&self.args[i])
-    }
 }
 
 impl PartialOrd for OutputTy {
@@ -164,7 +118,7 @@ impl Ord for OutputTy {
                 OutputTy::Intersection(_) => 8,
                 OutputTy::Named(..) => 9,
                 OutputTy::Neg(_) => 10,
-                OutputTy::Extern(_) => 11,
+                OutputTy::Import(..) => 11,
                 OutputTy::Pred(_) => 12,
                 OutputTy::Map { .. } => 13,
                 OutputTy::StrLit(_) => 14,
@@ -218,7 +172,7 @@ impl Ord for OutputTy {
                     mods: db,
                 },
             ) => sa.cmp(sb).then_with(|| ma.cmp(mb)).then_with(|| da.cmp(db)),
-            (OutputTy::Extern(a), OutputTy::Extern(b)) => a.cmp(b),
+            (OutputTy::Import(a, sa), OutputTy::Import(b, sb)) => a.cmp(b).then(sa.cmp(sb)),
             (OutputTy::KeyOp(a), OutputTy::KeyOp(b)) => a.cmp(b),
             _ => unreachable!(),
         }
@@ -287,6 +241,9 @@ pub(crate) fn needs_parens_in_pred(ty: &OutputTy) -> bool {
 
 /// Subject of a displayed predicate when the param is not a type variable.
 pub const PRED_ANON_SUBJECT: &str = "_";
+
+/// The slot of an `Import` whose variables are its own.
+pub const OWN_SLOT: u32 = u32::MAX;
 
 /// Negation operands need parens if they are unions, intersections, or lambdas.
 pub(crate) fn needs_parens_in_neg(ty: &OutputTy) -> bool {
@@ -400,12 +357,9 @@ impl OutputTy {
             | OutputTy::Primitive(_)
             | OutputTy::StrLit(_)
             | OutputTy::Rec(_)
+            | OutputTy::Import(..)
             | OutputTy::Bottom
             | OutputTy::Top => ControlFlow::Continue(()),
-            OutputTy::Extern(ext) => ext.args.iter().try_for_each(|arg| {
-                f(arg.pos)?;
-                f(arg.neg)
-            }),
             OutputTy::List(inner)
             | OutputTy::Named(_, inner)
             | OutputTy::Neg(inner)
@@ -432,12 +386,9 @@ impl OutputTy {
             | OutputTy::Primitive(_)
             | OutputTy::StrLit(_)
             | OutputTy::Rec(_)
+            | OutputTy::Import(..)
             | OutputTy::Bottom
             | OutputTy::Top => {}
-            OutputTy::Extern(ext) => ext.args.iter_mut().for_each(|arg| {
-                f(&mut arg.pos);
-                f(&mut arg.neg);
-            }),
             OutputTy::List(inner)
             | OutputTy::Named(_, inner)
             | OutputTy::Neg(inner)

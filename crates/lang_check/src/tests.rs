@@ -35,13 +35,10 @@ impl RootTy {
         &self.arena[self.ty]
     }
 
-    /// Resolve through Extern layers: if the root type is `Extern(owned)`,
-    /// return a RootTy pointing into the external arena. Otherwise return self.
-    /// This lets test code pattern-match on the actual structural type and
-    /// use `child()` with TyRef children from that type.
-    /// With its `Extern`s inlined.
+    /// With its `Import`s inlined, so test code can pattern-match on the
+    /// structure and use `child()` on its children.
     pub fn resolve(&self) -> RootTy {
-        let inlined = OwnedTy::new(self.arena.clone(), self.ty).inline_externs();
+        let inlined = OwnedTy::new(self.arena.clone(), self.ty).inline_imports();
         RootTy::new(inlined.root, inlined.arena)
     }
 
@@ -3281,7 +3278,7 @@ mod import_tests {
         // main.nix is { pkgs } -> result. Result should have bubblewrap_helper field.
         match ty.output_ty() {
             OutputTy::Lambda { body, .. } => match lang_ty::OwnedTy::new(ty.arena.clone(), *body)
-                .through_externs()
+                .through_imports()
                 .get()
             {
                 OutputTy::AttrSet(attr) => {
@@ -4609,8 +4606,8 @@ fn callpackage_context_resolves_pkgs_self_reference() {
     }
 }
 
-/// A frozen context param (an `Extern`) must not shift the numbering of
-/// local variables: `x` displays as `a`, not after the extern's generics.
+/// A frozen context param (an `Import`) must not shift the numbering of
+/// local variables: `x` displays as `a`, not after the import's generics.
 #[test]
 fn callpackage_self_reference_param_normalizes_vars() {
     let mut registry = TypeAliasRegistry::with_builtins();

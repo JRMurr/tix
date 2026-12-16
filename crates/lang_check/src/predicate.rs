@@ -304,7 +304,7 @@ fn is_field_test(shape: &PredShape) -> bool {
 /// import: that is another instance.
 fn shallow_frozen(frozen: &Frozen) -> Option<Frozen> {
     let root = frozen.ty.arena().unwrap_named(frozen.ty.node);
-    if matches!(frozen.ty.arena().get(root), OutputTy::Extern(_)) {
+    if matches!(frozen.ty.arena().get(root), OutputTy::Import(..)) {
         return None;
     }
     Some(Frozen {

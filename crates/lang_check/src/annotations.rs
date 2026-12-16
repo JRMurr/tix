@@ -13,12 +13,12 @@ use std::sync::Arc;
 use comment_parser::{ParsedTy, ParsedTyRef, TypeVarValue};
 
 use lang_ast::{Expr, ExprId, NameId};
-use lang_ty::{ExternTy, Frozen, OutputTy, SchemeRef, TyRef};
+use lang_ty::{Frozen, OutputTy, SchemeRef, TyRef};
 use rustc_hash::FxHashMap as HashMap;
 use smol_str::SmolStr;
 
 use crate::nf::SetOp;
-use crate::storage::{InstanceVars, Nested, NestedInstance};
+use crate::storage::{InstanceVars, Nested};
 use crate::type_table::LitOrigin;
 use crate::{uppercase_primitive_alias, CheckCtx, LocatedError, Ty, TyId, Warning};
 
@@ -68,9 +68,9 @@ impl CheckCtx<'_> {
 
     /// `ty` as a new instance whose variables live at `level`.
     pub(crate) fn new_frozen(&mut self, ty: &SchemeRef, level: u32) -> TyId {
-        // Schemes keep re-exported imports as `Extern`s; lazy
+        // Schemes keep re-exported imports as `Import`s; lazy
         // materialization needs the node they stand for.
-        let ty = ty.through_externs();
+        let ty = ty.through_imports();
         let inst = self.types.storage.new_instance(level, ty.node);
         self.alloc_concrete(Ty::Frozen(Frozen { ty, inst }))
     }
@@ -135,12 +135,6 @@ impl CheckCtx<'_> {
         let slot = &mut self.types.storage.instance_mut(frozen.inst).vars;
         debug_assert!(slot.is_none(), "instance materialized re-entrantly");
         *slot = Some(iv);
-
-        // Bounds from `Extern` args: what the exporting file found for the
-        // variables. Already checked there, so their errors are its own.
-        while let Some((sub, sup)) = self.scratch.arg_bounds.pop() {
-            let _ = self.constrain(sub, sup);
-        }
         id
     }
 
@@ -158,74 +152,22 @@ impl CheckCtx<'_> {
         alias
     }
 
-    /// The instance `ext`, node `node` of an imported arena, stands for in
+    /// The instance the `Import` `node` of an imported arena stands for in
     /// the instance `iv` of that arena: one per slot.
     fn nested_frozen(
         &mut self,
-        part: &Frozen,
         node: TyRef,
-        ext: &ExternTy,
+        target: &SchemeRef,
+        slot: u32,
         iv: &mut InstanceVars,
         level: u32,
     ) -> TyId {
-        let key = match ext.slot {
-            ExternTy::OWN_SLOT => Nested::Node(node),
-            slot => Nested::Slot(slot),
-        };
-        let ty = ext.ty.through_externs();
-        let nested = match iv.nested.get(&key) {
-            Some(&nested) => nested,
-            None => {
-                let inst = self.types.storage.new_instance(level, ty.node);
-                NestedInstance { inst, bound: false }
-            }
-        };
-        let bound = nested.bound || !ext.args.is_empty();
-        iv.nested.insert(key, NestedInstance { bound, ..nested });
-
-        if !nested.bound && !ext.args.is_empty() {
-            self.bind_args(part, ext, nested.inst, iv, level);
-        }
-        self.alloc_concrete(Ty::Frozen(Frozen {
-            ty,
-            inst: nested.inst,
-        }))
-    }
-
-    /// Variable `n` of `inst`, which is not being materialized.
-    fn instance_var(&mut self, inst: u32, n: u32, level: u32) -> TyId {
-        let storage = &mut self.types.storage;
-        if let Some(&var) = storage
-            .instance(inst)
-            .vars
-            .as_ref()
-            .and_then(|iv| iv.vars.get(&n))
-        {
-            return var;
-        }
-        let var = storage.new_var_at(level);
-        let iv = storage.instance_mut(inst).vars.get_or_insert_default();
-        iv.vars.insert(n, var);
-        var
-    }
-
-    /// Bind the variables of `inst` that `ext` has args for, each between
-    /// its args (materialized in `iv`, the instance around it).
-    fn bind_args(
-        &mut self,
-        part: &Frozen,
-        ext: &ExternTy,
-        inst: u32,
-        iv: &mut InstanceVars,
-        level: u32,
-    ) {
-        for arg in ext.args.iter() {
-            let pos = self.intern_output_ty_inner(part, arg.pos, iv, level);
-            let neg = self.intern_output_ty_inner(part, arg.neg, iv, level);
-            let var = self.instance_var(inst, arg.var, level);
-            self.scratch.arg_bounds.push((var, neg));
-            self.scratch.arg_bounds.push((pos, var));
-        }
+        let ty = target.through_imports();
+        let inst = *iv
+            .nested
+            .entry(Nested::of(node, slot))
+            .or_insert_with(|| self.types.storage.new_instance(level, ty.node));
+        self.alloc_concrete(Ty::Frozen(Frozen { ty, inst }))
     }
 
     fn intern_output_ty_inner(
@@ -330,9 +272,9 @@ impl CheckCtx<'_> {
                 Some(binder) => self.frozen_alias(part, binder, iv),
                 None => self.types.storage.new_var_at(level),
             },
-            OutputTy::Extern(ext) => {
-                let ext = ext.clone();
-                self.nested_frozen(part, ty, &ext, iv, level)
+            OutputTy::Import(target, slot) => {
+                let (target, slot) = (target.clone(), *slot);
+                self.nested_frozen(ty, &target, slot, iv, level)
             }
             OutputTy::Pred(asserted) => {
                 let asserted = self.intern_output_ty_guarded(part, *asserted, iv, level);

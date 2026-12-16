@@ -294,7 +294,7 @@ mod tests {
     }
 
     /// Context arg types are frozen: bindings typed from them have an
-    /// `Extern` root. Hints must normalize them like hover does.
+    /// `Import` root. Hints must normalize them like hover does.
     #[test]
     fn context_arg_binding_matches_hover() {
         use crate::test_util::ContextTestSetup;
@@ -332,7 +332,7 @@ mod tests {
     /// An imported function partly applied: hints name the import's vars
     /// apart from the binding's own without inlining, as hover does.
     #[test]
-    fn extern_args_hint_names_vars_apart() {
+    fn import_hint_names_vars_apart() {
         use crate::test_util::{TempProject, TestDb};
 
         let helpers = "{ pair = x: y: { inherit x y; }; }";
@@ -358,10 +358,10 @@ mod tests {
         );
     }
 
-    /// Bindings typed from one frozen context type share an `Extern` root:
+    /// Bindings typed from one frozen context type share an `Import` root:
     /// a request normalizes it once, not once per binding.
     #[test]
-    fn shared_extern_root_normalized_once() {
+    fn shared_import_root_normalized_once() {
         use crate::test_util::ContextTestSetup;
         use crate::ty_nav::display_binding;
 

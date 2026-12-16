@@ -1404,7 +1404,7 @@ fn completion_kind_for_ty(ty: Option<&OwnedTy>) -> CompletionItemKind {
 
 /// Check if a type is a function (Lambda), unwrapping Named wrappers.
 fn is_function_ty(ty: &OwnedTy) -> bool {
-    let ty = ty.through_all_externs();
+    let ty = ty.through_imports();
     match ty.get() {
         OutputTy::Lambda { .. } => true,
         OutputTy::Named(_, inner) => is_function_ty(&ty_at(&ty.arena, *inner)),

@@ -19,14 +19,13 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use super::{CancelCheck, CheckCtx, InferenceMode, InferenceResult, Polarity, TyId};
-use crate::storage::{Nested, TypeEntry, TypeStorage};
+use crate::storage::{InstanceVars, Nested, TypeEntry, TypeStorage};
 use lang_ast::{Expr, NameKind};
 use lang_ty::simplify::simplify;
 use lang_ty::{
     arena::import_from_arena,
     disjoint::{are_shapes_disjoint, ConstructorShape},
-    AttrSetTy, ExternArg, ExternTy, Frozen, KeyOp, Occurs, OutputTy, PrimitiveTy, Ty, TyRef,
-    TypeArena,
+    AttrSetTy, Frozen, KeyOp, OutputTy, PrimitiveTy, Ty, TyRef, TypeArena, OWN_SLOT,
 };
 
 use Polarity::{Negative, Positive};
@@ -181,12 +180,12 @@ struct Canonicalizer<'a> {
     /// representative of each class so equivalent slots collapse to a single
     /// free variable.
     equiv: EquivDsu,
-    /// The `Extern` slot of each import instance.
+    /// The `Import` slot of each split instance.
     slots: FxHashMap<u32, u32>,
-    /// Import nodes walked down to the imports their instance materialized.
-    frozen_walks: FxHashMap<(u32, TyRef, Polarity), TyRef>,
-    /// Whether an import node has an `Extern` under it.
-    has_extern: FxHashMap<(*const TypeArena, TyRef), bool>,
+    /// Import nodes rebuilt by instance.
+    frozen_nodes: FxHashMap<(u32, TyRef, Polarity), TyRef>,
+    /// Whether an import node has an `Import` under it.
+    has_import: FxHashMap<(*const TypeArena, TyRef), bool>,
 }
 
 /// Members from which a `Union` or `Inter` chain is canonicalized at once.
@@ -215,8 +214,8 @@ impl<'a> Canonicalizer<'a> {
             var_polarities: FxHashMap::default(),
             equiv,
             slots: FxHashMap::default(),
-            frozen_walks: FxHashMap::default(),
-            has_extern: FxHashMap::default(),
+            frozen_nodes: FxHashMap::default(),
+            has_import: FxHashMap::default(),
         }
     }
 
@@ -319,164 +318,182 @@ impl<'a> Canonicalizer<'a> {
         members
     }
 
-    /// `frozen` as an `Extern` of its instance. An instance that has
-    /// materialized imports inside it is walked down to them.
+    /// `frozen` with what this file bound its instance's variables to: the
+    /// imported node itself while the instance has bound none, else
+    /// rebuilt here.
     fn canonicalize_frozen(&mut self, frozen: &Frozen, polarity: Polarity) -> TyRef {
-        let iv = self.table.instance(frozen.inst).vars.as_deref();
-        if iv.is_some_and(|iv| !iv.nested.is_empty()) {
-            return self.frozen_walk(frozen, frozen.ty.node, polarity);
-        }
-        self.frozen_extern(frozen, frozen.ty.node, polarity)
+        let mut binders = Vec::new();
+        self.frozen_node(frozen, frozen.ty.node, polarity, &mut binders)
     }
 
-    /// `node` of `frozen`'s arena, at `polarity`, as an `Extern` of its
-    /// instance, with what this file bound the instance's variables to.
-    fn frozen_extern(&mut self, frozen: &Frozen, node: TyRef, polarity: Polarity) -> TyRef {
-        let ty = frozen.ty.at(node);
-        // An instance never split into parts or bound is the imported type.
-        let table = self.table;
-        let Some(iv) = table.instance(frozen.inst).vars.as_deref() else {
-            return self.arena.intern(OutputTy::Extern(ExternTy::whole(ty)));
-        };
-        let vars = frozen.ty.scheme.occurrences(node);
-        if vars.is_empty() {
-            return self.arena.intern(OutputTy::Extern(ExternTy::whole(ty)));
-        }
-
-        let args = self.extern_args(frozen.inst, &vars, polarity);
-        // With every var materialized it shares none (mapper locals are
-        // fresh per field): equal for equal bounds.
-        if vars.iter().all(|(var, _)| iv.vars.contains_key(var)) {
-            let ext = ExternTy {
-                ty,
-                slot: ExternTy::OWN_SLOT,
-                args,
-            };
-            return self.arena.intern(OutputTy::Extern(ext));
-        }
-        let next = self.slots.len() as u32;
-        let slot = *self.slots.entry(frozen.inst).or_insert(next);
-        self.arena
-            .intern(OutputTy::Extern(ExternTy { ty, slot, args }))
-    }
-
-    /// What `inst`'s variables among `vars` (at their polarities under an
-    /// `Extern` at `polarity`) are here. A side no occurrence uses is ⊥/⊤.
-    fn extern_args(
-        &mut self,
-        inst: u32,
-        vars: &[(u32, Occurs)],
-        polarity: Polarity,
-    ) -> Box<[ExternArg]> {
-        let Some(iv) = self.table.instance(inst).vars.as_deref() else {
-            return Box::default();
-        };
-        let materialized: Vec<(u32, Occurs, TyId)> = vars
-            .iter()
-            .filter_map(|&(var, bits)| Some((var, bits, *iv.vars.get(&var)?)))
-            // Mapper locals are fresh per field: not the instance's.
-            .filter(|&(_, _, id)| !matches!(self.table.get(id), TypeEntry::Concrete(Ty::TyVar(_))))
-            .collect();
-
-        materialized
-            .into_iter()
-            .map(|(var, occurs, id)| {
-                let (positive, negative) = match polarity {
-                    Positive => (occurs.positive, occurs.negative),
-                    Negative => (occurs.negative, occurs.positive),
-                };
-                let pos = match positive {
-                    true => self.canonicalize_child(id, Positive),
-                    false => self.arena.intern(OutputTy::Bottom),
-                };
-                let neg = match negative {
-                    true => self.canonicalize_child(id, Negative),
-                    false => self.arena.intern(OutputTy::Top),
-                };
-                ExternArg { var, pos, neg }
-            })
-            .collect()
-    }
-
-    /// `node` of `frozen`'s arena rebuilt down to the `Extern`s its
-    /// instance materialized; the rest are `Extern`s of the instance.
-    fn frozen_walk(&mut self, frozen: &Frozen, node: TyRef, polarity: Polarity) -> TyRef {
-        let arena = frozen.ty.arena().clone();
-        if !self.has_extern(&arena, node) {
-            return self.frozen_extern(frozen, node, polarity);
-        }
-        let key = (frozen.inst, node, polarity);
-        if let Some(&done) = self.frozen_walks.get(&key) {
-            return done;
-        }
-
-        let walked = lang_ast::stack::with_stack(|| {
-            let walk = |this: &mut Self, child, polarity| this.frozen_walk(frozen, child, polarity);
-            let out = match &arena[node] {
-                OutputTy::Extern(ext) => return self.frozen_nested(frozen, node, ext, polarity),
-                OutputTy::Lambda { param, body } => OutputTy::Lambda {
-                    param: walk(self, *param, polarity.flip()),
-                    body: walk(self, *body, polarity),
-                },
-                OutputTy::Neg(inner) => OutputTy::Neg(walk(self, *inner, polarity.flip())),
-                OutputTy::AttrSet(attr) => {
-                    let mut attr = attr.clone();
-                    for field in attr.fields.values_mut() {
-                        *field = walk(self, *field, polarity);
-                    }
-                    attr.dyn_ty = attr.dyn_ty.map(|d| walk(self, d, polarity));
-                    // A default flows into its field: flipped like a param.
-                    attr.extras = attr.extras.map(|&d| walk(self, d, polarity.flip()));
-                    OutputTy::AttrSet(attr)
-                }
-                other => other.map_children(&mut |child| walk(self, child, polarity)),
-            };
-            self.arena.intern(out)
-        });
-        self.frozen_walks.insert(key, walked);
-        walked
-    }
-
-    /// The `Extern` `node` of `frozen`'s arena: its own instance if
-    /// `frozen`'s materialized it, else still a node of `frozen`.
-    fn frozen_nested(
+    /// `node` of `frozen`'s scheme at `polarity`. `binders` are the
+    /// recursive aliases being rebuilt around it.
+    fn frozen_node(
         &mut self,
         frozen: &Frozen,
         node: TyRef,
-        ext: &ExternTy,
         polarity: Polarity,
+        binders: &mut Vec<SmolStr>,
     ) -> TyRef {
-        let key = match ext.slot {
-            ExternTy::OWN_SLOT => Nested::Node(node),
-            slot => Nested::Slot(slot),
+        let table = self.table;
+        // Never split into parts: its vars are its own.
+        let Some(iv) = table.instance(frozen.inst).vars.as_deref() else {
+            return self.import(frozen, node, OWN_SLOT);
         };
-        let iv = self.table.instance(frozen.inst).vars.as_deref();
-        let Some(nested) = iv.and_then(|iv| iv.nested.get(&key)) else {
-            return self.frozen_extern(frozen, node, polarity);
-        };
-        let nested = Frozen {
-            ty: ext.ty.through_externs(),
-            inst: nested.inst,
-        };
-        self.canonicalize_frozen(&nested, polarity)
+        let next = self.slots.len() as u32;
+        let slot = *self.slots.entry(frozen.inst).or_insert(next);
+        let scheme = &frozen.ty.scheme;
+        let arena = frozen.ty.arena().clone();
+        // A predicate stays under its lambda: display reads it there.
+        let pred = matches!(arena[node], OutputTy::Pred(_));
+        let nested = !iv.nested.is_empty() && self.has_import(&arena, node);
+        if !pred && !nested && !self.materialized_under(frozen, node, iv) {
+            return self.import(frozen, node, slot);
+        }
+        let key = (frozen.inst, node, polarity);
+        if let Some(&done) = self.frozen_nodes.get(&key) {
+            return done;
+        }
+
+        let built = lang_ast::stack::with_stack(|| {
+            let walk = |this: &mut Self, child, polarity, binders: &mut Vec<SmolStr>| {
+                this.frozen_node(frozen, child, polarity, binders)
+            };
+            let out = match &arena[node] {
+                OutputTy::TyVar(var) => {
+                    return match self.materialized(iv, *var) {
+                        Some(id) => self.canonicalize_child(id, polarity),
+                        None => self.import(frozen, node, slot),
+                    };
+                }
+                OutputTy::Import(target, nested_slot) => {
+                    let key = Nested::of(node, *nested_slot);
+                    let Some(&inst) = iv.nested.get(&key) else {
+                        return self.import(frozen, node, slot);
+                    };
+                    let nested = Frozen {
+                        ty: target.through_imports(),
+                        inst,
+                    };
+                    return self.canonicalize_frozen(&nested, polarity);
+                }
+                OutputTy::Rec(name) if !binders.contains(name) => {
+                    return match scheme.rec_binder(name) {
+                        Some(binder) => walk(self, binder, polarity, binders),
+                        None => self.arena.intern(OutputTy::Top),
+                    };
+                }
+                OutputTy::Named(name, inner) => {
+                    binders.push(name.clone());
+                    let inner = walk(self, *inner, polarity, binders);
+                    binders.pop();
+                    OutputTy::Named(name.clone(), inner)
+                }
+                OutputTy::Lambda { param, body } => OutputTy::Lambda {
+                    param: walk(self, *param, polarity.flip(), binders),
+                    body: walk(self, *body, polarity, binders),
+                },
+                OutputTy::Neg(inner) => OutputTy::Neg(walk(self, *inner, polarity.flip(), binders)),
+                OutputTy::AttrSet(attr) => {
+                    let mut attr = attr.clone();
+                    for field in attr.fields.values_mut() {
+                        *field = walk(self, *field, polarity, binders);
+                    }
+                    attr.dyn_ty = attr.dyn_ty.map(|d| walk(self, d, polarity, binders));
+                    // A default flows into its field: flipped like a param.
+                    attr.extras = attr
+                        .extras
+                        .map(|&d| walk(self, d, polarity.flip(), binders));
+                    OutputTy::AttrSet(attr)
+                }
+                // Flattened and deduplicated: a bound var may bring a
+                // member the import has too.
+                OutputTy::Union(members) | OutputTy::Intersection(members) => {
+                    let members = members
+                        .iter()
+                        .map(|&m| {
+                            let m = walk(self, m, polarity, binders);
+                            self.arena[m].clone()
+                        })
+                        .collect();
+                    let union = matches!(arena[node], OutputTy::Union(_));
+                    let mut members = match union {
+                        true => flatten_union(&self.arena, members),
+                        false => flatten_intersection(&self.arena, members),
+                    };
+                    if members.len() == 1 {
+                        return self.arena.intern(members.pop().unwrap());
+                    }
+                    let members = members.into_iter().map(|m| self.arena.intern(m)).collect();
+                    match union {
+                        true => OutputTy::Union(members),
+                        false => OutputTy::Intersection(members),
+                    }
+                }
+                other => other.map_children(&mut |child| walk(self, child, polarity, binders)),
+            };
+            self.arena.intern(out)
+        });
+        // Under a recursive alias being rebuilt, a node may depend on it.
+        if binders.is_empty() {
+            self.frozen_nodes.insert(key, built);
+        }
+        built
     }
 
-    fn has_extern(&mut self, arena: &Arc<TypeArena>, node: TyRef) -> bool {
+    /// Whether a variable under `node` is materialized in `iv`.
+    fn materialized_under(&self, frozen: &Frozen, node: TyRef, iv: &InstanceVars) -> bool {
+        let vars = frozen.ty.scheme.occurrences(node);
+        if vars.len() <= iv.vars.len() {
+            return vars
+                .iter()
+                .any(|(var, _)| self.materialized(iv, *var).is_some());
+        }
+        iv.vars.keys().any(|var| {
+            vars.binary_search_by_key(var, |&(v, _)| v).is_ok()
+                && self.materialized(iv, *var).is_some()
+        })
+    }
+
+    /// What var `var` of `iv` stands for here, if materialized. Mapper
+    /// locals are fresh per field: not the instance's.
+    fn materialized(&self, iv: &InstanceVars, var: u32) -> Option<TyId> {
+        let &id = iv.vars.get(&var)?;
+        match self.table.get(id) {
+            TypeEntry::Concrete(Ty::TyVar(_)) => None,
+            _ => Some(id),
+        }
+    }
+
+    /// `node` of `frozen`'s scheme, in `slot`: leaves copied, so they
+    /// simplify with local ones (`string | string`), the rest referenced.
+    fn import(&mut self, frozen: &Frozen, node: TyRef, slot: u32) -> TyRef {
+        let ty = match &frozen.ty.arena()[node] {
+            leaf @ (OutputTy::Primitive(_)
+            | OutputTy::StrLit(_)
+            | OutputTy::Top
+            | OutputTy::Bottom) => leaf.clone(),
+            _ => OutputTy::Import(frozen.ty.at(node), slot),
+        };
+        self.arena.intern(ty)
+    }
+
+    fn has_import(&mut self, arena: &Arc<TypeArena>, node: TyRef) -> bool {
         let key = (Arc::as_ptr(arena), node);
-        if let Some(&done) = self.has_extern.get(&key) {
+        if let Some(&done) = self.has_import.get(&key) {
             return done;
         }
         let found = lang_ast::stack::with_stack(|| match &arena[node] {
-            OutputTy::Extern(_) => true,
+            OutputTy::Import(..) => true,
             ty => {
                 let mut children = SmallVec::<[TyRef; 4]>::new();
                 ty.for_each_child(&mut |child| children.push(child));
                 children
                     .into_iter()
-                    .any(|child| self.has_extern(arena, child))
+                    .any(|child| self.has_import(arena, child))
             }
         });
-        self.has_extern.insert(key, found);
+        self.has_import.insert(key, found);
         found
     }
 
@@ -2091,7 +2108,7 @@ fn flatten_composite(
     }
 
     // Hash dedup keeps this linear: a long list of records reaches here with
-    // one (often identical) member per element. An `Extern` hashes its
+    // one (often identical) member per element. An `Import` hashes its
     // scheme by address, not by the scheme's caches.
     #[allow(clippy::mutable_key_type)]
     let mut seen: FxHashSet<&OutputTy> = FxHashSet::default();

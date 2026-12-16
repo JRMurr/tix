@@ -8,7 +8,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
 use crate::arena::{node_key, scopes_in_scheme, NodeKey, Occurs};
-use crate::{ExternTy, OutputTy, OwnedTy, Substitutions, TyRef, TypeArena};
+use crate::{OutputTy, OwnedTy, Substitutions, TyRef, TypeArena, OWN_SLOT};
 // ==============================================================================
 // Scheme — a canonical exported type, compared by fingerprint
 // ==============================================================================
@@ -24,7 +24,7 @@ use crate::{ExternTy, OutputTy, OwnedTy, Substitutions, TyRef, TypeArena};
 /// sorted by structure, vars renumbered. [`Scheme::wrap`] keeps the type as
 /// given and canonicalizes only for a fingerprint, when asked.
 ///
-/// `Extern`s into other schemes (imports) are kept, not copied, and are var
+/// `Import`s of other schemes are kept, not copied, and are var
 /// scopes of their own: inference instantiates them fresh at each use.
 pub struct Scheme {
     ty: OwnedTy,
@@ -49,10 +49,10 @@ fn free_recs(
     if let Some(done) = free.get(&ty) {
         return done.clone();
     }
-    // Externs are other schemes: their back-edges are their own.
+    // Imports are other schemes: their back-edges are their own.
     let names: Vec<SmolStr> = crate::stack::with_stack(|| match &arena[ty] {
         OutputTy::Rec(name) => vec![name.clone()],
-        OutputTy::Extern(_) => Vec::new(),
+        OutputTy::Import(..) => Vec::new(),
         OutputTy::Named(name, inner) => {
             // `Named(n, Rec(n))` stands for nothing: not a binder.
             let degenerate = matches!(&arena[*inner], OutputTy::Rec(rec) if rec == name);
@@ -165,9 +165,7 @@ impl Scheme {
     }
 
     /// The vars under `ty`, sorted, with where they occur relative to it.
-    /// An `Extern`'s args count at both polarities: their side is
-    /// relative to the arena's root, not to `ty`. A `Map`'s key and field
-    /// vars are bound by it: not listed.
+    /// A `Map`'s key and field vars are bound by it: not listed.
     pub fn occurrences(&self, ty: TyRef) -> Occurrences {
         let arena = &*self.ty.arena;
         let mut cache = self.occurrences.lock().unwrap_or_else(|e| e.into_inner());
@@ -201,13 +199,6 @@ impl Scheme {
                 OutputTy::Map { src, mapper, .. } => {
                     locals.extend(arena.mapper_params(*mapper));
                     stack.extend([(*src, positive), (*mapper, positive)]);
-                }
-                OutputTy::Extern(ext) => {
-                    for arg in ext.args.iter() {
-                        for side in [arg.pos, arg.neg] {
-                            stack.extend([(side, true), (side, false)]);
-                        }
-                    }
                 }
                 node => node.for_each_child(&mut |child| stack.push((child, positive))),
             }
@@ -254,14 +245,11 @@ impl SchemeRef {
         OwnedTy::new(Arc::clone(self.arena()), self.node)
     }
 
-    /// The node `Extern`s without args stand for.
-    pub fn through_externs(&self) -> Self {
+    /// The node `Import`s stand for.
+    pub fn through_imports(&self) -> Self {
         let mut current = self;
-        while let OutputTy::Extern(ext) = current.get() {
-            if !ext.args.is_empty() {
-                break;
-            }
-            current = &ext.ty;
+        while let OutputTy::Import(target, _) = current.get() {
+            current = target;
         }
         current.clone()
     }
@@ -318,7 +306,7 @@ impl Ord for SchemeRef {
 
 /// `ty` with set-op members sorted and vars numbered canonically.
 fn canonical(ty: &OwnedTy) -> OwnedTy {
-    let ty = ty.through_externs();
+    let ty = ty.through_imports();
     let mut current = canonical_round(&ty, SetOpOrder::Shape);
 
     // Members tied on shape differ only in vars; now that vars are
@@ -390,9 +378,8 @@ impl Hasher128 {
 }
 
 /// Merkle hash of `ty`: tag, payload and child fingerprints. Vars hash by
-/// index. An `Extern` that [`scopes_in_scheme`] hashes its target, slot and
-/// args; other `Extern`s are transparent. Memoized per node; arena
-/// graphs are DAGs.
+/// index. An `Import` that [`scopes_in_scheme`] hashes its target and slot;
+/// other `Import`s are transparent. Memoized per node; arena graphs are DAGs.
 fn fingerprint(arena: &TypeArena, ty: TyRef, memo: &mut FxHashMap<NodeKey, u128>) -> u128 {
     let key = node_key(arena, ty);
     if let Some(&done) = memo.get(&key) {
@@ -400,9 +387,9 @@ fn fingerprint(arena: &TypeArena, ty: TyRef, memo: &mut FxHashMap<NodeKey, u128>
     }
 
     let node = &arena[ty];
-    if let OutputTy::Extern(ext) = node {
-        if !scopes_in_scheme(ext) {
-            let result = fingerprint(ext.ty.arena(), ext.ty.node, memo);
+    if let OutputTy::Import(target, slot) = node {
+        if !scopes_in_scheme(target, *slot) {
+            let result = fingerprint(target.arena(), target.node, memo);
             memo.insert(key, result);
             return result;
         }
@@ -425,19 +412,18 @@ fn fingerprint(arena: &TypeArena, ty: TyRef, memo: &mut FxHashMap<NodeKey, u128>
         OutputTy::Union(members) | OutputTy::Intersection(members) => hasher.add(members.len()),
         OutputTy::Map { mods, .. } => hasher.add(mods),
         OutputTy::KeyOp(op) => hasher.add(op.key_set()),
-        OutputTy::Extern(ext) => {
+        OutputTy::Import(target, slot) => {
             // A canonical scheme's node indices are canonical too.
-            if ext.ty.scheme.is_canonical() {
-                hasher.add(ext.ty.scheme.fingerprint());
-                hasher.add(ext.ty.node);
+            if target.scheme.is_canonical() {
+                hasher.add(target.scheme.fingerprint());
+                hasher.add(target.node);
             } else {
-                let target = ext.ty.arena();
+                let arena = target.arena();
                 hasher.add(crate::stack::with_stack(|| {
-                    fingerprint(target, ext.ty.node, memo)
+                    fingerprint(arena, target.node, memo)
                 }));
             }
-            hasher.add(ext.slot);
-            ext.args.iter().for_each(|arg| hasher.add(arg.var));
+            hasher.add(slot);
         }
         _ => {}
     }
@@ -472,7 +458,7 @@ fn canonical_round(ty: &OwnedTy, order: SetOpOrder) -> OwnedTy {
     OwnedTy::new(Arc::new(arena), root)
 }
 
-/// Number `Extern` slots by first appearance from 0.
+/// Number `Import` slots by first appearance from 0.
 fn renumber_slots(arena: &mut TypeArena, root: TyRef) -> TyRef {
     let mut slots = FxHashMap::default();
     first_slots(arena, root, &mut slots, &mut FxHashSet::default());
@@ -492,10 +478,10 @@ fn first_slots(
         return;
     }
     let node = &arena[ty];
-    if let OutputTy::Extern(ext) = node {
-        if ext.slot != ExternTy::OWN_SLOT {
+    if let OutputTy::Import(_, slot) = node {
+        if *slot != OWN_SLOT {
             let next = slots.len() as u32;
-            slots.entry(ext.slot).or_insert(next);
+            slots.entry(*slot).or_insert(next);
         }
     }
     node.for_each_child(&mut |child| {
@@ -515,9 +501,9 @@ fn renumber_slots_inner(
     let mut node = arena[ty].clone().map_children(&mut |child| {
         crate::stack::with_stack(|| renumber_slots_inner(arena, child, slots, cache))
     });
-    if let OutputTy::Extern(ext) = &mut node {
-        if let Some(&slot) = slots.get(&ext.slot) {
-            ext.slot = slot;
+    if let OutputTy::Import(_, slot) = &mut node {
+        if let Some(&new) = slots.get(slot) {
+            *slot = new;
         }
     }
     let result = arena.intern(node);
@@ -526,7 +512,7 @@ fn renumber_slots_inner(
 }
 
 /// Number vars by first appearance from 0. Unlike
-/// [`TypeArena::normalize_vars`], vars inside `Extern`s are not counted:
+/// [`TypeArena::normalize_vars`], vars inside `Import`s are not counted:
 /// kept imports have their own.
 fn renumber_vars(arena: &mut TypeArena, root: TyRef) -> TyRef {
     let mut vars = Vec::new();
@@ -543,7 +529,7 @@ fn renumber_vars(arena: &mut TypeArena, root: TyRef) -> TyRef {
     arena.normalize_inner_cached(root, &subs, &mut FxHashMap::default())
 }
 
-/// Copy `ty` into `target`, inlining non-signature `Extern`s and sorting set-op members
+/// Copy `ty` into `target`, inlining non-signature `Import`s and sorting set-op members
 /// by `order`. Duplicate members are dropped (`a | a` is `a`). Children are
 /// rebuilt first, so nested set ops are already sorted when their parent's
 /// members are keyed.
@@ -576,7 +562,7 @@ struct CanonState<'a> {
     colors: Option<VarColors>,
     copied: FxHashMap<NodeKey, TyRef>,
     shape: FxHashMap<NodeKey, u64>,
-    /// Memos over `target`, whose only `Extern`s are into signatures.
+    /// Memos over `target`, whose only `Import`s are into signatures.
     var_orders: FxHashMap<TyRef, Arc<[u32]>>,
     by_index: FxHashMap<NodeKey, u64>,
 }
@@ -589,8 +575,8 @@ impl CanonState<'_> {
         }
 
         let result = match &source[ty] {
-            OutputTy::Extern(ext) if !scopes_in_scheme(ext) => {
-                self.copy(ext.ty.arena(), ext.ty.node)
+            OutputTy::Import(target, slot) if !scopes_in_scheme(target, *slot) => {
+                self.copy(target.arena(), target.node)
             }
             node => {
                 let new_node = node.clone().map_children(&mut |child| {
@@ -657,7 +643,7 @@ impl CanonState<'_> {
 }
 
 /// Append `ty`'s vars not yet in `vars`, in first-appearance preorder,
-/// skipping `Extern`s. Linear: a revisited node's vars are already in, and
+/// skipping `Import`s. Linear: a revisited node's vars are already in, and
 /// hash-consing gives each var one node.
 fn first_vars(arena: &TypeArena, ty: TyRef, vars: &mut Vec<u32>, visited: &mut FxHashSet<TyRef>) {
     if !visited.insert(ty) {
@@ -675,7 +661,7 @@ fn first_vars(arena: &TypeArena, ty: TyRef, vars: &mut Vec<u32>, visited: &mut F
 /// Distinct var indices of `ty` in first-appearance preorder, the order
 /// var numbering follows. Memoized per node: exported types share subterms
 /// heavily, and walking them as trees is exponential in nesting depth.
-/// `Extern`s are leaves: their vars are their own.
+/// `Import`s are leaves: their vars are their own.
 fn var_order(arena: &TypeArena, ty: TyRef, memo: &mut FxHashMap<TyRef, Arc<[u32]>>) -> Arc<[u32]> {
     if let Some(order) = memo.get(&ty) {
         return Arc::clone(order);
@@ -729,7 +715,7 @@ fn var_colors(arena: &TypeArena, root: TyRef) -> VarColors {
 
 /// The type as a graph for [`var_colors`]: a node per var (by index) and per
 /// distinct subterm, set-op members unordered, so `a | b` and `b | a` are one
-/// node. Non-signature `Extern`s are transparent; signature ones are leaves.
+/// node. Non-signature `Import`s are transparent; signature ones are leaves.
 #[derive(Default)]
 struct ColorGraph {
     labels: Vec<u64>,
@@ -756,8 +742,8 @@ impl ColorGraph {
 
         let node = &arena[ty];
         let id = match node {
-            OutputTy::Extern(ext) if !scopes_in_scheme(ext) => {
-                self.node(ext.ty.arena(), ext.ty.node)
+            OutputTy::Import(target, slot) if !scopes_in_scheme(target, *slot) => {
+                self.node(target.arena(), target.node)
             }
             OutputTy::TyVar(var) => match self.vars.get(var) {
                 Some(&id) => id,
@@ -872,7 +858,7 @@ fn count_classes(colors: &[u64]) -> usize {
 }
 
 /// A node's kind and payload for [`ColorGraph`], without its children and
-/// blind to var indices. Signature `Extern`s (imports) are all alike: hashing
+/// blind to var indices. Signature `Import`s are all alike: hashing
 /// their targets would cost a walk of every import per signature.
 fn node_label(node: &OutputTy) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -934,12 +920,6 @@ fn edges(node: &OutputTy) -> Vec<(u64, TyRef)> {
                 edges.push((label(&|h| i.hash(h)), arg));
             }
         }
-        OutputTy::Extern(ext) => {
-            for arg in ext.args.iter() {
-                edges.push((label(&|h| (arg.var, 0u8).hash(h)), arg.pos));
-                edges.push((label(&|h| (arg.var, 1u8).hash(h)), arg.neg));
-            }
-        }
         _ => {
             let unlabeled = label(&|_| {});
             node.for_each_child(&mut |child| edges.push((unlabeled, child)));
@@ -948,11 +928,11 @@ fn edges(node: &OutputTy) -> Vec<(u64, TyRef)> {
     edges
 }
 
-/// Structural hash, for sorting set-op members. An `Extern` that
+/// Structural hash, for sorting set-op members. An `Import` that
 /// [`scopes_in_scheme`] hashes its tag and its target by index (its vars are its own),
-/// other `Extern`s are transparent; everything else hashes its tag, payload
+/// other `Import`s are transparent; everything else hashes its tag, payload
 /// and child hashes. Arena graphs are DAGs (children are
-/// interned before parents, and `Extern` only points at finished arenas), so
+/// interned before parents, and `Import` only points at finished arenas), so
 /// memoizing per node bounds the work without needing cycle handling. `memo`
 /// must only ever be used with one `vars` mode.
 fn structural_hash(
@@ -971,17 +951,16 @@ fn structural_hash(
     let node = &arena[ty];
     let mut hasher = rustc_hash::FxHasher::default();
     std::mem::discriminant(node).hash(&mut hasher);
-    if let OutputTy::Extern(ext) = node {
-        if !scopes_in_scheme(ext) {
-            let result = structural_hash(ext.ty.arena(), ext.ty.node, vars, memo);
+    if let OutputTy::Import(target, slot) = node {
+        if !scopes_in_scheme(target, *slot) {
+            let result = structural_hash(target.arena(), target.node, vars, memo);
             memo.insert(key, result);
             return result;
         }
-        structural_hash(ext.ty.arena(), ext.ty.node, VarHash::ByIndex, memo).hash(&mut hasher);
+        structural_hash(target.arena(), target.node, VarHash::ByIndex, memo).hash(&mut hasher);
         if let VarHash::ByIndex = vars {
-            ext.slot.hash(&mut hasher);
+            slot.hash(&mut hasher);
         }
-        ext.args.iter().for_each(|arg| arg.var.hash(&mut hasher));
     }
 
     match node {

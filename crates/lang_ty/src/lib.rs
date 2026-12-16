@@ -15,8 +15,7 @@ pub mod hegel_gen;
 pub mod raw_ty;
 
 pub use arc_ty::{
-    quote_str_lit, DisplayConfig, ExternArg, ExternTy, OutputTy, Substitutions, TyRef,
-    PRED_ANON_SUBJECT,
+    quote_str_lit, DisplayConfig, OutputTy, Substitutions, TyRef, OWN_SLOT, PRED_ANON_SUBJECT,
 };
 pub use arena::{
     import_from_arena, import_node_from_arena, Occurs, OwnedTy, TypeArena, TypeDisplay,

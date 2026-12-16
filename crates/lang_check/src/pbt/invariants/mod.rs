@@ -56,7 +56,7 @@ fn signature_ty(src: &str) -> Option<OwnedTy> {
     extract_file_signature(&result, entry).map(|sig| sig.scheme.ty().clone())
 }
 
-/// Whether any node under `root` (inside `Extern`s too) satisfies `pred`.
+/// Whether any node under `root` (inside `Import`s too) satisfies `pred`.
 fn any_node(arena: &TypeArena, root: TyRef, pred: &impl Fn(&TypeArena, &OutputTy) -> bool) -> bool {
     let mut seen = HashSet::default();
     let mut stack = vec![root];
@@ -65,8 +65,8 @@ fn any_node(arena: &TypeArena, root: TyRef, pred: &impl Fn(&TypeArena, &OutputTy
             continue;
         }
         let node = &arena[ty];
-        if let OutputTy::Extern(ext) = node {
-            if any_node(ext.ty.arena(), ext.ty.node, pred) {
+        if let OutputTy::Import(target, _) = node {
+            if any_node(target.arena(), target.node, pred) {
                 return true;
             }
         }
@@ -103,9 +103,9 @@ fn has_shown_default(arena: &TypeArena, root: TyRef) -> bool {
     })
 }
 
-/// `ty` with every `Extern` copied in.
-fn inline_externs(ty: &OwnedTy) -> OwnedTy {
-    ty.inline_externs()
+/// `ty` with every `Import` copied in.
+fn inline_imports(ty: &OwnedTy) -> OwnedTy {
+    ty.inline_imports()
 }
 
 /// Scheme with union/intersection members flattened and deduplicated, so

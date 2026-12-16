@@ -6,7 +6,7 @@ cbc6ee1607ad0315  ignore.nix.json
 246d1ad98c775ccd  import/barrel.nix.json
 ea0f279cfb50d08e  import/default.nix.json
 64ab20a7798dd76e  import/lib.nix.json
-a7f06e331c741129  import/main.nix.json
+aeacb8fdf5114a49  import/main.nix.json
 6d9007187b74bbbb  import/other.nix.json
 d73f153f86c4ca28  inherit_from.nix.json
 270fedea940a3245  jump.nix.json
@@ -18,8 +18,8 @@ aa937d7206bce44c  merge.nix.json
 1b67e13a6abda73a  nixos_fixture/common/programs.nix.json
 685be04454475719  nixos_fixture/home/shell.nix.json
 ba5f26b40f10ac23  nixos_fixture/hosts/desktop/gaming.nix.json
-a1c46f60adaf1b2d  nixos_inline.nix.json
-55640d2ce57cb233  nixos_module.nix.json
+6133905267cb3bba  nixos_inline.nix.json
+b8603b28194e982c  nixos_module.nix.json
 a18b6fb6218f7553  nocheck.nix.json
 3730e0be321676e0  null.nix.json
 7f0893247810688e  null_default.nix.json
@@ -48,5 +48,5 @@ ab7c169dc6ea81f0  stubs_test.nix.json
 986e5857d0f767e7  type_imports/operators.nix.json
 cd406b21eb97927e  type_imports/package.nix.json
 8d2e7499bf949e0d  type_imports/scope.nix.json
-a34a689fed6c7d30  type_imports/typeof_import.nix.json
+ef099d8eb6aebcfb  type_imports/typeof_import.nix.json
 cbc40a06d56e27fe  union_if_else.nix.json
