@@ -216,7 +216,6 @@ fn assert_source_roundtrips(src: &str) {
 }
 
 #[test]
-#[ignore = "`uri` prints as a keyword the grammar reads as a type variable"]
 fn uri_roundtrips() {
     assert_source_roundtrips("{ u = http://example.com; }");
 }

@@ -87,7 +87,7 @@ Casing matters: lowercase names like `a` and `b` are generic type variables (imp
 
 | Syntax | Meaning |
 |--------|---------|
-| `int`, `string`, `bool`, `float`, `path`, `null` | Primitives |
+| `int`, `string`, `bool`, `float`, `path`, `uri`, `null` | Primitives (`uri` is a bare URL literal like `http://example.com`) |
 | `"circle"` | [Literal string](./type-system.md#literal-types): only that string. Escape `"` and `\` with `\` |
 | `Int`, `String`, `Bool`, `Float`, `Path`, `Null` | Uppercase aliases (same as lowercase) |
 | `a`, `b` (lowercase) | Generic type variables |

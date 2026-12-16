@@ -164,14 +164,15 @@ pub fn shuffle_set_ops(tc: &TestCase, ty: &mut RawTy) {
 // Printable types: the fragment the type printer and the annotation grammar share
 // ------------------------------------------------------------------------------
 
-/// Primitives with a keyword in the annotation grammar (no `Uri`).
-pub const KEYWORD_PRIMS: [PrimitiveTy; 7] = [
+/// Primitives with a keyword in the annotation grammar.
+pub const KEYWORD_PRIMS: [PrimitiveTy; 8] = [
     PrimitiveTy::Null,
     PrimitiveTy::Bool,
     PrimitiveTy::Int,
     PrimitiveTy::Float,
     PrimitiveTy::String,
     PrimitiveTy::Path,
+    PrimitiveTy::Uri,
     PrimitiveTy::Number,
 ];
 
@@ -281,7 +282,7 @@ fn key_op_ty(tc: &TestCase, depth: u32) -> RawTy {
 /// Types the printer emits and the annotation grammar reads back: like
 /// `raw_tys`, plus predicates (as lambda bodies only), `Map`/`Partial`/
 /// `Required` and key operators; negation only on atoms; no `Named` (it
-/// prints as the bare alias name) and no `Uri` (no keyword).
+/// prints as the bare alias name).
 #[hegel::composite]
 pub fn printable_raw_tys(tc: &TestCase, depth: u32) -> RawTy {
     // Leaf weights: 6 prim / 2 tyvar / 1 top / 1 bottom / 1 literal string.
