@@ -10974,6 +10974,16 @@ fn referenced_default_stays_polymorphic() {
     );
 }
 
+/// A variable `or` default flows into the result.
+#[test]
+fn select_or_var_default() {
+    let ty = get_inferred_root(r#"let f = x: y: x.a or y; in f { a = 1; } "s""#);
+    assert_eq!(ty.to_string(), "int | string");
+
+    let ty = get_inferred_root(r#"let f = x: x.a or x.b; in f { b = "s"; }"#);
+    assert_eq!(ty.to_string(), "string");
+}
+
 /// `args.meta or { }`: the `or` default is not the field's declared type.
 #[test]
 fn select_or_default_stays_polymorphic() {

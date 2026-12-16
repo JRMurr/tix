@@ -1320,6 +1320,8 @@ impl<'db> CheckCtx<'db> {
     /// Types allocated while inferring `d` are marked directly. Types it
     /// only references (`{ x ? empty }`, cached primitives) are shared with
     /// other uses, so the returned var gets marked shallow copies instead.
+    /// Variables without lower bounds (`x: y: x.a or y`) flow in as they
+    /// are: they hold nothing to mark yet.
     fn infer_default(&mut self, e: ExprId) -> Result<TyId, LocatedError> {
         let start = self.types.storage.len();
 
@@ -1338,7 +1340,11 @@ impl<'db> CheckCtx<'db> {
         }
 
         let source = self.new_var();
-        for lower in self.concrete_lower_closure(default_ty) {
+        let (concrete, open) = self.lower_closure(default_ty);
+        for var in open {
+            self.constrain_at(var, source)?;
+        }
+        for lower in concrete {
             let marked = if self.types.storage.is_default_value(lower) {
                 lower
             } else {
@@ -1355,11 +1361,13 @@ impl<'db> CheckCtx<'db> {
     }
 
     /// Concrete types reachable from `ty` through variable lower bounds
-    /// (`ty` itself if concrete).
-    fn concrete_lower_closure(&self, ty: TyId) -> Vec<TyId> {
+    /// (`ty` itself if concrete), and the reached variables that have no
+    /// lower bounds.
+    fn lower_closure(&self, ty: TyId) -> (Vec<TyId>, Vec<TyId>) {
         let mut seen = FxHashSet::default();
         let mut stack = vec![ty];
         let mut concrete = Vec::new();
+        let mut open = Vec::new();
 
         while let Some(id) = stack.pop() {
             if !seen.insert(id) {
@@ -1370,10 +1378,15 @@ impl<'db> CheckCtx<'db> {
                 concrete.push(id);
                 continue;
             };
+
+            if var.lower_bounds.is_empty() {
+                open.push(id);
+                continue;
+            }
             stack.extend(var.lower_bounds.iter().copied());
         }
 
-        concrete
+        (concrete, open)
     }
 
     /// Count the number of visible nested lambda parameters in an expression.
