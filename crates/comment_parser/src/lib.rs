@@ -10,6 +10,7 @@ mod type_expr_collect;
 pub use doc::{is_inline_alias, parse_doc, DocAnnotations, DocError};
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -652,12 +653,20 @@ impl ParsedTy {
     where
         F: Fn(&str) -> Option<&'a ParsedTy>,
     {
-        self.contains_resolving(lookup, &|ty| matches!(ty, ParsedTy::Union(_)), 0)
+        let is_union = |ty: &ParsedTy| matches!(ty, ParsedTy::Union(_));
+        self.contains_resolving(lookup, &is_union, &mut HashSet::new(), 0)
     }
 
     /// Whether some node matches `target`, expanding aliases. A predicate's
-    /// asserted type is not searched. Depth-guarded against cyclic aliases.
-    fn contains_resolving<'a, F, T>(&self, lookup: &F, target: &T, depth: usize) -> bool
+    /// asserted type is not searched. Each alias reference or application is
+    /// expanded once (`seen`): its body is the same every time.
+    fn contains_resolving<'a, F, T>(
+        &self,
+        lookup: &F,
+        target: &T,
+        seen: &mut HashSet<ParsedTy>,
+        depth: usize,
+    ) -> bool
     where
         F: Fn(&str) -> Option<&'a ParsedTy>,
         T: Fn(&ParsedTy) -> bool,
@@ -669,17 +678,26 @@ impl ParsedTy {
             return true;
         }
 
-        let search = |ty: &ParsedTyRef| ty.0.contains_resolving(lookup, target, depth);
+        let is_alias = matches!(
+            self,
+            ParsedTy::TyVar(TypeVarValue::Reference(_)) | ParsedTy::App { .. }
+        );
+        if is_alias && !seen.insert(self.clone()) {
+            return false;
+        }
+        if let ParsedTy::TyVar(TypeVarValue::Reference(name)) = self {
+            return lookup(name)
+                .is_some_and(|body| body.contains_resolving(lookup, target, seen, depth + 1));
+        }
+        if let Some(expanded) = self.expand_app(lookup) {
+            return expanded.contains_resolving(lookup, target, seen, depth + 1);
+        }
+
+        let mut search = |ty: &ParsedTyRef| ty.0.contains_resolving(lookup, target, seen, depth);
         match self {
-            ParsedTy::TyVar(TypeVarValue::Reference(name)) => {
-                lookup(name).is_some_and(|body| body.contains_resolving(lookup, target, depth + 1))
-            }
-            ParsedTy::App { args, .. } => match self.expand_app(lookup) {
-                Some(expanded) => expanded.contains_resolving(lookup, target, depth + 1),
-                None => args.iter().any(search),
-            },
+            ParsedTy::App { args, .. } => args.iter().any(search),
             ParsedTy::Abs { body, .. } => search(body),
-            ParsedTy::TyVar(TypeVarValue::Generic(_))
+            ParsedTy::TyVar(_)
             | ParsedTy::Primitive(_)
             | ParsedTy::StrLit(_)
             | ParsedTy::Top
@@ -697,7 +715,7 @@ impl ParsedTy {
             ParsedTy::Map { src, mapper, .. } => search(src) || search(mapper),
             ParsedTy::KeyOp(op) => op.args().any(search),
             ParsedTy::AttrSet(attr) => {
-                attr.fields.values().any(search) || attr.dyn_ty.as_ref().is_some_and(search)
+                attr.fields.values().any(&mut search) || attr.dyn_ty.as_ref().is_some_and(search)
             }
             ParsedTy::Union(members) | ParsedTy::Intersection(members) => {
                 members.iter().any(search)
@@ -823,6 +841,47 @@ macro_rules! known_ty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn alias_bodies(src: &str) -> Vec<(SmolStr, ParsedTy)> {
+        let file = parse_tix_file(src).expect("parses");
+        file.declarations
+            .into_iter()
+            .filter_map(|decl| match decl {
+                TixDeclaration::TypeAlias { name, body, .. } => Some((name, body)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `(contains_union_resolving(Root), alias lookups made)`.
+    fn union_search(src: &str) -> (bool, usize) {
+        let aliases = alias_bodies(src);
+        let lookups = std::cell::Cell::new(0);
+        let lookup = |name: &str| {
+            lookups.set(lookups.get() + 1);
+            aliases
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, body)| body)
+        };
+        let root = &aliases.iter().find(|(n, _)| n == "Root").expect("Root").1;
+        (root.contains_union_resolving(&lookup), lookups.get())
+    }
+
+    #[test]
+    fn union_search_expands_each_alias_once() {
+        let (found, lookups) =
+            union_search("type Root = { children: [Root], parent: Root, next: Root, value: int };");
+        assert!(!found);
+        assert!(lookups <= 3, "{lookups} lookups");
+
+        let (found, lookups) = union_search(
+            "type Root = { left: Root, right: Root, leaf: Leaf };
+             type Leaf = { up: Root, value: int | null };",
+        );
+        assert!(found);
+        assert!(lookups <= 4, "{lookups} lookups");
+    }
 
     #[test]
     fn context_annotation_valid() {

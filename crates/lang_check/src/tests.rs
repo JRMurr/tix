@@ -8857,6 +8857,23 @@ fn recursive_alias_from_tix_stub() {
     assert_eq!(ty, expected_ty!(Int));
 }
 
+/// Annotation checks used to expand each self-reference again, exponential
+/// in the number of references.
+#[test]
+fn recursive_alias_many_self_refs_finishes() {
+    let registry = registry_from_tix(
+        "type Node = { children: [Node], parent: Node, next: Node, prev: Node, value: int };",
+    );
+    let src = indoc! {r#"
+        let
+          # type: f :: Node -> int
+          f = n: n.value;
+        in f
+    "#};
+    let (_, inference) = check_str_with_aliases(src, &registry);
+    assert!(inference.is_ok(), "got: {:?}", inference.err());
+}
+
 #[test]
 fn recursive_alias_cross_file_import() {
     let registry =
