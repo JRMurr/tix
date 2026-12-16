@@ -581,7 +581,7 @@ impl CheckCtx<'_> {
             let interned = self.intern_fresh_ty(ty.clone());
             let storage = &self.types.storage;
             let (mut arena, root) =
-                crate::collect::canonicalize_standalone(storage, interned, Polarity::Positive);
+                crate::collect::canonicalize_declared(storage, interned, Polarity::Positive);
             // Name vars from `a`, not by this file's storage ids: the frozen
             // type is cached and shown to every file using the context.
             // Renaming copies the nodes on the way to each var: drop the

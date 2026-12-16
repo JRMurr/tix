@@ -1694,6 +1694,27 @@ fn canonicalize_two_pass(
     (arena, ty)
 }
 
+/// `canonicalize_standalone` for a declared type other files instantiate:
+/// exact, so a narrowing keeps its var (`filter`'s `[a & t]`).
+pub(crate) fn canonicalize_declared(
+    table: &TypeStorage,
+    ty_id: TyId,
+    polarity: Polarity,
+) -> (SArena, SRef) {
+    let equiv = EquivDsu::from_storage(table);
+    let (arena, ty, _) = canonicalize_two_pass_with(
+        table,
+        ty_id,
+        polarity,
+        None,
+        None,
+        ValueLits::Exact,
+        CanonMode::Export,
+        equiv,
+    );
+    (arena, ty)
+}
+
 /// `canonicalize_standalone` reusing `equiv` across calls while inference
 /// still grows `table`: a fresh DSU per call is O(storage), quadratic over
 /// many names.
