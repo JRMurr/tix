@@ -32,11 +32,12 @@ fn child_of(parent: &OwnedTy, child: TyRef) -> OwnedTy {
     ty_at(&parent.arena, child)
 }
 
-/// The structural type under any `Named` and `Extern` wrappers.
+/// The structural type under any `Named` and `Extern` wrappers. An
+/// `Extern`'s args are dropped: its variables show unsubstituted.
 pub(crate) fn structural(ty: &OwnedTy) -> OwnedTy {
-    let mut ty = ty.through_externs();
+    let mut ty = ty.through_all_externs();
     while let OutputTy::Named(_, inner) = ty.get() {
-        ty = child_of(&ty, *inner).through_externs();
+        ty = child_of(&ty, *inner).through_all_externs();
     }
     ty
 }
@@ -99,9 +100,9 @@ pub(crate) fn display_binding(
     scratch: &mut DisplayScratch,
 ) -> String {
     // An `Extern` root stands for a node of a frozen arena.
-    let src = ty_at(arena, ty).through_externs();
+    let src = ty_at(arena, ty).through_externs().inline_scoped();
     if matches!(names, VarNames::Keep) || !src.arena.needs_var_normalization(src.root) {
-        return arena.display_truncated(ty, dc);
+        return src.arena.display_truncated(src.root, dc);
     }
 
     let key = (Arc::as_ptr(&src.arena), src.root);
@@ -299,7 +300,7 @@ pub(crate) fn collect_parent_attrpath_context(attrset_node: &rnix::ast::AttrSet)
 /// Extract attrset fields from a type, unwrapping Named, Intersection, and Union
 /// wrappers as appropriate.
 pub(crate) fn collect_attrset_fields(ty: &OwnedTy) -> BTreeMap<SmolStr, OwnedTy> {
-    let ty = ty.through_externs();
+    let ty = ty.through_all_externs();
     match ty.get() {
         OutputTy::AttrSet(attr) => attr
             .fields
@@ -343,7 +344,7 @@ pub(crate) fn collect_attrset_fields(ty: &OwnedTy) -> BTreeMap<SmolStr, OwnedTy>
 
 /// Extract the parameter type from a function type.
 pub(crate) fn extract_lambda_param(ty: &OwnedTy) -> Option<OwnedTy> {
-    let ty = ty.through_externs();
+    let ty = ty.through_all_externs();
     match ty.get() {
         OutputTy::Lambda { param, .. } => Some(child_of(&ty, *param)),
         OutputTy::Named(_, inner) => extract_lambda_param(&child_of(&ty, *inner)),
@@ -361,7 +362,7 @@ pub(crate) fn extract_lambda_param(ty: &OwnedTy) -> Option<OwnedTy> {
 /// Extract the element type from a list type, unwrapping Named and
 /// Union/Intersection wrappers as needed.
 pub(crate) fn extract_list_element_ty(ty: &OwnedTy) -> Option<OwnedTy> {
-    let ty = ty.through_externs();
+    let ty = ty.through_all_externs();
     match ty.get() {
         OutputTy::List(elem) => Some(child_of(&ty, *elem)),
         OutputTy::Named(_, inner) => extract_list_element_ty(&child_of(&ty, *inner)),
@@ -379,7 +380,7 @@ pub(crate) fn extract_list_element_ty(ty: &OwnedTy) -> Option<OwnedTy> {
 /// Used for expected-type completion where the user is constructing a value and
 /// can choose ANY variant of a union.
 pub(crate) fn collect_union_all_fields(ty: &OwnedTy) -> BTreeMap<SmolStr, OwnedTy> {
-    let ty = ty.through_externs();
+    let ty = ty.through_all_externs();
     match ty.get() {
         // Intersection merges too, so that a union inside gets the
         // all-variants treatment rather than falling through to
@@ -401,7 +402,7 @@ pub(crate) fn collect_union_all_fields(ty: &OwnedTy) -> BTreeMap<SmolStr, OwnedT
 /// The type's alias name, if it's a Named type. An applied alias
 /// (`Overridable(int)`) gives the alias's own name (`Overridable`).
 pub(crate) fn extract_alias_name(ty: &OwnedTy) -> Option<SmolStr> {
-    match ty.through_externs().get() {
+    match ty.through_all_externs().get() {
         OutputTy::Named(name, _) => Some(alias_base_name(name)),
         _ => None,
     }
@@ -616,7 +617,7 @@ mod tests {
 
         let mut arena = TypeArena::new();
         mk_string(&mut arena);
-        let ext = arena.intern(OutputTy::Extern(imported));
+        let ext = arena.intern(OutputTy::Extern(lang_ty::ExternTy::whole(imported)));
         let outer = mk_attrset(&mut arena, &[("a", ext)]);
         let node = arena[outer].clone();
         let ty = owned(arena, node);

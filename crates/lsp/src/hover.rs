@@ -130,9 +130,11 @@ pub fn hover(
                 // arena (O(subtree)) instead of cloning the whole shared arena.
                 // Skip entirely when no normalization is needed (common case).
                 // An `Extern` root stands for a node of a frozen arena.
-                let src = ty_at(&inference.arena, ty_ref).through_externs();
+                let src = ty_at(&inference.arena, ty_ref)
+                    .through_externs()
+                    .inline_scoped();
                 let ty_str = if !is_param_ref && !src.arena.needs_var_normalization(src.root) {
-                    inference.arena.display_truncated(ty_ref, &dc)
+                    src.arena.display_truncated(src.root, &dc)
                 } else {
                     let mut tmp = lang_ty::TypeArena::new();
                     let mut cache = rustc_hash::FxHashMap::default();
