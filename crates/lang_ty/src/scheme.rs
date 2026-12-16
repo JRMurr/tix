@@ -245,10 +245,11 @@ impl SchemeRef {
         OwnedTy::new(Arc::clone(self.arena()), self.node)
     }
 
-    /// The node `Import`s stand for.
+    /// The node `Import`s of their own slot stand for. One of a shared
+    /// slot is a part of an instance, which it stays.
     pub fn through_imports(&self) -> Self {
         let mut current = self;
-        while let OutputTy::Import(target, _) = current.get() {
+        while let OutputTy::Import(target, OWN_SLOT) = current.get() {
             current = target;
         }
         current.clone()

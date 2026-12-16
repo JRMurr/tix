@@ -1086,6 +1086,24 @@ mod tests {
         make_owned(|a| a.intern(OutputTy::Primitive(prim)))
     }
 
+    /// An `Import` of a shared slot is a part of that slot's instance, a
+    /// node of its scheme: resolving a reference stops there, so all parts
+    /// of one instance stay in one scheme. One of its own slot is passed.
+    #[test]
+    fn through_imports_stops_at_shared_slot() {
+        let int: SchemeRef = prim(PrimitiveTy::Int).into();
+        let shared = make_owned(|a| a.intern(OutputTy::Import(int.clone(), 0)));
+        let own = make_owned(|a| a.intern(OutputTy::Import(int.clone(), OWN_SLOT)));
+
+        let shared = SchemeRef::from(shared);
+        assert!(Arc::ptr_eq(
+            &shared.through_imports().scheme,
+            &shared.scheme
+        ));
+        let own = SchemeRef::from(own);
+        assert!(Arc::ptr_eq(&own.through_imports().scheme, &int.scheme));
+    }
+
     /// Imports follow type nesting, which machine-generated Nix makes deep
     /// (hackage-packages.nix); they must not overflow a small stack.
     #[test]
