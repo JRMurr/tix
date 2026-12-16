@@ -580,7 +580,31 @@ def translate_signature(sig: str) -> TranslationResult:
         if word not in VALID_LOWERCASE:
             return TranslationResult(None, True, f"contains unknown type '{word}'")
 
-    return TranslationResult(translated)
+    return TranslationResult(accept_fileset_paths(translated))
+
+
+def split_arrows(sig: str) -> list[str]:
+    """Split a signature at its top-level `->`s."""
+    parts, depth, start = [], 0, 0
+    for i, ch in enumerate(sig):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and sig.startswith("->", i):
+            parts.append(sig[start:i].strip())
+            start = i + 2
+    parts.append(sig[start:].strip())
+    return parts
+
+
+def accept_fileset_paths(sig: str) -> str:
+    """Let `FileSet` params take a path: the public lib.fileset functions
+    coerce paths, while `FileSet` itself is the internal record that
+    nixpkgs' own annotations mean."""
+    *params, result = split_arrows(sig)
+    params = [re.sub(r"\bFileSet\b", "(FileSet | path)", p) for p in params]
+    return " -> ".join(params + [result])
 
 
 def check_balanced(s: str) -> bool:
@@ -900,9 +924,18 @@ type Derivation = {
   ...
 };
 
-# Opaque type representing a set of local files.
-# Bare paths are also accepted wherever a FileSet is expected.
-type FileSet = path | { ... };
+# A set of local files (lib/fileset/internal.nix). The base fields are
+# missing from the empty file set. lib.fileset functions also take a path.
+type FileSet = {
+  _type: string,
+  _internalVersion: int,
+  _internalIsEmptyWithoutBase: bool,
+  _internalBase?: path,
+  _internalBaseRoot?: path,
+  _internalBaseComponents?: [string],
+  _internalTree?: any,
+  ...
+};
 
 # Opaque type representing a NixOS option type descriptor (e.g. types.str).
 type OptionType = { ... };"""

@@ -13055,6 +13055,9 @@ mod key_ops_tests;
 #[path = "declared_tests.rs"]
 mod declared_tests;
 
+#[path = "lib_stub_tests.rs"]
+mod lib_stub_tests;
+
 // A param with no lower bounds shows what its body requires of it.
 #[test]
 fn param_shows_body_requirement() {

@@ -30,9 +30,18 @@ type Derivation = {
   ...
 };
 
-# Opaque type representing a set of local files.
-# Bare paths are also accepted wherever a FileSet is expected.
-type FileSet = path | { ... };
+# A set of local files (lib/fileset/internal.nix). The base fields are
+# missing from the empty file set. lib.fileset functions also take a path.
+type FileSet = {
+  _type: string,
+  _internalVersion: int,
+  _internalIsEmptyWithoutBase: bool,
+  _internalBase?: path,
+  _internalBaseRoot?: path,
+  _internalBaseComponents?: [string],
+  _internalTree?: any,
+  ...
+};
 
 # Opaque type representing a NixOS option type descriptor (e.g. types.str).
 type OptionType = { ... };
@@ -1144,7 +1153,7 @@ module lib {
     ## in the second file set. See also Difference (set
     ## theory)#Relative_complement).
     @source nixpkgs:lib/fileset/default.nix:728:5
-    val difference :: FileSet -> FileSet -> FileSet;
+    val difference :: (FileSet | path) -> (FileSet | path) -> FileSet;
     ## Create a file set with the same files as a lib.sources-based value.
     ## This does not import any of the files into the store.
     @source nixpkgs:lib/fileset/default.nix:881:5
@@ -1155,7 +1164,7 @@ module lib {
     ## The file set containing all files that are in both of two given file
     ## sets. See also Intersection (set theory)).
     @source nixpkgs:lib/fileset/default.nix:669:5
-    val intersection :: FileSet -> FileSet -> FileSet;
+    val intersection :: (FileSet | path) -> (FileSet | path) -> FileSet;
     ## Tests whether a given value is a fileset, or can be used in place of a
     ## fileset.
     @source nixpkgs:lib/fileset/default.nix:1051:15
@@ -1167,27 +1176,27 @@ module lib {
     val maybeMissing :: path -> FileSet;
     ## The list of file paths contained in the given file set.
     @source nixpkgs:lib/fileset/default.nix:512:12
-    val toList :: FileSet -> [ path ];
+    val toList :: (FileSet | path) -> [ path ];
     ## Incrementally evaluate and trace a file set in a pretty way. This
     ## function is only intended for debugging purposes. The exact tracing
     ## format is unspecified and may change.
     @source nixpkgs:lib/fileset/default.nix:246:5
-    val trace :: FileSet -> Any -> Any;
+    val trace :: (FileSet | path) -> Any -> Any;
     ## Incrementally evaluate and trace a file set in a pretty way. This
     ## function is only intended for debugging purposes. The exact tracing
     ## format is unspecified and may change.
     @source nixpkgs:lib/fileset/default.nix:304:5
-    val traceVal :: FileSet -> FileSet;
+    val traceVal :: (FileSet | path) -> FileSet;
     ## The file set containing all files that are in either of two given file
     ## sets. This is the same as unions, but takes just two file sets instead
     ## of a list. See also Union (set theory)).
     @source nixpkgs:lib/fileset/default.nix:556:5
-    val union :: FileSet -> FileSet -> FileSet;
+    val union :: (FileSet | path) -> (FileSet | path) -> FileSet;
     ## The file set containing all files that are in any of the given file
     ## sets. This is the same as union, but takes a list of file sets instead
     ## of just two. See also Union (set theory)).
     @source nixpkgs:lib/fileset/default.nix:618:5
-    val unions :: [ FileSet ] -> FileSet;
+    val unions :: [ (FileSet | path) ] -> FileSet;
   }
 
   module filesystem {
