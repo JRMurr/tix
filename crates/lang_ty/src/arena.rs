@@ -50,7 +50,10 @@ pub struct Occurs {
 /// [`TypeArena::occurrences`] by node. Arenas shared between files
 /// (imports, context args) compute each once.
 #[derive(Default)]
-struct OccurrenceCache(std::sync::Mutex<FxHashMap<TyRef, Occurrences>>);
+struct OccurrenceCache {
+    by_node: std::sync::Mutex<FxHashMap<TyRef, Occurrences>>,
+    mapper_locals: std::sync::Mutex<FxHashMap<TyRef, Arc<[u32]>>>,
+}
 
 /// Vars under a node, sorted, with where they occur.
 pub type Occurrences = Arc<[(u32, Occurs)]>;
@@ -84,12 +87,27 @@ impl TypeArena {
         }
     }
 
+    /// `locals()`, the vars of `ty` local to a `Map` mapper, cached.
+    pub fn mapper_locals(&self, ty: TyRef, locals: impl FnOnce() -> Vec<u32>) -> Arc<[u32]> {
+        let cache = &self.occurrences.mapper_locals;
+        if let Some(found) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&ty) {
+            return found.clone();
+        }
+        let found: Arc<[u32]> = locals().into();
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.entry(ty).or_insert(found).clone()
+    }
+
     /// The vars under `ty`, sorted, with where they occur relative to it.
     /// An `Extern`'s args count at both polarities: their side is
     /// relative to the arena's root, not to `ty`. A `Map`'s key and field
     /// vars are bound by it: not listed.
     pub fn occurrences(&self, ty: TyRef) -> Occurrences {
-        let mut cache = self.occurrences.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self
+            .occurrences
+            .by_node
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(done) = cache.get(&ty) {
             return done.clone();
         }

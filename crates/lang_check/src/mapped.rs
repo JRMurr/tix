@@ -411,16 +411,18 @@ fn walk_parsed(
     }
 }
 
-/// `TyVar`s of `ty` local to one of its mappers.
-pub(crate) fn output_mapper_locals(arena: &TypeArena, ty: TyRef) -> Vec<u32> {
+/// `TyVar`s of `ty` local to one of its mappers, cached in the arena.
+pub(crate) fn output_mapper_locals(arena: &TypeArena, ty: TyRef) -> std::sync::Arc<[u32]> {
     if !arena.contains_map(ty) {
-        return Vec::new();
+        return std::sync::Arc::default();
     }
 
-    let mut owners = FxHashMap::default();
-    let mut visited = FxHashSet::default();
-    walk_output(arena, ty, Owner::Outside, &mut owners, &mut visited);
-    locals(owners)
+    arena.mapper_locals(ty, || {
+        let mut owners = FxHashMap::default();
+        let mut visited = FxHashSet::default();
+        walk_output(arena, ty, Owner::Outside, &mut owners, &mut visited);
+        locals(owners)
+    })
 }
 
 fn walk_output(

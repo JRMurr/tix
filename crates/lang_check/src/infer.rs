@@ -1168,7 +1168,8 @@ impl CheckCtx<'_> {
     /// and imports `inst` has materialized.
     fn copy_instance(&mut self, inst: u32, ex: &mut Extrusion) -> u32 {
         let storage = &mut self.types.storage;
-        let copy = storage.new_instance(storage.current_level);
+        let root = storage.instance(inst).root;
+        let copy = storage.new_instance(storage.current_level, root);
         ex.insts.insert(inst, copy);
 
         let Some(iv) = &storage.instance(inst).vars else {

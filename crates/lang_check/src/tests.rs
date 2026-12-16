@@ -13146,3 +13146,20 @@ fn failed_default_reported_once() {
     .run();
     assert_eq!(result.diagnostics.len(), 1, "{:#?}", result.diagnostics);
 }
+
+/// A var outside a `Map`'s mapper stays the instance's when only the `Map`
+/// is materialized: a recursive mapper result must not hit a rigid local.
+#[test]
+fn materialized_map_keeps_outer_var_shared() {
+    let registry = registry_from_tix(indoc! {"
+        module lib {
+          val mapAttrs :: (string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b);
+        }
+    "});
+    let lib = ParsedTy::TyVar(comment_parser::TypeVarValue::Reference(SmolStr::new("Lib")));
+    let context = HashMap::from_iter([(SmolStr::new("lib"), lib)]);
+    let src = "{ lib, ... }: let norm = value: lib.mapAttrs (_: norm) value; in norm";
+    let (_, result) = check_str_with_aliases_and_context(src, &registry, context);
+    let errors: Vec<_> = result.diagnostics.iter().map(|d| d.kind.name()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}

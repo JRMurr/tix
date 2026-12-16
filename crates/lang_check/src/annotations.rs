@@ -71,7 +71,7 @@ impl CheckCtx<'_> {
         // Signatures keep re-exported imports as `Extern`s; lazy
         // materialization needs the node they stand for.
         let ty = owned.through_externs();
-        let inst = self.types.storage.new_instance(level);
+        let inst = self.types.storage.new_instance(level, ty.root);
         self.alloc_concrete(Ty::Frozen(Frozen { ty, inst }))
     }
 
@@ -108,13 +108,14 @@ impl CheckCtx<'_> {
     /// from the exporting file: constraints here don't reach it.
     pub(crate) fn materialize(&mut self, frozen: &Frozen) -> TyId {
         let inst = self.types.storage.instance_mut(frozen.inst);
-        let level = inst.level;
+        let (level, inst_root) = (inst.level, inst.root);
         let mut iv = inst.vars.take().unwrap_or_default();
 
         let (arena, root) = (&frozen.ty.arena, frozen.ty.root);
         // Mapper-local vars only occur in their mapper, so binding them here
-        // is the same as binding them at the Map.
-        for var in crate::mapped::output_mapper_locals(arena, root) {
+        // is the same as binding them at the Map. Local to the whole type: a
+        // part's var may occur outside a mapper elsewhere in it.
+        for &var in crate::mapped::output_mapper_locals(arena, inst_root).iter() {
             if let std::collections::hash_map::Entry::Vacant(slot) = iv.vars.entry(var) {
                 slot.insert(self.new_mapper_local());
             }
@@ -147,10 +148,11 @@ impl CheckCtx<'_> {
             ExternTy::OWN_SLOT => Nested::Node(node),
             slot => Nested::Slot(slot),
         };
+        let ty = ext.ty.through_externs();
         let nested = match iv.nested.get(&key) {
             Some(&nested) => nested,
             None => {
-                let inst = self.types.storage.new_instance(level);
+                let inst = self.types.storage.new_instance(level, ty.root);
                 NestedInstance { inst, bound: false }
             }
         };
@@ -160,7 +162,6 @@ impl CheckCtx<'_> {
         if !nested.bound && !ext.args.is_empty() {
             self.bind_args(arena, ext, nested.inst, iv, level);
         }
-        let ty = ext.ty.through_externs();
         self.alloc_concrete(Ty::Frozen(Frozen {
             ty,
             inst: nested.inst,

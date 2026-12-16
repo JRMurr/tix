@@ -38,6 +38,8 @@ pub enum TypeEntry {
 pub(crate) struct Instance {
     /// Level of the variables it materializes.
     pub(crate) level: u32,
+    /// The whole imported type, in the arena of its parts.
+    pub(crate) root: lang_ty::TyRef,
     /// Allocated on first materialization.
     pub(crate) vars: Option<Box<InstanceVars>>,
 }
@@ -192,10 +194,14 @@ impl TypeStorage {
         id
     }
 
-    /// A new instance whose variables live at `level`.
-    pub(crate) fn new_instance(&mut self, level: u32) -> u32 {
+    /// A new instance of the type at `root`, whose variables live at `level`.
+    pub(crate) fn new_instance(&mut self, level: u32, root: lang_ty::TyRef) -> u32 {
         let inst = self.instances.len() as u32;
-        self.instances.push(Instance { level, vars: None });
+        self.instances.push(Instance {
+            level,
+            root,
+            vars: None,
+        });
         inst
     }
 
