@@ -35,11 +35,11 @@ use crate::diagnostic::TixDiagnostic;
 use crate::infer_expr::{
     BinConstraint, PendingHasField, PendingMerge, PendingOverload, PendingWithFallback,
 };
-use crate::storage::TypeEntry;
+use crate::storage::{InstanceVars, NestedInstance, TypeEntry};
 use lang_ast::nameres::{DependentGroup, GroupedDefs};
 use lang_ast::Expr;
 use lang_ty::simplify::simplify;
-use lang_ty::{OutputTy, PrimitiveTy, Ty, TyRef, TypeArena};
+use lang_ty::{Frozen, OutputTy, PrimitiveTy, Ty, TyRef, TypeArena};
 
 /// What an extrusion does with the variables it copies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +62,8 @@ struct Extrusion {
     /// Original → copy, for variables and concrete types (identity when
     /// unchanged).
     cache: FxHashMap<TyId, TyId>,
+    /// Frozen import instances: original → copy.
+    insts: FxHashMap<u32, u32>,
 }
 
 /// Whether an overload copy that still shares a variable operand with the
@@ -507,22 +509,27 @@ impl CheckCtx<'_> {
         // and the (large) type is never copied whole. Uses go through the
         // scheme rather than the name slot, so the slot (and the module's
         // signature) shows just the context type.
-        let frozen = self.frozen_context_ty(&ctx_ty);
+        // The slot gets an instance of its own: linking the scheme's would
+        // lower it to the slot's level, sharing it between uses.
+        let level = self.types.storage.current_level;
+        let scheme = self.frozen_context_ty(&ctx_ty, level + 1);
         self.poly_type_env.insert(
             name,
             PolyTy {
-                ty: frozen,
-                level: self.types.storage.current_level + 1,
+                ty: scheme,
+                level: level + 1,
                 end: self.types.storage.len(),
             },
         );
-        self.constrain_equal(frozen, name_ty)?;
+        let slot = self.frozen_context_ty(&ctx_ty, level);
+        self.constrain_equal(slot, name_ty)?;
         Ok(())
     }
 
-    /// A context arg's type as a frozen import. The canonical form is built
-    /// once per alias registry and shared by every file.
-    fn frozen_context_ty(&mut self, ty: &comment_parser::ParsedTy) -> TyId {
+    /// A context arg's type as a frozen import whose variables live at
+    /// `level`. The canonical form is built once per alias registry and
+    /// shared by every file.
+    fn frozen_context_ty(&mut self, ty: &comment_parser::ParsedTy, level: u32) -> TyId {
         let registry = Arc::clone(&self.type_aliases);
         let owned = registry.frozen_context(ty, || {
             let interned = self.intern_fresh_ty(ty.clone());
@@ -537,7 +544,7 @@ impl CheckCtx<'_> {
             let (arena, root) = arena.compact(root);
             lang_ty::OwnedTy::new(Arc::new(arena), root)
         });
-        self.intern_frozen_owned_ty(&owned)
+        self.new_frozen(&owned, level)
     }
 
     /// A fresh instance of `scheme`.
@@ -966,6 +973,7 @@ impl CheckCtx<'_> {
             end,
             mode,
             cache,
+            insts: FxHashMap::default(),
         }
     }
 
@@ -996,18 +1004,19 @@ impl CheckCtx<'_> {
         // Fast path: non-polymorphic variables (at or below current level) and
         // primitive/TyVar concrete types are returned as-is without cloning.
         match self.types.storage.get(ty_id) {
+            TypeEntry::Concrete(Ty::Frozen(frozen)) => {
+                let frozen = frozen.clone();
+                let copy = self.extrude_frozen(ty_id, frozen, ex);
+                ex.cache.insert(ty_id, copy);
+                return copy;
+            }
             TypeEntry::Variable(v) if v.level < ex.floor => {
                 return ty_id;
             }
             TypeEntry::Concrete(
-                Ty::Primitive(_)
-                | Ty::Top
-                | Ty::Bottom
-                | Ty::StrLit(_)
-                | Ty::TyVar(_)
-                | Ty::Frozen(_),
+                Ty::Primitive(_) | Ty::Top | Ty::Bottom | Ty::StrLit(_) | Ty::TyVar(_),
             ) => {
-                // Leaf concrete types (and frozen imports) are trivially variable-free.
+                // Leaf concrete types are trivially variable-free.
                 self.types.variable_free.insert(ty_id);
                 return ty_id;
             }
@@ -1132,6 +1141,52 @@ impl CheckCtx<'_> {
         ex.cache.insert(ty_id, fresh);
         self.freshen_var(ty_id, fresh, lower, upper, ex);
         fresh
+    }
+
+    /// `frozen` in its instance's copy.
+    fn extrude_frozen(&mut self, ty_id: TyId, frozen: Frozen, ex: &mut Extrusion) -> TyId {
+        let inst = self.extrude_instance(frozen.inst, ex);
+        if inst == frozen.inst {
+            return ty_id;
+        }
+        self.alloc_concrete(Ty::Frozen(Frozen { inst, ..frozen }))
+    }
+
+    /// `inst`'s copy. Instances below the floor are not quantified: shared,
+    /// like variables.
+    fn extrude_instance(&mut self, inst: u32, ex: &mut Extrusion) -> u32 {
+        if self.types.storage.instance(inst).level < ex.floor {
+            return inst;
+        }
+        match ex.insts.get(&inst) {
+            Some(&copy) => copy,
+            None => self.copy_instance(inst, ex),
+        }
+    }
+
+    /// A new instance at the current level, with copies of the variables
+    /// and imports `inst` has materialized.
+    fn copy_instance(&mut self, inst: u32, ex: &mut Extrusion) -> u32 {
+        let storage = &mut self.types.storage;
+        let copy = storage.new_instance(storage.current_level);
+        ex.insts.insert(inst, copy);
+
+        let Some(iv) = &storage.instance(inst).vars else {
+            return copy;
+        };
+        let vars: Vec<(u32, TyId)> = iv.vars.iter().map(|(&n, &var)| (n, var)).collect();
+        let nested: Vec<_> = iv.nested.iter().map(|(&key, &n)| (key, n)).collect();
+        let mut copied = InstanceVars::default();
+        for (n, var) in vars {
+            let var = self.extrude_inner(var, ex);
+            copied.vars.insert(n, var);
+        }
+        for (key, nested) in nested {
+            let inst = self.extrude_instance(nested.inst, ex);
+            copied.nested.insert(key, NestedInstance { inst, ..nested });
+        }
+        self.types.storage.instance_mut(copy).vars = Some(Box::new(copied));
+        copy
     }
 
     /// Mark a concrete type as unchanged during extrusion: cache it as
@@ -1508,8 +1563,8 @@ impl CheckCtx<'_> {
                 fields: attr.fields.into_keys().collect(),
                 closed: !attr.open && attr.dyn_ty.is_none(),
             },
-            Ty::Frozen(owned) => {
-                let owned = owned.through_externs();
+            Ty::Frozen(frozen) => {
+                let owned = frozen.ty.through_externs();
                 let root = owned.arena.unwrap_named(owned.root);
                 match owned.arena.get(root) {
                     lang_ty::OutputTy::AttrSet(attr) => WithEnvKeys {
@@ -1535,11 +1590,11 @@ impl CheckCtx<'_> {
         while let Ty::Named(_, inner) = current {
             current = self.types.find_concrete_through_inter(inner)?;
         }
-        if let Ty::Frozen(owned) = &current {
-            // The interned root may itself be an alias (`OptionType`).
-            let owned = owned.clone();
-            let interned = self.intern_output_ty(&owned);
-            return self.resolve_operand_concrete(interned);
+        if let Ty::Frozen(frozen) = &current {
+            // The materialized root may itself be an alias (`OptionType`).
+            let frozen = frozen.clone();
+            let materialized = self.materialize(&frozen);
+            return self.resolve_operand_concrete(materialized);
         }
         if let Ty::Map { src, mapper, mods } = current {
             // The mapped record once `src` has a concrete record.
@@ -1808,6 +1863,13 @@ impl CheckCtx<'_> {
             let TypeEntry::Concrete(concrete) = self.types.storage.get(ty) else {
                 continue;
             };
+            if let Ty::Frozen(Frozen { inst, .. }) = concrete {
+                let above = |current, level| current > level;
+                self.types
+                    .storage
+                    .relevel_instance(*inst, level, above, stack);
+                continue;
+            }
             concrete.for_each_child(|child| stack.push(child));
         }
 
@@ -1865,8 +1927,26 @@ impl CheckCtx<'_> {
 
         // Concrete type — clone and recurse into children.
         let entry = self.types.storage.get(ty_id).clone();
+        if let TypeEntry::Concrete(Ty::Frozen(frozen)) = &entry {
+            self.lift_instance(frozen.inst, visited);
+            return;
+        }
         if let TypeEntry::Concrete(ty) = entry {
             ty.for_each_child(|child| self.lift_reachable_vars_inner(child, visited));
+        }
+    }
+
+    /// Raise `inst` to the current level, with the variables it has
+    /// materialized.
+    fn lift_instance(&mut self, inst: u32, visited: &mut FxHashSet<TyId>) {
+        let level = self.types.storage.current_level;
+        let mut vars = Vec::new();
+        let not_above = |current, level| current <= level;
+        self.types
+            .storage
+            .relevel_instance(inst, level, not_above, &mut vars);
+        for var in vars {
+            self.lift_reachable_vars_inner(var, visited);
         }
     }
 

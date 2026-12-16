@@ -36,15 +36,10 @@ use crate::storage::TypeEntry;
 use lang_ty::{
     arc_ty::OutputTy,
     disjoint::{are_shapes_disjoint, ConstructorShape},
-    AttrSetTy, KeyOp, OwnedTy, PrimitiveTy, Ty, TyRef, TypeArena,
+    AttrSetTy, Frozen, KeyOp, PrimitiveTy, Ty,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
-
-/// Frozen lambda bodies with more than this many attrset fields get lazy
-/// decomposition (separate Frozen wrappers for param/body). Below this
-/// threshold, full interning preserves TyVar sharing for polymorphic types.
-const FROZEN_LAMBDA_FIELD_THRESHOLD: usize = 64;
 
 /// What union routing counts as ruling a member out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,68 +245,40 @@ impl CheckCtx<'_> {
                 self.constrain(sub_id, inner)
             }
 
-            // ── Frozen import types: lazy materialization ──────────────────
-            //
-            // Frozen wraps an entire OutputTy tree in a single TyId. Instead
-            // of eagerly interning all fields (O(N) TyId allocations), we
-            // materialize only the parts actually demanded by constraints.
-
-            // Frozen on LHS vs AttrSet on RHS: the hot path for large imports.
-            // Only intern the fields the supertype demands.
-            (Ty::Frozen(owned), Ty::AttrSet(sup_attr)) => {
-                let owned = owned.clone();
-                let sup_attr = sup_attr.clone();
-                self.constrain_frozen_attrset(&owned, &sup_attr)
+            // ── Frozen imports: materialized lazily, per demanded part ─────
+            // `a <: b & c` holds per member.
+            (_, Ty::Frozen(frozen)) if frozen_is_intersection(frozen) => {
+                let frozen = frozen.clone();
+                for member in self.frozen_members(&frozen) {
+                    self.constrain(sub_id, member)?;
+                }
+                Ok(())
             }
-
-            // Frozen on LHS vs Lambda on RHS: decompose structurally without
-            // interning the entire tree.
-            (
-                Ty::Frozen(owned),
-                Ty::Lambda {
-                    param: sup_param,
-                    body: sup_body,
-                },
-            ) => {
-                let owned = owned.clone();
-                let sup_param = *sup_param;
-                let sup_body = *sup_body;
-                self.constrain_frozen_lambda(&owned, sup_param, sup_body)
+            (Ty::Frozen(frozen), Ty::AttrSet(sup_attr)) => {
+                let (frozen, sup_attr) = (frozen.clone(), sup_attr.clone());
+                self.constrain_frozen_attrset(&frozen, &sup_attr)
             }
-
-            // Frozen on LHS, any other RHS: full interning fallback.
-            (Ty::Frozen(owned), _) => {
-                let owned = owned.clone();
-                let interned = self.intern_output_ty(&owned);
-                self.constrain(interned, sup_id)
+            (Ty::AttrSet(sub_attr), Ty::Frozen(frozen)) => {
+                let (frozen, sub_attr) = (frozen.clone(), sub_attr.clone());
+                self.constrain_attrset_frozen(&sub_attr, &frozen)
             }
-
-            // Lambda on LHS vs Frozen on RHS.
-            (
-                Ty::Lambda {
-                    param: sub_param,
-                    body: sub_body,
-                },
-                Ty::Frozen(owned),
-            ) => {
-                let owned = owned.clone();
-                let sub_param = *sub_param;
-                let sub_body = *sub_body;
-                self.constrain_lambda_frozen(sub_param, sub_body, &owned)
+            (Ty::Frozen(frozen), Ty::Lambda { param, body }) => {
+                let (frozen, param, body) = (frozen.clone(), *param, *body);
+                self.constrain_frozen_lambda(&frozen, Side::Sub, param, body)
             }
-
-            // AttrSet on LHS vs Frozen on RHS: mirror of constrain_frozen_attrset.
-            (Ty::AttrSet(sub_attr), Ty::Frozen(owned)) => {
-                let owned = owned.clone();
-                let sub_attr = sub_attr.clone();
-                self.constrain_attrset_frozen(&sub_attr, &owned)
+            (Ty::Lambda { param, body }, Ty::Frozen(frozen)) => {
+                let (frozen, param, body) = (frozen.clone(), *param, *body);
+                self.constrain_frozen_lambda(&frozen, Side::Sup, param, body)
             }
-
-            // Frozen on RHS: full interning fallback.
-            (_, Ty::Frozen(owned)) => {
-                let owned = owned.clone();
-                let interned = self.intern_output_ty(&owned);
-                self.constrain(sub_id, interned)
+            (Ty::Frozen(frozen), _) => {
+                let frozen = frozen.clone();
+                let materialized = self.materialize(&frozen);
+                self.constrain(materialized, sup_id)
+            }
+            (_, Ty::Frozen(frozen)) => {
+                let frozen = frozen.clone();
+                let materialized = self.materialize(&frozen);
+                self.constrain(sub_id, materialized)
             }
 
             // Lambda: contravariant in param, covariant in body.
@@ -685,231 +652,211 @@ impl CheckCtx<'_> {
         Ok(())
     }
 
-    /// Lazy field-level materialization for `Frozen(OutputTy) <: AttrSet`.
-    ///
-    /// Instead of interning the entire frozen OutputTy (which may have hundreds
-    /// of fields), only intern the specific fields demanded by the supertype's
-    /// attrset. This is the hot path for large imports like `lib/default.nix`
-    /// where the importer accesses a small subset of fields.
+    /// `Frozen <: AttrSet`: materializes only the fields `sup` constrains.
+    /// Same rules as `constrain_attrsets`.
     fn constrain_frozen_attrset(
         &mut self,
-        owned: &OwnedTy,
-        sup_attr: &AttrSetTy<TyId>,
+        frozen: &Frozen,
+        sup: &AttrSetTy<TyId>,
     ) -> Result<(), InferenceError> {
-        // Unwrap Named wrappers to find the structural type inside.
-        let root = owned.arena.unwrap_named(owned.root);
-        let inner = owned.arena.get(root);
+        let arena = frozen.ty.arena.clone();
+        let OutputTy::AttrSet(sub) = arena.get(arena.unwrap_named(frozen.ty.root)) else {
+            let materialized = self.materialize(frozen);
+            let sup_id = self.alloc_concrete(Ty::AttrSet(sup.clone()));
+            return self.constrain(materialized, sup_id);
+        };
+        let closed = !sub.open && sub.dyn_ty.is_none();
 
-        match inner {
-            OutputTy::AttrSet(frozen_attr) => {
-                let frozen_attr = frozen_attr.clone();
-                // For each field demanded by the supertype, look it up in the
-                // frozen attrset and intern just that field's type.
-                for (key, sup_field) in &sup_attr.fields {
-                    match frozen_attr.fields.get(key) {
-                        Some(&frozen_field_ref) => {
-                            let field_owned = OwnedTy::new(owned.arena.clone(), frozen_field_ref);
-                            let field_ty = self.intern_frozen_owned_ty(&field_owned);
-                            self.constrain(field_ty, *sup_field)?;
-                        }
-                        None => {
-                            if let Some(&default) = sup_attr.default_of(key) {
-                                if !self.defaults.failed.contains(&default) {
-                                    self.constrain(default, *sup_field)?;
-                                }
-                            }
-                            if let Some(frozen_dyn) = frozen_attr.dyn_ty {
-                                let dyn_owned = OwnedTy::new(owned.arena.clone(), frozen_dyn);
-                                let dyn_ty = self.intern_frozen_owned_ty(&dyn_owned);
-                                self.constrain(dyn_ty, *sup_field)?;
-                            } else if !frozen_attr.open && !sup_attr.is_optional(key) {
-                                return Err(InferenceError::MissingField {
-                                    field: key.clone(),
-                                    available: frozen_attr.fields.keys().cloned().collect(),
-                                });
-                            }
-                        }
-                    }
+        for (key, &sup_field) in &sup.fields {
+            if let Some(&sub_field) = sub.fields.get(key) {
+                if sub.is_optional(key) && closed && !sup.is_optional(key) {
+                    return Err(missing_field(key, sub.fields.keys()));
                 }
-
-                // Same rules as `constrain_attrsets`: a closed sup without a
-                // dyn field rejects fields it doesn't name.
-                if !sup_attr.open && sup_attr.dyn_ty.is_none() {
-                    if let Some(extra) = frozen_attr
-                        .fields
-                        .keys()
-                        .find(|key| !sup_attr.fields.contains_key(*key))
-                    {
-                        return Err(InferenceError::UnexpectedField {
-                            field: extra.clone(),
-                            expected: sup_attr.fields.keys().cloned().collect(),
-                        });
-                    }
-                }
-
-                // Propagate dyn_ty constraints.
-                if let (Some(frozen_dyn), Some(sup_dyn)) = (frozen_attr.dyn_ty, sup_attr.dyn_ty) {
-                    let dyn_owned = OwnedTy::new(owned.arena.clone(), frozen_dyn);
-                    let dyn_ty = self.intern_frozen_owned_ty(&dyn_owned);
-                    self.constrain(dyn_ty, sup_dyn)?;
-                }
-
-                // Fields the sup doesn't name fall under the sup's dyn_ty.
-                if let Some(sup_dyn) = sup_attr.dyn_ty {
-                    for (key, &frozen_field_ref) in &frozen_attr.fields {
-                        if sup_attr.fields.contains_key(key) {
-                            continue;
-                        }
-
-                        let field_owned = OwnedTy::new(owned.arena.clone(), frozen_field_ref);
-                        let field_ty = self.intern_frozen_owned_ty(&field_owned);
-                        self.constrain(field_ty, sup_dyn)?;
-                    }
-                }
-
-                Ok(())
+                let sub_field = self.frozen_part(frozen, sub_field);
+                self.constrain(sub_field, sup_field)?;
+                continue;
             }
-            _ => {
-                let interned = self.intern_output_ty(owned);
-                let sup_id = self.alloc_concrete(Ty::AttrSet(sup_attr.clone()));
-                self.constrain(interned, sup_id)
+
+            if let Some(&default) = sup.default_of(key) {
+                if !self.defaults.failed.contains(&default) {
+                    self.constrain(default, sup_field)?;
+                }
+            }
+            if let Some(sub_dyn) = sub.dyn_ty {
+                let sub_dyn = self.frozen_part(frozen, sub_dyn);
+                self.constrain(sub_dyn, sup_field)?;
+            } else if !sub.open && !sup.is_optional(key) {
+                return Err(missing_field(key, sub.fields.keys()));
             }
         }
-    }
 
-    /// Lazy structural decomposition for `Frozen(OutputTy) <: Lambda`.
-    ///
-    /// For large imported types (e.g. hackage-packages.nix returning a 16K-field
-    /// attrset), interning the entire tree is prohibitively expensive. This method
-    /// decomposes the lambda structurally, keeping param and body as separate
-    /// Frozen wrappers so the massive body stays opaque until fields are demanded.
-    ///
-    /// For small types, falls back to full interning to preserve TyVar sharing
-    /// across param and body (needed for polymorphic functions like `x: x`).
-    fn constrain_frozen_lambda(
-        &mut self,
-        owned: &OwnedTy,
-        sup_param: TyId,
-        sup_body: TyId,
-    ) -> Result<(), InferenceError> {
-        let root = owned.arena.unwrap_named(owned.root);
-        let inner = owned.arena.get(root);
-
-        match inner {
-            OutputTy::Lambda { param, body } => {
-                let (param, body) = (*param, *body);
-                if output_ty_field_count_arena(&owned.arena, body) > FROZEN_LAMBDA_FIELD_THRESHOLD {
-                    let param_owned = OwnedTy::new(owned.arena.clone(), param);
-                    let frozen_param = self.intern_frozen_owned_ty(&param_owned);
-                    self.constrain(sup_param, frozen_param)?;
-                    let body_owned = OwnedTy::new(owned.arena.clone(), body);
-                    let frozen_body = self.intern_frozen_owned_ty(&body_owned);
-                    self.constrain(frozen_body, sup_body)?;
-                    Ok(())
-                } else {
-                    let interned = self.intern_output_ty(owned);
-                    let sup_id = self.alloc_concrete(Ty::Lambda {
-                        param: sup_param,
-                        body: sup_body,
-                    });
-                    self.constrain(interned, sup_id)
-                }
-            }
-            _ => {
-                let interned = self.intern_output_ty(owned);
-                let sup_id = self.alloc_concrete(Ty::Lambda {
-                    param: sup_param,
-                    body: sup_body,
-                });
-                self.constrain(interned, sup_id)
+        if !sup.open && sup.dyn_ty.is_none() {
+            if let Some(extra) = sub.fields.keys().find(|key| !sup.fields.contains_key(*key)) {
+                return Err(unexpected_field(extra, sup.fields.keys()));
             }
         }
-    }
 
-    /// Mirror of `constrain_frozen_lambda` for `Lambda <: Frozen(OwnedTy)`.
-    fn constrain_lambda_frozen(
-        &mut self,
-        sub_param: TyId,
-        sub_body: TyId,
-        owned: &OwnedTy,
-    ) -> Result<(), InferenceError> {
-        let root = owned.arena.unwrap_named(owned.root);
-        let inner = owned.arena.get(root);
-
-        match inner {
-            OutputTy::Lambda { param, body } => {
-                let (param, body) = (*param, *body);
-                if output_ty_field_count_arena(&owned.arena, body) > FROZEN_LAMBDA_FIELD_THRESHOLD {
-                    let param_owned = OwnedTy::new(owned.arena.clone(), param);
-                    let frozen_param = self.intern_frozen_owned_ty(&param_owned);
-                    self.constrain(frozen_param, sub_param)?;
-                    let body_owned = OwnedTy::new(owned.arena.clone(), body);
-                    let frozen_body = self.intern_frozen_owned_ty(&body_owned);
-                    self.constrain(sub_body, frozen_body)?;
-                    Ok(())
-                } else {
-                    let interned = self.intern_output_ty(owned);
-                    let sub_id = self.alloc_concrete(Ty::Lambda {
-                        param: sub_param,
-                        body: sub_body,
-                    });
-                    self.constrain(sub_id, interned)
-                }
-            }
-            _ => {
-                let interned = self.intern_output_ty(owned);
-                let sub_id = self.alloc_concrete(Ty::Lambda {
-                    param: sub_param,
-                    body: sub_body,
-                });
-                self.constrain(sub_id, interned)
-            }
+        if let (Some(sub_dyn), Some(sup_dyn)) = (sub.dyn_ty, sup.dyn_ty) {
+            let sub_dyn = self.frozen_part(frozen, sub_dyn);
+            self.constrain(sub_dyn, sup_dyn)?;
         }
+
+        let Some(sup_dyn) = sup.dyn_ty else {
+            return Ok(());
+        };
+        for (key, &sub_field) in &sub.fields {
+            if sup.fields.contains_key(key) {
+                continue;
+            }
+            let sub_field = self.frozen_part(frozen, sub_field);
+            self.constrain(sub_field, sup_dyn)?;
+        }
+        Ok(())
     }
 
-    /// Lazy field-level materialization for `AttrSet <: Frozen(OutputTy)`.
-    ///
-    /// Mirror of `constrain_frozen_attrset`. For each field in the sub attrset,
-    /// look it up in the frozen attrset and constrain field-by-field without
-    /// interning the entire frozen type.
+    /// The members of `frozen`'s intersection, each frozen.
+    fn frozen_members(&mut self, frozen: &Frozen) -> Vec<TyId> {
+        let arena = frozen.ty.arena.clone();
+        let OutputTy::Intersection(members) = &arena[arena.unwrap_named(frozen.ty.root)] else {
+            unreachable!("checked by `frozen_is_intersection`");
+        };
+        members
+            .iter()
+            .map(|&member| self.frozen_part(frozen, member))
+            .collect()
+    }
+
+    /// `AttrSet <: Frozen`: same rules as `constrain_attrsets`, materializing
+    /// only the fields `sub` has.
     fn constrain_attrset_frozen(
         &mut self,
-        sub_attr: &AttrSetTy<TyId>,
-        owned: &OwnedTy,
+        sub: &AttrSetTy<TyId>,
+        frozen: &Frozen,
     ) -> Result<(), InferenceError> {
-        let root = owned.arena.unwrap_named(owned.root);
-        let inner = owned.arena.get(root);
+        let arena = frozen.ty.arena.clone();
+        let OutputTy::AttrSet(sup) = arena.get(arena.unwrap_named(frozen.ty.root)) else {
+            let materialized = self.materialize(frozen);
+            let sub_id = self.alloc_concrete(Ty::AttrSet(sub.clone()));
+            return self.constrain(sub_id, materialized);
+        };
+        let sub_closed = !sub.open && sub.dyn_ty.is_none();
 
-        match inner {
-            OutputTy::AttrSet(frozen_attr) => {
-                let frozen_attr = frozen_attr.clone();
-                // For each field in the sub attrset, constrain against the
-                // corresponding frozen field.
-                for (key, &sub_field) in &sub_attr.fields {
-                    if let Some(&frozen_field_ref) = frozen_attr.fields.get(key) {
-                        let field_owned = OwnedTy::new(owned.arena.clone(), frozen_field_ref);
-                        let field_ty = self.intern_frozen_owned_ty(&field_owned);
-                        self.constrain(sub_field, field_ty)?;
-                    }
-                    // If the frozen attrset doesn't have this field but is open,
-                    // that's fine — no constraint needed.
+        for (key, &sup_field) in &sup.fields {
+            if let Some(&sub_field) = sub.fields.get(key) {
+                if sub.is_optional(key) && sub_closed && !sup.is_optional(key) {
+                    return Err(missing_field(key, sub.fields.keys()));
                 }
-
-                // Propagate dyn_ty constraints.
-                if let (Some(sub_dyn), Some(frozen_dyn)) = (sub_attr.dyn_ty, frozen_attr.dyn_ty) {
-                    let dyn_owned = OwnedTy::new(owned.arena.clone(), frozen_dyn);
-                    let dyn_ty = self.intern_frozen_owned_ty(&dyn_owned);
-                    self.constrain(sub_dyn, dyn_ty)?;
-                }
-
-                Ok(())
+                let sup_field = self.frozen_part(frozen, sup_field);
+                self.constrain(sub_field, sup_field)?;
+                continue;
             }
-            _ => {
-                let interned = self.intern_output_ty(owned);
-                let sup_id = self.alloc_concrete(Ty::AttrSet(sub_attr.clone()));
-                self.constrain(sup_id, interned)
+
+            // The argument may omit the field: the default takes its place.
+            if let Some(&default) = sup.default_of(key) {
+                let default = self.frozen_part(frozen, default);
+                let sup_field = self.frozen_part(frozen, sup_field);
+                self.constrain(default, sup_field)?;
+            }
+            if let Some(sub_dyn) = sub.dyn_ty {
+                let sup_field = self.frozen_part(frozen, sup_field);
+                self.constrain(sub_dyn, sup_field)?;
+            } else if !sub.open && !sup.is_optional(key) {
+                return Err(missing_field(key, sub.fields.keys()));
             }
         }
+
+        if !sup.open && sup.dyn_ty.is_none() {
+            if let Some(extra) = sub.fields.keys().find(|key| !sup.fields.contains_key(*key)) {
+                return Err(unexpected_field(extra, sup.fields.keys()));
+            }
+        }
+
+        let Some(sup_dyn) = sup.dyn_ty else {
+            return Ok(());
+        };
+        let sup_dyn = self.frozen_part(frozen, sup_dyn);
+        if let Some(sub_dyn) = sub.dyn_ty {
+            self.constrain(sub_dyn, sup_dyn)?;
+        }
+        for (key, &sub_field) in &sub.fields {
+            if !sup.fields.contains_key(key) {
+                self.constrain(sub_field, sup_dyn)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `Frozen <: param -> body` (`side` is `Sub`) or `param -> body <:
+    /// Frozen`: param and body as parts of the same instance.
+    fn constrain_frozen_lambda(
+        &mut self,
+        frozen: &Frozen,
+        side: Side,
+        param: TyId,
+        body: TyId,
+    ) -> Result<(), InferenceError> {
+        let arena = frozen.ty.arena.clone();
+        let OutputTy::Lambda {
+            param: frozen_param,
+            body: frozen_body,
+        } = *arena.get(arena.unwrap_named(frozen.ty.root))
+        else {
+            let materialized = self.materialize(frozen);
+            let lambda = self.alloc_concrete(Ty::Lambda { param, body });
+            return match side {
+                Side::Sub => self.constrain(materialized, lambda),
+                Side::Sup => self.constrain(lambda, materialized),
+            };
+        };
+
+        let frozen_param = self.frozen_part(frozen, frozen_param);
+        let frozen_body = self.frozen_part(frozen, frozen_body);
+        match side {
+            Side::Sub => {
+                self.constrain(param, frozen_param)?;
+                self.constrain(frozen_body, body)
+            }
+            Side::Sup => {
+                self.constrain(frozen_param, param)?;
+                self.constrain(body, frozen_body)
+            }
+        }
+    }
+}
+
+/// Whether `frozen` is, under aliases, an intersection.
+fn frozen_is_intersection(frozen: &Frozen) -> bool {
+    let arena = &frozen.ty.arena;
+    matches!(
+        arena[arena.unwrap_named(frozen.ty.root)],
+        OutputTy::Intersection(_)
+    )
+}
+
+/// Which side of `<:` a frozen import is on.
+#[derive(Debug, Clone, Copy)]
+enum Side {
+    Sub,
+    Sup,
+}
+
+fn missing_field<'a>(
+    field: &SmolStr,
+    available: impl Iterator<Item = &'a SmolStr>,
+) -> InferenceError {
+    InferenceError::MissingField {
+        field: field.clone(),
+        available: available.cloned().collect(),
+    }
+}
+
+fn unexpected_field<'a>(
+    field: &SmolStr,
+    expected: impl Iterator<Item = &'a SmolStr>,
+) -> InferenceError {
+    InferenceError::UnexpectedField {
+        field: field.clone(),
+        expected: expected.cloned().collect(),
     }
 }
 
@@ -983,43 +930,4 @@ fn are_types_disjoint(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
     };
 
     are_shapes_disjoint(&a_shape, &b_shape)
-}
-
-/// Count the total number of attrset fields reachable from an OutputTy.
-/// Used to decide whether a Frozen lambda body is "large" enough to warrant
-/// lazy decomposition. Stops counting at the threshold to avoid traversing
-/// the entire tree for very large types.
-fn output_ty_field_count_arena(arena: &TypeArena, ty: TyRef) -> usize {
-    output_ty_field_count_inner_arena(arena, ty, FROZEN_LAMBDA_FIELD_THRESHOLD + 1)
-}
-
-fn output_ty_field_count_inner_arena(arena: &TypeArena, ty: TyRef, budget: usize) -> usize {
-    if budget == 0 {
-        return 0;
-    }
-    match &arena[ty] {
-        OutputTy::AttrSet(attr) => attr.fields.len(),
-        OutputTy::Lambda { param, body } => {
-            let (param, body) = (*param, *body);
-            let p = output_ty_field_count_inner_arena(arena, param, budget);
-            let b = output_ty_field_count_inner_arena(arena, body, budget.saturating_sub(p));
-            p + b
-        }
-        OutputTy::Named(_, inner) | OutputTy::List(inner) | OutputTy::Neg(inner) => {
-            let inner = *inner;
-            output_ty_field_count_inner_arena(arena, inner, budget)
-        }
-        OutputTy::Union(members) | OutputTy::Intersection(members) => {
-            let members = members.clone();
-            let mut total = 0;
-            for m in &members {
-                total += output_ty_field_count_inner_arena(arena, *m, budget.saturating_sub(total));
-                if total > budget {
-                    return total;
-                }
-            }
-            total
-        }
-        _ => 0,
-    }
 }

@@ -289,7 +289,7 @@ fn inhabits(arena: &TypeArena, ty: TyRef, value: &Value) -> bool {
     match &arena[ty] {
         OutputTy::TyVar(_) | OutputTy::Top | OutputTy::Map { .. } | OutputTy::KeyOp(_) => true,
         OutputTy::Bottom | OutputTy::Lambda { .. } => false,
-        OutputTy::Extern(owned) => inhabits(&owned.arena, owned.root, value),
+        OutputTy::Extern(ext) => inhabits(&ext.ty.arena, ext.ty.root, value),
         OutputTy::Named(_, inner) => inhabits(arena, *inner, value),
         OutputTy::Pred(_) => value.is_boolean(),
         OutputTy::Primitive(prim) => prim_inhabits(*prim, value),

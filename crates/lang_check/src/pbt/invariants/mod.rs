@@ -65,11 +65,10 @@ fn any_node(arena: &TypeArena, root: TyRef, pred: &impl Fn(&TypeArena, &OutputTy
             continue;
         }
         let node = &arena[ty];
-        if let OutputTy::Extern(owned) = node {
-            if any_node(&owned.arena, owned.root, pred) {
+        if let OutputTy::Extern(ext) = node {
+            if any_node(&ext.ty.arena, ext.ty.root, pred) {
                 return true;
             }
-            continue;
         }
         if pred(arena, node) {
             return true;
@@ -104,42 +103,9 @@ fn has_shown_default(arena: &TypeArena, root: TyRef) -> bool {
     })
 }
 
-/// Var ids per inlined `Extern` scope; generated types have far fewer vars.
-const SCOPE_STRIDE: u32 = 1 << 16;
-
-/// `ty` with every `Extern` occurrence copied in with vars of its own: an
-/// import is instantiated fresh at each use, so two occurrences of one import
-/// share no vars.
+/// `ty` with every `Extern` copied in.
 fn inline_externs(ty: &OwnedTy) -> OwnedTy {
-    fn copy(
-        src: &TypeArena,
-        ty: TyRef,
-        base: u32,
-        target: &mut TypeArena,
-        scopes: &mut u32,
-    ) -> TyRef {
-        match &src[ty] {
-            OutputTy::Extern(owned) => {
-                *scopes += 1;
-                copy(
-                    &owned.arena,
-                    owned.root,
-                    *scopes * SCOPE_STRIDE,
-                    target,
-                    scopes,
-                )
-            }
-            OutputTy::TyVar(var) => target.intern(OutputTy::TyVar(base + var)),
-            node => {
-                let node = node.map_children(&mut |child| copy(src, child, base, target, scopes));
-                target.intern(node)
-            }
-        }
-    }
-
-    let mut target = TypeArena::new();
-    let root = copy(&ty.arena, ty.root, 0, &mut target, &mut 0);
-    OwnedTy::new(Arc::new(target), root)
+    ty.inline_externs()
 }
 
 /// Signature with union/intersection members flattened and deduplicated, so

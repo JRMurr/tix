@@ -644,7 +644,7 @@ mod tests {
     fn owned_ty_eq(owned: &OwnedTy, expected: &OutputTy) -> bool {
         let ty = owned.get();
         match ty {
-            OutputTy::Extern(inner) => inner.get() == expected,
+            OutputTy::Extern(ext) => ext.ty.get() == expected,
             other => other == expected,
         }
     }

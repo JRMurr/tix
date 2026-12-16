@@ -245,7 +245,7 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
         )),
         OutputTy::Top => ParsedTy::Top,
         OutputTy::Bottom => ParsedTy::Bottom,
-        OutputTy::Extern(ext) => owned_ty_to_parsed_ty(ext),
+        OutputTy::Extern(ext) => owned_ty_to_parsed_ty(&ext.ty),
     }
 }
 
@@ -1150,6 +1150,9 @@ struct Scratch {
     /// For `lower_escaped`: its work stack and the concrete types it has
     /// visited.
     escape: (Vec<TyId>, FxHashSet<TyId>),
+
+    /// Bounds `materialize` adds once its instance is whole again.
+    arg_bounds: Vec<(TyId, TyId)>,
 }
 
 /// Identity of an alias being interned: a registry alias by name, or an

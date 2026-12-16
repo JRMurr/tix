@@ -12,7 +12,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use super::TyId;
-use lang_ty::Ty;
+use lang_ty::{Ty, TyRef};
 
 /// A type variable with directional bounds and a level for let-polymorphism.
 #[derive(Debug, Clone)]
@@ -31,6 +31,43 @@ pub struct TypeVariable {
 pub enum TypeEntry {
     Variable(TypeVariable),
     Concrete(Ty<TyId>),
+}
+
+/// An instance of an imported type: the variables its frozen parts share.
+#[derive(Debug, Clone)]
+pub(crate) struct Instance {
+    /// Level of the variables it materializes.
+    pub(crate) level: u32,
+    /// Allocated on first materialization.
+    pub(crate) vars: Option<Box<InstanceVars>>,
+}
+
+/// What an instance has materialized.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InstanceVars {
+    /// The imported type's variables.
+    pub(crate) vars: FxHashMap<u32, TyId>,
+    /// Materialized nodes of the imported arena.
+    pub(crate) nodes: FxHashMap<TyRef, TyId>,
+    /// Instances of the imports inside it.
+    pub(crate) nested: FxHashMap<Nested, NestedInstance>,
+}
+
+/// Which instance an `Extern` of an imported arena stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Nested {
+    /// Shared by the `Extern`s of a slot.
+    Slot(u32),
+    /// An `Extern` of its own slot.
+    Node(TyRef),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NestedInstance {
+    pub(crate) inst: u32,
+    /// Whether the `Extern` args have bound its variables yet: back
+    /// references inside its own args come without them.
+    pub(crate) bound: bool,
 }
 
 /// A variable's upper bounds other than its instantiation links.
@@ -72,6 +109,8 @@ pub struct TypeStorage {
     own_upper: FxHashMap<TyId, OwnUpper>,
     /// The variable each link's copy was made from: `copy -> var`.
     link_sources: FxHashMap<TyId, TyId>,
+    /// Instances of imported types, by `Frozen::inst`.
+    pub(crate) instances: Vec<Instance>,
 }
 
 impl TypeStorage {
@@ -84,6 +123,7 @@ impl TypeStorage {
             value_lits: FxHashSet::default(),
             own_upper: FxHashMap::default(),
             link_sources: FxHashMap::default(),
+            instances: Vec::new(),
         }
     }
 
@@ -96,6 +136,7 @@ impl TypeStorage {
             value_lits: FxHashSet::default(),
             own_upper: FxHashMap::default(),
             link_sources: FxHashMap::default(),
+            instances: Vec::new(),
         }
     }
 
@@ -142,6 +183,52 @@ impl TypeStorage {
             level: self.current_level,
         }));
         id
+    }
+
+    /// A fresh type variable at `level`, or the current level if lower.
+    pub fn new_var_at(&mut self, level: u32) -> TyId {
+        let id = self.new_var();
+        self.set_var_level(id, level.min(self.current_level));
+        id
+    }
+
+    /// A new instance whose variables live at `level`.
+    pub(crate) fn new_instance(&mut self, level: u32) -> u32 {
+        let inst = self.instances.len() as u32;
+        self.instances.push(Instance { level, vars: None });
+        inst
+    }
+
+    /// Move `inst` and the instances nested in it to `level` where `move_to`
+    /// says so, pushing the variables of those it moved onto `vars`.
+    pub(crate) fn relevel_instance(
+        &mut self,
+        inst: u32,
+        level: u32,
+        move_to: fn(u32, u32) -> bool,
+        vars: &mut Vec<TyId>,
+    ) {
+        let mut stack = vec![inst];
+        while let Some(inst) = stack.pop() {
+            let inst = self.instance_mut(inst);
+            if !move_to(inst.level, level) {
+                continue;
+            }
+            inst.level = level;
+            let Some(iv) = &inst.vars else {
+                continue;
+            };
+            vars.extend(iv.vars.values());
+            stack.extend(iv.nested.values().map(|nested| nested.inst));
+        }
+    }
+
+    pub(crate) fn instance(&self, inst: u32) -> &Instance {
+        &self.instances[inst as usize]
+    }
+
+    pub(crate) fn instance_mut(&mut self, inst: u32) -> &mut Instance {
+        &mut self.instances[inst as usize]
     }
 
     /// Store a concrete (non-variable) type and return its TyId.

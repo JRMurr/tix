@@ -257,7 +257,10 @@ impl TypeTable {
         let TypeEntry::Concrete(ty) = self.storage.get(ty_id) else {
             return;
         };
-        // Leaves (and frozen imports, which hold no TyIds) have no children.
+        // A frozen import's instance has variables, outside its children.
+        if matches!(ty, Ty::Frozen(_)) {
+            return;
+        }
         let children_vf = ty.all_children(|child| self.variable_free.contains(&child));
         if children_vf {
             self.variable_free.insert(ty_id);

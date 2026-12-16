@@ -13,11 +13,12 @@ use std::sync::Arc;
 use comment_parser::{ParsedTy, ParsedTyRef, TypeVarValue};
 
 use lang_ast::{Expr, ExprId, NameId};
-use lang_ty::{OutputTy, OwnedTy, TyRef, TypeArena};
+use lang_ty::{ExternTy, Frozen, OutputTy, OwnedTy, TyRef, TypeArena};
 use rustc_hash::FxHashMap as HashMap;
 use smol_str::SmolStr;
 
 use crate::nf::SetOp;
+use crate::storage::{InstanceVars, Nested, NestedInstance};
 use crate::type_table::LitOrigin;
 use crate::{uppercase_primitive_alias, CheckCtx, LocatedError, Ty, TyId, Warning};
 
@@ -57,71 +58,191 @@ impl CheckCtx<'_> {
     // OutputTy interning (import results → internal types)
     // ==========================================================================
 
-    /// Intern an OwnedTy as a single frozen TyId. Instead of eagerly
-    /// converting the entire type tree into TyIds (O(N) allocations),
-    /// wraps it in `Ty::Frozen(OwnedTy)` — one allocation. Fields are
-    /// materialized on demand when `constrain` encounters the Frozen type.
+    /// `owned` as a new instance at the current level. Wraps it in one
+    /// `Ty::Frozen`; parts are materialized on demand when `constrain`
+    /// encounters them.
     pub(crate) fn intern_frozen_owned_ty(&mut self, owned: &OwnedTy) -> TyId {
+        let level = self.types.storage.current_level;
+        self.new_frozen(owned, level)
+    }
+
+    /// `owned` as a new instance whose variables live at `level`.
+    pub(crate) fn new_frozen(&mut self, owned: &OwnedTy, level: u32) -> TyId {
         // Signatures keep re-exported imports as `Extern`s; lazy
         // materialization needs the node they stand for.
-        self.alloc_concrete(Ty::Frozen(owned.through_externs()))
+        let ty = owned.through_externs();
+        let inst = self.types.storage.new_instance(level);
+        self.alloc_concrete(Ty::Frozen(Frozen { ty, inst }))
     }
 
-    /// Intern an OwnedTy into this file's TypeStorage, creating fresh TyIds.
-    ///
-    /// Each TyVar(n) in the OwnedTy maps to a fresh variable (via a local
-    /// HashMap). This ensures imported types are fully isolated from the
-    /// source file's TypeStorage — constraints applied in this file cannot
-    /// propagate back to the imported file.
-    pub(crate) fn intern_output_ty(&mut self, owned: &OwnedTy) -> TyId {
+    /// `node` of `frozen`'s arena, in the same instance. Records,
+    /// functions, aliases and intersections stay frozen; the rest is
+    /// materialized.
+    pub(crate) fn frozen_part(&mut self, frozen: &Frozen, node: TyRef) -> TyId {
+        let storage = &self.types.storage;
+        let iv = storage.instance(frozen.inst).vars.as_ref();
+        if let Some(&done) = iv.and_then(|iv| iv.nodes.get(&node)) {
+            return done;
+        }
+
+        let arena = frozen.ty.arena.clone();
+        let part = Frozen {
+            ty: OwnedTy::new(arena, node),
+            inst: frozen.inst,
+        };
+        match part.ty.get() {
+            OutputTy::AttrSet(_)
+            | OutputTy::Lambda { .. }
+            | OutputTy::Named(..)
+            | OutputTy::Intersection(_) => {
+                // Parts share the instance's vars, materialized or not.
+                let inst = self.types.storage.instance_mut(frozen.inst);
+                inst.vars.get_or_insert_default();
+                self.alloc_concrete(Ty::Frozen(part))
+            }
+            _ => self.materialize(&part),
+        }
+    }
+
+    /// `frozen` as inference types, with its instance's variables. Isolated
+    /// from the exporting file: constraints here don't reach it.
+    pub(crate) fn materialize(&mut self, frozen: &Frozen) -> TyId {
+        let inst = self.types.storage.instance_mut(frozen.inst);
+        let level = inst.level;
+        let mut iv = inst.vars.take().unwrap_or_default();
+
+        let (arena, root) = (&frozen.ty.arena, frozen.ty.root);
         // Mapper-local vars only occur in their mapper, so binding them here
         // is the same as binding them at the Map.
-        let mut var_map: HashMap<u32, TyId> =
-            crate::mapped::output_mapper_locals(&owned.arena, owned.root)
-                .into_iter()
-                .map(|var| (var, self.new_mapper_local()))
-                .collect();
-        let mut ref_cache: HashMap<TyRef, TyId> = HashMap::default();
-        self.intern_output_ty_inner(&owned.arena, owned.root, &mut var_map, &mut ref_cache)
+        for var in crate::mapped::output_mapper_locals(arena, root) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = iv.vars.entry(var) {
+                slot.insert(self.new_mapper_local());
+            }
+        }
+        let id = self.intern_output_ty_inner(arena, root, &mut iv, level);
+
+        let slot = &mut self.types.storage.instance_mut(frozen.inst).vars;
+        debug_assert!(slot.is_none(), "instance materialized re-entrantly");
+        *slot = Some(iv);
+
+        // Bounds from `Extern` args: what the exporting file found for the
+        // variables. Already checked there, so their errors are its own.
+        while let Some((sub, sup)) = self.scratch.arg_bounds.pop() {
+            let _ = self.constrain(sub, sup);
+        }
+        id
     }
 
-    pub(crate) fn intern_output_ty_inner(
+    /// The instance `ext`, node `node` of an imported arena, stands for in
+    /// the instance `iv` of that arena: one per slot.
+    fn nested_frozen(
+        &mut self,
+        arena: &TypeArena,
+        node: TyRef,
+        ext: &ExternTy,
+        iv: &mut InstanceVars,
+        level: u32,
+    ) -> TyId {
+        let key = match ext.slot {
+            ExternTy::OWN_SLOT => Nested::Node(node),
+            slot => Nested::Slot(slot),
+        };
+        let nested = match iv.nested.get(&key) {
+            Some(&nested) => nested,
+            None => {
+                let inst = self.types.storage.new_instance(level);
+                NestedInstance { inst, bound: false }
+            }
+        };
+        let bound = nested.bound || !ext.args.is_empty();
+        iv.nested.insert(key, NestedInstance { bound, ..nested });
+
+        if !nested.bound && !ext.args.is_empty() {
+            self.bind_args(arena, ext, nested.inst, iv, level);
+        }
+        let ty = ext.ty.through_externs();
+        self.alloc_concrete(Ty::Frozen(Frozen {
+            ty,
+            inst: nested.inst,
+        }))
+    }
+
+    /// Variable `n` of `inst`, which is not being materialized.
+    fn instance_var(&mut self, inst: u32, n: u32, level: u32) -> TyId {
+        let storage = &mut self.types.storage;
+        if let Some(&var) = storage
+            .instance(inst)
+            .vars
+            .as_ref()
+            .and_then(|iv| iv.vars.get(&n))
+        {
+            return var;
+        }
+        let var = storage.new_var_at(level);
+        let iv = storage.instance_mut(inst).vars.get_or_insert_default();
+        iv.vars.insert(n, var);
+        var
+    }
+
+    /// Bind the variables of `inst` that `ext` has args for, each between
+    /// its args (materialized in `iv`, the instance around it).
+    fn bind_args(
+        &mut self,
+        arena: &TypeArena,
+        ext: &ExternTy,
+        inst: u32,
+        iv: &mut InstanceVars,
+        level: u32,
+    ) {
+        for arg in ext.args.iter() {
+            let pos = self.intern_output_ty_inner(arena, arg.pos, iv, level);
+            let neg = self.intern_output_ty_inner(arena, arg.neg, iv, level);
+            let var = self.instance_var(inst, arg.var, level);
+            self.scratch.arg_bounds.push((var, neg));
+            self.scratch.arg_bounds.push((pos, var));
+        }
+    }
+
+    fn intern_output_ty_inner(
         &mut self,
         arena: &TypeArena,
         ty: TyRef,
-        var_map: &mut HashMap<u32, TyId>,
-        ref_cache: &mut HashMap<TyRef, TyId>,
+        iv: &mut InstanceVars,
+        level: u32,
     ) -> TyId {
         // Preserve DAG sharing: if we already interned this TyRef, reuse it.
         // Without this, shared subtrees in the TypeArena expand exponentially
         // (e.g. common.nix's output type caused a 1.5GB allocation on chromium).
         // Checked before the stack guard so cache hits skip it.
-        if let Some(&cached) = ref_cache.get(&ty) {
+        if let Some(&cached) = iv.nodes.get(&ty) {
             return cached;
         }
-        lang_ast::stack::with_stack(|| self.intern_output_ty_guarded(arena, ty, var_map, ref_cache))
+        lang_ast::stack::with_stack(|| self.intern_output_ty_guarded(arena, ty, iv, level))
     }
 
-    pub(crate) fn intern_output_ty_guarded(
+    fn intern_output_ty_guarded(
         &mut self,
         arena: &TypeArena,
         ty: TyRef,
-        var_map: &mut HashMap<u32, TyId>,
-        ref_cache: &mut HashMap<TyRef, TyId>,
+        iv: &mut InstanceVars,
+        level: u32,
     ) -> TyId {
         let result = match &arena[ty] {
-            OutputTy::TyVar(n) => *var_map.entry(*n).or_insert_with(|| self.new_var()),
+            OutputTy::TyVar(n) => *iv
+                .vars
+                .entry(*n)
+                .or_insert_with(|| self.types.storage.new_var_at(level)),
             OutputTy::Primitive(prim) => self.alloc_prim(*prim),
             OutputTy::StrLit(text) => self.types.alloc_str_lit(text.clone(), LitOrigin::Declared),
             OutputTy::List(inner) => {
                 let inner = *inner;
-                let elem = self.intern_output_ty_inner(arena, inner, var_map, ref_cache);
+                let elem = self.intern_output_ty_inner(arena, inner, iv, level);
                 self.alloc_concrete(Ty::List(elem))
             }
             OutputTy::Lambda { param, body } => {
                 let (param, body) = (*param, *body);
-                let p = self.intern_output_ty_inner(arena, param, var_map, ref_cache);
-                let b = self.intern_output_ty_inner(arena, body, var_map, ref_cache);
+                let p = self.intern_output_ty_inner(arena, param, iv, level);
+                let b = self.intern_output_ty_inner(arena, body, iv, level);
                 self.alloc_concrete(Ty::Lambda { param: p, body: b })
             }
             OutputTy::AttrSet(attr) => {
@@ -133,14 +254,13 @@ impl CheckCtx<'_> {
 
                 let mut fields = std::collections::BTreeMap::new();
                 for (k, v) in fields_vec {
-                    let field_ty = self.intern_output_ty_inner(arena, v, var_map, ref_cache);
+                    let field_ty = self.intern_output_ty_inner(arena, v, iv, level);
                     fields.insert(k, field_ty);
                 }
-                let dyn_ty =
-                    dyn_ty.map(|d| self.intern_output_ty_inner(arena, d, var_map, ref_cache));
+                let dyn_ty = dyn_ty.map(|d| self.intern_output_ty_inner(arena, d, iv, level));
                 let defaults = defaults_vec
                     .into_iter()
-                    .map(|(k, v)| (k, self.intern_output_ty_inner(arena, v, var_map, ref_cache)))
+                    .map(|(k, v)| (k, self.intern_output_ty_inner(arena, v, iv, level)))
                     .collect();
                 self.alloc_concrete(Ty::AttrSet(lang_ty::AttrSetTy {
                     fields,
@@ -151,11 +271,11 @@ impl CheckCtx<'_> {
             }
             OutputTy::Union(members) => {
                 let members = members.clone();
-                self.intern_output_set_op(arena, &members, SetOp::Union, var_map, ref_cache)
+                self.intern_output_set_op(arena, &members, SetOp::Union, iv, level)
             }
             OutputTy::Intersection(members) => {
                 let members = members.clone();
-                self.intern_output_set_op(arena, &members, SetOp::Inter, var_map, ref_cache)
+                self.intern_output_set_op(arena, &members, SetOp::Inter, iv, level)
             }
             // Named: if the alias registry has a definition for this name,
             // re-instantiate from the alias definition (with fresh generic
@@ -168,33 +288,35 @@ impl CheckCtx<'_> {
                     let fresh_inner = self.intern_fresh_ty(alias_body);
                     self.alloc_concrete(Ty::Named(name, fresh_inner))
                 } else {
-                    let inner_id = self.intern_output_ty_inner(arena, inner, var_map, ref_cache);
+                    let inner_id = self.intern_output_ty_inner(arena, inner, iv, level);
                     self.alloc_concrete(Ty::Named(name, inner_id))
                 }
             }
             // Negation: intern the inner type and wrap in Ty::Neg.
             OutputTy::Neg(inner) => {
                 let inner = *inner;
-                let inner_id = self.intern_output_ty_inner(arena, inner, var_map, ref_cache);
+                let inner_id = self.intern_output_ty_inner(arena, inner, iv, level);
                 self.alloc_concrete(Ty::Neg(inner_id))
             }
             OutputTy::Bottom => self.types.alloc_bottom(),
             OutputTy::Top => self.types.alloc_top(),
-            // Extern: wrap back as a Frozen type for inference.
-            OutputTy::Extern(owned) => self.intern_frozen_owned_ty(owned),
+            OutputTy::Extern(ext) => {
+                let ext = ext.clone();
+                self.nested_frozen(arena, ty, &ext, iv, level)
+            }
             OutputTy::Pred(asserted) => {
-                let asserted = self.intern_output_ty_guarded(arena, *asserted, var_map, ref_cache);
+                let asserted = self.intern_output_ty_guarded(arena, *asserted, iv, level);
                 self.alloc_concrete(Ty::Pred(asserted))
             }
             OutputTy::Map { src, mapper, mods } => {
                 let (src, mapper, mods) = (*src, *mapper, *mods);
-                let src = self.intern_output_ty_inner(arena, src, var_map, ref_cache);
-                let mapper = self.intern_output_ty_inner(arena, mapper, var_map, ref_cache);
+                let src = self.intern_output_ty_inner(arena, src, iv, level);
+                let mapper = self.intern_output_ty_inner(arena, mapper, iv, level);
                 self.intern_map(src, mapper, mods)
             }
             OutputTy::KeyOp(op) => {
                 let op = op.clone();
-                let op = op.map(|&arg| self.intern_output_ty_inner(arena, arg, var_map, ref_cache));
+                let op = op.map(|&arg| self.intern_output_ty_inner(arena, arg, iv, level));
                 match self.reduce_key_op(&op) {
                     Some(reduced) => reduced,
                     None => self.alloc_concrete(Ty::KeyOp(op)),
@@ -202,7 +324,13 @@ impl CheckCtx<'_> {
             }
         };
 
-        ref_cache.insert(ty, result);
+        // Variables are kept by `vars`; primitives are shared already.
+        if !matches!(
+            arena[ty],
+            OutputTy::TyVar(_) | OutputTy::Primitive(_) | OutputTy::Top | OutputTy::Bottom
+        ) {
+            iv.nodes.insert(ty, result);
+        }
         result
     }
 
@@ -213,12 +341,12 @@ impl CheckCtx<'_> {
         arena: &TypeArena,
         members: &[TyRef],
         op: SetOp,
-        var_map: &mut HashMap<u32, TyId>,
-        ref_cache: &mut HashMap<TyRef, TyId>,
+        iv: &mut InstanceVars,
+        level: u32,
     ) -> TyId {
         let members: Vec<TyId> = members
             .iter()
-            .map(|&m| self.intern_output_ty_inner(arena, m, var_map, ref_cache))
+            .map(|&m| self.intern_output_ty_inner(arena, m, iv, level))
             .collect();
         self.types.mk_plain(&members, op)
     }

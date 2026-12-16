@@ -12,7 +12,7 @@
 use lang_ast::nameres::ResolveResult;
 use lang_ast::narrow::{CallOutcome, NarrowPredicate, PredShape};
 use lang_ast::{Expr, ExprId, Literal, NameId};
-use lang_ty::{OutputTy, OwnedTy, Ty};
+use lang_ty::{Frozen, OutputTy, OwnedTy, Ty};
 use smol_str::SmolStr;
 
 use super::{CheckCtx, TyId};
@@ -26,7 +26,7 @@ const MAX_SHALLOW_DEPTH: u8 = 16;
 /// either in this file's storage or in an imported file's arena.
 enum Shallow {
     Local(TyId),
-    Imported(OwnedTy),
+    Imported(Frozen),
 }
 
 impl CheckCtx<'_> {
@@ -89,7 +89,7 @@ impl CheckCtx<'_> {
     fn shallow_local(&mut self, ty: TyId) -> Option<TyId> {
         match self.shallow(ty)? {
             Shallow::Local(id) => Some(id),
-            Shallow::Imported(owned) => Some(self.intern_output_ty(&owned)),
+            Shallow::Imported(frozen) => Some(self.materialize(&frozen)),
         }
     }
 
@@ -186,16 +186,14 @@ impl CheckCtx<'_> {
                     _ => None,
                 }
             }
-            Shallow::Imported(owned) => {
-                let OutputTy::Lambda { body, .. } = owned.get() else {
+            Shallow::Imported(frozen) => {
+                let OutputTy::Lambda { body, .. } = frozen.ty.get() else {
                     return None;
                 };
-                let OutputTy::Pred(asserted) = owned.arena.get(*body) else {
+                let OutputTy::Pred(asserted) = frozen.ty.arena.get(*body) else {
                     return None;
                 };
-
-                let asserted = OwnedTy::new(owned.arena.clone(), *asserted);
-                Some(self.intern_output_ty(&asserted))
+                Some(self.frozen_part(&frozen, *asserted))
             }
         }
     }
@@ -210,7 +208,7 @@ impl CheckCtx<'_> {
 
             match self.types.concrete_ref(ty) {
                 Ty::Named(_, inner) => ty = *inner,
-                Ty::Frozen(owned) => return Some(Shallow::Imported(shallow_owned(owned))),
+                Ty::Frozen(frozen) => return shallow_frozen(frozen).map(Shallow::Imported),
                 _ => return Some(Shallow::Local(ty)),
             }
         }
@@ -259,12 +257,12 @@ impl CheckCtx<'_> {
                 Ty::AttrSet(attr) => attr.fields.get(key).copied(),
                 _ => None,
             },
-            Shallow::Imported(owned) => {
-                let OutputTy::AttrSet(attr) = owned.get() else {
+            Shallow::Imported(frozen) => {
+                let OutputTy::AttrSet(attr) = frozen.ty.get() else {
                     return None;
                 };
-                let field = OwnedTy::new(owned.arena.clone(), *attr.fields.get(key)?);
-                Some(self.intern_frozen_owned_ty(&field))
+                let field = *attr.fields.get(key)?;
+                Some(self.frozen_part(&frozen, field))
             }
         }
     }
@@ -302,15 +300,16 @@ fn is_field_test(shape: &PredShape) -> bool {
     matches!(shape, PredShape::Test(NarrowPredicate::HasField(_)))
 }
 
-/// Follow aliases and nested import wrappers to the head constructor.
-fn shallow_owned(owned: &OwnedTy) -> OwnedTy {
-    let mut owned = OwnedTy::new(owned.arena.clone(), owned.arena.unwrap_named(owned.root));
-    for _ in 0..MAX_SHALLOW_DEPTH {
-        let OutputTy::Extern(inner) = owned.get() else {
-            break;
-        };
-        owned = OwnedTy::new(inner.arena.clone(), inner.arena.unwrap_named(inner.root));
+/// `frozen` without its aliases. `None` past an alias of a re-exported
+/// import: that is another instance.
+fn shallow_frozen(frozen: &Frozen) -> Option<Frozen> {
+    let arena = &frozen.ty.arena;
+    let root = arena.unwrap_named(frozen.ty.root);
+    if matches!(arena.get(root), OutputTy::Extern(_)) {
+        return None;
     }
-
-    owned
+    Some(Frozen {
+        ty: OwnedTy::new(arena.clone(), root),
+        inst: frozen.inst,
+    })
 }

@@ -10,6 +10,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use la_arena::ArenaMap;
@@ -18,13 +19,14 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use super::{CancelCheck, CheckCtx, InferenceMode, InferenceResult, Polarity, TyId};
-use crate::storage::{TypeEntry, TypeStorage};
+use crate::storage::{Nested, TypeEntry, TypeStorage};
 use lang_ast::{Expr, NameKind};
 use lang_ty::simplify::simplify;
 use lang_ty::{
     arena::import_from_arena,
     disjoint::{are_shapes_disjoint, ConstructorShape},
-    AttrSetTy, KeyOp, OutputTy, PrimitiveTy, Ty, TyRef, TypeArena,
+    AttrSetTy, ExternArg, ExternTy, Frozen, KeyOp, Occurs, OutputTy, OwnedTy, PrimitiveTy, Ty,
+    TyRef, TypeArena,
 };
 
 use Polarity::{Negative, Positive};
@@ -177,7 +179,16 @@ struct Canonicalizer<'a> {
     /// representative of each class so equivalent slots collapse to a single
     /// free variable.
     equiv: EquivDsu,
+    /// The `Extern` slot of each import instance.
+    slots: FxHashMap<u32, u32>,
+    /// Import nodes walked down to the imports their instance materialized.
+    frozen_walks: FxHashMap<(u32, TyRef, Polarity), TyRef>,
+    /// Whether an import node has an `Extern` under it.
+    has_extern: FxHashMap<(*const TypeArena, TyRef), bool>,
 }
+
+/// Members from which a `Union` or `Inter` chain is canonicalized at once.
+const LONG_SET_OP_CHAIN: usize = 1024;
 
 impl<'a> Canonicalizer<'a> {
     fn new(table: &'a TypeStorage) -> Self {
@@ -200,6 +211,9 @@ impl<'a> Canonicalizer<'a> {
             cooccurring: FxHashSet::default(),
             var_polarities: FxHashMap::default(),
             equiv,
+            slots: FxHashMap::default(),
+            frozen_walks: FxHashMap::default(),
+            has_extern: FxHashMap::default(),
         }
     }
 
@@ -258,6 +272,209 @@ impl<'a> Canonicalizer<'a> {
     fn with_mode(mut self, mode: CanonMode) -> Self {
         self.mode = mode;
         self
+    }
+
+    /// The operands to canonicalize for the `Union` or `Inter` at `id`: its
+    /// two sides, or, for a long chain of the same op, all its members at
+    /// once. Each link flattening its canonicalized sides makes a long chain
+    /// quadratic; a short one reuses links canonicalized elsewhere.
+    fn set_op_chain(&self, id: TyId) -> Vec<TyId> {
+        let same_op = |ty: &Ty<TyId>, other: &Ty<TyId>| {
+            std::mem::discriminant(ty) == std::mem::discriminant(other)
+        };
+        let TypeEntry::Concrete(op @ (Ty::Union(a, b) | Ty::Inter(a, b))) = self.table.get(id)
+        else {
+            return vec![id];
+        };
+
+        // `mk_plain` chains to the right: probe that spine.
+        let mut spine = *b;
+        for _ in 2..LONG_SET_OP_CHAIN {
+            match self.table.get(spine) {
+                TypeEntry::Concrete(ty @ (Ty::Union(_, next) | Ty::Inter(_, next)))
+                    if same_op(ty, op) =>
+                {
+                    spine = *next
+                }
+                _ => return vec![*a, *b],
+            }
+        }
+
+        let mut members = Vec::new();
+        let mut stack = vec![id];
+        while let Some(member) = stack.pop() {
+            match self.table.get(member) {
+                TypeEntry::Concrete(ty @ (Ty::Union(a, b) | Ty::Inter(a, b)))
+                    if same_op(ty, op) =>
+                {
+                    stack.push(*b);
+                    stack.push(*a);
+                }
+                _ => members.push(member),
+            }
+        }
+        members
+    }
+
+    /// `frozen` as an `Extern` of its instance. An instance that has
+    /// materialized imports inside it is walked down to them.
+    fn canonicalize_frozen(&mut self, frozen: &Frozen, polarity: Polarity) -> TyRef {
+        let iv = self.table.instance(frozen.inst).vars.as_deref();
+        if iv.is_some_and(|iv| !iv.nested.is_empty()) {
+            return self.frozen_walk(frozen, frozen.ty.root, polarity);
+        }
+        self.frozen_extern(frozen, frozen.ty.root, polarity)
+    }
+
+    /// `node` of `frozen`'s arena, at `polarity`, as an `Extern` of its
+    /// instance, with what this file bound the instance's variables to.
+    fn frozen_extern(&mut self, frozen: &Frozen, node: TyRef, polarity: Polarity) -> TyRef {
+        let ty = OwnedTy::new(frozen.ty.arena.clone(), node);
+        // An instance never split into parts or bound is the imported type.
+        let table = self.table;
+        let Some(iv) = table.instance(frozen.inst).vars.as_deref() else {
+            return self.arena.intern(OutputTy::Extern(ExternTy::whole(ty)));
+        };
+        let vars = frozen.ty.arena.occurrences(node);
+        if vars.is_empty() {
+            return self.arena.intern(OutputTy::Extern(ExternTy::whole(ty)));
+        }
+
+        let args = self.extern_args(frozen.inst, &vars, polarity);
+        // With every var materialized it shares none (mapper locals are
+        // fresh per field): equal for equal bounds.
+        if vars.iter().all(|(var, _)| iv.vars.contains_key(var)) {
+            let ext = ExternTy {
+                ty,
+                slot: ExternTy::OWN_SLOT,
+                args,
+            };
+            return self.arena.intern(OutputTy::Extern(ext));
+        }
+        let next = self.slots.len() as u32;
+        let slot = *self.slots.entry(frozen.inst).or_insert(next);
+        self.arena
+            .intern(OutputTy::Extern(ExternTy { ty, slot, args }))
+    }
+
+    /// What `inst`'s variables among `vars` (at their polarities under an
+    /// `Extern` at `polarity`) are here. A side no occurrence uses is ⊥/⊤.
+    fn extern_args(
+        &mut self,
+        inst: u32,
+        vars: &[(u32, Occurs)],
+        polarity: Polarity,
+    ) -> Box<[ExternArg]> {
+        let Some(iv) = self.table.instance(inst).vars.as_deref() else {
+            return Box::default();
+        };
+        let materialized: Vec<(u32, Occurs, TyId)> = vars
+            .iter()
+            .filter_map(|&(var, bits)| Some((var, bits, *iv.vars.get(&var)?)))
+            // Mapper locals are fresh per field: not the instance's.
+            .filter(|&(_, _, id)| !matches!(self.table.get(id), TypeEntry::Concrete(Ty::TyVar(_))))
+            .collect();
+
+        materialized
+            .into_iter()
+            .map(|(var, occurs, id)| {
+                let (positive, negative) = match polarity {
+                    Positive => (occurs.positive, occurs.negative),
+                    Negative => (occurs.negative, occurs.positive),
+                };
+                let pos = match positive {
+                    true => self.canonicalize_child(id, Positive),
+                    false => self.arena.intern(OutputTy::Bottom),
+                };
+                let neg = match negative {
+                    true => self.canonicalize_child(id, Negative),
+                    false => self.arena.intern(OutputTy::Top),
+                };
+                ExternArg { var, pos, neg }
+            })
+            .collect()
+    }
+
+    /// `node` of `frozen`'s arena rebuilt down to the `Extern`s its
+    /// instance materialized; the rest are `Extern`s of the instance.
+    fn frozen_walk(&mut self, frozen: &Frozen, node: TyRef, polarity: Polarity) -> TyRef {
+        let arena = frozen.ty.arena.clone();
+        if !self.has_extern(&arena, node) {
+            return self.frozen_extern(frozen, node, polarity);
+        }
+        let key = (frozen.inst, node, polarity);
+        if let Some(&done) = self.frozen_walks.get(&key) {
+            return done;
+        }
+
+        let walked = lang_ast::stack::with_stack(|| {
+            let walk = |this: &mut Self, child, polarity| this.frozen_walk(frozen, child, polarity);
+            let out = match &arena[node] {
+                OutputTy::Extern(ext) => return self.frozen_nested(frozen, node, ext, polarity),
+                OutputTy::Lambda { param, body } => OutputTy::Lambda {
+                    param: walk(self, *param, polarity.flip()),
+                    body: walk(self, *body, polarity),
+                },
+                OutputTy::Neg(inner) => OutputTy::Neg(walk(self, *inner, polarity.flip())),
+                OutputTy::AttrSet(attr) => {
+                    let mut attr = attr.clone();
+                    for field in attr.fields.values_mut() {
+                        *field = walk(self, *field, polarity);
+                    }
+                    attr.dyn_ty = attr.dyn_ty.map(|d| walk(self, d, polarity));
+                    // A default flows into its field: flipped like a param.
+                    attr.extras = attr.extras.map(|&d| walk(self, d, polarity.flip()));
+                    OutputTy::AttrSet(attr)
+                }
+                other => other.map_children(&mut |child| walk(self, child, polarity)),
+            };
+            self.arena.intern(out)
+        });
+        self.frozen_walks.insert(key, walked);
+        walked
+    }
+
+    /// The `Extern` `node` of `frozen`'s arena: its own instance if
+    /// `frozen`'s materialized it, else still a node of `frozen`.
+    fn frozen_nested(
+        &mut self,
+        frozen: &Frozen,
+        node: TyRef,
+        ext: &ExternTy,
+        polarity: Polarity,
+    ) -> TyRef {
+        let key = match ext.slot {
+            ExternTy::OWN_SLOT => Nested::Node(node),
+            slot => Nested::Slot(slot),
+        };
+        let iv = self.table.instance(frozen.inst).vars.as_deref();
+        let Some(nested) = iv.and_then(|iv| iv.nested.get(&key)) else {
+            return self.frozen_extern(frozen, node, polarity);
+        };
+        let nested = Frozen {
+            ty: ext.ty.through_externs(),
+            inst: nested.inst,
+        };
+        self.canonicalize_frozen(&nested, polarity)
+    }
+
+    fn has_extern(&mut self, arena: &Arc<TypeArena>, node: TyRef) -> bool {
+        let key = (Arc::as_ptr(arena), node);
+        if let Some(&done) = self.has_extern.get(&key) {
+            return done;
+        }
+        let found = lang_ast::stack::with_stack(|| match &arena[node] {
+            OutputTy::Extern(_) => true,
+            ty => {
+                let mut children = SmallVec::<[TyRef; 4]>::new();
+                ty.for_each_child(&mut |child| children.push(child));
+                children
+                    .into_iter()
+                    .any(|child| self.has_extern(arena, child))
+            }
+        });
+        self.has_extern.insert(key, found);
+        found
     }
 
     fn with_value_lits(mut self, value_lits: ValueLits) -> Self {
@@ -797,15 +1014,22 @@ impl<'a> Canonicalizer<'a> {
                 OutputTy::Named(name.clone(), self.canonicalize_child(*inner, polarity))
             }
 
-            // Frozen: zero-copy reference to the external arena.
-            Ty::Frozen(owned) => OutputTy::Extern(owned.clone()),
+            // A zero-copy reference to the imported arena, with what this
+            // file's types bound its variables to.
+            Ty::Frozen(frozen) => {
+                let ext = self.canonicalize_frozen(frozen, polarity);
+                self.arena[ext].clone()
+            }
 
             // Intersection: canonicalize both members and flatten/normalize
             // using the same logic as variable bound expansion.
-            Ty::Inter(a, b) => {
-                let ca = self.canonicalize_inter_member(*a, polarity);
-                let cb = self.canonicalize_inter_member(*b, polarity);
-                let members = flatten_intersection(&self.arena, vec![ca, cb]);
+            Ty::Inter(..) => {
+                let chain = self.set_op_chain(ty_id);
+                let members = chain
+                    .iter()
+                    .map(|&m| self.canonicalize_inter_member(m, polarity))
+                    .collect();
+                let members = flatten_intersection(&self.arena, members);
                 // `⊥` absorbs: a contradictory narrowing (`a & int & ~int`)
                 // must not fall back to its var.
                 if members.contains(&OutputTy::Bottom) {
@@ -832,25 +1056,20 @@ impl<'a> Canonicalizer<'a> {
                 // capture the full type (`string | null`). Without the retry,
                 // `null & ~null` falsely produces Bottom.
                 let concrete = if has_type_contradiction(&self.arena, &concrete) {
-                    let a_is_var = matches!(self.table.get(*a), TypeEntry::Variable(_));
-                    let b_is_var = matches!(self.table.get(*b), TypeEntry::Variable(_));
-                    let retry = self.mode == CanonMode::Display && (a_is_var || b_is_var);
+                    let is_var = |m: TyId| matches!(self.table.get(m), TypeEntry::Variable(_));
+                    let retry = self.mode == CanonMode::Display && chain.iter().any(|&m| is_var(m));
 
                     if retry {
                         // Re-canonicalize variable members at the flipped polarity.
                         // Non-variable members reuse the cached result (O(1)).
-                        let ca_retry = if a_is_var {
-                            self.canonicalize(*a, polarity.flip())
-                        } else {
-                            self.canonicalize(*a, polarity)
-                        };
-                        let cb_retry = if b_is_var {
-                            self.canonicalize(*b, polarity.flip())
-                        } else {
-                            self.canonicalize(*b, polarity)
-                        };
-                        let retry_members =
-                            flatten_intersection(&self.arena, vec![ca_retry, cb_retry]);
+                        let retry_members = chain
+                            .iter()
+                            .map(|&m| match is_var(m) {
+                                true => self.canonicalize(m, polarity.flip()),
+                                false => self.canonicalize(m, polarity),
+                            })
+                            .collect();
+                        let retry_members = flatten_intersection(&self.arena, retry_members);
                         let retry_concrete: Vec<OutputTy> = retry_members
                             .into_iter()
                             .filter(|m| !self.drops_inter_member(m, polarity))
@@ -906,10 +1125,13 @@ impl<'a> Canonicalizer<'a> {
             }
 
             // Union: canonicalize both members and flatten/normalize.
-            Ty::Union(a, b) => {
-                let ca = self.canonicalize(*a, polarity);
-                let cb = self.canonicalize(*b, polarity);
-                let members = flatten_union(&self.arena, vec![ca, cb]);
+            Ty::Union(..) => {
+                let members = self
+                    .set_op_chain(ty_id)
+                    .into_iter()
+                    .map(|m| self.canonicalize(m, polarity))
+                    .collect();
+                let members = flatten_union(&self.arena, members);
                 if members.iter().any(|m| matches!(m, OutputTy::Top)) {
                     return OutputTy::Top;
                 }
@@ -2031,7 +2253,6 @@ impl<'db> Collector<'db> {
     #[tracing::instrument(level = "info", skip_all, name = "canonicalize")]
     pub fn finalize_inference(&mut self, mode: InferenceMode) -> InferenceResult {
         let bailed_out = self.ctx.budget.bailed_out();
-
         if mode == InferenceMode::SignatureOnly {
             return self.finalize_signature_only();
         }

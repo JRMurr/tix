@@ -95,14 +95,14 @@ impl CheckCtx<'_> {
                 let inner = *inner;
                 self.map_src_record(inner)
             }
-            TypeEntry::Concrete(Ty::Frozen(owned)) => {
-                let owned = owned.clone();
-                let root = owned.arena.unwrap_named(owned.root);
-                if !matches!(owned.arena.get(root), OutputTy::AttrSet(_)) {
+            TypeEntry::Concrete(Ty::Frozen(frozen)) => {
+                let frozen = frozen.clone();
+                let root = frozen.ty.arena.unwrap_named(frozen.ty.root);
+                if !matches!(frozen.ty.arena.get(root), OutputTy::AttrSet(_)) {
                     return None;
                 }
-                let interned = self.intern_output_ty(&owned);
-                self.map_src_record(interned)
+                let materialized = self.materialize(&frozen);
+                self.map_src_record(materialized)
             }
             TypeEntry::Concrete(_) => None,
         }

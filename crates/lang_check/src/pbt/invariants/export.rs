@@ -109,6 +109,16 @@ fn overload_import() {
 }
 
 #[test]
+fn lambda_param_body_import() {
+    assert_same_type("f: x: f (f x)", "x: v x");
+}
+
+#[test]
+fn pattern_default_import() {
+    assert_same_type("{ a, b ? null }: [ a b ]", "v { a = 1; }");
+}
+
+#[test]
 fn var_union_import() {
     assert_same_type("x: [ x 1 ]", "v \"s\"");
 }

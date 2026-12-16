@@ -148,7 +148,6 @@ fn imported_small_pattern_fn_checks_fields() {
 }
 
 #[test]
-#[ignore = "frozen imports skip pattern-field checks when the result has more than 64 fields"]
 fn imported_big_pattern_fn_checks_fields() {
     let lib = big_pattern_fn(BIG);
     assert_eq!(
@@ -166,7 +165,6 @@ fn imported_small_lambda_keeps_param_body_link() {
 }
 
 #[test]
-#[ignore = "frozen imports split param and body vars when the result has more than 64 fields"]
 fn imported_big_lambda_keeps_param_body_link() {
     let out = check_with_lib(&big_lambda(BIG), r#"((import ./lib.nix) "s").f0"#);
     assert_eq!(out.root, "string");
@@ -181,8 +179,15 @@ fn imported_record_union_merges() {
     assert_eq!(check_with_lib(lib, main).errors, Vec::<&str>::new());
 }
 
+/// Param and body stay frozen parts of one instance; their shared var must
+/// survive re-export.
 #[test]
-#[ignore = "frozen import fields are materialized with separate var maps"]
+fn imported_lambda_parts_keep_link() {
+    let out = check_with_lib("{ a, c }: { b = c; }", "x: (import ./lib.nix) x");
+    assert_eq!(out.root, "{ a: a, c: b } -> { b: b }");
+}
+
+#[test]
 fn imported_record_fields_share_vars() {
     let lib = indoc! {r#"
         let
@@ -249,4 +254,30 @@ fn top_and_bottom_absorb_in_any_member_order() {
     assert_eq!(sig("never | int"), sig("int | never"));
     assert_eq!(sig("any & int"), sig("int & any"));
     assert_eq!(sig("any | (null & bool)"), sig("(null & bool) | any"));
+}
+
+/// Sibling imports keep apart: each names its vars past the others'.
+#[test]
+fn sibling_imports_name_vars_apart() {
+    let project = Project::new(&[
+        ("id.nix", "x: x"),
+        (
+            MAIN,
+            "{ f = import ./id.nix; g = import ./id.nix; h = y: y; }",
+        ),
+    ]);
+    assert_eq!(
+        project.signature(MAIN),
+        "{ f: b -> b, g: c -> c, h: a -> a }"
+    );
+}
+
+/// An imported predicate's subject is named like its param.
+#[test]
+fn imported_predicate_subject_named_like_param() {
+    let project = Project::new(&[
+        ("p.nix", "x: builtins.isInt x"),
+        (MAIN, "{ g = y: y; p = import ./p.nix; }"),
+    ]);
+    assert_eq!(project.signature(MAIN), "{ g: a -> a, p: b -> b is int }");
 }

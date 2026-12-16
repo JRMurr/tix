@@ -39,15 +39,10 @@ impl RootTy {
     /// return a RootTy pointing into the external arena. Otherwise return self.
     /// This lets test code pattern-match on the actual structural type and
     /// use `child()` with TyRef children from that type.
+    /// With its `Extern`s inlined.
     pub fn resolve(&self) -> RootTy {
-        if let OutputTy::Extern(owned) = &self.arena[self.ty] {
-            RootTy {
-                ty: owned.root,
-                arena: owned.arena.clone(),
-            }
-        } else {
-            self.clone()
-        }
+        let inlined = OwnedTy::new(self.arena.clone(), self.ty).inline_externs();
+        RootTy::new(inlined.root, inlined.arena)
     }
 
     /// Create a RootTy for a child TyRef (shares the same arena).
@@ -297,7 +292,7 @@ pub fn check_multifile_with_aliases(
         .expect("root expr should have a type");
 
     (
-        RootTy::new(root_ty, result.arena.clone()),
+        RootTy::new(root_ty, result.arena.clone()).resolve(),
         errors,
         diagnostics,
     )
@@ -3274,7 +3269,10 @@ mod import_tests {
 
         // main.nix is { pkgs } -> result. Result should have bubblewrap_helper field.
         match ty.output_ty() {
-            OutputTy::Lambda { body, .. } => match &ty.arena[*body] {
+            OutputTy::Lambda { body, .. } => match lang_ty::OwnedTy::new(ty.arena.clone(), *body)
+                .through_externs()
+                .get()
+            {
                 OutputTy::AttrSet(attr) => {
                     assert!(
                         attr.fields.contains_key("bubblewrap_helper"),

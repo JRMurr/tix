@@ -179,9 +179,7 @@ mod frozen {
         }))
     }
 
-    /// A frozen import inside a set operation is materialized.
-    #[test]
-    fn frozen_member_is_materialized() {
+    fn with_ctx(f: impl FnOnce(&mut CheckCtx<'_>)) {
         let r = lang_ast::run_syntax_pipeline("1");
         let mut ctx = CheckCtx::new(
             &r.module,
@@ -191,26 +189,63 @@ mod frozen {
             HashMap::default(),
             Arc::default(),
         );
+        f(&mut ctx);
+    }
 
+    fn instance(ctx: &CheckCtx<'_>, id: TyId) -> u32 {
+        match ctx.types.storage.get(id) {
+            crate::storage::TypeEntry::Concrete(Ty::Frozen(frozen)) => frozen.inst,
+            other => panic!("not frozen: {other:?}"),
+        }
+    }
+
+    /// Into an imported intersection, each member is checked lazily: a big
+    /// `callPackage`-style intersection stays frozen.
+    #[test]
+    fn frozen_intersection_stays_frozen() {
+        with_ctx(|ctx| {
+            let int = ctx.alloc_prim(lang_ty::PrimitiveTy::Int);
+            let string = ctx.alloc_prim(lang_ty::PrimitiveTy::String);
+
+            let imported = frozen(ctx, "{ a: int, ... } & { a: int, c?: a -> a, ... }");
+            let inst = instance(ctx, imported);
+            let a_int = record(ctx, int);
+            assert!(ctx.constrain(a_int, imported).is_ok());
+            let iv = ctx.types.storage.instance(inst).vars.as_ref();
+            assert!(iv.is_none_or(|iv| iv.vars.is_empty()));
+
+            let imported = frozen(ctx, "{ a: int, ... } & { b: int, ... }");
+            let a_string = record(ctx, string);
+            assert!(ctx.constrain(a_string, imported).is_err());
+        });
+    }
+
+    /// A frozen import inside a set operation is materialized.
+    #[test]
+    fn frozen_member_is_materialized() {
+        with_ctx(member_is_materialized);
+    }
+
+    fn member_is_materialized(ctx: &mut CheckCtx<'_>) {
         let null = ctx.alloc_prim(lang_ty::PrimitiveTy::Null);
         let int = ctx.alloc_prim(lang_ty::PrimitiveTy::Int);
         let string = ctx.alloc_prim(lang_ty::PrimitiveTy::String);
 
         // { a: int } <: Frozen({ a: int }) | null
-        let imported = frozen(&mut ctx, "{ a: int }");
+        let imported = frozen(ctx, "{ a: int }");
         let sup = ctx.alloc_concrete(Ty::Union(imported, null));
-        let good = record(&mut ctx, int);
+        let good = record(ctx, int);
         assert!(ctx.constrain(good, sup).is_ok());
-        let bad = record(&mut ctx, string);
+        let bad = record(ctx, string);
         assert!(ctx.constrain(bad, sup).is_err());
 
         // Frozen({ a: int }) ∧ ¬null <: { a: int } | { a: string }
-        let imported = frozen(&mut ctx, "{ a: int }");
+        let imported = frozen(ctx, "{ a: int }");
         let not_null = ctx.alloc_concrete(Ty::Neg(null));
         let sub = ctx.alloc_concrete(Ty::Inter(imported, not_null));
-        let a_string = record(&mut ctx, string);
+        let a_string = record(ctx, string);
         assert!(ctx.constrain(sub, a_string).is_err());
-        let a_int = record(&mut ctx, int);
+        let a_int = record(ctx, int);
         assert!(ctx.constrain(sub, a_int).is_ok());
     }
 }

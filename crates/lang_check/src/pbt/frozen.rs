@@ -16,8 +16,7 @@
 // - Crash-freedom: random dep files + random operations (all 6 match arms)
 // - Correctness: attrset select, lambda apply, merge, passthrough, union
 // - Frozen+Frozen: two imports interacting (merge, union, apply, select)
-// - Large-lambda threshold: exercises lazy decomposition (>64 fields) vs
-//   full interning (<=64 fields)
+// - Lambdas returning records of any size
 
 use hegel::generators;
 use hegel::TestCase;
@@ -433,15 +432,10 @@ fn frozen_let_bind_two(tc: TestCase) {
 }
 
 // ==============================================================================
-// Large-Lambda Threshold Tests
+// Large-Lambda Tests
 // ==============================================================================
-//
-// The FROZEN_LAMBDA_FIELD_THRESHOLD (64) in constrain.rs determines whether
-// a Frozen lambda body is lazily decomposed (>64 fields) or fully interned
-// (<=64 fields). These tests exercise both paths.
 
-const FROZEN_LAMBDA_FIELD_THRESHOLD: usize = 64;
-const MAX_EXTRA_FIELDS: usize = 20;
+const MAX_FIELDS: usize = 84;
 
 /// A dep file that is a lambda returning an attrset with `n` int fields.
 fn make_large_lambda_dep(n: usize) -> String {
@@ -461,28 +455,15 @@ fn assert_large_lambda_select(tc: &TestCase, n_fields: usize) {
     assert_eq!(frozen_ty, inline_ty);
 }
 
-/// Below threshold (<=64 fields): full interning path.
 #[hegel::test(test_cases = 64)]
-fn frozen_lambda_below_threshold(tc: TestCase) {
+fn frozen_lambda_select(tc: TestCase) {
     let n_fields = tc.draw(
         generators::integers::<usize>()
             .min_value(1)
-            .max_value(FROZEN_LAMBDA_FIELD_THRESHOLD),
+            .max_value(MAX_FIELDS),
     );
     assert_large_lambda_select(&tc, n_fields);
 }
-
-/// Above threshold (>64 fields): lazy decomposition path.
-#[hegel::test(test_cases = 64)]
-fn frozen_lambda_above_threshold(tc: TestCase) {
-    let extra = tc.draw(
-        generators::integers::<usize>()
-            .min_value(1)
-            .max_value(MAX_EXTRA_FIELDS),
-    );
-    assert_large_lambda_select(&tc, FROZEN_LAMBDA_FIELD_THRESHOLD + extra);
-}
-
 // ==============================================================================
 // Crash-Freedom — Imported Maps
 // ==============================================================================

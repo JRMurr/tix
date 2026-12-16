@@ -710,7 +710,9 @@ fn canonicalize_ty_structural(
             arena.intern(OutputTy::Named(name.clone(), c))
         }
         // Frozen types carry their own arena; reference it zero-copy.
-        lang_ty::Ty::Frozen(owned) => arena.intern(OutputTy::Extern(owned.clone())),
+        lang_ty::Ty::Frozen(frozen) => arena.intern(OutputTy::Extern(lang_ty::ExternTy::whole(
+            frozen.ty.clone(),
+        ))),
         lang_ty::Ty::Map { src, mapper, mods } => {
             let src = child!(*src, Polarity::Positive);
             let mapper = child!(*mapper, Polarity::Positive);
