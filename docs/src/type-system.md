@@ -329,7 +329,7 @@ A closed record whose field is optional may lack it, so it doesn't fit where the
 
 Through an `@` binding, a defaulted field reads as passed: in `{ name ? "x" }@args: args.name`, `args.name` is the passed `name`, and callers must pass it (Nix throws on `args.name` otherwise). The inferred type is `{ name: a } -> a`.
 
-The default is checked once, where it is written, against how the body uses the field. An error there is not repeated at each call that omits the field.
+The default is checked once, where it is written, against how the body uses the field. An error there is not repeated at each call that omits the field. A default that never returns (`throw "…"`, `assert false; e`) marks a field callers must pass, and fits any use.
 
 Required fields (no default) still produce an error if omitted:
 

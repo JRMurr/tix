@@ -609,7 +609,13 @@ impl CheckCtx<'_> {
                     self.syntax.binding_exprs,
                     cond,
                 );
-                self.infer_with_narrowing(body, &narrow_info, true)
+                let body_ty = self.infer_with_narrowing(body, &narrow_info, true)?;
+
+                // `assert false; e` never returns, like `throw`.
+                if lang_ast::narrow::is_false(self.syntax.module, self.syntax.name_res, cond) {
+                    return Ok(self.new_var());
+                }
+                Ok(body_ty)
             }
 
             Expr::With { env, body } => {

@@ -914,6 +914,21 @@ fn literal_comparison(
     }
 }
 
+/// The keyword `false`, not shadowed.
+pub fn is_false(module: &Mod, name_res: &NameRes, expr: ExprId) -> bool {
+    let Expr::Reference(name) = &module[expr] else {
+        return false;
+    };
+    if name.as_str() != "false" {
+        return false;
+    }
+    match name_res.get(expr) {
+        None => true,
+        Some(ResolveResult::Builtin(b)) => *b == "false",
+        _ => false,
+    }
+}
+
 /// If the expression is a literal (or a keyword like null/true/false that
 /// is represented as a Reference in the AST), return the corresponding
 /// PrimitiveTy.

@@ -2003,6 +2003,23 @@ test_case!(has_attr, "{ x = 1; } ? \"x\"", Bool);
 // Assert expression — body type flows through.
 test_case!(assert_body, "assert true; 42", Int);
 
+// `assert false; e` never returns, like `throw`.
+test_case!(assert_false_diverges, "assert false; 42", (# 0));
+
+/// nixpkgs marks a formal that must be passed with `? assert false; null`.
+#[test]
+fn assert_false_default_is_never() {
+    let (_, result) = check_str_with_context(
+        "{ vendor ? assert false; null }: builtins.stringLength vendor",
+        HashMap::default(),
+    );
+    assert!(
+        result.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        result.diagnostics
+    );
+}
+
 // If-then-else with different branch types — produces a union.
 #[test]
 fn if_union_branches() {
