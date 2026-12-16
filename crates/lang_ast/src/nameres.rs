@@ -376,7 +376,7 @@ impl NameDependencies {
             binding_exprs,
             module.entry_expr,
             None,
-            &[],
+            &mut Vec::new(),
         );
 
         name_deps
@@ -389,11 +389,29 @@ impl NameDependencies {
         binding_exprs: &HashMap<NameId, ExprId>,
         expr: ExprId,
         curr_binding: Option<NameId>,
-        active: &[crate::narrow::NarrowBinding],
+        active: &mut Vec<crate::narrow::NarrowBinding>,
     ) {
         crate::stack::with_stack(|| {
             self.traverse_expr_inner(module, name_res, binding_exprs, expr, curr_binding, active)
         })
+    }
+
+    /// `expr` with `facts` added to the active narrowings.
+    #[allow(clippy::too_many_arguments)]
+    fn traverse_narrowed(
+        &mut self,
+        module: &Module,
+        name_res: &NameResolution,
+        binding_exprs: &HashMap<NameId, ExprId>,
+        expr: ExprId,
+        curr_binding: Option<NameId>,
+        active: &mut Vec<crate::narrow::NarrowBinding>,
+        facts: Vec<crate::narrow::NarrowBinding>,
+    ) {
+        let len = active.len();
+        active.extend(facts);
+        self.traverse_expr(module, name_res, binding_exprs, expr, curr_binding, active);
+        active.truncate(len);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -404,7 +422,7 @@ impl NameDependencies {
         binding_exprs: &HashMap<NameId, ExprId>,
         expr: ExprId,
         curr_binding: Option<NameId>,
-        active: &[crate::narrow::NarrowBinding],
+        active: &mut Vec<crate::narrow::NarrowBinding>,
     ) {
         match &module[expr] {
             // If we are not in a let block (ie not curr_binding)
@@ -444,42 +462,34 @@ impl NameDependencies {
                 self.traverse_expr(module, name_res, binding_exprs, *cond, curr_binding, active);
                 let info = crate::narrow::analyze_condition(module, name_res, binding_exprs, *cond);
 
-                let mut then_active = active.to_vec();
-                then_active.extend(info.then_branch);
-                self.traverse_expr(
-                    module,
-                    name_res,
-                    binding_exprs,
-                    *then_body,
-                    curr_binding,
-                    &then_active,
-                );
-
-                let mut else_active = active.to_vec();
-                else_active.extend(info.else_branch);
-                self.traverse_expr(
-                    module,
-                    name_res,
-                    binding_exprs,
-                    *else_body,
-                    curr_binding,
-                    &else_active,
-                );
+                for (body, facts) in [
+                    (*then_body, info.then_branch),
+                    (*else_body, info.else_branch),
+                ] {
+                    self.traverse_narrowed(
+                        module,
+                        name_res,
+                        binding_exprs,
+                        body,
+                        curr_binding,
+                        active,
+                        facts,
+                    );
+                }
             }
 
             // ── Assert — condition narrowing applies to body
             Expr::Assert { cond, body } => {
                 self.traverse_expr(module, name_res, binding_exprs, *cond, curr_binding, active);
                 let info = crate::narrow::analyze_condition(module, name_res, binding_exprs, *cond);
-                let mut body_active = active.to_vec();
-                body_active.extend(info.then_branch);
-                self.traverse_expr(
+                self.traverse_narrowed(
                     module,
                     name_res,
                     binding_exprs,
                     *body,
                     curr_binding,
-                    &body_active,
+                    active,
+                    info.then_branch,
                 );
             }
 
@@ -495,15 +505,14 @@ impl NameDependencies {
                 self.traverse_expr(module, name_res, binding_exprs, *fun, curr_binding, active);
 
                 if let Some(info) = narrow_info {
-                    let mut arg_active = active.to_vec();
-                    arg_active.extend(info.then_branch);
-                    self.traverse_expr(
+                    self.traverse_narrowed(
                         module,
                         name_res,
                         binding_exprs,
                         *arg,
                         curr_binding,
-                        &arg_active,
+                        active,
+                        info.then_branch,
                     );
                 } else {
                     self.traverse_expr(module, name_res, binding_exprs, *arg, curr_binding, active);
@@ -537,7 +546,7 @@ impl NameDependencies {
         name_res: &NameResolution,
         binding_exprs: &HashMap<NameId, ExprId>,
         bindings: &Bindings,
-        active: &[crate::narrow::NarrowBinding],
+        active: &mut Vec<crate::narrow::NarrowBinding>,
     ) {
         for (name, bv) in &bindings.statics {
             let expr = match bv {
