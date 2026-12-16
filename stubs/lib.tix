@@ -89,8 +89,8 @@ module pkgs {
   val mkShell :: { ... } -> Derivation;
   val mkShellNoCC :: { ... } -> Derivation;
 
-  # callPackage accepts a function or a path, and can return any type
-  val callPackage :: (({ ... } -> a) | path) -> { ... } -> a;
+  # callPackage accepts a function or a path (or a string naming one), and can return any type
+  val callPackage :: (({ ... } -> a) | path | string) -> { ... } -> a;
 }
 
 # ---------------------------------------------------------------------------
@@ -1601,7 +1601,7 @@ module lib {
     ## A function that returns a value of the given type.
     val functionTo :: OptionType -> OptionType;
     ## Defines a set of sub-options handled like a separate module.
-    val submodule :: ({ ... } | ({ ... } -> { ... })) -> OptionType;
+    val submodule :: ({ ... } | ({ ... } -> { ... }) | path) -> OptionType;
     ## Like submodule but with more options (modules, specialArgs, etc.).
     val submoduleWith :: { ... } -> OptionType;
     ## A module that is not yet evaluated (deferred for later composition).

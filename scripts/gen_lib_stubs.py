@@ -239,7 +239,7 @@ MANUAL_TYPES_ENTRIES: list[tuple[str, str, str | None]] = [
     ("oneOf", "[OptionType] -> OptionType", "A value that matches one of the given types."),
     ("coercedTo", "OptionType -> (a -> b) -> OptionType -> OptionType", "Accepts fromType (coerced via function) or toType directly."),
     ("functionTo", "OptionType -> OptionType", "A function that returns a value of the given type."),
-    ("submodule", "({ ... } | ({ ... } -> { ... })) -> OptionType", "Defines a set of sub-options handled like a separate module."),
+    ("submodule", "({ ... } | ({ ... } -> { ... }) | path) -> OptionType", "Defines a set of sub-options handled like a separate module."),
     ("submoduleWith", "{ ... } -> OptionType", "Like submodule but with more options (modules, specialArgs, etc.)."),
     ("deferredModule", "OptionType", "A module that is not yet evaluated (deferred for later composition)."),
     ("deferredModuleWith", "{ ... } -> OptionType", "Like deferredModule but accepts statically known modules."),
@@ -1002,8 +1002,8 @@ module pkgs {
   val mkShell :: { ... } -> Derivation;
   val mkShellNoCC :: { ... } -> Derivation;
 
-  # callPackage accepts a function or a path, and can return any type
-  val callPackage :: (({ ... } -> a) | path) -> { ... } -> a;
+  # callPackage accepts a function or a path (or a string naming one), and can return any type
+  val callPackage :: (({ ... } -> a) | path | string) -> { ... } -> a;
 }"""
     )
 

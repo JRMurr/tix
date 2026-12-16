@@ -93,3 +93,25 @@ fn lib_predicates_narrow() {
         ));
     }
 }
+
+/// A submodule may be a path to a module file.
+#[test]
+fn submodule_accepts_path() {
+    no_error(indoc! {"
+        let
+          /** type: lib :: Lib */
+          lib = import <nixpkgs/lib>;
+        in lib.types.submodule ./server.nix
+    "});
+}
+
+/// `callPackage` takes a string naming a file (`\"${modulesPath}/x.nix\"`).
+#[test]
+fn call_package_accepts_string() {
+    no_error(indoc! {r#"
+        let
+          /** type: pkgs :: Pkgs */
+          pkgs = import <nixpkgs> { };
+        in pkgs.callPackage "${./.}/pkg.nix" { }
+    "#});
+}
