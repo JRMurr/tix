@@ -158,14 +158,6 @@ fn has_record_intersection(raw: &RawTy) -> bool {
     })
 }
 
-/// A union or intersection with two key-operator or two `Map` members.
-fn has_operator_members(raw: &RawTy) -> bool {
-    any_set_op(raw, &|_, members| {
-        let count = |pred: fn(&RawTy) -> bool| members.iter().filter(|m| pred(m)).count();
-        count(|m| matches!(m, RawTy::KeyOp(_))) > 1 || count(|m| matches!(m, RawTy::Map { .. })) > 1
-    })
-}
-
 /// A union inside a `Map` mapper.
 fn has_union_in_mapper(raw: &RawTy) -> bool {
     if let RawTy::Map { mapper, .. } = raw {
@@ -189,9 +181,6 @@ fn annotation_set_op_order(tc: TestCase) {
     // intersection by position (`{ f: b | c }`), and a union in a `Map`
     // mapper loses members.
     tc.assume(!has_var_in_set_op(&raw) && !has_union_in_mapper(&raw));
-    // Known: signature member order ignores a key operator's kind and keys
-    // and a map's modifiers, so `Keys(a) | Pick(a, "d")` keeps input order.
-    tc.assume(!has_operator_members(&raw));
     let mut permuted = raw.clone();
     shuffle_set_ops(&tc, &mut permuted);
 
@@ -340,7 +329,6 @@ fn mapper_union_member_order() {
 }
 
 #[test]
-#[ignore = "signature member order ignores key-operator kinds: `Keys(b) | Pick(b, \"d\")` keeps input order"]
 fn key_op_member_order() {
     let src = |ty: &str| format!("let /** type: x :: {ty} */ x = throw \"x\"; in x");
     assert_same_signature(

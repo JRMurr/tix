@@ -1260,6 +1260,12 @@ fn structural_hash(
         SNode::Union(members) | SNode::Intersection(members) => {
             members.len().hash(&mut hasher);
         }
+        SNode::Map { mods, .. } => mods.hash(&mut hasher),
+        SNode::KeyOp(op) => {
+            op.keyword().hash(&mut hasher);
+            op.key_set().hash(&mut hasher);
+        }
+        SNode::Op(op) => op.kind.hash(&mut hasher),
         _ => {}
     }
 
