@@ -97,8 +97,8 @@ impl CheckCtx<'_> {
             }
             TypeEntry::Concrete(Ty::Frozen(frozen)) => {
                 let frozen = frozen.clone();
-                let root = frozen.ty.arena.unwrap_named(frozen.ty.root);
-                if !matches!(frozen.ty.arena.get(root), OutputTy::AttrSet(_)) {
+                let root = frozen.ty.arena().unwrap_named(frozen.ty.node);
+                if !matches!(frozen.ty.arena().get(root), OutputTy::AttrSet(_)) {
                     return None;
                 }
                 let materialized = self.materialize(&frozen);
@@ -411,10 +411,12 @@ fn walk_parsed(
     }
 }
 
-/// `TyVar`s of `ty` local to one of its mappers, cached in the arena.
-pub(crate) fn output_mapper_locals(arena: &TypeArena, ty: TyRef) -> std::sync::Arc<[u32]> {
+/// `TyVar`s of `scheme`'s node `ty` local to one of its mappers, cached in
+/// the scheme.
+pub(crate) fn output_mapper_locals(scheme: &lang_ty::Scheme, ty: TyRef) -> std::sync::Arc<[u32]> {
+    let arena = scheme.arena();
     // Cached either way: `ty` is a whole instance, walked per part.
-    arena.mapper_locals(ty, || {
+    scheme.mapper_locals(ty, || {
         if !arena.contains_map(ty) {
             return Vec::new();
         }
@@ -637,7 +639,9 @@ impl CheckCtx<'_> {
 
 #[cfg(test)]
 mod tests {
-    use lang_ty::{OutputTy, PrimitiveTy, TypeArena};
+    use std::sync::Arc;
+
+    use lang_ty::{OutputTy, OwnedTy, PrimitiveTy, Scheme, TypeArena};
 
     /// Materializing walks an instance's whole type per part: a type
     /// without a `Map` must be walked once, not per part.
@@ -646,9 +650,10 @@ mod tests {
         let mut arena = TypeArena::new();
         let int = arena.intern(OutputTy::Primitive(PrimitiveTy::Int));
         let root = arena.intern(OutputTy::List(int));
+        let scheme = Scheme::wrap(OwnedTy::new(Arc::new(arena), root));
 
-        assert!(super::output_mapper_locals(&arena, root).is_empty());
-        let cached = arena.mapper_locals(root, || panic!("walked again"));
+        assert!(super::output_mapper_locals(&scheme, root).is_empty());
+        let cached = scheme.mapper_locals(root, || panic!("walked again"));
         assert!(cached.is_empty());
     }
 }

@@ -215,7 +215,7 @@ pub fn check_multifile_with_aliases(
 
     // Build ephemeral stubs by inferring all non-entry files first.
     // Process them in reverse order so transitive deps are available.
-    let mut ephemeral_stubs: HashMap<PathBuf, OwnedTy> = HashMap::default();
+    let mut ephemeral_stubs: HashMap<PathBuf, Arc<lang_ty::Scheme>> = HashMap::default();
     for &(path_str, _) in files.iter().skip(1).rev() {
         let dep_path = PathBuf::from(path_str);
         if let Some(dep_r) = all_files.get(&dep_path) {
@@ -251,7 +251,10 @@ pub fn check_multifile_with_aliases(
                 .file_sig_ty
                 .or_else(|| dep_result.expr_ty_map.get(dep_r.module.entry_expr).copied())
             {
-                ephemeral_stubs.insert(dep_path, OwnedTy::new(dep_result.arena.clone(), root_ty));
+                ephemeral_stubs.insert(
+                    dep_path,
+                    lang_ty::Scheme::wrap(OwnedTy::new(dep_result.arena.clone(), root_ty)),
+                );
             }
         }
     }
@@ -324,12 +327,12 @@ pub fn check_multifile_fixpoint(
     let (_entry, all_files) = lang_ast::tests::parse_multi_file(files);
     let aliases = TypeAliasRegistry::default();
 
-    let mut ephemeral_stubs: HashMap<PathBuf, OwnedTy> = HashMap::default();
+    let mut ephemeral_stubs: HashMap<PathBuf, Arc<lang_ty::Scheme>> = HashMap::default();
     let mut rounds_taken = 0;
 
     for round in 0..max_rounds {
         rounds_taken = round + 1;
-        let mut new_stubs: HashMap<PathBuf, OwnedTy> = HashMap::default();
+        let mut new_stubs: HashMap<PathBuf, Arc<lang_ty::Scheme>> = HashMap::default();
 
         for &(path_str, _) in files {
             let file_path = PathBuf::from(path_str);
@@ -357,7 +360,10 @@ pub fn check_multifile_fixpoint(
             );
             let (result, _diags, _bailed_out) = check.infer_prog_partial(r.grouped_defs.clone());
             if let Some(&root_ty) = result.expr_ty_map.get(r.module.entry_expr) {
-                new_stubs.insert(file_path, OwnedTy::new(result.arena.clone(), root_ty));
+                new_stubs.insert(
+                    file_path,
+                    lang_ty::Scheme::wrap(OwnedTy::new(result.arena.clone(), root_ty)),
+                );
             }
         }
 
@@ -366,7 +372,7 @@ pub fn check_multifile_fixpoint(
             let converged = new_stubs.iter().all(|(path, new_ty)| {
                 ephemeral_stubs
                     .get(path)
-                    .is_some_and(|old_ty| old_ty.structurally_eq(new_ty))
+                    .is_some_and(|old_ty| old_ty.ty().structurally_eq(new_ty.ty()))
             });
             if converged {
                 ephemeral_stubs = new_stubs;
@@ -379,7 +385,12 @@ pub fn check_multifile_fixpoint(
 
     let result: HashMap<PathBuf, RootTy> = ephemeral_stubs
         .into_iter()
-        .map(|(path, owned)| (path, RootTy::new(owned.root, Arc::clone(&owned.arena))))
+        .map(|(path, scheme)| {
+            (
+                path,
+                RootTy::new(scheme.ty().root, Arc::clone(scheme.arena())),
+            )
+        })
         .collect();
 
     (result, rounds_taken)
@@ -10290,7 +10301,10 @@ fn typeof_import_basic() {
     let owned = lang_ty::OwnedTy::new(Arc::new(arena), int_ref);
 
     let mut typeof_imports = rustc_hash::FxHashMap::default();
-    typeof_imports.insert(smol_str::SmolStr::from("/a.nix"), owned);
+    typeof_imports.insert(
+        smol_str::SmolStr::from("/a.nix"),
+        lang_ty::Scheme::wrap(owned),
+    );
 
     let nix = indoc! {r#"
         let
@@ -10338,7 +10352,10 @@ fn typeof_import_constrains() {
     let owned = lang_ty::OwnedTy::new(Arc::new(arena), int_ref);
 
     let mut typeof_imports = rustc_hash::FxHashMap::default();
-    typeof_imports.insert(smol_str::SmolStr::from("/a.nix"), owned);
+    typeof_imports.insert(
+        smol_str::SmolStr::from("/a.nix"),
+        lang_ty::Scheme::wrap(owned),
+    );
 
     let nix = indoc! {r#"
         let

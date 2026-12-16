@@ -25,8 +25,8 @@ use lang_ty::simplify::simplify;
 use lang_ty::{
     arena::import_from_arena,
     disjoint::{are_shapes_disjoint, ConstructorShape},
-    AttrSetTy, ExternArg, ExternTy, Frozen, KeyOp, Occurs, OutputTy, OwnedTy, PrimitiveTy, Ty,
-    TyRef, TypeArena,
+    AttrSetTy, ExternArg, ExternTy, Frozen, KeyOp, Occurs, OutputTy, PrimitiveTy, Ty, TyRef,
+    TypeArena,
 };
 
 use Polarity::{Negative, Positive};
@@ -321,21 +321,21 @@ impl<'a> Canonicalizer<'a> {
     fn canonicalize_frozen(&mut self, frozen: &Frozen, polarity: Polarity) -> TyRef {
         let iv = self.table.instance(frozen.inst).vars.as_deref();
         if iv.is_some_and(|iv| !iv.nested.is_empty()) {
-            return self.frozen_walk(frozen, frozen.ty.root, polarity);
+            return self.frozen_walk(frozen, frozen.ty.node, polarity);
         }
-        self.frozen_extern(frozen, frozen.ty.root, polarity)
+        self.frozen_extern(frozen, frozen.ty.node, polarity)
     }
 
     /// `node` of `frozen`'s arena, at `polarity`, as an `Extern` of its
     /// instance, with what this file bound the instance's variables to.
     fn frozen_extern(&mut self, frozen: &Frozen, node: TyRef, polarity: Polarity) -> TyRef {
-        let ty = OwnedTy::new(frozen.ty.arena.clone(), node);
+        let ty = frozen.ty.at(node);
         // An instance never split into parts or bound is the imported type.
         let table = self.table;
         let Some(iv) = table.instance(frozen.inst).vars.as_deref() else {
             return self.arena.intern(OutputTy::Extern(ExternTy::whole(ty)));
         };
-        let vars = frozen.ty.arena.occurrences(node);
+        let vars = frozen.ty.scheme.occurrences(node);
         if vars.is_empty() {
             return self.arena.intern(OutputTy::Extern(ExternTy::whole(ty)));
         }
@@ -398,7 +398,7 @@ impl<'a> Canonicalizer<'a> {
     /// `node` of `frozen`'s arena rebuilt down to the `Extern`s its
     /// instance materialized; the rest are `Extern`s of the instance.
     fn frozen_walk(&mut self, frozen: &Frozen, node: TyRef, polarity: Polarity) -> TyRef {
-        let arena = frozen.ty.arena.clone();
+        let arena = frozen.ty.arena().clone();
         if !self.has_extern(&arena, node) {
             return self.frozen_extern(frozen, node, polarity);
         }
@@ -2061,7 +2061,9 @@ fn flatten_composite(
     }
 
     // Hash dedup keeps this linear: a long list of records reaches here with
-    // one (often identical) member per element.
+    // one (often identical) member per element. An `Extern` hashes its
+    // scheme by address, not by the scheme's caches.
+    #[allow(clippy::mutable_key_type)]
     let mut seen: FxHashSet<&OutputTy> = FxHashSet::default();
     let mut picks: Vec<Pick> = Vec::with_capacity(members.len());
     for (i, m) in members.iter().enumerate() {

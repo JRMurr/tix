@@ -59,7 +59,7 @@ impl Project {
             .collect();
         let root = result
             .signature
-            .map(|sig| sig.root_ty.to_string())
+            .map(|sig| sig.scheme.to_string())
             .unwrap_or_default();
         Outcome { root, errors }
     }

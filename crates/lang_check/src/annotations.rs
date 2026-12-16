@@ -13,7 +13,7 @@ use std::sync::Arc;
 use comment_parser::{ParsedTy, ParsedTyRef, TypeVarValue};
 
 use lang_ast::{Expr, ExprId, NameId};
-use lang_ty::{ExternTy, Frozen, OutputTy, OwnedTy, TyRef, TypeArena};
+use lang_ty::{ExternTy, Frozen, OutputTy, SchemeRef, TyRef, TypeArena};
 use rustc_hash::FxHashMap as HashMap;
 use smol_str::SmolStr;
 
@@ -58,20 +58,20 @@ impl CheckCtx<'_> {
     // OutputTy interning (import results → internal types)
     // ==========================================================================
 
-    /// `owned` as a new instance at the current level. Wraps it in one
+    /// `ty` as a new instance at the current level. Wraps it in one
     /// `Ty::Frozen`; parts are materialized on demand when `constrain`
     /// encounters them.
-    pub(crate) fn intern_frozen_owned_ty(&mut self, owned: &OwnedTy) -> TyId {
+    pub(crate) fn intern_frozen(&mut self, ty: &SchemeRef) -> TyId {
         let level = self.types.storage.current_level;
-        self.new_frozen(owned, level)
+        self.new_frozen(ty, level)
     }
 
-    /// `owned` as a new instance whose variables live at `level`.
-    pub(crate) fn new_frozen(&mut self, owned: &OwnedTy, level: u32) -> TyId {
-        // Signatures keep re-exported imports as `Extern`s; lazy
+    /// `ty` as a new instance whose variables live at `level`.
+    pub(crate) fn new_frozen(&mut self, ty: &SchemeRef, level: u32) -> TyId {
+        // Schemes keep re-exported imports as `Extern`s; lazy
         // materialization needs the node they stand for.
-        let ty = owned.through_externs();
-        let inst = self.types.storage.new_instance(level, ty.root);
+        let ty = ty.through_externs();
+        let inst = self.types.storage.new_instance(level, ty.node);
         self.alloc_concrete(Ty::Frozen(Frozen { ty, inst }))
     }
 
@@ -85,9 +85,8 @@ impl CheckCtx<'_> {
             return done;
         }
 
-        let arena = frozen.ty.arena.clone();
         let part = Frozen {
-            ty: OwnedTy::new(arena, node),
+            ty: frozen.ty.at(node),
             inst: frozen.inst,
         };
         match part.ty.get() {
@@ -111,11 +110,12 @@ impl CheckCtx<'_> {
         let (level, inst_root) = (inst.level, inst.root);
         let mut iv = inst.vars.take().unwrap_or_default();
 
-        let (arena, root) = (&frozen.ty.arena, frozen.ty.root);
+        let (arena, root) = (frozen.ty.arena(), frozen.ty.node);
         // Mapper-local vars only occur in their mapper, so binding them here
         // is the same as binding them at the Map. Local to the whole type: a
         // part's var may occur outside a mapper elsewhere in it.
-        for &var in crate::mapped::output_mapper_locals(arena, inst_root).iter() {
+        let locals = crate::mapped::output_mapper_locals(&frozen.ty.scheme, inst_root);
+        for &var in locals.iter() {
             if let std::collections::hash_map::Entry::Vacant(slot) = iv.vars.entry(var) {
                 slot.insert(self.new_mapper_local());
             }
@@ -152,7 +152,7 @@ impl CheckCtx<'_> {
         let nested = match iv.nested.get(&key) {
             Some(&nested) => nested,
             None => {
-                let inst = self.types.storage.new_instance(level, ty.root);
+                let inst = self.types.storage.new_instance(level, ty.node);
                 NestedInstance { inst, bound: false }
             }
         };
@@ -1129,7 +1129,7 @@ impl CheckCtx<'_> {
             ParsedTy::TypeOfImport(path) => {
                 if let Some(owned_ty) = self.inputs.typeof_import_types.get(path.as_str()).cloned()
                 {
-                    return self.intern_frozen_owned_ty(&owned_ty);
+                    return self.intern_frozen(&owned_ty.root());
                 }
                 // Unresolved — degrade to fresh var.
                 // TODO: emit diagnostic

@@ -1,2 +1,0 @@
-# The occurrence cache inside an arena never affects its hash.
-ignore-interior-mutability = ["lang_ty::arena::TypeArena"]

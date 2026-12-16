@@ -36,8 +36,6 @@ pub struct TypeArena {
     /// each node's hash and index, not a copy of the node: an attrset node
     /// owns its field map, and copying those doubled an arena's size.
     index: HashTable<(u64, TyRef)>,
-    pub(crate) form: ArenaForm,
-    occurrences: OccurrenceCache,
 }
 
 /// Where a var occurs under a node: positively, negatively or both.
@@ -47,34 +45,8 @@ pub struct Occurs {
     pub negative: bool,
 }
 
-/// [`TypeArena::occurrences`] by node. Arenas shared between files
-/// (imports, context args) compute each once.
-#[derive(Default)]
-struct OccurrenceCache {
-    by_node: std::sync::Mutex<FxHashMap<TyRef, Occurrences>>,
-    mapper_locals: std::sync::Mutex<FxHashMap<TyRef, Arc<[u32]>>>,
-}
-
-/// Vars under a node, sorted, with where they occur.
-pub type Occurrences = Arc<[(u32, Occurs)]>;
-
-/// A copy starts empty: it may grow.
-impl Clone for OccurrenceCache {
-    fn clone(&self) -> Self {
-        Self::default()
-    }
-}
-
 fn node_hash(node: &OutputTy) -> u64 {
     rustc_hash::FxBuildHasher.hash_one(node)
-}
-
-/// Whether an arena's nodes are in [`Scheme`](crate::Scheme) canonical form.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ArenaForm {
-    Raw,
-    /// Built by [`Scheme::new`]; any later allocation makes it `Raw`.
-    Signature,
 }
 
 impl TypeArena {
@@ -82,82 +54,7 @@ impl TypeArena {
         Self {
             inner: Arena::new(),
             index: HashTable::new(),
-            form: ArenaForm::Raw,
-            occurrences: OccurrenceCache::default(),
         }
-    }
-
-    /// `locals()`, the vars of `ty` local to a `Map` mapper, cached.
-    pub fn mapper_locals(&self, ty: TyRef, locals: impl FnOnce() -> Vec<u32>) -> Arc<[u32]> {
-        let cache = &self.occurrences.mapper_locals;
-        if let Some(found) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&ty) {
-            return found.clone();
-        }
-        let found: Arc<[u32]> = locals().into();
-        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.entry(ty).or_insert(found).clone()
-    }
-
-    /// The vars under `ty`, sorted, with where they occur relative to it.
-    /// An `Extern`'s args count at both polarities: their side is
-    /// relative to the arena's root, not to `ty`. A `Map`'s key and field
-    /// vars are bound by it: not listed.
-    pub fn occurrences(&self, ty: TyRef) -> Occurrences {
-        let mut cache = self
-            .occurrences
-            .by_node
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(done) = cache.get(&ty) {
-            return done.clone();
-        }
-
-        let mut found: FxHashMap<u32, Occurs> = FxHashMap::default();
-        let mut locals = FxHashSet::default();
-        let mut visited = FxHashSet::default();
-        let mut stack = vec![(ty, true)];
-        while let Some((ty, positive)) = stack.pop() {
-            if !visited.insert((ty, positive)) {
-                continue;
-            }
-            match &self[ty] {
-                OutputTy::TyVar(var) => {
-                    let occurs = found.entry(*var).or_default();
-                    occurs.positive |= positive;
-                    occurs.negative |= !positive;
-                }
-                OutputTy::Lambda { param, body } => {
-                    stack.extend([(*param, !positive), (*body, positive)]);
-                }
-                OutputTy::Neg(inner) => stack.push((*inner, !positive)),
-                OutputTy::AttrSet(attr) => {
-                    stack.extend(attr.fields.values().map(|&f| (f, positive)));
-                    stack.extend(attr.dyn_ty.map(|d| (d, positive)));
-                    attr.extras.map(|&d| stack.push((d, !positive)));
-                }
-                OutputTy::Map { src, mapper, .. } => {
-                    locals.extend(self.mapper_params(*mapper));
-                    stack.extend([(*src, positive), (*mapper, positive)]);
-                }
-                OutputTy::Extern(ext) => {
-                    for arg in ext.args.iter() {
-                        for side in [arg.pos, arg.neg] {
-                            stack.extend([(side, true), (side, false)]);
-                        }
-                    }
-                }
-                node => node.for_each_child(&mut |child| stack.push((child, positive))),
-            }
-        }
-
-        let mut found: Vec<_> = found
-            .into_iter()
-            .filter(|(var, _)| !locals.contains(var))
-            .collect();
-        found.sort_unstable_by_key(|&(var, _)| var);
-        let found: Occurrences = found.into();
-        cache.insert(ty, found.clone());
-        found
     }
 
     /// Intern a type node. Returns existing index if structurally identical
@@ -176,7 +73,6 @@ impl TypeArena {
             return id;
         }
 
-        self.form = ArenaForm::Raw;
         let id = self.inner.alloc(node);
         self.index
             .insert_unique(hash, (hash, id), |&(entry_hash, _)| entry_hash);
@@ -331,7 +227,7 @@ impl TypeArena {
     ) {
         // An `Extern`'s args are local; its own vars are in its arena.
         if let (OutputTy::Extern(ext), ExternVars::Include) = (&self[ty], externs) {
-            for v in ext.ty.arena.free_type_vars(ext.ty.root) {
+            for v in ext.ty.arena().free_type_vars(ext.ty.node) {
                 if seen.insert(v) {
                     result.push(v);
                 }
@@ -640,7 +536,7 @@ impl TypeArena {
     /// Returns true if any node in this type tree matches `pred`.
     /// Short-circuits on first hit. Uses a visited set for DAG safety.
     /// The vars a `Map` mapper (`k -> a -> T`) binds: its params.
-    fn mapper_params(&self, mapper: TyRef) -> impl Iterator<Item = u32> + '_ {
+    pub(crate) fn mapper_params(&self, mapper: TyRef) -> impl Iterator<Item = u32> + '_ {
         let key = match self[mapper] {
             OutputTy::Lambda { param, body } => Some((param, body)),
             _ => None,
@@ -688,7 +584,7 @@ impl TypeArena {
     ) -> bool {
         let node = &self[ty];
         if let OutputTy::Extern(ext) = node {
-            if ext.ty.arena.any_node_matches(ext.ty.root, pred) {
+            if ext.ty.arena().any_node_matches(ext.ty.node, pred) {
                 return true;
             }
         }
@@ -856,24 +752,23 @@ impl OwnedTy {
 
     /// The node `Extern` roots without args stand for.
     pub fn through_externs(&self) -> OwnedTy {
-        let mut owned = self;
-        while let OutputTy::Extern(ext) = owned.get() {
-            if !ext.args.is_empty() {
-                break;
-            }
-            owned = &ext.ty;
+        match self.get() {
+            OutputTy::Extern(ext) if ext.args.is_empty() => ext.ty.through_externs().owned(),
+            _ => self.clone(),
         }
-        owned.clone()
     }
 
     /// The node `Extern` roots stand for, dropping args: its shape, with
     /// its own vars in place of what they were bound to.
     pub fn through_all_externs(&self) -> OwnedTy {
-        let mut owned = self;
-        while let OutputTy::Extern(ext) = owned.get() {
-            owned = &ext.ty;
+        let OutputTy::Extern(ext) = self.get() else {
+            return self.clone();
+        };
+        let mut target = &ext.ty;
+        while let OutputTy::Extern(ext) = target.get() {
+            target = &ext.ty;
         }
-        owned.clone()
+        target.owned()
     }
 
     /// A copy with every `Extern` inlined: its args in place of their
@@ -908,11 +803,6 @@ impl OwnedTy {
         };
         let root = inliner.copy(&scope, self.root, true);
         OwnedTy::new(Arc::new(inliner.target), root)
-    }
-
-    /// Points into a [`Scheme`](crate::Scheme): canonical already, with its own vars.
-    pub(crate) fn in_signature(&self) -> bool {
-        self.arena.form == ArenaForm::Signature
     }
 }
 
@@ -974,11 +864,11 @@ impl Inliner {
             OutputTy::Extern(ext) => {
                 let id = self.scope_id(scope.id, ext.slot);
                 let inner = InlineScope {
-                    arena: &ext.ty.arena,
+                    arena: ext.ty.arena(),
                     id,
                     ext: Some((ext, scope)),
                 };
-                self.copy(&inner, ext.ty.root, positive)
+                self.copy(&inner, ext.ty.node, positive)
             }
             OutputTy::TyVar(var) => {
                 let Some((ext, parent)) = scope.ext else {
@@ -1135,7 +1025,7 @@ pub(crate) fn node_key(arena: &TypeArena, ty: TyRef) -> NodeKey {
 /// not the type it points to: it binds or shares vars, or points into
 /// another scheme.
 pub(crate) fn scopes_in_scheme(ext: &ExternTy) -> bool {
-    !ext.is_whole() || ext.ty.in_signature()
+    !ext.is_whole() || ext.ty.scheme.is_canonical()
 }
 
 /// Recursive structural equality with cycle detection.
@@ -1244,10 +1134,10 @@ pub(crate) fn structurally_eq_inner(
                     .all(|(a, b)| structurally_eq_inner(a_arena, *a, b_arena, *b, visited))
         }
         (OutputTy::Extern(a_ext), _) if a_ext.is_whole() => {
-            structurally_eq_inner(&a_ext.ty.arena, a_ext.ty.root, b_arena, b, visited)
+            structurally_eq_inner(a_ext.ty.arena(), a_ext.ty.node, b_arena, b, visited)
         }
         (_, OutputTy::Extern(b_ext)) if b_ext.is_whole() => {
-            structurally_eq_inner(a_arena, a, &b_ext.ty.arena, b_ext.ty.root, visited)
+            structurally_eq_inner(a_arena, a, b_ext.ty.arena(), b_ext.ty.node, visited)
         }
         (OutputTy::Extern(a_ext), OutputTy::Extern(b_ext)) => {
             let mut eq = |a, b| structurally_eq_inner(a_arena, a, b_arena, b, visited);
@@ -1259,10 +1149,10 @@ pub(crate) fn structurally_eq_inner(
                     .zip(b_ext.args.iter())
                     .all(|(a, b)| a.var == b.var && eq(a.pos, b.pos) && eq(a.neg, b.neg))
                 && structurally_eq_inner(
-                    &a_ext.ty.arena,
-                    a_ext.ty.root,
-                    &b_ext.ty.arena,
-                    b_ext.ty.root,
+                    a_ext.ty.arena(),
+                    a_ext.ty.node,
+                    b_ext.ty.arena(),
+                    b_ext.ty.node,
                     visited,
                 )
         }
@@ -1297,7 +1187,7 @@ mod tests {
     use super::*;
     use crate::arc_ty;
     use crate::PrimitiveTy;
-    use crate::Scheme;
+    use crate::{Scheme, SchemeRef};
 
     /// Build a simple OwnedTy from a closure that populates an arena.
     fn make_owned(f: impl FnOnce(&mut TypeArena) -> TyRef) -> OwnedTy {
@@ -1336,7 +1226,7 @@ mod tests {
 
     /// `int -> Extern(ext)`: both `int` nodes land at index 0, as does `ext`'s
     /// root in its own arena.
-    fn int_to_extern(ext: OwnedTy) -> OwnedTy {
+    fn int_to_extern(ext: impl Into<SchemeRef>) -> OwnedTy {
         make_owned(|a| {
             let param = a.intern(OutputTy::Primitive(PrimitiveTy::Int));
             let body = a.intern(OutputTy::Extern(ExternTy::whole(ext)));
@@ -1363,7 +1253,7 @@ mod tests {
         assert_ne!(Scheme::new(&a), Scheme::new(&b));
     }
 
-    fn raw_signature(raw: &crate::raw_ty::RawTy) -> Scheme {
+    fn raw_signature(raw: &crate::raw_ty::RawTy) -> Arc<Scheme> {
         let mut arena = TypeArena::new();
         let root = crate::raw_ty::intern_raw(&mut arena, raw);
         Scheme::new(&OwnedTy::new(Arc::new(arena), root))
@@ -1417,10 +1307,10 @@ mod tests {
     }
 
     /// `{ local: <local>, imported: Extern(<imported>) }`.
-    fn with_import(local: OwnedTy, imported: &Scheme) -> OwnedTy {
+    fn with_import(local: OwnedTy, imported: &Arc<Scheme>) -> OwnedTy {
         make_owned(|a| {
             let local = a.intern(OutputTy::Extern(ExternTy::whole(local)));
-            let imported = a.intern(OutputTy::Extern(ExternTy::whole(imported.ty().clone())));
+            let imported = a.intern(OutputTy::Extern(ExternTy::whole(imported.root())));
             let fields = [("local".into(), local), ("imported".into(), imported)];
             a.intern(OutputTy::AttrSet(crate::AttrSetTy::from_fields(
                 fields.into_iter().collect(),
@@ -1445,7 +1335,7 @@ mod tests {
             a.intern(OutputTy::AttrSet(crate::AttrSetTy::from_fields(fields)))
         }));
 
-        let host = Scheme::new(&int_to_extern(imported.ty().clone()));
+        let host = Scheme::new(&int_to_extern(imported.root()));
         assert!(
             host.ty().arena.len() < FIELDS,
             "copied {} nodes",
@@ -1464,7 +1354,7 @@ mod tests {
         assert_eq!(hash_of(&collide), hash_of(&apart));
 
         // `a -> ∀b. b` is not `a -> a`.
-        let scoped = Scheme::new(&int_to_extern(Scheme::new(&identity(0)).ty().clone()));
+        let scoped = Scheme::new(&int_to_extern(Scheme::new(&identity(0)).root()));
         let shared = Scheme::new(&make_owned(|a| {
             let int = a.intern(OutputTy::Primitive(PrimitiveTy::Int));
             let var = a.intern(OutputTy::TyVar(0));
@@ -2032,7 +1922,7 @@ mod hegel_tests {
         OwnedTy::new(Arc::new(arena), root)
     }
 
-    fn signature(tc: &hegel::TestCase) -> Scheme {
+    fn signature(tc: &hegel::TestCase) -> Arc<Scheme> {
         Scheme::new(&owned(&tc.draw(raw_tys(DEPTH))))
     }
 
@@ -2231,10 +2121,10 @@ mod hegel_tests {
 
     /// `local | Extern(imported)`: the union sorts a shared import against
     /// local members.
-    fn union_with_import(local: &crate::raw_ty::RawTy, imported: &Scheme) -> OwnedTy {
+    fn union_with_import(local: &crate::raw_ty::RawTy, imported: &Arc<Scheme>) -> OwnedTy {
         let mut arena = TypeArena::new();
         let local = intern_raw(&mut arena, local);
-        let imported = arena.intern(OutputTy::Extern(ExternTy::whole(imported.ty().clone())));
+        let imported = arena.intern(OutputTy::Extern(ExternTy::whole(imported.root())));
         let root = arena.intern(OutputTy::Union(vec![local, imported]));
         OwnedTy::new(Arc::new(arena), root)
     }

@@ -25,7 +25,7 @@ pub use attrset::{AttrSetTy, Extras, MapMods};
 use derive_more::Debug;
 pub use key_op::{display_key_set, KeyOp, KeySet, RecordKeys};
 pub use primitive::PrimitiveTy;
-pub use scheme::Scheme;
+pub use scheme::{Occurrences, Scheme, SchemeRef};
 
 mod primitive;
 
@@ -128,7 +128,7 @@ where
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[debug("{ty:?}#{inst}")]
 pub struct Frozen {
-    pub ty: crate::arena::OwnedTy,
+    pub ty: crate::scheme::SchemeRef,
     pub inst: u32,
 }
 

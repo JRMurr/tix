@@ -50,7 +50,7 @@ pub enum FileSig {
     Cycle,
     /// Inference produced no root type.
     Untyped,
-    Typed(Scheme),
+    Typed(Arc<Scheme>),
 }
 
 /// Fixpoint rounds before a cycle falls back to ⊤. Cycles whose types don't
@@ -84,7 +84,7 @@ pub fn file_signature(db: &dyn Db, file: SourceFile) -> FileSig {
 
 fn sig_of_result(result: &CheckResult, entry: lang_ast::ExprId) -> FileSig {
     match lang_check::extract_file_signature(result, entry) {
-        Some(sig) => FileSig::Typed(Scheme::new(&sig.root_ty)),
+        Some(sig) => FileSig::Typed(Scheme::new(sig.scheme.ty())),
         None => FileSig::Untyped,
     }
 }
@@ -358,7 +358,7 @@ fn value_imports(db: &dyn Db, file: SourceFile, table: &ImportTable) -> ImportRe
                 return ImportLookup::Untyped;
             }
             match signature_of(db, path) {
-                FileSig::Typed(sig) => ImportLookup::Found(sig.ty().clone()),
+                FileSig::Typed(sig) => ImportLookup::Found(Arc::clone(sig)),
                 FileSig::Missing => ImportLookup::Missing,
                 FileSig::Cycle | FileSig::Untyped => ImportLookup::Untyped,
             }
@@ -405,7 +405,7 @@ fn type_imports(
         if import.needs_signature {
             if let FileSig::Typed(sig) = signature_of(db, &import.target) {
                 res.typeof_import_types
-                    .insert(import.written.clone(), sig.ty().clone());
+                    .insert(import.written.clone(), Arc::clone(sig));
             }
         }
 

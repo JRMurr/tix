@@ -53,7 +53,7 @@ fn signature_ty(src: &str) -> Option<OwnedTy> {
         Arc::default(),
     )
     .run();
-    extract_file_signature(&result, entry).map(|sig| sig.root_ty)
+    extract_file_signature(&result, entry).map(|sig| sig.scheme.ty().clone())
 }
 
 /// Whether any node under `root` (inside `Extern`s too) satisfies `pred`.
@@ -66,7 +66,7 @@ fn any_node(arena: &TypeArena, root: TyRef, pred: &impl Fn(&TypeArena, &OutputTy
         }
         let node = &arena[ty];
         if let OutputTy::Extern(ext) = node {
-            if any_node(&ext.ty.arena, ext.ty.root, pred) {
+            if any_node(ext.ty.arena(), ext.ty.node, pred) {
                 return true;
             }
         }
@@ -110,7 +110,7 @@ fn inline_externs(ty: &OwnedTy) -> OwnedTy {
 
 /// Scheme with union/intersection members flattened and deduplicated, so
 /// `(a | b) | c` and `a | b | c` compare equal.
-fn flat_signature(arena: &TypeArena, root: TyRef) -> Scheme {
+fn flat_signature(arena: &TypeArena, root: TyRef) -> Arc<Scheme> {
     let mut arena = arena.clone();
     let root = arena.normalize_set_ops(root);
     Scheme::new(&OwnedTy::new(Arc::new(arena), root))

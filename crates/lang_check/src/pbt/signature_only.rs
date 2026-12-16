@@ -25,8 +25,8 @@ fn assert_same_signature(text: NixTextStr) {
     let sig_only = check(&text, InferenceMode::SignatureOnly);
     let entry = lang_ast::run_syntax_pipeline(&text).module.entry_expr;
 
-    let full_sig = crate::extract_file_signature(&full, entry).map(|s| s.root_ty);
-    let only_sig = crate::extract_file_signature(&sig_only, entry).map(|s| s.root_ty);
+    let full_sig = crate::extract_file_signature(&full, entry).map(|s| s.scheme.ty().clone());
+    let only_sig = crate::extract_file_signature(&sig_only, entry).map(|s| s.scheme.ty().clone());
     match (&full_sig, &only_sig) {
         (Some(a), Some(b)) => assert!(
             a.structurally_eq(b),

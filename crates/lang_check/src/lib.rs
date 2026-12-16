@@ -245,7 +245,7 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
         )),
         OutputTy::Top => ParsedTy::Top,
         OutputTy::Bottom => ParsedTy::Bottom,
-        OutputTy::Extern(ext) => owned_ty_to_parsed_ty(&ext.ty),
+        OutputTy::Extern(ext) => owned_ty_to_parsed_ty(&ext.ty.owned()),
     }
 }
 
@@ -693,7 +693,7 @@ pub struct CheckResult {
 /// cross-file types without re-inferring the dependency.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileSignature {
-    pub root_ty: OwnedTy,
+    pub scheme: Arc<lang_ty::Scheme>,
 }
 
 /// Pre-import syntax data: everything needed for inference except resolved
@@ -758,7 +758,7 @@ pub type ImportedTypeExports =
 
 /// Root types of other files for `typeof import(...)`, by the path as
 /// written.
-pub type TypeofImportTypes = HashMap<smol_str::SmolStr, OwnedTy>;
+pub type TypeofImportTypes = HashMap<smol_str::SmolStr, Arc<lang_ty::Scheme>>;
 
 /// Everything needed to run type inference after the syntax phase (parse, lower,
 /// nameres, SCC grouping). This bundle is `Send + Sync` so inference can run on
@@ -773,7 +773,7 @@ pub struct InferenceInputs {
     pub name_res: Arc<NameResolution>,
     pub grouped_defs: Arc<lang_ast::GroupedDefs>,
     pub registry: Arc<TypeAliasRegistry>,
-    pub import_types: HashMap<ExprId, OwnedTy>,
+    pub import_types: HashMap<ExprId, lang_ty::SchemeRef>,
     pub import_diagnostics: Vec<TixDiagnostic>,
     pub context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
     /// RSS limit in MB. When process RSS exceeds this, inference bails out
@@ -851,8 +851,9 @@ pub fn extract_file_signature(
         let root_ref = inf
             .file_sig_ty
             .or_else(|| inf.expr_ty_map.get(entry_expr).copied())?;
+        let root_ty = OwnedTy::new(inf.arena.clone(), root_ref).compact();
         Some(FileSignature {
-            root_ty: OwnedTy::new(inf.arena.clone(), root_ref).compact(),
+            scheme: lang_ty::Scheme::wrap(root_ty),
         })
     })
 }
@@ -874,7 +875,7 @@ pub struct CheckBuilder {
     indices: Arc<lang_ast::ModuleIndices>,
     grouped_defs: Arc<lang_ast::GroupedDefs>,
     aliases: Arc<TypeAliasRegistry>,
-    import_types: HashMap<ExprId, OwnedTy>,
+    import_types: HashMap<ExprId, lang_ty::SchemeRef>,
     context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
     rss_limit_mb: Option<f64>,
     cancel_check: Option<CancelCheck>,
@@ -889,7 +890,7 @@ impl CheckBuilder {
     pub fn from_source(
         src: &str,
         aliases: Arc<TypeAliasRegistry>,
-        import_types: HashMap<ExprId, OwnedTy>,
+        import_types: HashMap<ExprId, lang_ty::SchemeRef>,
         context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
     ) -> Self {
         let r = lang_ast::run_syntax_pipeline(src);
@@ -916,7 +917,7 @@ impl CheckBuilder {
         indices: lang_ast::ModuleIndices,
         grouped_defs: lang_ast::GroupedDefs,
         aliases: Arc<TypeAliasRegistry>,
-        import_types: HashMap<ExprId, OwnedTy>,
+        import_types: HashMap<ExprId, lang_ty::SchemeRef>,
         context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
     ) -> Self {
         Self {
@@ -1053,7 +1054,7 @@ struct FileInputs {
     /// Pre-computed types for resolved import expressions. When an Apply ExprId
     /// is in this map, its type comes from the imported file's root expression
     /// rather than from the generic `import :: a -> b` builtin signature.
-    import_types: HashMap<ExprId, OwnedTy>,
+    import_types: HashMap<ExprId, lang_ty::SchemeRef>,
 
     /// Context argument types for the root lambda (from `tix.toml` context
     /// configuration). Maps parameter names (e.g. "config", "lib", "pkgs") to
@@ -1248,7 +1249,7 @@ impl<'db> CheckCtx<'db> {
         name_res: &'db NameResolution,
         binding_exprs: &'db HashMap<NameId, ExprId>,
         type_aliases: Arc<TypeAliasRegistry>,
-        import_types: HashMap<ExprId, OwnedTy>,
+        import_types: HashMap<ExprId, lang_ty::SchemeRef>,
         context_args: Arc<HashMap<smol_str::SmolStr, ParsedTy>>,
     ) -> Self {
         Self {

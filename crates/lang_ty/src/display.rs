@@ -48,11 +48,11 @@ impl<'a, 'p> Scope<'a, 'p> {
         match &self.arena[ty] {
             OutputTy::Extern(ext) => {
                 let inner = Scope {
-                    arena: &ext.ty.arena,
+                    arena: ext.ty.arena(),
                     id: ROOT_SCOPE,
                     ext: Some((ext, self)),
                 };
-                inner.shown(ext.ty.root, pol)
+                inner.shown(ext.ty.node, pol)
             }
             OutputTy::TyVar(var) => match self.arg(*var, pol) {
                 Some((parent, arg)) => parent.shown(arg, pol),
@@ -162,7 +162,7 @@ impl<'c> Writer<'c> {
             .next
             .get_or_insert_with(|| span(root_arena, root));
         let (base, len) = *self.names.ranges.entry(scope.id).or_insert_with(|| {
-            let len = span(&ext.ty.arena, ext.ty.root);
+            let len = span(ext.ty.arena(), ext.ty.node);
             let base = *next;
             *next = next.saturating_add(len);
             (base, len)
@@ -206,11 +206,11 @@ impl<'c> Writer<'c> {
             OutputTy::Extern(ext) => {
                 let id = self.scope_id(scope.id, ext);
                 let inner = Scope {
-                    arena: &ext.ty.arena,
+                    arena: ext.ty.arena(),
                     id,
                     ext: Some((ext, scope)),
                 };
-                self.pred_subject(&inner, ext.ty.root, pol)
+                self.pred_subject(&inner, ext.ty.node, pol)
             }
             _ => PRED_ANON_SUBJECT.to_string(),
         }
@@ -247,11 +247,11 @@ impl<'c> Writer<'c> {
             OutputTy::Extern(ext) => {
                 let id = self.scope_id(scope.id, ext);
                 let inner = Scope {
-                    arena: &ext.ty.arena,
+                    arena: ext.ty.arena(),
                     id,
                     ext: Some((ext, scope)),
                 };
-                self.write(&inner, ext.ty.root, pol, depth);
+                self.write(&inner, ext.ty.node, pol, depth);
             }
             OutputTy::TyVar(var) => match scope.arg(*var, pol) {
                 Some((parent, arg)) => self.write(parent, arg, pol, depth),

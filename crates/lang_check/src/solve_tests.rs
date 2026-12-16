@@ -169,7 +169,7 @@ mod frozen {
             interned,
             Polarity::Positive,
         );
-        ctx.intern_frozen_owned_ty(&OwnedTy::new(Arc::new(arena), root))
+        ctx.intern_frozen(&OwnedTy::new(Arc::new(arena), root).into())
     }
 
     fn record(ctx: &mut CheckCtx<'_>, field: TyId) -> TyId {

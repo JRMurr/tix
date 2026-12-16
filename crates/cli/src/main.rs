@@ -1272,7 +1272,7 @@ fn run_check(
         |dep_path| {
             // Demand the dependency's type from the coordinator.
             let result = coordinator.demand_file(dep_path, &syntax_provider)?;
-            result.signature.map(|s| s.root_ty)
+            result.signature.map(|s| s.scheme)
         },
         Some(&registry),
     );

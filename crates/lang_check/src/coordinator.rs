@@ -29,7 +29,7 @@ use crate::imports::{
 use crate::{
     run_inference, CheckResult, FileSignature, InferOutcome, InferenceInputs, SyntaxBundle,
 };
-use lang_ty::OwnedTy;
+use lang_ty::Scheme;
 
 // ==============================================================================
 // SyntaxProvider trait
@@ -373,7 +373,7 @@ impl InferenceCoordinator {
                     return Some(sig);
                 }
                 let dep_result = self.demand_file(dep_path, syntax_provider)?;
-                dep_result.signature.map(|s| s.root_ty)
+                dep_result.signature.map(|s| s.scheme)
             },
             Some(&bundle.registry),
         );
@@ -452,7 +452,7 @@ impl InferenceCoordinator {
                 Deps::Demand(provider) => self
                     .demand_file(target, provider)?
                     .signature
-                    .map(|s| s.root_ty),
+                    .map(|s| s.scheme),
                 Deps::Cached => None,
             });
             if let Some(sig) = sig {
@@ -515,7 +515,7 @@ impl InferenceCoordinator {
                 }
                 // Demand-driven: infer the dependency.
                 let dep_result = self.demand_file(dep_path, syntax_provider)?;
-                dep_result.signature.map(|s| s.root_ty)
+                dep_result.signature.map(|s| s.scheme)
             },
             Some(&bundle.registry),
         );
@@ -568,9 +568,9 @@ impl InferenceCoordinator {
     // =========================================================================
 
     /// Get the cached root type for a file, if available.
-    pub fn get_signature(&self, path: &Path) -> Option<OwnedTy> {
+    pub fn get_signature(&self, path: &Path) -> Option<Arc<Scheme>> {
         self.cache.get(path).and_then(|entry| match &*entry {
-            FileSlot::Ready(Some(sig)) => Some(sig.root_ty.clone()),
+            FileSlot::Ready(Some(sig)) => Some(Arc::clone(&sig.scheme)),
             _ => None,
         })
     }
@@ -586,7 +586,7 @@ impl InferenceCoordinator {
             .cache
             .get(path)
             .map(|entry| match &*entry {
-                FileSlot::Ready(Some(existing)) => !existing.root_ty.structurally_eq(&sig.root_ty),
+                FileSlot::Ready(Some(existing)) => existing.scheme != sig.scheme,
                 _ => true,
             })
             .unwrap_or(true);
@@ -636,13 +636,13 @@ mod tests {
         let mut arena = TypeArena::new();
         let root = arena.intern(ty);
         FileSignature {
-            root_ty: OwnedTy::new(Arc::new(arena), root),
+            scheme: Scheme::wrap(lang_ty::OwnedTy::new(Arc::new(arena), root)),
         }
     }
 
     /// Helper: compare an OwnedTy to an OutputTy structurally.
-    fn owned_ty_eq(owned: &OwnedTy, expected: &OutputTy) -> bool {
-        let ty = owned.get();
+    fn owned_ty_eq(scheme: &Scheme, expected: &OutputTy) -> bool {
+        let ty = scheme.ty().get();
         match ty {
             OutputTy::Extern(ext) => ext.ty.get() == expected,
             other => other == expected,
@@ -742,7 +742,7 @@ mod tests {
         let result = coord.demand_file(&path, &provider).unwrap();
         let inference = result.check_result.inference.unwrap();
         assert!(inference.expr_ty_map.iter().next().is_none());
-        assert_eq!(result.signature.unwrap().root_ty.to_string(), "int");
+        assert_eq!(result.signature.unwrap().scheme.to_string(), "int");
     }
 
     #[test]
@@ -1604,7 +1604,7 @@ in
             .signature
             .as_ref()
             .expect("root type")
-            .root_ty
+            .scheme
             .to_string()
     }
 

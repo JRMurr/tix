@@ -1,71 +1,262 @@
 //! A file's exported type, as importers see it: [`Scheme`].
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use hashbrown::HashTable;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::arena::{node_key, scopes_in_scheme, ArenaForm, NodeKey};
+use crate::arena::{node_key, scopes_in_scheme, NodeKey, Occurs};
 use crate::{ExternTy, OutputTy, OwnedTy, Substitutions, TyRef, TypeArena};
 // ==============================================================================
 // Scheme — a canonical exported type, compared by fingerprint
 // ==============================================================================
 
-/// A file's exported type in canonical form, compared by a 128-bit
-/// structural fingerprint instead of identity. For change detection (salsa
-/// backdating), where two independent inferences of the same type must
-/// compare equal.
+/// A file's exported type, as importers instantiate it, compared by a
+/// 128-bit structural fingerprint instead of identity. For change detection
+/// (salsa backdating), where two independent inferences of the same type
+/// must compare equal.
 ///
 /// Inference orders union/intersection members by allocation order, so an
 /// edit elsewhere in a file can permute them (and, through first-appearance
 /// numbering, rename vars). [`Scheme::new`] removes both: set-op members
-/// sorted by structure, vars renumbered.
+/// sorted by structure, vars renumbered. [`Scheme::wrap`] keeps the type as
+/// given and canonicalizes only for a fingerprint, when asked.
 ///
-/// `Extern`s into other schemes (imports) are kept, not copied, and are
-/// var scopes of their own: inference instantiates them fresh at each use.
-/// Other `Extern`s are inlined.
-#[derive(Clone, Debug)]
+/// `Extern`s into other schemes (imports) are kept, not copied, and are var
+/// scopes of their own: inference instantiates them fresh at each use.
+#[derive(Debug)]
 pub struct Scheme {
     ty: OwnedTy,
-    fingerprint: u128,
+    canonical: bool,
+    fingerprint: OnceLock<u128>,
+    /// [`Scheme::occurrences`] by node. Schemes shared between files
+    /// (imports, context args) compute each once.
+    occurrences: Mutex<FxHashMap<TyRef, Occurrences>>,
+    mapper_locals: Mutex<FxHashMap<TyRef, Arc<[u32]>>>,
 }
+
+/// Vars under a node, sorted, with where they occur.
+pub type Occurrences = Arc<[(u32, Occurs)]>;
 
 /// Bound on tie-breaking rounds in [`Scheme::new`]; ties settle after one
 /// round in practice.
 const MAX_TIE_ROUNDS: usize = 4;
 
-/// Whether `ty`'s vars are `0, 1, ...` in order of first appearance.
-fn numbered_in_order(ty: &OwnedTy) -> bool {
-    let vars = ty.arena.local_free_type_vars(ty.root);
-    vars.iter().enumerate().all(|(i, &var)| var == i as u32)
-}
-
 impl Scheme {
-    pub fn new(ty: &OwnedTy) -> Self {
+    /// `ty` in canonical form.
+    pub fn new(ty: &OwnedTy) -> Arc<Self> {
         let ty = canonical(ty);
         let fingerprint = fingerprint(&ty.arena, ty.root, &mut FxHashMap::default());
-        Self { ty, fingerprint }
+        Arc::new(Self::build(ty, true, OnceLock::from(fingerprint)))
+    }
+
+    /// `ty` as it is: for importers that never compare schemes.
+    pub fn wrap(ty: OwnedTy) -> Arc<Self> {
+        Arc::new(Self::build(ty, false, OnceLock::new()))
+    }
+
+    fn build(ty: OwnedTy, canonical: bool, fingerprint: OnceLock<u128>) -> Self {
+        Self {
+            ty,
+            canonical,
+            fingerprint,
+            occurrences: Mutex::default(),
+            mapper_locals: Mutex::default(),
+        }
     }
 
     pub fn ty(&self) -> &OwnedTy {
         &self.ty
     }
 
+    pub fn arena(&self) -> &Arc<TypeArena> {
+        &self.ty.arena
+    }
+
+    /// The whole type.
+    pub fn root(self: &Arc<Self>) -> SchemeRef {
+        SchemeRef::new(Arc::clone(self), self.ty.root)
+    }
+
+    pub(crate) fn is_canonical(&self) -> bool {
+        self.canonical
+    }
+
     /// Equal for equal schemes; unequal ones collide with probability 2^-128.
     pub fn fingerprint(&self) -> u128 {
-        self.fingerprint
+        *self.fingerprint.get_or_init(|| {
+            let ty = canonical(&self.ty);
+            fingerprint(&ty.arena, ty.root, &mut FxHashMap::default())
+        })
+    }
+
+    /// `locals()`, the vars of `ty` local to a `Map` mapper, cached.
+    pub fn mapper_locals(&self, ty: TyRef, locals: impl FnOnce() -> Vec<u32>) -> Arc<[u32]> {
+        let cache = &self.mapper_locals;
+        if let Some(found) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&ty) {
+            return found.clone();
+        }
+        let found: Arc<[u32]> = locals().into();
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.entry(ty).or_insert(found).clone()
+    }
+
+    /// The vars under `ty`, sorted, with where they occur relative to it.
+    /// An `Extern`'s args count at both polarities: their side is
+    /// relative to the arena's root, not to `ty`. A `Map`'s key and field
+    /// vars are bound by it: not listed.
+    pub fn occurrences(&self, ty: TyRef) -> Occurrences {
+        let arena = &*self.ty.arena;
+        let mut cache = self.occurrences.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(done) = cache.get(&ty) {
+            return done.clone();
+        }
+
+        let mut found: FxHashMap<u32, Occurs> = FxHashMap::default();
+        let mut locals = FxHashSet::default();
+        let mut visited = FxHashSet::default();
+        let mut stack = vec![(ty, true)];
+        while let Some((ty, positive)) = stack.pop() {
+            if !visited.insert((ty, positive)) {
+                continue;
+            }
+            match &arena[ty] {
+                OutputTy::TyVar(var) => {
+                    let occurs = found.entry(*var).or_default();
+                    occurs.positive |= positive;
+                    occurs.negative |= !positive;
+                }
+                OutputTy::Lambda { param, body } => {
+                    stack.extend([(*param, !positive), (*body, positive)]);
+                }
+                OutputTy::Neg(inner) => stack.push((*inner, !positive)),
+                OutputTy::AttrSet(attr) => {
+                    stack.extend(attr.fields.values().map(|&f| (f, positive)));
+                    stack.extend(attr.dyn_ty.map(|d| (d, positive)));
+                    attr.extras.map(|&d| stack.push((d, !positive)));
+                }
+                OutputTy::Map { src, mapper, .. } => {
+                    locals.extend(arena.mapper_params(*mapper));
+                    stack.extend([(*src, positive), (*mapper, positive)]);
+                }
+                OutputTy::Extern(ext) => {
+                    for arg in ext.args.iter() {
+                        for side in [arg.pos, arg.neg] {
+                            stack.extend([(side, true), (side, false)]);
+                        }
+                    }
+                }
+                node => node.for_each_child(&mut |child| stack.push((child, positive))),
+            }
+        }
+
+        let mut found: Vec<_> = found
+            .into_iter()
+            .filter(|(var, _)| !locals.contains(var))
+            .collect();
+        found.sort_unstable_by_key(|&(var, _)| var);
+        let found: Occurrences = found.into();
+        cache.insert(ty, found.clone());
+        found
+    }
+}
+
+/// A node of a [`Scheme`]. Identity-compared: same scheme, same node.
+#[derive(Clone)]
+pub struct SchemeRef {
+    pub scheme: Arc<Scheme>,
+    pub node: TyRef,
+}
+
+impl SchemeRef {
+    pub fn new(scheme: Arc<Scheme>, node: TyRef) -> Self {
+        Self { scheme, node }
+    }
+
+    pub fn arena(&self) -> &Arc<TypeArena> {
+        self.scheme.arena()
+    }
+
+    pub fn get(&self) -> &OutputTy {
+        &self.scheme.arena()[self.node]
+    }
+
+    /// Another node of the same scheme.
+    pub fn at(&self, node: TyRef) -> Self {
+        Self::new(Arc::clone(&self.scheme), node)
+    }
+
+    /// The node as an [`OwnedTy`] in the scheme's arena.
+    pub fn owned(&self) -> OwnedTy {
+        OwnedTy::new(Arc::clone(self.arena()), self.node)
+    }
+
+    /// The node `Extern`s without args stand for.
+    pub fn through_externs(&self) -> Self {
+        let mut current = self;
+        while let OutputTy::Extern(ext) = current.get() {
+            if !ext.args.is_empty() {
+                break;
+            }
+            current = &ext.ty;
+        }
+        current.clone()
+    }
+
+    fn key(&self) -> (usize, TyRef) {
+        (Arc::as_ptr(&self.scheme) as usize, self.node)
+    }
+}
+
+/// A type as a scheme of its own.
+impl From<OwnedTy> for SchemeRef {
+    fn from(ty: OwnedTy) -> Self {
+        let root = ty.root;
+        Self::new(Scheme::wrap(ty), root)
+    }
+}
+
+impl fmt::Debug for SchemeRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:?}@{:x}",
+            self.node,
+            Arc::as_ptr(&self.scheme) as usize
+        )
+    }
+}
+
+impl PartialEq for SchemeRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for SchemeRef {}
+
+impl std::hash::Hash for SchemeRef {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
+}
+
+impl PartialOrd for SchemeRef {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SchemeRef {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
     }
 }
 
 /// `ty` with set-op members sorted and vars numbered canonically.
 fn canonical(ty: &OwnedTy) -> OwnedTy {
     let ty = ty.through_externs();
-    // A scheme's child keeps the scheme's var numbers.
-    if ty.in_signature() && numbered_in_order(&ty) {
-        return ty;
-    }
-
     let mut current = canonical_round(&ty, SetOpOrder::Shape);
 
     // Members tied on shape differ only in vars; now that vars are
@@ -86,13 +277,12 @@ fn canonical(ty: &OwnedTy) -> OwnedTy {
     // Stored for every file in the import closure, and never grown.
     let (mut arena, root) = current.arena.compact(current.root);
     arena.drop_index();
-    arena.form = ArenaForm::Signature;
     OwnedTy::new(Arc::new(arena), root)
 }
 
 impl PartialEq for Scheme {
     fn eq(&self, other: &Self) -> bool {
-        self.fingerprint == other.fingerprint
+        std::ptr::eq(self, other) || self.fingerprint() == other.fingerprint()
     }
 }
 
@@ -100,7 +290,7 @@ impl Eq for Scheme {}
 
 impl std::hash::Hash for Scheme {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.fingerprint.hash(state);
+        self.fingerprint().hash(state);
     }
 }
 
@@ -144,7 +334,7 @@ fn fingerprint(arena: &TypeArena, ty: TyRef, memo: &mut FxHashMap<NodeKey, u128>
     let node = &arena[ty];
     if let OutputTy::Extern(ext) = node {
         if !scopes_in_scheme(ext) {
-            let result = fingerprint(&ext.ty.arena, ext.ty.root, memo);
+            let result = fingerprint(ext.ty.arena(), ext.ty.node, memo);
             memo.insert(key, result);
             return result;
         }
@@ -168,8 +358,16 @@ fn fingerprint(arena: &TypeArena, ty: TyRef, memo: &mut FxHashMap<NodeKey, u128>
         OutputTy::Map { mods, .. } => hasher.add(mods),
         OutputTy::KeyOp(op) => hasher.add(op.key_set()),
         OutputTy::Extern(ext) => {
-            let target = crate::stack::with_stack(|| fingerprint(&ext.ty.arena, ext.ty.root, memo));
-            hasher.add(target);
+            // A canonical scheme's node indices are canonical too.
+            if ext.ty.scheme.is_canonical() {
+                hasher.add(ext.ty.scheme.fingerprint());
+                hasher.add(ext.ty.node);
+            } else {
+                let target = ext.ty.arena();
+                hasher.add(crate::stack::with_stack(|| {
+                    fingerprint(target, ext.ty.node, memo)
+                }));
+            }
             hasher.add(ext.slot);
             ext.args.iter().for_each(|arg| hasher.add(arg.var));
         }
@@ -324,7 +522,7 @@ impl CanonState<'_> {
 
         let result = match &source[ty] {
             OutputTy::Extern(ext) if !scopes_in_scheme(ext) => {
-                self.copy(&ext.ty.arena, ext.ty.root)
+                self.copy(ext.ty.arena(), ext.ty.node)
             }
             node => {
                 let new_node = node.clone().map_children(&mut |child| {
@@ -491,7 +689,7 @@ impl ColorGraph {
         let node = &arena[ty];
         let id = match node {
             OutputTy::Extern(ext) if !scopes_in_scheme(ext) => {
-                self.node(&ext.ty.arena, ext.ty.root)
+                self.node(ext.ty.arena(), ext.ty.node)
             }
             OutputTy::TyVar(var) => match self.vars.get(var) {
                 Some(&id) => id,
@@ -707,11 +905,11 @@ fn structural_hash(
     std::mem::discriminant(node).hash(&mut hasher);
     if let OutputTy::Extern(ext) = node {
         if !scopes_in_scheme(ext) {
-            let result = structural_hash(&ext.ty.arena, ext.ty.root, vars, memo);
+            let result = structural_hash(ext.ty.arena(), ext.ty.node, vars, memo);
             memo.insert(key, result);
             return result;
         }
-        structural_hash(&ext.ty.arena, ext.ty.root, VarHash::ByIndex, memo).hash(&mut hasher);
+        structural_hash(ext.ty.arena(), ext.ty.node, VarHash::ByIndex, memo).hash(&mut hasher);
         if let VarHash::ByIndex = vars {
             ext.slot.hash(&mut hasher);
         }

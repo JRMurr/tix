@@ -15,7 +15,7 @@ use crate::SyntaxBundle;
 /// What checking one file gives.
 #[derive(Debug, PartialEq)]
 pub(super) struct FileOutcome {
-    pub signature: Option<Scheme>,
+    pub signature: Option<Arc<Scheme>>,
     pub has_error: bool,
 }
 
@@ -47,14 +47,14 @@ impl Project {
 
     /// Signatures of every file, demanded in `order` on a fresh
     /// coordinator; indexed by file.
-    pub fn signatures(&self, order: &[usize]) -> Vec<Option<Scheme>> {
+    pub fn signatures(&self, order: &[usize]) -> Vec<Option<Arc<Scheme>>> {
         let coordinator = InferenceCoordinator::new();
         let mut signatures = vec![None; self.paths.len()];
         for &i in order {
             let result = coordinator
                 .demand_file(&self.paths[i], &Provider)
                 .expect("file infers");
-            signatures[i] = result.signature.map(|sig| Scheme::new(&sig.root_ty));
+            signatures[i] = result.signature.map(|sig| Scheme::new(sig.scheme.ty()));
         }
         signatures
     }
@@ -74,7 +74,7 @@ impl Project {
         FileOutcome {
             signature: result
                 .signature
-                .map(|sig| Scheme::new(&super::inline_externs(&sig.root_ty))),
+                .map(|sig| Scheme::new(&super::inline_externs(sig.scheme.ty()))),
             has_error,
         }
     }

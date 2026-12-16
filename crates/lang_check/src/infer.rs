@@ -542,7 +542,7 @@ impl CheckCtx<'_> {
             // originals, the frozen type stays resident.
             let root = arena.normalize_vars(root);
             let (arena, root) = arena.compact(root);
-            lang_ty::OwnedTy::new(Arc::new(arena), root)
+            lang_ty::OwnedTy::new(Arc::new(arena), root).into()
         });
         self.new_frozen(&owned, level)
     }
@@ -1566,8 +1566,8 @@ impl CheckCtx<'_> {
             },
             Ty::Frozen(frozen) => {
                 let owned = frozen.ty.through_externs();
-                let root = owned.arena.unwrap_named(owned.root);
-                match owned.arena.get(root) {
+                let root = owned.arena().unwrap_named(owned.node);
+                match owned.arena().get(root) {
                     lang_ty::OutputTy::AttrSet(attr) => WithEnvKeys {
                         fields: attr.fields.keys().cloned().collect(),
                         closed: !attr.open && attr.dyn_ty.is_none(),

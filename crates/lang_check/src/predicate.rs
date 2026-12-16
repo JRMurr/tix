@@ -12,7 +12,7 @@
 use lang_ast::nameres::ResolveResult;
 use lang_ast::narrow::{CallOutcome, NarrowPredicate, PredShape};
 use lang_ast::{Expr, ExprId, Literal, NameId};
-use lang_ty::{Frozen, OutputTy, OwnedTy, Ty};
+use lang_ty::{Frozen, OutputTy, Ty};
 use smol_str::SmolStr;
 
 use super::{CheckCtx, TyId};
@@ -190,7 +190,7 @@ impl CheckCtx<'_> {
                 let OutputTy::Lambda { body, .. } = frozen.ty.get() else {
                     return None;
                 };
-                let OutputTy::Pred(asserted) = frozen.ty.arena.get(*body) else {
+                let OutputTy::Pred(asserted) = frozen.ty.arena().get(*body) else {
                     return None;
                 };
                 Some(self.frozen_part(&frozen, *asserted))
@@ -303,13 +303,12 @@ fn is_field_test(shape: &PredShape) -> bool {
 /// `frozen` without its aliases. `None` past an alias of a re-exported
 /// import: that is another instance.
 fn shallow_frozen(frozen: &Frozen) -> Option<Frozen> {
-    let arena = &frozen.ty.arena;
-    let root = arena.unwrap_named(frozen.ty.root);
-    if matches!(arena.get(root), OutputTy::Extern(_)) {
+    let root = frozen.ty.arena().unwrap_named(frozen.ty.node);
+    if matches!(frozen.ty.arena().get(root), OutputTy::Extern(_)) {
         return None;
     }
     Some(Frozen {
-        ty: OwnedTy::new(arena.clone(), root),
+        ty: frozen.ty.at(root),
         inst: frozen.inst,
     })
 }

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use comment_parser::{ParsedTy, ParsedTyRef, SourceLocation, TixDeclFile, TixDeclaration};
-use lang_ty::{AttrSetTy, OwnedTy, TypeArena};
+use lang_ty::{AttrSetTy, TypeArena};
 use smol_str::SmolStr;
 
 const BUILTIN_STUBS: &str = include_str!("../../../stubs/lib.tix");
@@ -151,7 +151,7 @@ pub struct TypeAliasRegistry {
     cached_context_args: HashMap<SmolStr, Arc<HashMap<SmolStr, ParsedTy>>>,
 
     /// Context arg types canonicalized for freezing; see `frozen_context`.
-    frozen_contexts: Arc<Mutex<HashMap<ParsedTy, OwnedTy>>>,
+    frozen_contexts: Arc<Mutex<HashMap<ParsedTy, lang_ty::SchemeRef>>>,
 
     /// Source locations for declarations (type aliases, modules, vals) loaded
     /// from disk-based `.tix` files. Multiple locations per name when it
@@ -598,7 +598,11 @@ impl TypeAliasRegistry {
     /// The canonical form of context arg type `ty`, from `build` on the
     /// first request. Cleared when aliases change, since `ty` may name them.
     /// Types reaching an inline alias are built per call.
-    pub fn frozen_context(&self, ty: &ParsedTy, build: impl FnOnce() -> OwnedTy) -> OwnedTy {
+    pub fn frozen_context(
+        &self,
+        ty: &ParsedTy,
+        build: impl FnOnce() -> lang_ty::SchemeRef,
+    ) -> lang_ty::SchemeRef {
         if !self.local_aliases.is_empty() && !self.is_file_independent(ty) {
             return build();
         }

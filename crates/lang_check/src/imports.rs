@@ -23,7 +23,7 @@ use comment_parser::{ParsedTy, ParsedTyRef, TypeVarValue};
 use lang_ast::imports::{AnnotationAnchor, ImportCallee, ImportKind};
 use lang_ast::nameres::ResolveResult;
 use lang_ast::{ExprId, Module, NameId, NameResolution};
-use lang_ty::{AttrSetTy, OutputTy, OwnedTy, TypeArena};
+use lang_ty::{AttrSetTy, OutputTy, OwnedTy, Scheme, SchemeRef, TypeArena};
 use smol_str::SmolStr;
 
 use crate::aliases::{parsed_ty_to_output_ty, TypeAliasRegistry};
@@ -194,14 +194,11 @@ pub fn canonical_path(base_dir: &Path, written: &str) -> Option<PathBuf> {
 /// `callPackage` applies the dependency-injection argument (the first parameter
 /// of the package function), so we extract the body type. For non-function files
 /// (e.g. a plain attrset), the type is returned as-is.
-pub(crate) fn extract_return_type(owned: &OwnedTy) -> OwnedTy {
-    match owned.arena.get(owned.root) {
-        OutputTy::Lambda { body, .. } => OwnedTy::new(owned.arena.clone(), *body),
-        OutputTy::Named(_, inner) => {
-            let inner_owned = OwnedTy::new(owned.arena.clone(), *inner);
-            extract_return_type(&inner_owned)
-        }
-        _ => owned.clone(),
+pub(crate) fn extract_return_type(ty: &SchemeRef) -> SchemeRef {
+    match ty.get() {
+        OutputTy::Lambda { body, .. } => ty.at(*body),
+        OutputTy::Named(_, inner) => extract_return_type(&ty.at(*inner)),
+        _ => ty.clone(),
     }
 }
 
@@ -250,7 +247,7 @@ pub struct ImportError {
 pub struct ImportResolution {
     /// Successfully resolved import types, keyed by the Apply ExprId in the
     /// importing file.
-    pub types: HashMap<ExprId, OwnedTy>,
+    pub types: HashMap<ExprId, SchemeRef>,
     /// Errors encountered during import resolution.
     pub errors: Vec<ImportError>,
 }
@@ -265,7 +262,7 @@ pub struct ImportResolution {
 /// Known mappings:
 /// - `<nixpkgs>` → `{ ... } -> Pkgs` (the nixpkgs top-level function)
 /// - `<nixpkgs/lib>` → `Lib` (the lib attrset)
-fn resolve_angle_bracket_type(path: &str, registry: &TypeAliasRegistry) -> Option<OwnedTy> {
+fn resolve_angle_bracket_type(path: &str, registry: &TypeAliasRegistry) -> Option<SchemeRef> {
     let inner = path.strip_prefix('<')?.strip_suffix('>')?;
 
     let parsed_ty = match inner {
@@ -296,7 +293,7 @@ fn resolve_angle_bracket_type(path: &str, registry: &TypeAliasRegistry) -> Optio
     let mut arena = TypeArena::new();
     let output_ty = parsed_ty_to_output_ty(&parsed_ty, registry, &mut arena, 0);
     let root = arena.intern(output_ty);
-    Some(OwnedTy::new(Arc::new(arena), root))
+    Some(OwnedTy::new(Arc::new(arena), root).into())
 }
 
 /// Resolve import types through `lookup`, which maps a canonical target to
@@ -308,7 +305,7 @@ pub fn resolve_import_types<F>(
     registry: Option<&TypeAliasRegistry>,
 ) -> ImportResolution
 where
-    F: Fn(&Path) -> Option<OwnedTy>,
+    F: Fn(&Path) -> Option<Arc<Scheme>>,
 {
     resolve_import_types_with(
         table,
@@ -323,7 +320,7 @@ where
 
 /// What a lookup knows about an import target.
 pub enum ImportLookup {
-    Found(OwnedTy),
+    Found(Arc<Scheme>),
     /// Not on disk: reported as `ImportNotFound`.
     Missing,
     /// On disk but not analyzed: reported as `ImportUnresolved`.
@@ -380,7 +377,7 @@ where
         };
 
         let ty = match lookup(&value.target) {
-            ImportLookup::Found(ty) => ty,
+            ImportLookup::Found(scheme) => scheme.root(),
             other => {
                 errors.extend(other.into_error(value.target.clone(), at_expr));
                 continue;
@@ -405,7 +402,7 @@ pub fn resolve_import_types_from_stubs(
     module: &Module,
     name_res: &NameResolution,
     base_dir: &Path,
-    ephemeral_stubs: &HashMap<PathBuf, OwnedTy>,
+    ephemeral_stubs: &HashMap<PathBuf, Arc<Scheme>>,
     registry: Option<&TypeAliasRegistry>,
 ) -> ImportResolution {
     resolve_import_types(

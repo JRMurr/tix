@@ -96,7 +96,7 @@ pub enum OutputTy {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[debug("{ty:?}#{slot}{args:?}")]
 pub struct ExternTy {
-    pub ty: crate::arena::OwnedTy,
+    pub ty: crate::scheme::SchemeRef,
     pub slot: u32,
     pub args: Box<[ExternArg]>,
 }
@@ -116,9 +116,9 @@ impl ExternTy {
     pub const OWN_SLOT: u32 = u32::MAX;
 
     /// `ty` as a type of its own: no variable shared or substituted.
-    pub fn whole(ty: crate::arena::OwnedTy) -> Self {
+    pub fn whole(ty: impl Into<crate::scheme::SchemeRef>) -> Self {
         Self {
-            ty,
+            ty: ty.into(),
             slot: Self::OWN_SLOT,
             args: Box::default(),
         }

@@ -597,7 +597,7 @@ pub fn run_check_project(
 
             for round in 0..MAX_FIXPOINT_ROUNDS {
                 // Snapshot signatures before this round for convergence check.
-                let prev_sigs: HashMap<PathBuf, Option<lang_ty::OwnedTy>> = scc
+                let prev_sigs: HashMap<PathBuf, Option<Arc<lang_ty::Scheme>>> = scc
                     .files
                     .iter()
                     .map(|p| (p.clone(), coordinator.get_signature(p)))
@@ -638,11 +638,11 @@ pub fn run_check_project(
                     continue;
                 }
 
-                // Check convergence: all signatures structurally unchanged.
+                // Check convergence: all signatures unchanged.
                 let converged = scc.files.iter().all(|p| {
                     let new_sig = coordinator.get_signature(p);
                     match (&prev_sigs[p], &new_sig) {
-                        (Some(old), Some(new)) => old.structurally_eq(new),
+                        (Some(old), Some(new)) => old == new,
                         (None, None) => true,
                         _ => false,
                     }
