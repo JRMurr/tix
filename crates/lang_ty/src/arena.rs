@@ -7,17 +7,12 @@
 // same index. This eliminates per-node allocation overhead, enables O(1)
 // equality via index comparison, and improves cache locality.
 
-use std::cell::OnceCell;
 use std::fmt;
 use std::ops::{ControlFlow, Index};
 use std::sync::Arc;
 
-use crate::arc_ty::{
-    needs_parens_in_intersection_member, needs_parens_in_lambda_param, needs_parens_in_neg,
-    needs_parens_in_pred, needs_parens_in_union_member, quote_str_lit, tyvar_name, DisplayConfig,
-    PRED_ANON_SUBJECT, UNKNOWN_TYVAR,
-};
-use crate::{AttrSetTy, OutputTy, PrimitiveTy, Substitutions};
+use crate::arc_ty::{DisplayConfig, UNKNOWN_TYVAR};
+use crate::{AttrSetTy, ExternTy, OutputTy, Substitutions};
 use hashbrown::HashTable;
 use la_arena::{Arena, Idx};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -42,6 +37,29 @@ pub struct TypeArena {
     /// owns its field map, and copying those doubled an arena's size.
     index: HashTable<(u64, TyRef)>,
     form: ArenaForm,
+    occurrences: OccurrenceCache,
+}
+
+/// Where a var occurs under a node: positively, negatively or both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Occurs {
+    pub positive: bool,
+    pub negative: bool,
+}
+
+/// [`TypeArena::occurrences`] by node. Arenas shared between files
+/// (imports, context args) compute each once.
+#[derive(Default)]
+struct OccurrenceCache(std::sync::Mutex<FxHashMap<TyRef, Occurrences>>);
+
+/// Vars under a node, sorted, with where they occur.
+pub type Occurrences = Arc<[(u32, Occurs)]>;
+
+/// A copy starts empty: it may grow.
+impl Clone for OccurrenceCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 fn node_hash(node: &OutputTy) -> u64 {
@@ -62,7 +80,66 @@ impl TypeArena {
             inner: Arena::new(),
             index: HashTable::new(),
             form: ArenaForm::Raw,
+            occurrences: OccurrenceCache::default(),
         }
+    }
+
+    /// The vars under `ty`, sorted, with where they occur relative to it.
+    /// An `Extern`'s args count at both polarities: their side is
+    /// relative to the arena's root, not to `ty`. A `Map`'s key and field
+    /// vars are bound by it: not listed.
+    pub fn occurrences(&self, ty: TyRef) -> Occurrences {
+        let mut cache = self.occurrences.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(done) = cache.get(&ty) {
+            return done.clone();
+        }
+
+        let mut found: FxHashMap<u32, Occurs> = FxHashMap::default();
+        let mut locals = FxHashSet::default();
+        let mut visited = FxHashSet::default();
+        let mut stack = vec![(ty, true)];
+        while let Some((ty, positive)) = stack.pop() {
+            if !visited.insert((ty, positive)) {
+                continue;
+            }
+            match &self[ty] {
+                OutputTy::TyVar(var) => {
+                    let occurs = found.entry(*var).or_default();
+                    occurs.positive |= positive;
+                    occurs.negative |= !positive;
+                }
+                OutputTy::Lambda { param, body } => {
+                    stack.extend([(*param, !positive), (*body, positive)]);
+                }
+                OutputTy::Neg(inner) => stack.push((*inner, !positive)),
+                OutputTy::AttrSet(attr) => {
+                    stack.extend(attr.fields.values().map(|&f| (f, positive)));
+                    stack.extend(attr.dyn_ty.map(|d| (d, positive)));
+                    attr.extras.map(|&d| stack.push((d, !positive)));
+                }
+                OutputTy::Map { src, mapper, .. } => {
+                    locals.extend(self.mapper_params(*mapper));
+                    stack.extend([(*src, positive), (*mapper, positive)]);
+                }
+                OutputTy::Extern(ext) => {
+                    for arg in ext.args.iter() {
+                        for side in [arg.pos, arg.neg] {
+                            stack.extend([(side, true), (side, false)]);
+                        }
+                    }
+                }
+                node => node.for_each_child(&mut |child| stack.push((child, positive))),
+            }
+        }
+
+        let mut found: Vec<_> = found
+            .into_iter()
+            .filter(|(var, _)| !locals.contains(var))
+            .collect();
+        found.sort_unstable_by_key(|&(var, _)| var);
+        let found: Occurrences = found.into();
+        cache.insert(ty, found.clone());
+        found
     }
 
     /// Intern a type node. Returns existing index if structurally identical
@@ -126,35 +203,9 @@ impl TypeArena {
         TypeDisplay { arena: self, ty }
     }
 
-    /// The node `ty` displays as: an `Extern` shows the node it stands for.
-    fn shown(&self, ty: TyRef) -> &OutputTy {
-        match &self[ty] {
-            OutputTy::Extern(owned) => owned.arena.shown(owned.root),
-            node => node,
-        }
-    }
-
-    /// One past the highest variable of `ty` outside its `Extern`s: where
-    /// the names of those externs' variables start.
-    fn var_span(&self, ty: TyRef) -> u32 {
-        let vars = self.local_free_type_vars(ty);
-        vars.iter().max().map_or(0, |&max| max.saturating_add(1))
-    }
-
     /// Render the type with truncation limits applied.
     pub fn display_truncated(&self, ty: TyRef, config: &DisplayConfig) -> String {
-        if config.is_unlimited() {
-            return format!("{}", self.display(ty));
-        }
-        let mut buf = String::new();
-        let mut state = TruncState {
-            config,
-            bytes_written: 0,
-            budget_exceeded: false,
-            vars: VarScope::new(0, ty),
-        };
-        self.write_truncated(ty, &mut buf, &mut state, 0);
-        buf
+        crate::display::Writer::render(self, ty, config)
     }
 
     // ==========================================================================
@@ -169,10 +220,6 @@ impl TypeArena {
     /// Normalize all ty vars to start from 0 instead of the original indices.
     /// `Extern` nodes keep their own (already normalized) numbering.
     pub fn normalize_vars(&mut self, ty: TyRef) -> TyRef {
-        // Extern types are already finalized in their source arena.
-        if matches!(self[ty], OutputTy::Extern(_)) {
-            return ty;
-        }
         let free_vars = self.local_free_type_vars(ty);
 
         // Concrete types with no TyVar nodes are already normalized.
@@ -222,9 +269,6 @@ impl TypeArena {
     /// Returns false when the type has no free vars and isn't a bare TyVar,
     /// meaning normalization would return the input unchanged.
     pub fn needs_var_normalization(&self, ty: TyRef) -> bool {
-        if matches!(self[ty], OutputTy::Extern(_)) {
-            return false;
-        }
         if matches!(self[ty], OutputTy::TyVar(_)) {
             return true;
         }
@@ -234,9 +278,6 @@ impl TypeArena {
     /// Like `normalize_vars`, but displays `?` when the entire type is a bare
     /// type variable (meaning "unconstrained / unknown").
     pub fn normalize_replacing_unknown(&mut self, ty: TyRef) -> TyRef {
-        if matches!(self[ty], OutputTy::Extern(_)) {
-            return ty;
-        }
         if matches!(self[ty], OutputTy::TyVar(_)) {
             return self.intern(OutputTy::TyVar(UNKNOWN_TYVAR));
         }
@@ -250,7 +291,7 @@ impl TypeArena {
 
     /// Like `free_type_vars`, but without the variables of `Extern` nodes:
     /// those are numbered in their own arena.
-    fn local_free_type_vars(&self, ty: TyRef) -> Vec<u32> {
+    pub(crate) fn local_free_type_vars(&self, ty: TyRef) -> Vec<u32> {
         self.free_type_vars_with(ty, ExternVars::Skip)
     }
 
@@ -270,18 +311,13 @@ impl TypeArena {
         seen: &mut FxHashSet<u32>,
         visited: &mut FxHashSet<TyRef>,
     ) {
-        if let OutputTy::Extern(owned) = &self[ty] {
-            if externs == ExternVars::Skip {
-                return;
-            }
-            // Delegate to the external arena for its free vars.
-            let ext_vars = owned.arena.free_type_vars(owned.root);
-            for v in ext_vars {
+        // An `Extern`'s args are local; its own vars are in its arena.
+        if let (OutputTy::Extern(ext), ExternVars::Include) = (&self[ty], externs) {
+            for v in ext.ty.arena.free_type_vars(ext.ty.root) {
                 if seen.insert(v) {
                     result.push(v);
                 }
             }
-            return;
         }
         if let OutputTy::TyVar(x) = self[ty] {
             if seen.insert(x) {
@@ -378,13 +414,6 @@ impl TypeArena {
     /// Returns true if this type or any child contains a Neg.
     /// How the argument is spelled in a displayed `a -> a is T`: the param's
     /// type variable, or `_` when the param is anything else.
-    fn pred_subject(&self, param: TyRef) -> String {
-        match &self[param] {
-            OutputTy::TyVar(var) => tyvar_name(*var),
-            _ => PRED_ANON_SUBJECT.to_string(),
-        }
-    }
-
     pub fn contains_neg(&self, ty: TyRef) -> bool {
         self.any_node_matches(ty, &|node| matches!(node, OutputTy::Neg(_)))
     }
@@ -392,30 +421,6 @@ impl TypeArena {
     /// Returns true if this type is or contains Top or Bottom.
     pub fn contains_top_or_bottom(&self, ty: TyRef) -> bool {
         self.any_node_matches(ty, &|node| matches!(node, OutputTy::Top | OutputTy::Bottom))
-    }
-
-    /// Returns true if this type is or contains a bare TyVar outside Lambda params.
-    pub fn contains_bare_tyvar(&self, ty: TyRef) -> bool {
-        let mut visited = FxHashSet::default();
-        self.contains_bare_tyvar_inner(ty, &mut visited)
-    }
-
-    fn contains_bare_tyvar_inner(&self, ty: TyRef, visited: &mut FxHashSet<TyRef>) -> bool {
-        match &self[ty] {
-            OutputTy::TyVar(_) => true,
-            OutputTy::Lambda { body, .. } => {
-                visited.insert(*body) && self.contains_bare_tyvar_inner(*body, visited)
-            }
-            node => node
-                .try_for_each_child(&mut |child| {
-                    if visited.insert(child) && self.contains_bare_tyvar_inner(child, visited) {
-                        ControlFlow::Break(())
-                    } else {
-                        ControlFlow::Continue(())
-                    }
-                })
-                .is_break(),
-        }
     }
 
     /// Returns true if any TyVar index appears in Lambda param position more
@@ -616,6 +621,42 @@ impl TypeArena {
 
     /// Returns true if any node in this type tree matches `pred`.
     /// Short-circuits on first hit. Uses a visited set for DAG safety.
+    /// The vars a `Map` mapper (`k -> a -> T`) binds: its params.
+    fn mapper_params(&self, mapper: TyRef) -> impl Iterator<Item = u32> + '_ {
+        let key = match self[mapper] {
+            OutputTy::Lambda { param, body } => Some((param, body)),
+            _ => None,
+        };
+        let field = key.and_then(|(_, body)| match self[body] {
+            OutputTy::Lambda { param, .. } => Some(param),
+            _ => None,
+        });
+        [key.map(|(param, _)| param), field]
+            .into_iter()
+            .flatten()
+            .filter_map(|param| match self[param] {
+                OutputTy::TyVar(var) => Some(var),
+                _ => None,
+            })
+    }
+
+    /// Whether `ty` has an `Extern` that binds or shares vars. Doesn't look
+    /// into `Extern`s.
+    fn has_scoped_extern(&self, ty: TyRef) -> bool {
+        let mut visited = FxHashSet::default();
+        let mut stack = vec![ty];
+        while let Some(ty) = stack.pop() {
+            if !visited.insert(ty) {
+                continue;
+            }
+            if matches!(&self[ty], OutputTy::Extern(ext) if !ext.is_whole()) {
+                return true;
+            }
+            self[ty].for_each_child(&mut |child| stack.push(child));
+        }
+        false
+    }
+
     fn any_node_matches(&self, ty: TyRef, pred: &impl Fn(&OutputTy) -> bool) -> bool {
         let mut visited = FxHashSet::default();
         self.any_node_matches_inner(ty, pred, &mut visited)
@@ -628,8 +669,10 @@ impl TypeArena {
         visited: &mut FxHashSet<TyRef>,
     ) -> bool {
         let node = &self[ty];
-        if let OutputTy::Extern(owned) = node {
-            return owned.arena.any_node_matches(owned.root, pred);
+        if let OutputTy::Extern(ext) = node {
+            if ext.ty.arena.any_node_matches(ext.ty.root, pred) {
+                return true;
+            }
         }
         if pred(node) {
             return true;
@@ -654,284 +697,6 @@ impl TypeArena {
         let mut mapping: FxHashMap<TyRef, TyRef> = FxHashMap::default();
         let new_root = compact_inner(self, root, &mut new_arena, &mut mapping);
         (new_arena, new_root)
-    }
-
-    // ==========================================================================
-    // Truncated display helpers
-    // ==========================================================================
-
-    fn write_truncated(
-        &self,
-        ty: TyRef,
-        buf: &mut String,
-        state: &mut TruncState<'_>,
-        depth: usize,
-    ) {
-        if state.budget_exceeded {
-            return;
-        }
-
-        let node = self[ty].clone();
-        crate::stack::with_stack(|| match &node {
-            OutputTy::Extern(owned) => {
-                let inner = VarScope::new(state.vars.extern_base(self), owned.root);
-                let outer = std::mem::replace(&mut state.vars, inner);
-                owned.arena.write_truncated(owned.root, buf, state, depth);
-                state.vars = outer;
-            }
-            OutputTy::TyVar(x) => {
-                let name = state.vars.name(*x);
-                state.push(buf, &name);
-            }
-            OutputTy::Primitive(p) => {
-                state.push(buf, &format!("{p}"));
-            }
-            OutputTy::StrLit(text) => {
-                state.push(buf, &quote_str_lit(text));
-            }
-            OutputTy::Bottom => {
-                state.push(buf, "never");
-            }
-            OutputTy::Top => {
-                state.push(buf, "any");
-            }
-            OutputTy::Named(name, _) => {
-                state.push(buf, name);
-            }
-            OutputTy::List(inner) => {
-                if state.at_depth_limit(depth) {
-                    state.push(buf, "[...]");
-                } else {
-                    state.push(buf, "[");
-                    if !state.budget_exceeded {
-                        self.write_truncated(*inner, buf, state, depth + 1);
-                    }
-                    if !state.budget_exceeded {
-                        state.push(buf, "]");
-                    }
-                }
-            }
-            OutputTy::Lambda { param, body } => {
-                if state.at_depth_limit(depth) {
-                    state.push(buf, "... -> ...");
-                } else {
-                    if needs_parens_in_lambda_param(self.shown(*param)) {
-                        state.push(buf, "(");
-                        if !state.budget_exceeded {
-                            self.write_truncated(*param, buf, state, depth + 1);
-                        }
-                        if !state.budget_exceeded {
-                            state.push(buf, ")");
-                        }
-                    } else {
-                        self.write_truncated(*param, buf, state, depth + 1);
-                    }
-                    if !state.budget_exceeded {
-                        state.push(buf, " -> ");
-                    }
-
-                    let (shown, close) = match &self[*body] {
-                        OutputTy::Pred(asserted) => {
-                            let parens = needs_parens_in_pred(self.shown(*asserted));
-                            let open = if parens { "(" } else { "" };
-                            if !state.budget_exceeded {
-                                let subject = self.pred_subject(*param);
-                                state.push(buf, &format!("{subject} is {open}"));
-                            }
-                            (*asserted, if parens { ")" } else { "" })
-                        }
-                        _ => (*body, ""),
-                    };
-                    if !state.budget_exceeded {
-                        self.write_truncated(shown, buf, state, depth + 1);
-                    }
-                    if !state.budget_exceeded {
-                        state.push(buf, close);
-                    }
-                }
-            }
-            // Outside a lambda body a predicate is just a bool.
-            OutputTy::Pred(_) => {
-                state.push(buf, &format!("{}", PrimitiveTy::Bool));
-            }
-            OutputTy::Map { src, mapper, mods } => {
-                let keyword = mods.keyword().unwrap_or("Map");
-                if state.at_depth_limit(depth) {
-                    state.push(buf, &format!("{keyword}(...)"));
-                    return;
-                }
-                state.push(buf, &format!("{keyword}("));
-                if !state.budget_exceeded {
-                    self.write_truncated(*src, buf, state, depth + 1);
-                }
-                // `Partial`/`Required` have an implied identity mapper.
-                if mods.keyword().is_some() {
-                    if !state.budget_exceeded {
-                        state.push(buf, ")");
-                    }
-                    return;
-                }
-                if !state.budget_exceeded {
-                    state.push(buf, ", ");
-                }
-                if !state.budget_exceeded {
-                    self.write_truncated(*mapper, buf, state, depth + 1);
-                }
-                if !state.budget_exceeded {
-                    state.push(buf, ")");
-                }
-            }
-            OutputTy::KeyOp(op) => {
-                let keyword = op.keyword();
-                if state.at_depth_limit(depth) {
-                    state.push(buf, &format!("{keyword}(...)"));
-                    return;
-                }
-                state.push(buf, &format!("{keyword}("));
-                for (i, &arg) in op.args().enumerate() {
-                    if i > 0 && !state.budget_exceeded {
-                        state.push(buf, ", ");
-                    }
-                    if !state.budget_exceeded {
-                        self.write_truncated(arg, buf, state, depth + 1);
-                    }
-                }
-                if let Some(keys) = op.key_set() {
-                    if !state.budget_exceeded {
-                        state.push(buf, &format!(", {}", crate::display_key_set(keys)));
-                    }
-                }
-                if !state.budget_exceeded {
-                    state.push(buf, ")");
-                }
-            }
-            OutputTy::AttrSet(attr) => {
-                if state.at_depth_limit(depth) {
-                    let total =
-                        attr.fields.len() + attr.dyn_ty.is_some() as usize + attr.open as usize;
-                    state.push(buf, &format!("{{ ... {total} fields ... }}"));
-                } else {
-                    state.push(buf, "{ ");
-                    let max_f = state.config.max_fields;
-                    let mut count = 0;
-                    let total_fields = attr.fields.len();
-                    for (k, &v) in attr.fields.iter() {
-                        if state.budget_exceeded {
-                            return;
-                        }
-                        if max_f > 0 && count >= max_f {
-                            let remaining = total_fields - count
-                                + attr.dyn_ty.is_some() as usize
-                                + attr.open as usize;
-                            state.push(buf, &format!("... ({remaining} more)"));
-                            state.push(buf, " }");
-                            return;
-                        }
-                        if count > 0 {
-                            state.push(buf, ", ");
-                        }
-                        let opt = if attr.is_optional(k) { "?" } else { "" };
-                        state.push(buf, &format!("{k}{opt}: "));
-                        if !state.budget_exceeded {
-                            self.write_truncated(v, buf, state, depth + 1);
-                        }
-                        if let Some(default) = attr.shown_default(k) {
-                            state.push(buf, " = ");
-                            if !state.budget_exceeded {
-                                self.write_truncated(default, buf, state, depth + 1);
-                            }
-                        }
-                        count += 1;
-                    }
-                    if let Some(dyn_ty) = attr.dyn_ty {
-                        if !state.budget_exceeded {
-                            if count > 0 {
-                                state.push(buf, ", ");
-                            }
-                            state.push(buf, "_: ");
-                            if !state.budget_exceeded {
-                                self.write_truncated(dyn_ty, buf, state, depth + 1);
-                            }
-                        }
-                    }
-                    if attr.open && !state.budget_exceeded {
-                        if count > 0 || attr.dyn_ty.is_some() {
-                            state.push(buf, ", ");
-                        }
-                        state.push(buf, "...");
-                    }
-                    if !state.budget_exceeded {
-                        state.push(buf, " }");
-                    }
-                }
-            }
-            OutputTy::Union(members) => {
-                self.write_members_truncated(members, " | ", depth, buf, state, |arena, m| {
-                    needs_parens_in_union_member(arena.shown(m))
-                });
-            }
-            OutputTy::Intersection(members) => {
-                self.write_members_truncated(members, " & ", depth, buf, state, |arena, m| {
-                    needs_parens_in_intersection_member(arena.shown(m))
-                });
-            }
-            OutputTy::Neg(inner) => {
-                if needs_parens_in_neg(self.shown(*inner)) {
-                    state.push(buf, "~(");
-                    if !state.budget_exceeded {
-                        self.write_truncated(*inner, buf, state, depth);
-                    }
-                    if !state.budget_exceeded {
-                        state.push(buf, ")");
-                    }
-                } else {
-                    state.push(buf, "~");
-                    if !state.budget_exceeded {
-                        self.write_truncated(*inner, buf, state, depth);
-                    }
-                }
-            }
-        });
-    }
-
-    fn write_members_truncated(
-        &self,
-        members: &[TyRef],
-        separator: &str,
-        depth: usize,
-        buf: &mut String,
-        state: &mut TruncState<'_>,
-        needs_parens: impl Fn(&TypeArena, TyRef) -> bool,
-    ) {
-        if state.at_depth_limit(depth) {
-            state.push(buf, "...");
-            return;
-        }
-        let max_m = state.config.max_members;
-        for (i, &m) in members.iter().enumerate() {
-            if state.budget_exceeded {
-                return;
-            }
-            if max_m > 0 && i >= max_m {
-                let remaining = members.len() - i;
-                state.push(buf, &format!("{separator}... ({remaining} more)"));
-                return;
-            }
-            if i > 0 {
-                state.push(buf, separator);
-            }
-            if needs_parens(self, m) {
-                state.push(buf, "(");
-                if !state.budget_exceeded {
-                    self.write_truncated(m, buf, state, depth + 1);
-                }
-                if !state.budget_exceeded {
-                    state.push(buf, ")");
-                }
-            } else {
-                self.write_truncated(m, buf, state, depth + 1);
-            }
-        }
     }
 }
 
@@ -967,14 +732,8 @@ fn compact_inner(
     if let Some(&mapped) = mapping.get(&ty) {
         return mapped;
     }
+    // An Extern keeps the Arc to its arena; only its args are copied.
     let node = source[ty].clone();
-    // Extern nodes are preserved as-is: re-intern the Extern into the target
-    // arena, keeping the Arc reference to the external arena alive.
-    if matches!(node, OutputTy::Extern(_)) {
-        let new_ref = target.intern(node);
-        mapping.insert(ty, new_ref);
-        return new_ref;
-    }
     let new_node = node.map_children(&mut |child| {
         crate::stack::with_stack(|| compact_inner(source, child, target, mapping))
     });
@@ -1065,9 +824,9 @@ impl OwnedTy {
     /// An `Extern` root (a frozen import or context arg) is normalized as
     /// the node it stands for.
     pub fn normalized(&self) -> OwnedTy {
-        let src = self.through_externs();
+        let src = self.through_externs().inline_scoped();
         if !src.arena.needs_var_normalization(src.root) {
-            return self.clone();
+            return src;
         }
 
         let mut arena = TypeArena::new();
@@ -1077,19 +836,211 @@ impl OwnedTy {
         OwnedTy::new(Arc::new(arena), root)
     }
 
-    /// The node `Extern` roots stand for.
+    /// The node `Extern` roots without args stand for.
     pub fn through_externs(&self) -> OwnedTy {
         let mut owned = self;
-        while let OutputTy::Extern(inner) = owned.get() {
-            owned = inner;
+        while let OutputTy::Extern(ext) = owned.get() {
+            if !ext.args.is_empty() {
+                break;
+            }
+            owned = &ext.ty;
         }
         owned.clone()
+    }
+
+    /// The node `Extern` roots stand for, dropping args: its shape, with
+    /// its own vars in place of what they were bound to.
+    pub fn through_all_externs(&self) -> OwnedTy {
+        let mut owned = self;
+        while let OutputTy::Extern(ext) = owned.get() {
+            owned = &ext.ty;
+        }
+        owned.clone()
+    }
+
+    /// A copy with every `Extern` inlined: its args in place of their
+    /// vars, its other vars renamed apart, one set per slot.
+    pub fn inline_externs(&self) -> OwnedTy {
+        self.inline(Inline::All)
+    }
+
+    /// `self`, with the `Extern`s that bind or share vars inlined, for
+    /// display and navigation. Unchanged if it has none.
+    pub fn inline_scoped(&self) -> OwnedTy {
+        if !self.arena.has_scoped_extern(self.root) {
+            return self.clone();
+        }
+        self.inline(Inline::Scoped)
+    }
+
+    fn inline(&self, mode: Inline) -> OwnedTy {
+        let vars = self.arena.local_free_type_vars(self.root);
+        let mut inliner = Inliner {
+            target: TypeArena::new(),
+            mode,
+            scopes: FxHashMap::default(),
+            vars: FxHashMap::default(),
+            done: FxHashMap::default(),
+            next_var: vars.into_iter().max().map_or(0, |max| max + 1),
+        };
+        let scope = InlineScope {
+            arena: &self.arena,
+            id: 0,
+            ext: None,
+        };
+        let root = inliner.copy(&scope, self.root, true);
+        OwnedTy::new(Arc::new(inliner.target), root)
     }
 
     /// Points into a [`Signature`]: canonical already, with its own vars.
     fn in_signature(&self) -> bool {
         self.arena.form == ArenaForm::Signature
     }
+}
+
+/// An arena being inlined, inside the `Extern` it stands for.
+struct InlineScope<'a, 'p> {
+    arena: &'a TypeArena,
+    id: u32,
+    ext: Option<(&'a ExternTy, &'p InlineScope<'a, 'p>)>,
+}
+
+/// Which `Extern`s [`OwnedTy::inline`] copies in.
+#[derive(Clone, Copy)]
+enum Inline {
+    All,
+    /// Those with args or a shared slot.
+    Scoped,
+}
+
+struct Inliner {
+    target: TypeArena,
+    mode: Inline,
+    /// Copies by scope, node and polarity.
+    done: FxHashMap<(u32, TyRef, bool), TyRef>,
+    /// Scope ids by parent scope and slot.
+    scopes: FxHashMap<(u32, u32), u32>,
+    /// New ids of `Extern` vars by scope.
+    vars: FxHashMap<(u32, u32), u32>,
+    next_var: u32,
+}
+
+impl Inliner {
+    fn scope_id(&mut self, parent: u32, slot: u32) -> u32 {
+        let fresh = self.scopes.len() as u32 + 1;
+        if slot == ExternTy::OWN_SLOT {
+            self.scopes.insert((fresh, slot), fresh);
+            return fresh;
+        }
+        *self.scopes.entry((parent, slot)).or_insert(fresh)
+    }
+
+    fn copy(&mut self, scope: &InlineScope, ty: TyRef, positive: bool) -> TyRef {
+        // Each occurrence of an `Extern` of its own slot is its own instance.
+        let own =
+            matches!(&scope.arena[ty], OutputTy::Extern(ext) if ext.slot == ExternTy::OWN_SLOT);
+        let key = (scope.id, ty, positive);
+        if let Some(&done) = self.done.get(&key).filter(|_| !own) {
+            return done;
+        }
+        let copy = crate::stack::with_stack(|| self.copy_node(scope, ty, positive));
+        self.done.insert(key, copy);
+        copy
+    }
+
+    fn copy_node(&mut self, scope: &InlineScope, ty: TyRef, positive: bool) -> TyRef {
+        match &scope.arena[ty] {
+            OutputTy::Extern(ext) if matches!(self.mode, Inline::Scoped) && ext.is_whole() => {
+                self.target.intern(OutputTy::Extern(ext.clone()))
+            }
+            OutputTy::Extern(ext) => {
+                let id = self.scope_id(scope.id, ext.slot);
+                let inner = InlineScope {
+                    arena: &ext.ty.arena,
+                    id,
+                    ext: Some((ext, scope)),
+                };
+                self.copy(&inner, ext.ty.root, positive)
+            }
+            OutputTy::TyVar(var) => {
+                let Some((ext, parent)) = scope.ext else {
+                    return self.target.intern(OutputTy::TyVar(*var));
+                };
+                if let Some(arg) = ext.arg(*var) {
+                    let arg = if positive { arg.pos } else { arg.neg };
+                    return self.copy(parent, arg, positive);
+                }
+                let next = &mut self.next_var;
+                let var = *self.vars.entry((scope.id, *var)).or_insert_with(|| {
+                    *next += 1;
+                    *next - 1
+                });
+                self.target.intern(OutputTy::TyVar(var))
+            }
+            OutputTy::Lambda { param, body } => {
+                let param = self.copy(scope, *param, !positive);
+                let body = self.copy(scope, *body, positive);
+                self.target.intern(OutputTy::Lambda { param, body })
+            }
+            OutputTy::Neg(inner) => {
+                let inner = self.copy(scope, *inner, !positive);
+                self.target.intern(OutputTy::Neg(inner))
+            }
+            OutputTy::AttrSet(attr) => {
+                let mut attr = attr.clone();
+                for field in attr.fields.values_mut() {
+                    *field = self.copy(scope, *field, positive);
+                }
+                attr.dyn_ty = attr.dyn_ty.map(|d| self.copy(scope, d, positive));
+                // A default flows into its field, like an argument.
+                attr.extras = attr.extras.map(|&d| self.copy(scope, d, !positive));
+                self.target.intern(OutputTy::AttrSet(attr))
+            }
+            OutputTy::Union(members) => {
+                let members = self.copy_members(scope, members, positive, Kind::Union);
+                self.target.intern(OutputTy::Union(members))
+            }
+            OutputTy::Intersection(members) => {
+                let members = self.copy_members(scope, members, positive, Kind::Inter);
+                self.target.intern(OutputTy::Intersection(members))
+            }
+            node => {
+                let node = node.map_children(&mut |child| self.copy(scope, child, positive));
+                self.target.intern(node)
+            }
+        }
+    }
+
+    /// `members` copied, flattened where an arg was a set operation of
+    /// the same kind, without duplicates.
+    fn copy_members(
+        &mut self,
+        scope: &InlineScope,
+        members: &[TyRef],
+        positive: bool,
+        kind: Kind,
+    ) -> Vec<TyRef> {
+        let mut copied = Vec::with_capacity(members.len());
+        for &member in members {
+            let member = self.copy(scope, member, positive);
+            match (&self.target[member], kind) {
+                (OutputTy::Union(inner), Kind::Union)
+                | (OutputTy::Intersection(inner), Kind::Inter) => {
+                    copied.extend(inner.iter().copied());
+                }
+                _ => copied.push(member),
+            }
+        }
+        let mut seen = FxHashSet::default();
+        copied.retain(|&member| seen.insert(member));
+        copied
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Union,
+    Inter,
 }
 
 impl fmt::Debug for OwnedTy {
@@ -1167,8 +1118,9 @@ enum ExternEq {
 }
 
 impl ExternEq {
-    fn scopes(self, owned: &OwnedTy) -> bool {
-        matches!(self, Self::Scoped) && owned.in_signature()
+    /// Whether `ext` is a var scope of its own, not the type it points to.
+    fn scopes(self, ext: &ExternTy) -> bool {
+        !ext.is_whole() || (matches!(self, Self::Scoped) && ext.ty.in_signature())
     }
 }
 
@@ -1282,20 +1234,30 @@ fn structurally_eq_inner(
                     .zip(b_op.args())
                     .all(|(a, b)| structurally_eq_inner(a_arena, *a, b_arena, *b, externs, visited))
         }
-        (OutputTy::Extern(a_owned), _) if !externs.scopes(a_owned) => {
-            structurally_eq_inner(&a_owned.arena, a_owned.root, b_arena, b, externs, visited)
+        (OutputTy::Extern(a_ext), _) if !externs.scopes(a_ext) => {
+            structurally_eq_inner(&a_ext.ty.arena, a_ext.ty.root, b_arena, b, externs, visited)
         }
-        (_, OutputTy::Extern(b_owned)) if !externs.scopes(b_owned) => {
-            structurally_eq_inner(a_arena, a, &b_owned.arena, b_owned.root, externs, visited)
+        (_, OutputTy::Extern(b_ext)) if !externs.scopes(b_ext) => {
+            structurally_eq_inner(a_arena, a, &b_ext.ty.arena, b_ext.ty.root, externs, visited)
         }
-        (OutputTy::Extern(a_owned), OutputTy::Extern(b_owned)) => structurally_eq_inner(
-            &a_owned.arena,
-            a_owned.root,
-            &b_owned.arena,
-            b_owned.root,
-            externs,
-            visited,
-        ),
+        (OutputTy::Extern(a_ext), OutputTy::Extern(b_ext)) => {
+            let mut eq = |a, b| structurally_eq_inner(a_arena, a, b_arena, b, externs, visited);
+            a_ext.slot == b_ext.slot
+                && a_ext.args.len() == b_ext.args.len()
+                && a_ext
+                    .args
+                    .iter()
+                    .zip(b_ext.args.iter())
+                    .all(|(a, b)| a.var == b.var && eq(a.pos, b.pos) && eq(a.neg, b.neg))
+                && structurally_eq_inner(
+                    &a_ext.ty.arena,
+                    a_ext.ty.root,
+                    &b_ext.ty.arena,
+                    b_ext.ty.root,
+                    externs,
+                    visited,
+                )
+        }
         _ => false,
     }
 }
@@ -1330,10 +1292,17 @@ pub struct Signature(OwnedTy);
 /// round in practice.
 const MAX_TIE_ROUNDS: usize = 4;
 
+/// Whether `ty`'s vars are `0, 1, ...` in order of first appearance.
+fn numbered_in_order(ty: &OwnedTy) -> bool {
+    let vars = ty.arena.local_free_type_vars(ty.root);
+    vars.iter().enumerate().all(|(i, &var)| var == i as u32)
+}
+
 impl Signature {
     pub fn new(ty: &OwnedTy) -> Self {
         let ty = ty.through_externs();
-        if ty.in_signature() {
+        // A signature's child keeps the signature's var numbers.
+        if ty.in_signature() && numbered_in_order(&ty) {
             return Self(ty);
         }
 
@@ -1415,7 +1384,61 @@ fn canonical_round(ty: &OwnedTy, order: SetOpOrder) -> OwnedTy {
     let mut arena = TypeArena::new();
     let root = canonical_pass(&ty.arena, ty.root, &mut arena, order);
     let root = renumber_vars(&mut arena, root);
+    let root = renumber_slots(&mut arena, root);
     OwnedTy::new(Arc::new(arena), root)
+}
+
+/// Number `Extern` slots by first appearance from 0.
+fn renumber_slots(arena: &mut TypeArena, root: TyRef) -> TyRef {
+    let mut slots = FxHashMap::default();
+    first_slots(arena, root, &mut slots, &mut FxHashSet::default());
+    if slots.iter().all(|(old, new)| old == new) {
+        return root;
+    }
+    renumber_slots_inner(arena, root, &slots, &mut FxHashMap::default())
+}
+
+fn first_slots(
+    arena: &TypeArena,
+    ty: TyRef,
+    slots: &mut FxHashMap<u32, u32>,
+    visited: &mut FxHashSet<TyRef>,
+) {
+    if !visited.insert(ty) {
+        return;
+    }
+    let node = &arena[ty];
+    if let OutputTy::Extern(ext) = node {
+        if ext.slot != ExternTy::OWN_SLOT {
+            let next = slots.len() as u32;
+            slots.entry(ext.slot).or_insert(next);
+        }
+    }
+    node.for_each_child(&mut |child| {
+        crate::stack::with_stack(|| first_slots(arena, child, slots, visited));
+    });
+}
+
+fn renumber_slots_inner(
+    arena: &mut TypeArena,
+    ty: TyRef,
+    slots: &FxHashMap<u32, u32>,
+    cache: &mut FxHashMap<TyRef, TyRef>,
+) -> TyRef {
+    if let Some(&done) = cache.get(&ty) {
+        return done;
+    }
+    let mut node = arena[ty].clone().map_children(&mut |child| {
+        crate::stack::with_stack(|| renumber_slots_inner(arena, child, slots, cache))
+    });
+    if let OutputTy::Extern(ext) = &mut node {
+        if let Some(&slot) = slots.get(&ext.slot) {
+            ext.slot = slot;
+        }
+    }
+    let result = arena.intern(node);
+    cache.insert(ty, result);
+    result
 }
 
 /// Number vars by first appearance from 0. Unlike
@@ -1482,10 +1505,9 @@ impl CanonState<'_> {
         }
 
         let result = match &source[ty] {
-            OutputTy::Extern(owned) if owned.in_signature() => {
-                self.target.intern(OutputTy::Extern(owned.clone()))
+            OutputTy::Extern(ext) if !ExternEq::Scoped.scopes(ext) => {
+                self.copy(&ext.ty.arena, ext.ty.root)
             }
-            OutputTy::Extern(owned) => self.copy(&owned.arena, owned.root),
             node => {
                 let new_node = node.clone().map_children(&mut |child| {
                     crate::stack::with_stack(|| self.copy(source, child))
@@ -1650,7 +1672,9 @@ impl ColorGraph {
 
         let node = &arena[ty];
         let id = match node {
-            OutputTy::Extern(owned) if !owned.in_signature() => self.node(&owned.arena, owned.root),
+            OutputTy::Extern(ext) if !ExternEq::Scoped.scopes(ext) => {
+                self.node(&ext.ty.arena, ext.ty.root)
+            }
             OutputTy::TyVar(var) => match self.vars.get(var) {
                 Some(&id) => id,
                 None => {
@@ -1826,6 +1850,12 @@ fn edges(node: &OutputTy) -> Vec<(u64, TyRef)> {
                 edges.push((label(&|h| i.hash(h)), arg));
             }
         }
+        OutputTy::Extern(ext) => {
+            for arg in ext.args.iter() {
+                edges.push((label(&|h| (arg.var, 0u8).hash(h)), arg.pos));
+                edges.push((label(&|h| (arg.var, 1u8).hash(h)), arg.neg));
+            }
+        }
         _ => {
             let unlabeled = label(&|_| {});
             node.for_each_child(&mut |child| edges.push((unlabeled, child)));
@@ -1865,15 +1895,17 @@ fn structural_hash(
     let node = &arena[ty];
     let mut hasher = rustc_hash::FxHasher::default();
     std::mem::discriminant(node).hash(&mut hasher);
-    if let OutputTy::Extern(owned) = node {
-        let result = if owned.in_signature() {
-            structural_hash(&owned.arena, owned.root, VarHash::ByIndex, memo).hash(&mut hasher);
-            hasher.finish()
-        } else {
-            structural_hash(&owned.arena, owned.root, vars, memo)
-        };
-        memo.insert(key, result);
-        return result;
+    if let OutputTy::Extern(ext) = node {
+        if !ExternEq::Scoped.scopes(ext) {
+            let result = structural_hash(&ext.ty.arena, ext.ty.root, vars, memo);
+            memo.insert(key, result);
+            return result;
+        }
+        structural_hash(&ext.ty.arena, ext.ty.root, VarHash::ByIndex, memo).hash(&mut hasher);
+        if let VarHash::ByIndex = vars {
+            ext.slot.hash(&mut hasher);
+        }
+        ext.args.iter().for_each(|arg| arg.var.hash(&mut hasher));
     }
 
     match node {
@@ -1938,224 +1970,8 @@ pub struct TypeDisplay<'a> {
 
 impl fmt::Display for TypeDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_ty(self.arena, self.ty, &VarScope::new(0, self.ty), f)
-    }
-}
-
-/// Variable names for one arena of a display. An `Extern` keeps its own
-/// numbering, so its variables are named from one past the highest
-/// variable of the type around it: the two never share a name.
-struct VarScope {
-    base: u32,
-    root: TyRef,
-    span: OnceCell<u32>,
-}
-
-impl VarScope {
-    fn new(base: u32, root: TyRef) -> Self {
-        Self {
-            base,
-            root,
-            span: OnceCell::new(),
-        }
-    }
-
-    fn name(&self, var: u32) -> String {
-        if var == UNKNOWN_TYVAR {
-            return tyvar_name(var);
-        }
-        tyvar_name(var.saturating_add(self.base))
-    }
-
-    /// Where the variable names of an `Extern` inside `arena` start.
-    fn extern_base(&self, arena: &TypeArena) -> u32 {
-        let span = *self.span.get_or_init(|| arena.var_span(self.root));
-        self.base.saturating_add(span)
-    }
-}
-
-/// A child of the type being displayed, in its display's `VarScope`.
-struct ScopedDisplay<'a> {
-    arena: &'a TypeArena,
-    ty: TyRef,
-    vars: &'a VarScope,
-}
-
-impl fmt::Display for ScopedDisplay<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_ty(self.arena, self.ty, self.vars, f)
-    }
-}
-
-fn write_ty(
-    arena: &TypeArena,
-    ty: TyRef,
-    vars: &VarScope,
-    f: &mut fmt::Formatter<'_>,
-) -> fmt::Result {
-    let child = |ty| ScopedDisplay { arena, ty, vars };
-    crate::stack::with_stack(|| match &arena[ty] {
-        OutputTy::Extern(owned) => {
-            let inner = VarScope::new(vars.extern_base(arena), owned.root);
-            write_ty(&owned.arena, owned.root, &inner, f)
-        }
-        OutputTy::TyVar(x) => write!(f, "{}", vars.name(*x)),
-        OutputTy::Primitive(p) => write!(f, "{p}"),
-        OutputTy::StrLit(text) => write!(f, "{}", quote_str_lit(text)),
-        OutputTy::List(inner) => {
-            write!(f, "[{}]", child(*inner))
-        }
-        OutputTy::Lambda { param, body } => {
-            if needs_parens_in_lambda_param(arena.shown(*param)) {
-                write!(f, "({}) -> ", child(*param))?;
-            } else {
-                write!(f, "{} -> ", child(*param))?;
-            }
-
-            let OutputTy::Pred(asserted) = &arena[*body] else {
-                return write!(f, "{}", child(*body));
-            };
-            let subject = arena.pred_subject(*param);
-            if needs_parens_in_pred(arena.shown(*asserted)) {
-                write!(f, "{subject} is ({})", child(*asserted))
-            } else {
-                write!(f, "{subject} is {}", child(*asserted))
-            }
-        }
-        // Outside a lambda body a predicate is just a bool.
-        OutputTy::Pred(_) => write!(f, "{}", PrimitiveTy::Bool),
-        OutputTy::AttrSet(attr) => write_attrset_display(arena, attr, vars, f),
-        OutputTy::Union(members) => {
-            for (i, &m) in members.iter().enumerate() {
-                if i > 0 {
-                    write!(f, " | ")?;
-                }
-                if needs_parens_in_union_member(arena.shown(m)) {
-                    write!(f, "({})", child(m))?;
-                } else {
-                    write!(f, "{}", child(m))?;
-                }
-            }
-            Ok(())
-        }
-        OutputTy::Intersection(members) => {
-            for (i, &m) in members.iter().enumerate() {
-                if i > 0 {
-                    write!(f, " & ")?;
-                }
-                if needs_parens_in_intersection_member(arena.shown(m)) {
-                    write!(f, "({})", child(m))?;
-                } else {
-                    write!(f, "{}", child(m))?;
-                }
-            }
-            Ok(())
-        }
-        OutputTy::Named(name, _) => write!(f, "{name}"),
-        OutputTy::Neg(inner) => {
-            if needs_parens_in_neg(arena.shown(*inner)) {
-                write!(f, "~({})", child(*inner))
-            } else {
-                write!(f, "~{}", child(*inner))
-            }
-        }
-        OutputTy::Bottom => write!(f, "never"),
-        OutputTy::Top => write!(f, "any"),
-        OutputTy::Map { src, mapper, mods } => match mods.keyword() {
-            Some(keyword) => write!(f, "{keyword}({})", child(*src)),
-            None => write!(f, "Map({}, {})", child(*src), child(*mapper)),
-        },
-        OutputTy::KeyOp(op) => {
-            write!(f, "{}(", op.keyword())?;
-            for (i, &arg) in op.args().enumerate() {
-                if i > 0 {
-                    write!(f, ", ")?;
-                }
-                write!(f, "{}", child(arg))?;
-            }
-            if let Some(keys) = op.key_set() {
-                write!(f, ", {}", crate::display_key_set(keys))?;
-            }
-            write!(f, ")")
-        }
-    })
-}
-
-fn write_attrset_display(
-    arena: &TypeArena,
-    attr: &AttrSetTy<TyRef>,
-    vars: &VarScope,
-    f: &mut fmt::Formatter<'_>,
-) -> fmt::Result {
-    let child = |ty| ScopedDisplay { arena, ty, vars };
-    write!(f, "{{ ")?;
-    let mut first = true;
-    for (k, &v) in attr.fields.iter() {
-        if !first {
-            write!(f, ", ")?;
-        }
-        first = false;
-        let opt = if attr.is_optional(k) { "?" } else { "" };
-        write!(f, "{k}{opt}: {}", child(v))?;
-        if let Some(default) = attr.shown_default(k) {
-            write!(f, " = {}", child(default))?;
-        }
-    }
-    if let Some(dyn_ty) = attr.dyn_ty {
-        if !first {
-            write!(f, ", ")?;
-        }
-        first = false;
-        write!(f, "_: {}", child(dyn_ty))?;
-    }
-    if attr.open {
-        if !first {
-            write!(f, ", ")?;
-        }
-        write!(f, "...")?;
-    }
-    write!(f, " }}")
-}
-
-// ==============================================================================
-// TruncState — truncation budget tracking
-// ==============================================================================
-
-struct TruncState<'a> {
-    config: &'a DisplayConfig,
-    bytes_written: usize,
-    budget_exceeded: bool,
-    vars: VarScope,
-}
-
-impl TruncState<'_> {
-    fn at_depth_limit(&self, depth: usize) -> bool {
-        self.config.max_depth > 0 && depth >= self.config.max_depth
-    }
-
-    fn push(&mut self, buf: &mut String, s: &str) -> bool {
-        if self.budget_exceeded {
-            return false;
-        }
-        let max = self.config.max_chars;
-        if max > 0 && self.bytes_written + s.len() > max {
-            // Floor the byte budget to a char boundary — slicing mid-codepoint
-            // panics.
-            let mut remaining = max.saturating_sub(self.bytes_written);
-            while remaining > 0 && !s.is_char_boundary(remaining) {
-                remaining -= 1;
-            }
-            if remaining > 0 {
-                buf.push_str(&s[..remaining]);
-            }
-            buf.push_str("...");
-            self.bytes_written = max;
-            self.budget_exceeded = true;
-            return false;
-        }
-        buf.push_str(s);
-        self.bytes_written += s.len();
-        true
+        let text = crate::display::Writer::render(self.arena, self.ty, &DisplayConfig::full());
+        f.write_str(&text)
     }
 }
 
@@ -2163,6 +1979,7 @@ impl TruncState<'_> {
 mod tests {
     use super::*;
     use crate::arc_ty;
+    use crate::PrimitiveTy;
 
     /// Build a simple OwnedTy from a closure that populates an arena.
     fn make_owned(f: impl FnOnce(&mut TypeArena) -> TyRef) -> OwnedTy {
@@ -2204,7 +2021,7 @@ mod tests {
     fn int_to_extern(ext: OwnedTy) -> OwnedTy {
         make_owned(|a| {
             let param = a.intern(OutputTy::Primitive(PrimitiveTy::Int));
-            let body = a.intern(OutputTy::Extern(ext));
+            let body = a.intern(OutputTy::Extern(ExternTy::whole(ext)));
             a.intern(OutputTy::Lambda { param, body })
         })
     }
@@ -2258,7 +2075,8 @@ mod tests {
     #[test]
     fn signature_extern_is_transparent() {
         let direct = prim(PrimitiveTy::Int);
-        let wrapped = make_owned(|a| a.intern(OutputTy::Extern(prim(PrimitiveTy::Int))));
+        let wrapped =
+            make_owned(|a| a.intern(OutputTy::Extern(ExternTy::whole(prim(PrimitiveTy::Int)))));
         let hash = |sig: &Signature| {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             std::hash::Hash::hash(sig, &mut hasher);
@@ -2283,8 +2101,8 @@ mod tests {
     /// `{ local: <local>, imported: Extern(<imported>) }`.
     fn with_import(local: OwnedTy, imported: &Signature) -> OwnedTy {
         make_owned(|a| {
-            let local = a.intern(OutputTy::Extern(local));
-            let imported = a.intern(OutputTy::Extern(imported.ty().clone()));
+            let local = a.intern(OutputTy::Extern(ExternTy::whole(local)));
+            let imported = a.intern(OutputTy::Extern(ExternTy::whole(imported.ty().clone())));
             let fields = [("local".into(), local), ("imported".into(), imported)];
             a.intern(OutputTy::AttrSet(crate::AttrSetTy::from_fields(
                 fields.into_iter().collect(),
@@ -2610,10 +2428,82 @@ mod tests {
         // Build an inner OwnedTy, then wrap it in Extern in another arena.
         // Structural eq should see through the Extern wrapper.
         let inner = make_owned(|arena| arena.intern(OutputTy::Primitive(PrimitiveTy::Int)));
-        let wrapped = make_owned(|arena| arena.intern(OutputTy::Extern(inner.clone())));
+        let wrapped =
+            make_owned(|arena| arena.intern(OutputTy::Extern(ExternTy::whole(inner.clone()))));
         let plain = make_owned(|arena| arena.intern(OutputTy::Primitive(PrimitiveTy::Int)));
         assert!(wrapped.structurally_eq(&plain));
         assert!(plain.structurally_eq(&wrapped));
+    }
+
+    fn id_lambda() -> OwnedTy {
+        make_owned(|a| {
+            let v = a.intern(OutputTy::TyVar(0));
+            a.intern(OutputTy::Lambda { param: v, body: v })
+        })
+    }
+
+    fn int_to_int() -> OwnedTy {
+        make_owned(|a| {
+            let int = a.intern(OutputTy::Primitive(PrimitiveTy::Int));
+            a.intern(OutputTy::Lambda {
+                param: int,
+                body: int,
+            })
+        })
+    }
+
+    /// A local var and an `Extern`'s stay apart when normalized.
+    #[test]
+    fn normalized_keeps_extern_vars_apart() {
+        let ty = make_owned(|a| {
+            let param = a.intern(OutputTy::TyVar(7));
+            let body = a.intern(OutputTy::Extern(ExternTy::whole(id_lambda())));
+            a.intern(OutputTy::Lambda { param, body })
+        });
+        assert_eq!(ty.normalized().to_string(), "a -> b -> b");
+    }
+
+    /// An `Extern` displays like its node inlined: precedence included.
+    #[test]
+    fn extern_display_matches_inline() {
+        let param_extern = make_owned(|a| {
+            let param = a.intern(OutputTy::Extern(ExternTy::whole(int_to_int())));
+            let string = a.intern(OutputTy::Primitive(PrimitiveTy::String));
+            a.intern(OutputTy::Lambda {
+                param,
+                body: string,
+            })
+        });
+        assert_eq!(param_extern.to_string(), "(int -> int) -> string");
+
+        let union = make_owned(|a| {
+            let lambda = a.intern(OutputTy::Extern(ExternTy::whole(int_to_int())));
+            let null = a.intern(OutputTy::Primitive(PrimitiveTy::Null));
+            a.intern(OutputTy::Union(vec![lambda, null]))
+        });
+        assert_eq!(union.to_string(), "(int -> int) | null");
+    }
+
+    /// The signature of a signature's child is renumbered like a copy's.
+    #[test]
+    fn signature_of_child_matches_copy() {
+        let sig = Signature::new(&make_owned(|a| {
+            let a_var = a.intern(OutputTy::TyVar(0));
+            let b_var = a.intern(OutputTy::TyVar(1));
+            let inner = a.intern(OutputTy::Lambda {
+                param: b_var,
+                body: b_var,
+            });
+            a.intern(OutputTy::Lambda {
+                param: a_var,
+                body: inner,
+            })
+        }));
+        let OutputTy::Lambda { body, .. } = sig.ty().get().clone() else {
+            unreachable!()
+        };
+        let child = OwnedTy::new(sig.ty().arena.clone(), body);
+        assert_eq!(Signature::new(&child), Signature::new(&child.compact()));
     }
 }
 
@@ -2622,6 +2512,7 @@ mod hegel_tests {
     use super::*;
     use crate::hegel_gen::{raw_tys, shuffle_set_ops};
     use crate::raw_ty::intern_raw;
+    use crate::PrimitiveTy;
 
     const DEPTH: u32 = 4;
 
@@ -2732,7 +2623,7 @@ mod hegel_tests {
         let expected = alone.normalize_vars(expected);
 
         let mut arena = TypeArena::new();
-        let param = arena.intern(OutputTy::Extern(ext));
+        let param = arena.intern(OutputTy::Extern(ExternTy::whole(ext)));
         let body = intern_raw(&mut arena, &local);
         let root = arena.intern(OutputTy::Lambda { param, body });
         let root = arena.normalize_vars(root);
@@ -2758,7 +2649,7 @@ mod hegel_tests {
         let ext = OwnedTy::new(Arc::new(ext_arena), ext_root);
 
         let mut arena = TypeArena::new();
-        let param = arena.intern(OutputTy::Extern(ext));
+        let param = arena.intern(OutputTy::Extern(ExternTy::whole(ext)));
         let body = intern_raw(&mut arena, &local);
         let root = arena.intern(OutputTy::Lambda { param, body });
 
@@ -2878,7 +2769,7 @@ mod hegel_tests {
     fn signature_extern_transparent(tc: hegel::TestCase) {
         let inner = owned(&tc.draw(raw_tys(DEPTH)));
         let mut arena = TypeArena::new();
-        let root = arena.intern(OutputTy::Extern(inner.clone()));
+        let root = arena.intern(OutputTy::Extern(ExternTy::whole(inner.clone())));
         let wrapped = OwnedTy::new(Arc::new(arena), root);
         assert_same(&Signature::new(&inner), &Signature::new(&wrapped));
     }
@@ -3030,7 +2921,7 @@ mod hegel_tests {
     fn union_with_import(local: &crate::raw_ty::RawTy, imported: &Signature) -> OwnedTy {
         let mut arena = TypeArena::new();
         let local = intern_raw(&mut arena, local);
-        let imported = arena.intern(OutputTy::Extern(imported.ty().clone()));
+        let imported = arena.intern(OutputTy::Extern(ExternTy::whole(imported.ty().clone())));
         let root = arena.intern(OutputTy::Union(vec![local, imported]));
         OwnedTy::new(Arc::new(arena), root)
     }

@@ -3,6 +3,7 @@ pub mod arena;
 mod attrset;
 mod children;
 pub mod disjoint;
+mod display;
 mod key_op;
 pub mod simplify;
 pub mod stack;
@@ -12,9 +13,12 @@ pub mod hegel_gen;
 #[cfg(any(test, feature = "hegel_support"))]
 pub mod raw_ty;
 
-pub use arc_ty::{quote_str_lit, DisplayConfig, OutputTy, Substitutions, TyRef, PRED_ANON_SUBJECT};
+pub use arc_ty::{
+    quote_str_lit, DisplayConfig, ExternArg, ExternTy, OutputTy, Substitutions, TyRef,
+    PRED_ANON_SUBJECT,
+};
 pub use arena::{
-    import_from_arena, import_node_from_arena, OwnedTy, Signature, TypeArena, TypeDisplay,
+    import_from_arena, import_node_from_arena, Occurs, OwnedTy, Signature, TypeArena, TypeDisplay,
 };
 pub use attrset::{AttrSetTy, Extras, MapMods};
 use derive_more::Debug;
@@ -96,12 +100,10 @@ where
     #[debug("Pred({_0:?})")]
     Pred(R),
 
-    /// A frozen (rigid) type from a cross-file import. Wraps a fully-resolved
-    /// OwnedTy (arena + root index) without eagerly converting it to inference
-    /// TyIds. Fields are materialized on demand when constrain encounters the
-    /// Frozen type.
+    /// A part of an imported type, not yet converted to inference TyIds.
+    /// Parts are materialized on demand when constrain encounters them.
     #[debug("Frozen({_0:?})")]
-    Frozen(crate::arena::OwnedTy),
+    Frozen(Frozen),
 
     /// Mapped type — `Map(src, k -> a -> T)`: `src`'s fields, each of type
     /// `T` with `k` the key (`string`) and `a` the field's type. Optionality
@@ -117,6 +119,15 @@ where
     /// Only kept while an argument is not concrete. See `key_op` for variance.
     #[debug("{_0:?}")]
     KeyOp(KeyOp<R>),
+}
+
+/// A node of an imported type in one instance of it. All parts of an
+/// instance share its variables.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[debug("{ty:?}#{inst}")]
+pub struct Frozen {
+    pub ty: crate::arena::OwnedTy,
+    pub inst: u32,
 }
 
 /// Macro for constructing types in a TypeArena. Returns TyRef (arena index).

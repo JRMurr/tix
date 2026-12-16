@@ -162,8 +162,15 @@ impl Analysis {
             | OutputTy::Primitive(_)
             | OutputTy::StrLit(_)
             | OutputTy::Bottom
-            | OutputTy::Top
-            | OutputTy::Extern(_) => {}
+            | OutputTy::Top => {}
+            // An arg's side is its polarity: `pos` stands in for its var
+            // where it occurs positively, `neg` where negatively.
+            OutputTy::Extern(ext) => {
+                for arg in ext.args.iter() {
+                    self.visit(arena, arg.pos, true);
+                    self.visit(arena, arg.neg, false);
+                }
+            }
             OutputTy::List(inner) => self.visit(arena, *inner, positive),
             OutputTy::Lambda { param, body } => {
                 self.visit(arena, *param, !positive);
@@ -367,11 +374,13 @@ fn apply_simplification_uncached(
             let resolved = substitution.get(v).copied().unwrap_or(*v);
             arena.intern(OutputTy::TyVar(resolved))
         }
-        OutputTy::Primitive(_)
-        | OutputTy::StrLit(_)
-        | OutputTy::Bottom
-        | OutputTy::Top
-        | OutputTy::Extern(_) => ty,
+        OutputTy::Primitive(_) | OutputTy::StrLit(_) | OutputTy::Bottom | OutputTy::Top => ty,
+        OutputTy::Extern(_) => {
+            let node = node.map_children(&mut |child| {
+                apply_simplification(arena, child, substitution, removable, cache)
+            });
+            arena.intern(node)
+        }
         OutputTy::List(inner) => {
             let new_inner = apply_simplification(arena, *inner, substitution, removable, cache);
             arena.intern(OutputTy::List(new_inner))

@@ -70,10 +70,10 @@ pub enum OutputTy {
     #[debug("Top")]
     Top,
 
-    /// A type that lives in an external arena (zero-copy import from another file).
-    /// Treated as a leaf: no TyRef children in the owning arena.
+    /// A node of another file's arena (zero-copy import), see [`ExternTy`].
+    /// Its only children in the owning arena are its args.
     #[debug("Extern({_0:?})")]
-    Extern(crate::arena::OwnedTy),
+    Extern(ExternTy),
 
     /// Mapped type `Map(src, k -> a -> T)` whose `src` is not a record.
     /// Type variables only in `mapper` are its own (fresh per field).
@@ -87,6 +87,52 @@ pub enum OutputTy {
     /// Key operator whose arguments are not concrete.
     #[debug("{_0:?}")]
     KeyOp(crate::KeyOp<TyRef>),
+}
+
+/// Node `ty.root` of another arena, as instance `slot` of that arena's
+/// type. `Extern`s of one slot in a type share the instance's variables;
+/// other slots have their own. `args` are the variables this type
+/// constrained, sorted by `var`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[debug("{ty:?}#{slot}{args:?}")]
+pub struct ExternTy {
+    pub ty: crate::arena::OwnedTy,
+    pub slot: u32,
+    pub args: Box<[ExternArg]>,
+}
+
+/// Variable `var` of an [`ExternTy`]'s arena: `pos` where it occurs
+/// positively, `neg` where negatively. Both are in the owning arena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[debug("{var}: {pos:?}/{neg:?}")]
+pub struct ExternArg {
+    pub var: u32,
+    pub pos: TyRef,
+    pub neg: TyRef,
+}
+
+impl ExternTy {
+    /// The slot of an `Extern` that shares variables with no other.
+    pub const OWN_SLOT: u32 = u32::MAX;
+
+    /// `ty` as a type of its own: no variable shared or substituted.
+    pub fn whole(ty: crate::arena::OwnedTy) -> Self {
+        Self {
+            ty,
+            slot: Self::OWN_SLOT,
+            args: Box::default(),
+        }
+    }
+
+    /// Neither shares nor substitutes a variable: the type it points to.
+    pub fn is_whole(&self) -> bool {
+        self.slot == Self::OWN_SLOT && self.args.is_empty()
+    }
+
+    pub fn arg(&self, var: u32) -> Option<&ExternArg> {
+        let i = self.args.binary_search_by_key(&var, |arg| arg.var).ok()?;
+        Some(&self.args[i])
+    }
 }
 
 impl PartialOrd for OutputTy {
@@ -308,10 +354,6 @@ impl DisplayConfig {
             max_chars: 500,
         }
     }
-
-    pub(crate) fn is_unlimited(&self) -> bool {
-        self.max_fields == 0 && self.max_members == 0 && self.max_depth == 0 && self.max_chars == 0
-    }
 }
 
 // ==============================================================================
@@ -350,8 +392,11 @@ impl OutputTy {
             | OutputTy::Primitive(_)
             | OutputTy::StrLit(_)
             | OutputTy::Bottom
-            | OutputTy::Top
-            | OutputTy::Extern(_) => ControlFlow::Continue(()),
+            | OutputTy::Top => ControlFlow::Continue(()),
+            OutputTy::Extern(ext) => ext.args.iter().try_for_each(|arg| {
+                f(arg.pos)?;
+                f(arg.neg)
+            }),
             OutputTy::List(inner)
             | OutputTy::Named(_, inner)
             | OutputTy::Neg(inner)
@@ -378,8 +423,11 @@ impl OutputTy {
             | OutputTy::Primitive(_)
             | OutputTy::StrLit(_)
             | OutputTy::Bottom
-            | OutputTy::Top
-            | OutputTy::Extern(_) => {}
+            | OutputTy::Top => {}
+            OutputTy::Extern(ext) => ext.args.iter_mut().for_each(|arg| {
+                f(&mut arg.pos);
+                f(&mut arg.neg);
+            }),
             OutputTy::List(inner)
             | OutputTy::Named(_, inner)
             | OutputTy::Neg(inner)
