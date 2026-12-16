@@ -323,6 +323,14 @@ PRIMITIVE_MAP = {
     "StorePath": "string",
 }
 
+# noogle's own type names, as .tix types.
+NAMED_TYPE_MAP = {
+    "Never": "never",
+    "GVariantType": "string",
+    "IPv6Address": "{ address: string, prefixLength: int }",
+    "Scope": "{ ... }",
+}
+
 # Types that map to type variables (not expressible in the type system).
 TYVAR_REPLACEMENTS = {
     "ComparableVal": "a",
@@ -336,7 +344,7 @@ TYVAR_REPLACEMENTS = {
 ATTRSET_ALIASES = {"attrs", "Attrs", "AttrSets"}
 
 # Types that stay as alias references.
-KEEP_AS_ALIAS = {"Derivation", "FileSet", "Any"}
+KEEP_AS_ALIAS = {"Derivation", "FileSet", "GVariant", "Any"}
 
 # Tokens that indicate a signature is too complex to auto-translate.
 COMPLEX_MARKERS = [
@@ -594,6 +602,15 @@ def translate_signature(sig: str) -> TranslationResult:
     for word in words:
         if word not in VALID_LOWERCASE:
             return TranslationResult(None, True, f"contains unknown type '{word}'")
+
+    # After the check above: the mapped types hold lowercase words.
+    for noogle_name, tix_name in NAMED_TYPE_MAP.items():
+        translated = re.sub(rf"\b{noogle_name}\b", tix_name, translated)
+
+    # An undeclared alias would load as a free type variable.
+    for word in re.findall(r"\b([A-Z]\w*)\b", translated):
+        if word not in KEEP_AS_ALIAS:
+            sys.exit(f"unknown type '{word}' in `{sig}`: map it in NAMED_TYPE_MAP")
 
     return TranslationResult(accept_fileset_paths(translated))
 
@@ -944,13 +961,28 @@ type Derivation = {
 # A set of local files (lib/fileset/internal.nix). The base fields are
 # missing from the empty file set. lib.fileset functions also take a path.
 type FileSet = {
-  _type: string,
+  _type: "fileset",
   _internalVersion: int,
   _internalIsEmptyWithoutBase: bool,
   _internalBase?: path,
   _internalBaseRoot?: path,
   _internalBaseComponents?: [string],
   _internalTree?: any,
+  ...
+};
+
+# A function made overridable by callPackage (lib.makeOverridable).
+type MkShell = {
+  __functor: a -> { ... } -> Derivation,
+  override: { ... } -> MkShell,
+  ...
+};
+
+# A GVariant value (lib/gvariant.nix).
+type GVariant = {
+  _type: "gvariant",
+  type: string,
+  __toString: a -> string,
   ...
 };
 
@@ -998,9 +1030,10 @@ module pkgs {
   val writeShellScript :: string -> string -> Derivation;
   val writeShellScriptBin :: string -> string -> Derivation;
   val writeShellApplication :: { name: string, text: string, ... } -> Derivation;
-  val symlinkJoin :: { name: string, paths: [Derivation | string], ... } -> Derivation;
-  val mkShell :: { ... } -> Derivation;
-  val mkShellNoCC :: { ... } -> Derivation;
+  # name defaults to "${pname}-${version}"
+  val symlinkJoin :: ({ name: string, paths: [Derivation | string], ... } | { pname: string, version: string, paths: [Derivation | string], ... }) -> Derivation;
+  val mkShell :: MkShell;
+  val mkShellNoCC :: MkShell;
 
   # callPackage accepts a function or a path (or a string naming one), and can return any type
   val callPackage :: (({ ... } -> a) | path | string) -> { ... } -> a;

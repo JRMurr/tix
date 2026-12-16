@@ -115,3 +115,83 @@ fn call_package_accepts_string() {
         in pkgs.callPackage "${./.}/pkg.nix" { }
     "#});
 }
+
+#[track_caller]
+fn has_error(src: &str) {
+    let registry = TypeAliasRegistry::with_builtins();
+    if check_str_with_aliases(src, &registry).1.is_ok() {
+        panic!("{src}\nexpected an error");
+    }
+}
+
+/// A file set is tagged `_type = "fileset"`.
+#[test]
+fn fileset_tag_is_literal() {
+    let fileset = |tag: &str| {
+        format!(
+            r#"let
+                 /** type: fs :: FileSet */
+                 fs = {{ _type = "{tag}"; _internalVersion = 3; _internalIsEmptyWithoutBase = true; }};
+               in fs"#
+        )
+    };
+    no_error(&fileset("fileset"));
+    has_error(&fileset("derivation"));
+}
+
+/// `symlinkJoin` derives `name` from `pname` and `version`.
+#[test]
+fn symlink_join_accepts_pname_version() {
+    no_error(indoc! {r#"
+        let
+          /** type: pkgs :: Pkgs */
+          pkgs = import <nixpkgs> { };
+        in [
+          (pkgs.symlinkJoin { pname = "tools"; version = "1"; paths = [ ]; })
+          (pkgs.symlinkJoin { name = "tools"; paths = [ ]; })
+        ]
+    "#});
+    has_error(indoc! {r#"
+        let
+          /** type: pkgs :: Pkgs */
+          pkgs = import <nixpkgs> { };
+        in pkgs.symlinkJoin { pname = "tools"; paths = [ ]; }
+    "#});
+}
+
+/// `mkShell` comes from `callPackage`, so it has `override`.
+#[test]
+fn mk_shell_overridable() {
+    no_error(indoc! {r#"
+        let
+          /** type: pkgs :: Pkgs */
+          pkgs = import <nixpkgs> { };
+        in [
+          (pkgs.mkShell { packages = [ ]; })
+          ((pkgs.mkShell.override { stdenv = pkgs.stdenv; }) { packages = [ ]; }).name
+          ((pkgs.mkShellNoCC.override { }) { }).name
+        ]
+    "#});
+}
+
+/// noogle's named types map to real types, not free variables.
+#[test]
+fn noogle_named_types_are_defined() {
+    let lib_call = |expr: &str| {
+        format!(
+            "let
+               /** type: lib :: Lib */
+               lib = import <nixpkgs/lib>;
+             in {expr}"
+        )
+    };
+    no_error(&lib_call(
+        r#"[ ((lib.network.fromString "::1").prefixLength + 1) (lib.gvariant.mkInt32 1)._type ]"#,
+    ));
+    has_error(&lib_call(r#"(lib.network.fromString "::1").address + 1"#));
+    has_error(&lib_call("lib.gvariant.mkInt32 1 + 1"));
+    has_error(&lib_call(r#"lib.gvariant.mkEmptyArray 1"#));
+    has_error(&lib_call(
+        "(lib.makeScope lib.callPackageWith (self: { })) + 1",
+    ));
+}

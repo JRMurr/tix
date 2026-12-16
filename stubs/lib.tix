@@ -35,13 +35,28 @@ type Derivation = {
 # A set of local files (lib/fileset/internal.nix). The base fields are
 # missing from the empty file set. lib.fileset functions also take a path.
 type FileSet = {
-  _type: string,
+  _type: "fileset",
   _internalVersion: int,
   _internalIsEmptyWithoutBase: bool,
   _internalBase?: path,
   _internalBaseRoot?: path,
   _internalBaseComponents?: [string],
   _internalTree?: any,
+  ...
+};
+
+# A function made overridable by callPackage (lib.makeOverridable).
+type MkShell = {
+  __functor: a -> { ... } -> Derivation,
+  override: { ... } -> MkShell,
+  ...
+};
+
+# A GVariant value (lib/gvariant.nix).
+type GVariant = {
+  _type: "gvariant",
+  type: string,
+  __toString: a -> string,
   ...
 };
 
@@ -85,9 +100,10 @@ module pkgs {
   val writeShellScript :: string -> string -> Derivation;
   val writeShellScriptBin :: string -> string -> Derivation;
   val writeShellApplication :: { name: string, text: string, ... } -> Derivation;
-  val symlinkJoin :: { name: string, paths: [Derivation | string], ... } -> Derivation;
-  val mkShell :: { ... } -> Derivation;
-  val mkShellNoCC :: { ... } -> Derivation;
+  # name defaults to "${pname}-${version}"
+  val symlinkJoin :: ({ name: string, paths: [Derivation | string], ... } | { pname: string, version: string, paths: [Derivation | string], ... }) -> Derivation;
+  val mkShell :: MkShell;
+  val mkShellNoCC :: MkShell;
 
   # callPackage accepts a function or a path (or a string naming one), and can return any type
   val callPackage :: (({ ... } -> a) | path | string) -> { ... } -> a;
@@ -115,7 +131,7 @@ module lib {
     ## Check if the elements in a list are valid values from a enum, returning
     ## the identity function, or throwing an error message otherwise.
     @source nixpkgs:lib/trivial.nix:1042:5
-    val checkListOfEnum :: string -> [a] -> [a] -> ((b -> b) | Never);
+    val checkListOfEnum :: string -> [a] -> [a] -> ((b -> b) | never);
     ## C-style comparisons
     @source nixpkgs:lib/trivial.nix:678:5
     val compare :: a -> a -> int;
@@ -193,11 +209,11 @@ module lib {
     val splitByAndCompare :: (a -> bool) -> (a -> a -> int) -> (a -> a -> int) -> (a -> a -> int);
     ## Like throwIfNot, but negated (throw if the first argument is true).
     @source nixpkgs:lib/trivial.nix:1003:13
-    val throwIf :: bool -> string -> a -> (a | Never);
+    val throwIf :: bool -> string -> a -> (a | never);
     ## Like the assert b; e expression, but with a custom error message and
     ## without the semicolon.
     @source nixpkgs:lib/trivial.nix:982:16
-    val throwIfNot :: bool -> string -> a -> (a | Never);
+    val throwIfNot :: bool -> string -> a -> (a | never);
     ## toBaseDigits base i converts the positive integer i to a list of its
     ## digits in the given base.
     @source nixpkgs:lib/trivial.nix:1340:5
@@ -1147,7 +1163,7 @@ module lib {
     ## Make an attribute set (a "scope") from functions that take arguments
     ## from that same attribute set. See [](#ex-makeScope) for how to use it.
     @source nixpkgs:lib/customisation.nix:629:5
-    val makeScope :: ({ ... } -> (({ ... } -> a) | path) -> { ... } -> a) -> ({ ... } -> { ... }) -> Scope;
+    val makeScope :: ({ ... } -> (({ ... } -> a) | path) -> { ... } -> a) -> ({ ... } -> { ... }) -> { ... };
     ## overrideDerivation drv f takes a derivation (i.e., the result of a call
     ## to the builtin function derivation) and returns a new derivation in
     ## which the attributes of the original are overridden accor...
@@ -1399,7 +1415,7 @@ module lib {
     val mkDouble :: float -> GVariant;
     ## Returns the GVariant array from the given empty Nix list.
     @source nixpkgs:lib/gvariant.nix:237:5
-    val mkEmptyArray :: GVariantType -> GVariant;
+    val mkEmptyArray :: string -> GVariant;
     ## Returns the GVariant int16 from the given Nix int value.
     @source nixpkgs:lib/gvariant.nix:25:20
     val mkInt16 :: int -> GVariant;
@@ -1414,10 +1430,10 @@ module lib {
     val mkJust :: Any -> GVariant;
     ## Returns the GVariant maybe from the given element type.
     @source nixpkgs:lib/gvariant.nix:348:5
-    val mkMaybe :: GVariantType -> Any -> GVariant;
+    val mkMaybe :: string -> Any -> GVariant;
     ## Returns the GVariant nothing from the given element type.
     @source nixpkgs:lib/gvariant.nix:370:15
-    val mkNothing :: GVariantType -> GVariant;
+    val mkNothing :: string -> GVariant;
     ## Returns the GVariant object path from the given Nix string value.
     @source nixpkgs:lib/gvariant.nix:483:5
     val mkObjectpath :: string -> GVariant;
@@ -1464,7 +1480,7 @@ module lib {
     ## prefix length is omitted, it defaults to 64. The parser is limited to
     ## the first two versions of IPv6 addresses addressed in RF...
     @source nixpkgs:lib/network/default.nix:44:7
-    val fromString :: string -> IPv6Address;
+    val fromString :: string -> { address: string, prefixLength: int };
     ## Converts a 48-bit MAC address into a EUI-64 IPv6 address suffix.
     @source nixpkgs:lib/network/default.nix:79:7
     val mkEUI64Suffix :: string -> string;
@@ -1671,7 +1687,7 @@ module lib {
   val callPackagesWith :: { ... } -> (({ ... } -> { ... }) | path) -> { ... } -> { ... };
   val cartesianProduct :: (r & { _: [a], ... }) -> [Map(r, k -> [e] -> e)];
   val catAttrs :: string -> [{ _: a, ... }] -> [a];
-  val checkListOfEnum :: string -> [a] -> [a] -> ((b -> b) | Never);
+  val checkListOfEnum :: string -> [a] -> [a] -> ((b -> b) | never);
   val chooseDevOutputs :: [Derivation] -> [Derivation];
   val cmakeBool :: string -> bool -> string;
   val cmakeFeature :: string -> string -> string;
@@ -1793,7 +1809,7 @@ module lib {
   val makeIncludePath :: [Derivation] -> string;
   val makeLibraryPath :: [Derivation] -> string;
   val makeOverridable :: ({ ... } -> a) -> { ... } -> a;
-  val makeScope :: ({ ... } -> (({ ... } -> a) | path) -> { ... } -> a) -> ({ ... } -> { ... }) -> Scope;
+  val makeScope :: ({ ... } -> (({ ... } -> a) | path) -> { ... } -> a) -> ({ ... } -> { ... }) -> { ... };
   val makeSearchPath :: string -> [a] -> string;
   val makeSearchPathOutput :: string -> string -> [Derivation] -> string;
   val map :: (a -> b) -> [a] -> [b];
@@ -1883,8 +1899,8 @@ module lib {
   val tail :: [a] -> [a];
   val take :: int -> [a] -> [a];
   val takeEnd :: int -> [a] -> [a];
-  val throwIf :: bool -> string -> a -> (a | Never);
-  val throwIfNot :: bool -> string -> a -> (a | Never);
+  val throwIf :: bool -> string -> a -> (a | never);
+  val throwIfNot :: bool -> string -> a -> (a | never);
   val toBaseDigits :: int -> int -> [int];
   val toCamelCase :: string -> string;
   val toDerivation :: path -> Derivation;
