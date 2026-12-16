@@ -413,11 +413,11 @@ fn walk_parsed(
 
 /// `TyVar`s of `ty` local to one of its mappers, cached in the arena.
 pub(crate) fn output_mapper_locals(arena: &TypeArena, ty: TyRef) -> std::sync::Arc<[u32]> {
-    if !arena.contains_map(ty) {
-        return std::sync::Arc::default();
-    }
-
+    // Cached either way: `ty` is a whole instance, walked per part.
     arena.mapper_locals(ty, || {
+        if !arena.contains_map(ty) {
+            return Vec::new();
+        }
         let mut owners = FxHashMap::default();
         let mut visited = FxHashSet::default();
         walk_output(arena, ty, Owner::Outside, &mut owners, &mut visited);
@@ -632,5 +632,23 @@ impl CheckCtx<'_> {
             extras: Default::default(),
         }));
         self.constrain(src, shape)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lang_ty::{OutputTy, PrimitiveTy, TypeArena};
+
+    /// Materializing walks an instance's whole type per part: a type
+    /// without a `Map` must be walked once, not per part.
+    #[test]
+    fn map_free_locals_are_cached() {
+        let mut arena = TypeArena::new();
+        let int = arena.intern(OutputTy::Primitive(PrimitiveTy::Int));
+        let root = arena.intern(OutputTy::List(int));
+
+        assert!(super::output_mapper_locals(&arena, root).is_empty());
+        let cached = arena.mapper_locals(root, || panic!("walked again"));
+        assert!(cached.is_empty());
     }
 }
