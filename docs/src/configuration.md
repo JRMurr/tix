@@ -241,6 +241,25 @@ tix init /path/to/project  # Specify project directory
 
 The command scans all `.nix` files, classifies each by its structural signals (parameter names, body references, attrset keys), and generates context sections mapping file paths to the appropriate stubs. For flake projects, it also auto-detects nixpkgs and home-manager inputs from `flake.lock` and generates the [`[stubs.generate]`](#runtime-stub-generation) section.
 
+#### How `tix init` picks a module's context
+
+A wrong context gives false errors, so `tix init` puts a module in `[context.nixos]` or `[context.home-manager]` only on evidence of its system, and leaves it without a context otherwise.
+
+A file is a module if it is a `{ ..., ... }:` function (with `...`, and no default on `config`) that returns `options`/`config`/`imports`, or sets a known option such as `services.*`. A `config` param alone doesn't make a module: `{ config ? { }, ... }: ...` and `{ name, config ? null }: { lib, ... }: ...` are not.
+
+Its system comes from, in order:
+
+1. **Options it sets or reads** (`config.*`) that only one system has:
+   - Home Manager: `home.*`, `xdg.configFile`, `xsession`, `targets`, …, or an `osConfig` param
+   - NixOS: `boot`, `fileSystems`, `hardware`, `systemd.services`, `services.xserver`, …
+   - nix-darwin: `system.defaults`, `launchd.daemons`, `homebrew`, …
+2. **Its path**: the nearest of the file name or a directory named `hm`/`home-manager`, `nixos`, or `darwin`/`nix-darwin` (e.g. `modules/qt/hm.nix`).
+3. **The repo**: the one system its `flake.nix` names (`nixosModules`/`nixosConfigurations`, `homeModules`/`homeManagerModules`/`homeConfigurations`, `darwinModules`/`darwinConfigurations`), or a root `configuration.nix` (NixOS); else the system that 90% of the modules naming one in step 1 agree on, if they are at least 10% of all modules.
+
+Steps 2 and 3 apply only if the module sets an option that system has (or sets none): a module setting only `packages` and `enterShell` (devenv) gets no context.
+
+nix-darwin modules, and modules of other systems (devenv, nixvim, dream2nix, ...), get no context: there are no built-in stubs for them. Add a [custom system](#custom-module-systems) for them. `tix init` lists them as `nix-darwin module` and `module (system unknown)`.
+
 ### No-module escape hatch
 
 If tix incorrectly treats a file as a module, add this comment to disable module-aware features:
