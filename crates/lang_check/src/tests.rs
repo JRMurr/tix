@@ -8419,12 +8419,17 @@ fn narrow_null_guard_expr_ty_is_string() {
     );
 }
 
-/// `builtins.storePath` should be typed as `path -> path`.
+/// `builtins.storePath` returns a string (with context), for a path or a
+/// string argument.
 #[test]
 fn builtin_store_path() {
-    let nix = "builtins.storePath /nix/store/abc";
-    let ty = get_inferred_root(nix);
-    assert_eq!(ty, expected_ty!(Path));
+    for nix in [
+        "builtins.storePath /nix/store/abc",
+        r#"builtins.storePath "/nix/store/abc""#,
+    ] {
+        let ty = get_inferred_root(nix);
+        assert_eq!(ty, expected_ty!(String), "{nix}");
+    }
 }
 
 /// Stub-derived polymorphic types must be freshly instantiated at each use site.

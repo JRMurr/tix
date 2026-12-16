@@ -41,3 +41,32 @@ fn fileset_functions_accept_paths() {
         in lib.fileset.union ./a (lib.fileset.unions [ ./b ./c ])
     "});
 }
+
+/// `toDerivation` builds a derivation-like record without `drvPath` etc.
+#[test]
+fn derivation_needs_only_core_fields() {
+    no_error(indoc! {r#"
+        let
+          /**
+            # Type
+
+            ```
+            toDerivation :: Path -> Derivation
+            ```
+          */
+          toDerivation =
+            path:
+            let
+              res = {
+                type = "derivation";
+                name = "x";
+                outPath = builtins.storePath path;
+                outputs = [ "out" ];
+                out = res;
+                outputName = "out";
+              };
+            in
+            res;
+        in toDerivation
+    "#});
+}

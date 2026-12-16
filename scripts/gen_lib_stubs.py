@@ -909,18 +909,20 @@ def generate_tix(
 # Top-level types
 # ---------------------------------------------------------------------------
 
+# Only `name`, `type` and `outPath` are always there: `lib.toDerivation`
+# builds one without `drvPath`, and only mkDerivation adds `pname`/`meta`.
 type Derivation = {
   name: string,
-  pname: string,
-  version: string,
   type: string,
   outPath: string,
-  drvPath: string,
-  system: string,
-  builder: path | string,
-  args: [string],
-  outputs: [string],
-  meta: { ... },
+  pname?: string,
+  version?: string,
+  drvPath?: string,
+  system?: string,
+  builder?: path | string,
+  args?: [string],
+  outputs?: [string],
+  meta?: { ... },
   ...
 };
 
