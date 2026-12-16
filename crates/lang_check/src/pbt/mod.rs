@@ -613,8 +613,6 @@ const ANNOTATION_ALIASES: &[(&str, bool)] = &[
     ("StringOrInt", true),
     ("Config", false),
     // Module type with nested union in a field's type (build :: ({...} | {...}) -> {...}).
-    // The alias itself is an attrset, not a union, but contains_union_resolving
-    // recurses into field types and detects the union — exercising the fix.
     ("Pkgset", false),
 ];
 

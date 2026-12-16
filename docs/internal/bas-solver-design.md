@@ -199,8 +199,7 @@ persistent constraints"). The deferred/carried overload machinery and
    `inferred <: declared` at the binding and references see the declared
    type; the union skip is gone. Params still equate with their
    annotation. Trusted, unchecked: intersections of functions (shown, but
-   callers use the inferred type), predicate types, and unions whose body
-   guards a field access (narrowing doesn't reach fields).
+   callers use the inferred type) and predicate types.
 4. **Display**: positive unions in `collect.rs` merge per head, matching the
    solver.
 

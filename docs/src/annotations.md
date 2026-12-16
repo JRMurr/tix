@@ -216,8 +216,6 @@ In a few cases, annotations are accepted without full verification — a warning
 
 **Arity mismatch.** If the annotation has fewer arrows than the function's visible lambda parameters (e.g. `foo :: string -> string` on a two-argument function `x: y: ...`), the annotation is skipped. An annotation with *more* arrows than visible lambdas is fine — the body may return a function. Aliases are expanded when counting arrows, so `type Wrapper = Input -> string;` has one.
 
-**Unions guarded through a field.** Narrowing does not apply to field accesses, so an annotation with a union is trusted, not checked (without a warning), when the body type-guards a field access (e.g. `if builtins.isPath script.builder`, with `script: Derivation` and `Derivation.builder: path | string`). The declared type is still used for references.
-
 **Intersection types (overloaded functions).** Annotations with intersection function types (e.g. `(int -> int) & (string -> string)`) are shown for the binding, but the individual overloads aren't verified against the body, and callers use the type inferred from the body. This is useful for declaring overloaded APIs where the implementation dispatches with type guards (`builtins.isInt`, etc.).
 
 ## Named alias display in functions

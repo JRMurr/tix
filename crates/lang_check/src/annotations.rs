@@ -307,8 +307,7 @@ impl CheckCtx<'_> {
     /// binding's type: the declared one, unless the annotation declares
     /// overloads. The error, located at the binding, is for a value whose
     /// type `ty` is not within the declared one. Declared predicates
-    /// (`a -> a is T`) are trusted: `constrain` reads `Pred` as `bool`. So
-    /// is a union annotation on a body that guards a field.
+    /// (`a -> a is T`) are trusted: `constrain` reads `Pred` as `bool`.
     pub(crate) fn bind_annotated(
         &mut self,
         name_id: NameId,
@@ -322,34 +321,15 @@ impl CheckCtx<'_> {
             return (ty, err);
         }
 
-        let unchecked = self.guards_union_field(name_id, &known_ty);
         let declared = self.intern_declared(name_id, known_ty);
         self.propagate_annotation_bounds(declared, name_id);
 
-        let err = match unchecked {
-            true => None,
-            false => {
-                if let Some(&expr) = self.syntax.binding_exprs.get(&name_id) {
-                    self.current_expr = expr;
-                }
-                self.constrain_at(ty, declared).err()
-            }
-        };
+        if let Some(&expr) = self.syntax.binding_exprs.get(&name_id) {
+            self.current_expr = expr;
+        }
+        let err = self.constrain_at(ty, declared).err();
         let link = self.constrain_equal(declared, name_slot).err();
         (declared, err.or(link))
-    }
-
-    /// Whether `name_id`'s body type-guards a field access (`isPath
-    /// s.builder`) while its annotation has a union. Narrowing doesn't
-    /// follow field paths, so checking the body would be a false error.
-    fn guards_union_field(&self, name_id: NameId, known_ty: &ParsedTy) -> bool {
-        let Some(&expr) = self.syntax.binding_exprs.get(&name_id) else {
-            return false;
-        };
-        let view = self.inline_imported_aliases(known_ty);
-        let lookup = |name: &str| self.type_aliases.get(name);
-        view.contains_union_resolving(&lookup)
-            && lang_ast::narrow::guards_field_access(self.syntax.module, expr)
     }
 
     /// `ty` with each plain imported alias (`import("x").T`) replaced by its

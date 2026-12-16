@@ -11169,8 +11169,7 @@ fn function_alias_annotation_checks_body() {
     );
 }
 
-/// Narrowing doesn't see through `script.builder`, so a body branching on a
-/// nested union must not be checked against the annotation.
+/// Narrowing sees through `script.builder`: the else-branch is a string.
 #[test]
 fn nested_union_guarded_field() {
     let result = wrapper_check(indoc! {r#"
@@ -11182,6 +11181,23 @@ fn nested_union_guarded_field() {
     "#});
     let kinds: Vec<_> = result.diagnostics.iter().map(|d| &d.kind).collect();
     assert!(kinds.is_empty(), "expected no diagnostics, got: {kinds:?}");
+}
+
+/// A body guarding a nested union field is still checked against the
+/// annotation.
+#[test]
+fn nested_union_guarded_field_checks_body() {
+    let error = wrapper_error(indoc! {r#"
+        let
+            /** type: w :: WrapperInput -> string */
+            w = { script, ... }:
+              if builtins.isPath script.builder then 1 else script.builder;
+        in w
+    "#});
+    assert!(
+        matches!(error, TixDiagnosticKind::TypeMismatch { .. }),
+        "got: {error:?}"
+    );
 }
 
 /// A function alias that refers to itself must not hang arity counting.
