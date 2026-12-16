@@ -113,6 +113,18 @@ fn imported_union_param_rejects_null() {
 }
 
 #[test]
+fn param_beside_list_sibling_stays_generic() {
+    let lib = "extra: builtins.length [ extra { a = 1; } ]";
+    assert_eq!(
+        Project::new(&[("lib.nix", lib)]).signature("lib.nix"),
+        "a -> int"
+    );
+
+    let out = check_with_lib(lib, "(import ./lib.nix) { b = 2; }");
+    assert!(out.errors.is_empty(), "errors {:?}", out.errors);
+}
+
+#[test]
 fn imported_never_param_rejects_int() {
     let lib = "x: [ (builtins.stringLength x) (builtins.length x) ]";
     assert_eq!(

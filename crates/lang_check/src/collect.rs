@@ -652,6 +652,12 @@ impl<'a> Canonicalizer<'a> {
             // fallback value is not a declared type. Expanding it would
             // collapse cross-file callers (e.g. `{ x ? null }: toString x`
             // rejecting `bake { x = ["v"]; }`).
+            //
+            // Not in signatures: lower bounds say what flows in elsewhere,
+            // not what the param accepts (`x` in `[ x { a = 1; } ]`).
+            if self.mode == CanonMode::Export {
+                return OutputTy::TyVar(self.rep(var_id).0);
+            }
             if let Some(v) = self.table.get_var(var_id) {
                 let declared: Vec<TyId> = v
                     .lower_bounds
