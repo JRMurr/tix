@@ -8,3 +8,23 @@
 // lang_ty), so no conversion layer is needed here.
 
 pub(crate) use lang_ast::narrow::{NarrowBinding, NarrowInfo, NarrowPredicate};
+
+use lang_ast::NameId;
+use smol_str::SmolStr;
+
+use crate::TyId;
+
+/// `name.path` is a `fact` in the current branch.
+#[derive(Debug, Clone)]
+pub(crate) struct PathFact {
+    pub name: NameId,
+    pub path: Vec<SmolStr>,
+    pub fact: TyId,
+}
+
+/// Narrowing state to restore when a branch ends.
+#[must_use]
+pub(crate) struct SavedNarrowing {
+    pub names: Vec<(NameId, Option<TyId>)>,
+    pub paths: usize,
+}

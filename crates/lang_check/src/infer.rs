@@ -825,12 +825,7 @@ impl CheckCtx<'_> {
             // SCC grouping in lang_ast), install the narrowing overrides so
             // that references to narrowed names (e.g. `pasta` after
             // `pasta != null`) get the narrowed type instead of the original.
-            let narrow_scope = def.narrow_scope();
-            let saved = if !narrow_scope.is_empty() {
-                self.install_narrow_overrides(narrow_scope)
-            } else {
-                Vec::new()
-            };
+            let saved = self.install_narrow_overrides(def.narrow_scope());
 
             let def_start = std::time::Instant::now();
             let value = self.infer_expr(def.expr());

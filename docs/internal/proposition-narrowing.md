@@ -61,7 +61,7 @@ lists are recorded by `nameres` for let-bindings inside a guarded branch.
 A path fact is never pushed onto the root name (except tags): that would add
 `α <: ¬{a: T, ...} ∨ {a: β, ...}` to a lambda param, making its displayed
 type the disjunction. Reading the fact where the path is selected keeps
-`x: if x.a != null then x.a.b else 1` at `{ a: { b: a, ... } | null, ... }`.
+`x: if x.a != null then x.a.b else 1` at `{ a: null | { b: a, ... }, ... }`.
 
 ## Extrusion and generalization
 

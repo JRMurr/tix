@@ -86,7 +86,7 @@ A string with interpolation (`"${x}"`) is a `string`. Comparing against a litera
 
 ## Type narrowing
 
-When a condition checks whether a variable is `null`, has a specific field, or is a particular type, tix narrows the variable's type in each branch. This prevents false errors from idiomatic guard patterns.
+When a condition checks whether a variable or a field path (`x.a.b`) is `null`, has a specific field, or is a particular type, tix narrows its type in each branch. This prevents false errors from idiomatic guard patterns.
 
 ### Null guards
 
@@ -108,7 +108,18 @@ getField = arg:
 # each branch narrows arg to have the checked field
 ```
 
-Only single-key attrpaths are supported (`x ? field`, not `x ? a.b.c`).
+Multi-key paths narrow each step in the then-branch (`x ? a.b` makes `x.a` and `x.a.b` present). In the else-branch, `x` lacks the whole path. A dynamic key (`x ? a.${k}`) narrows up to the key before it.
+
+### Field paths
+
+Every guard below works on a field path as well as a name:
+
+```nix
+show = cfg:
+  if cfg.port != null then toString cfg.port.number
+  else "none";
+# show :: { port: null | { number: a, ... }, ... } -> string
+```
 
 ### Type predicate guards
 
@@ -129,11 +140,13 @@ Structural predicates (`isAttrs`, `isList`, `isFunction`) narrow both branches t
 
 ### Supported narrowing conditions
 
+In this list `x` is a name or a field path (`x.a.b`).
+
 - `x == null` / `null == x` / `x != null` / `null != x`
 - `x == "lit"` / `"lit" == x` (and `!=`) — narrows x to `"lit"` in the then-branch, `~"lit"` in the else-branch
 - `isNull x` / `builtins.isNull x`
 - `isString x` / `builtins.isString x` / `lib.isString x` (and similarly for all `is*` builtins)
-- `x ? field` / `builtins.hasAttr "field" x` — narrows x to have the field in then-branch, not have it in else-branch
+- `x ? field` / `x ? a.b` / `builtins.hasAttr "field" x` — narrows x to have the field in then-branch, not have it in else-branch
 - `!cond` — flips the narrowing
 - `assert cond; body` — narrows in the body
 - `cond1 && cond2` — both narrowings apply in the then-branch

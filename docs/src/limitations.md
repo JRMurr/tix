@@ -30,7 +30,7 @@ Dynamic attrset field access (`x.${name}`) selects one field only when `name` is
 
 Narrowing works well for most common patterns (see [Type System](./type-system.md#type-narrowing)), but has some gaps:
 
-- **Multi-element attrpaths**: `x ? a.b.c` doesn't narrow — only single-key `x ? field` works.
+- **Derived values**: `let n = x.a; in if n != null then x.a.b` narrows `n`, not `x.a`.
 - **Predicate types** (`a -> a is T`, see [Type System](./type-system.md#predicate-types)):
   - Inferred only for bodies made entirely of recognized tests. `v: isString v && f v` is `bool` across files; declare the type or test at the call site.
   - Declared predicates are trusted, not checked against the body.

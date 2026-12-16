@@ -101,3 +101,33 @@ fn typed_narrowing_accepts_what_syntactic_does(tc: TestCase) {
         );
     }
 }
+
+/// A guard on a field path narrows like the same guard on a name:
+/// `x: if <c on x.a> then <b on x.a> …` in `f { a = arg; }` checks exactly
+/// when `y: if <c on y> then <b on y> …` does in `f arg`.
+#[hegel::test]
+fn path_narrows_like_name(tc: TestCase) {
+    let (then_body, else_body) = tc.draw(generators::sampled_from(BRANCHES.to_vec()));
+    let arg = tc.draw(generators::sampled_from(ARGS.to_vec()));
+    let mut unused = LEAF_TESTS.to_vec();
+    shuffle(&tc, &mut unused);
+    let on_x = condition(&tc, "x", &mut unused, 0);
+
+    let program = |subject: &str, arg: &str| {
+        let cond = on_x.replace('x', subject);
+        let (then_body, else_body) = (
+            then_body.replace('x', subject),
+            else_body.replace('x', subject),
+        );
+        format!("let f = y: if {cond} then {then_body} else {else_body}; in f {arg}")
+    };
+    let by_name = program("y", arg);
+    let by_path = program("y.a", &format!("{{ a = {arg}; }}"));
+
+    let name_ok = check_str(&by_name).1.is_ok();
+    let path_ok = check_str(&by_path).1.is_ok();
+    assert_eq!(
+        name_ok, path_ok,
+        "name and path narrowing disagree\nname: {by_name}\npath: {by_path}"
+    );
+}

@@ -43,6 +43,9 @@ mod solve_tests;
 mod alias_app_tests;
 
 #[cfg(test)]
+mod narrow_tests;
+
+#[cfg(test)]
 mod stress_programs;
 
 #[cfg(test)]
@@ -1199,6 +1202,10 @@ pub struct CheckCtx<'db> {
     /// normal name resolution path. Pushed/popped around branch inference.
     narrow_overrides: FxHashMap<NameId, TyId>,
 
+    /// Facts about field paths in the current branch (`x.a != null`).
+    /// A select through `x.a` intersects its value with each.
+    narrow_paths: Vec<narrow::PathFact>,
+
     /// Names whose type annotations and context args were pre-applied before
     /// SCC groups (in `pre_apply_entry_lambda_annotations`). These names
     /// should be skipped during Lambda inference in `infer_root` to avoid
@@ -1263,6 +1270,7 @@ impl<'db> CheckCtx<'db> {
                 ..Default::default()
             },
             narrow_overrides: FxHashMap::default(),
+            narrow_paths: Vec::new(),
             pre_annotated_params: FxHashSet::default(),
             budget: Budget::default(),
             inferred_exprs: FxHashSet::default(),

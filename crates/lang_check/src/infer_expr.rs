@@ -18,6 +18,7 @@ use lang_ast::{
 use lang_ty::{AttrSetTy, PrimitiveTy, Ty};
 use smol_str::SmolStr;
 
+use crate::narrow::{PathFact, SavedNarrowing};
 use crate::type_table::LitOrigin;
 
 /// Primitive type of a literal expression. (Was a `From<Literal>` impl in
@@ -415,12 +416,33 @@ impl CheckCtx<'_> {
                 ref attrpath,
                 default_expr,
             } => {
-                let field = match self.select_scheme_field(set, attrpath)? {
+                // The path read so far, while branch facts may be about it.
+                let mut path = match self.narrow_paths.is_empty() {
+                    true => None,
+                    false => {
+                        lang_ast::narrow::path_of(self.syntax.module, self.syntax.name_res, set)
+                    }
+                };
+                let scheme_keys = match &path {
+                    Some((name, base)) => &attrpath[..self.unnarrowed_keys(*name, base, attrpath)],
+                    None => &attrpath[..],
+                };
+
+                let field = match self.select_scheme_field(set, scheme_keys)? {
                     Some(field) => Some(field),
                     None => self.select_builtins_field(set, attrpath)?,
                 };
                 let (set_ty, attrpath) = match field {
-                    Some((field, depth)) => (field, &attrpath[depth..]),
+                    Some((field, depth)) => {
+                        let field = match &mut path {
+                            Some((name, path)) => {
+                                path.extend(attrpath[..depth].iter().map(|&k| self.key_text(k)));
+                                self.narrow_path(field, *name, path)
+                            }
+                            None => field,
+                        };
+                        (field, &attrpath[depth..])
+                    }
                     None => (self.infer_expr(set)?, &attrpath[..]),
                 };
 
@@ -441,6 +463,7 @@ impl CheckCtx<'_> {
                     let opt_key = match static_key {
                         Some(key) => key,
                         None => {
+                            path = None;
                             // Dynamic select key (e.g. `s.${k}`): constrain set_ty to
                             // have a dynamic field type and return that as the result.
                             let dyn_ty = self.new_var();
@@ -481,11 +504,19 @@ impl CheckCtx<'_> {
                             .push(super::PendingConstraint::HasField(PendingHasField {
                                 set_ty,
                                 demand: field_attr,
-                                field: opt_key,
+                                field: opt_key.clone(),
                                 field_ty: value_ty,
                                 at_expr: self.current_expr,
                             }));
                     }
+
+                    let value_ty = match &mut path {
+                        Some((name, path)) => {
+                            path.push(opt_key);
+                            self.narrow_path(value_ty, *name, path)
+                        }
+                        None => value_ty,
+                    };
 
                     Ok::<TyId, LocatedError>(value_ty)
                 })?;
@@ -904,13 +935,7 @@ impl CheckCtx<'_> {
         &mut self,
         binding: &crate::narrow::NarrowBinding,
     ) -> Option<TyId> {
-        let facts = match binding.predicate {
-            crate::narrow::NarrowPredicate::ByCallee { fun, outcome } => {
-                self.callee_narrowing(fun, outcome)
-            }
-            // The literal of `x == "a"` is shown as `string`, like `"a"`.
-            ref test => vec![self.test_ty(test, LitOrigin::Value)],
-        };
+        let facts = self.binding_facts(binding);
 
         // A predicate type can assert several facts (`isAttrs v && v ? f`).
         // Each is applied as its own narrowing, exactly as the equivalent
@@ -925,6 +950,17 @@ impl CheckCtx<'_> {
             return None;
         }
         narrowed
+    }
+
+    /// The types a binding's subject is intersected with.
+    fn binding_facts(&mut self, binding: &crate::narrow::NarrowBinding) -> Vec<TyId> {
+        match binding.predicate {
+            crate::narrow::NarrowPredicate::ByCallee { fun, outcome } => {
+                self.callee_narrowing(fun, outcome)
+            }
+            // The literal of `x == "a"` is shown as `string`, like `"a"`.
+            ref test => vec![self.test_ty(test, LitOrigin::Value)],
+        }
     }
 
     /// `name`'s type under one more fact, given its current override.
@@ -1001,6 +1037,16 @@ impl CheckCtx<'_> {
             NarrowPredicate::IsNotFunction => {
                 let any_function = self.alloc_any_function();
                 self.alloc_concrete(Ty::Neg(any_function))
+            }
+            // A tag literal is shown as written: `~{ type: "a", ... }`.
+            NarrowPredicate::Field(key, inner) => {
+                let field_ty = self.test_ty(inner, LitOrigin::Declared);
+                self.alloc_single_field_open_attrset(key.clone(), field_ty)
+            }
+            NarrowPredicate::NotField(key, inner) => {
+                let field_ty = self.test_ty(inner, LitOrigin::Declared);
+                let record = self.alloc_single_field_open_attrset(key.clone(), field_ty);
+                self.alloc_concrete(Ty::Neg(record))
             }
             NarrowPredicate::ByCallee { .. } => {
                 unreachable!("ByCallee is resolved from the callee's type, not the syntax")
@@ -1102,15 +1148,29 @@ impl CheckCtx<'_> {
     pub(crate) fn install_narrow_overrides(
         &mut self,
         bindings: &[crate::narrow::NarrowBinding],
-    ) -> Vec<(NameId, Option<TyId>)> {
-        let mut saved: Vec<(NameId, Option<TyId>)> = Vec::new();
+    ) -> SavedNarrowing {
+        let mut saved = SavedNarrowing {
+            names: Vec::new(),
+            paths: self.narrow_paths.len(),
+        };
 
         for binding in bindings.iter() {
+            if !binding.path.is_empty() {
+                for fact in self.binding_facts(binding) {
+                    self.narrow_paths.push(PathFact {
+                        name: binding.name,
+                        path: binding.path.clone(),
+                        fact,
+                    });
+                }
+                continue;
+            }
+
             let Some(override_ty) = self.compute_narrow_override(binding) else {
                 continue;
             };
             let prev = self.narrow_overrides.insert(binding.name, override_ty);
-            saved.push((binding.name, prev));
+            saved.names.push((binding.name, prev));
         }
 
         saved
@@ -1118,8 +1178,9 @@ impl CheckCtx<'_> {
 
     /// Restore narrowing overrides from saved state. Handles nested narrowing
     /// correctly by restoring in reverse order.
-    pub(crate) fn restore_narrow_overrides(&mut self, saved: Vec<(NameId, Option<TyId>)>) {
-        for (name, prev) in saved.into_iter().rev() {
+    pub(crate) fn restore_narrow_overrides(&mut self, saved: SavedNarrowing) {
+        self.narrow_paths.truncate(saved.paths);
+        for (name, prev) in saved.names.into_iter().rev() {
             match prev {
                 Some(ty) => {
                     self.narrow_overrides.insert(name, ty);
@@ -1128,6 +1189,48 @@ impl CheckCtx<'_> {
                     self.narrow_overrides.remove(&name);
                 }
             }
+        }
+    }
+
+    /// `ty`, the value at `name.path`, intersected with the facts known
+    /// about that path.
+    fn narrow_path(&mut self, ty: TyId, name: NameId, path: &[SmolStr]) -> TyId {
+        let facts: Vec<TyId> = self
+            .narrow_paths
+            .iter()
+            .filter(|f| f.name == name && f.path == path)
+            .map(|f| f.fact)
+            .collect();
+        facts
+            .into_iter()
+            .fold(ty, |ty, fact| self.alloc_concrete(Ty::Inter(ty, fact)))
+    }
+
+    /// How many of `attrpath`'s keys can be read from `name.base` before
+    /// reaching a path some fact is about (that key included).
+    fn unnarrowed_keys(&self, name: NameId, base: &[SmolStr], attrpath: &[ExprId]) -> usize {
+        let mut path = base.to_vec();
+        for (i, &key) in attrpath.iter().enumerate() {
+            let Expr::Literal(Literal::String(key)) = &self.syntax.module[key] else {
+                return attrpath.len();
+            };
+            path.push(key.clone());
+            if self
+                .narrow_paths
+                .iter()
+                .any(|f| f.name == name && f.path == path)
+            {
+                return i + 1;
+            }
+        }
+        attrpath.len()
+    }
+
+    /// The text of a static attrpath key.
+    fn key_text(&self, key: ExprId) -> SmolStr {
+        match &self.syntax.module[key] {
+            Expr::Literal(Literal::String(key)) => key.clone(),
+            _ => unreachable!("scheme selects read static keys only"),
         }
     }
 
