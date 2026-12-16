@@ -70,3 +70,26 @@ fn derivation_needs_only_core_fields() {
         in toDerivation
     "#});
 }
+
+#[test]
+fn lib_predicates_narrow() {
+    for (pred, use_) in [
+        ("isString", "builtins.stringLength v"),
+        ("isInt", "v + 1"),
+        ("isBool", "v && true"),
+        ("isFloat", "v + 1.0"),
+        ("isPath", "v + /x"),
+        ("isList", "builtins.length v"),
+        ("isFunction", "v 1"),
+    ] {
+        no_error(&format!(
+            "let
+               /** type: lib :: Lib */
+               lib = import <nixpkgs/lib>;
+               inherit (lib) {pred};
+               f = v: if {pred} v then {use_} else 0;
+               g = v: if lib.{pred} v then {use_} else 0;
+             in [ (f null) (g null) ]"
+        ));
+    }
+}

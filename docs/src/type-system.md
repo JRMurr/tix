@@ -123,6 +123,8 @@ dispatch = x:
 # each branch sees x as the appropriate type
 ```
 
+The shipped lib stubs give `lib.is*` the same predicate types, so with a typed `lib` (`Lib`) a name bound by `inherit (lib) isString` narrows too.
+
 Structural predicates (`isAttrs`, `isList`, `isFunction`) narrow both branches too: `isList x` narrows `x` to a list in the then-branch and excludes lists (`~[any]`) in the else-branch.
 
 ### Supported narrowing conditions

@@ -41,6 +41,20 @@ SKIP_MODULES = {
 # Maximum line width for doc comments before wrapping.
 DOC_WIDTH = 78
 
+# Type predicates re-exported from builtins: same predicate types as
+# builtins.tix, so `lib.isString x` narrows like `builtins.isString x`.
+PREDICATES = {
+    "isAttrs": "a -> a is { ... }",
+    "isBool": "a -> a is bool",
+    "isFloat": "a -> a is float",
+    "isFunction": "a -> a is (b -> c)",
+    "isInt": "a -> a is int",
+    "isList": "a -> a is [b]",
+    "isPath": "a -> a is path",
+    "isString": "a -> a is string",
+}
+PREDICATE_MODULES = [None, "attrsets", "filesystem", "lists", "strings", "trivial"]
+
 # Manual type overrides for functions that noogle doesn't have signatures for.
 # These are mostly builtins that noogle can't extract types from.
 # Key: (module_or_None, func_name), Value: .tix type signature.
@@ -75,7 +89,6 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     ("attrsets", "genAttrs"): "[k] -> (k -> a) -> Record(k, a)",
     # The doc signature's `{ [String] :: a }` doesn't translate.
     ("attrsets", "attrsToList"): "{ _: a, ... } -> [{ name: string, value: a }]",
-    ("attrsets", "isAttrs"): "a -> a is { ... }",
     # Keep the input's field names: mapped fields share one value type,
     # filtered fields become optional.
     ("attrsets", "mapAttrs"): "(string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b)",
@@ -100,7 +113,6 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     (None, "listToAttrs"): "[{ name: k, value: a }] -> Record(k, a)",
     (None, "genAttrs"): "[k] -> (k -> a) -> Record(k, a)",
     (None, "attrsToList"): "{ _: a, ... } -> [{ name: string, value: a }]",
-    (None, "isAttrs"): "a -> a is { ... }",
     (None, "findFirst"): "(a -> bool) -> b -> [a] -> (a | b)",
     (None, "replaceStrings"): "[string] -> [string] -> string -> string",
     (None, "naturalSort"): "[string] -> [string]",
@@ -189,6 +201,9 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     (None, "mkAliasOptionModule"): "[string] -> [string] -> { ... }",
     (None, "showOption"): "[string] -> string",
 }
+MANUAL_OVERRIDES.update(
+    {(module, name): sig for module in PREDICATE_MODULES for name, sig in PREDICATES.items()}
+)
 
 # Manual declarations for the lib.types module. Noogle entries for types are
 # opaque values (not functions) and include nested submodules, so they can't

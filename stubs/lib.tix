@@ -143,10 +143,19 @@ module lib {
     ## Reads a TOML file.
     @source nixpkgs:lib/trivial.nix:841:16
     val importTOML :: path -> Any;
+    ## Return true if e evaluates to a bool, and false otherwise.
+    @source nixpkgs:lib/trivial.nix:27:5
+    val isBool :: a -> a is bool;
+    ## Return true if e evaluates to a float, and false otherwise.
+    @source nixpkgs:lib/trivial.nix:29:5
+    val isFloat :: a -> a is float;
     ## Check whether something is a function or something annotated with
     ## function args.
     @source nixpkgs:lib/trivial.nix:1144:5
-    val isFunction :: Any -> bool;
+    val isFunction :: a -> a is (b -> c);
+    ## Return true if e evaluates to an integer, and false otherwise.
+    @source nixpkgs:lib/trivial.nix:28:5
+    val isInt :: a -> a is int;
     ## Apply function if the supplied argument is non-null.
     @source nixpkgs:lib/trivial.nix:448:17
     val mapNullable :: (a -> b) -> (a | null) -> (b | null);
@@ -566,6 +575,9 @@ module lib {
     ## Intersects list list1 and another list (list2).
     @source nixpkgs:lib/lists.nix:2082:20
     val intersectLists :: [a] -> [a] -> [a];
+    ## Return true if e evaluates to a list, and false otherwise.
+    @source nixpkgs:lib/lists.nix:22:5
+    val isList :: a -> a is [b];
     ## Returns the last element of a list.
     @source nixpkgs:lib/lists.nix:1892:5
     val last :: [a] -> a;
@@ -789,12 +801,27 @@ module lib {
     ## Place an element between each element of a list
     @source nixpkgs:lib/strings.nix:208:5
     val intersperse :: a -> [a] -> [a];
+    ## Return true if e evaluates to a set, and false otherwise.
+    @source nixpkgs:lib/strings.nix:48:5
+    val isAttrs :: a -> a is { ... };
     ## Check whether a list or other value x can be passed to toString.
     @source nixpkgs:lib/strings.nix:2683:5
     val isConvertibleWithToString :: Any -> bool;
+    ## Return true if e evaluates to an integer, and false otherwise.
+    @source nixpkgs:lib/strings.nix:46:5
+    val isInt :: a -> a is int;
+    ## Return true if e evaluates to a list, and false otherwise.
+    @source nixpkgs:lib/strings.nix:47:5
+    val isList :: a -> a is [b];
+    ## Return true if e evaluates to a path, and false otherwise.
+    @source nixpkgs:lib/strings.nix:49:5
+    val isPath :: a -> a is path;
     ## Check whether a value x is a store path.
     @source nixpkgs:lib/strings.nix:2740:5
     val isStorePath :: Any -> bool;
+    ## Return true if e evaluates to a string, and false otherwise.
+    @source nixpkgs:lib/strings.nix:50:5
+    val isString :: a -> a is string;
     ## Check whether a value can be coerced to a string. The value must be a
     ## string, path, or attribute set.
     @source nixpkgs:lib/strings.nix:2703:18
@@ -1206,6 +1233,9 @@ module lib {
     ## having a cabal file with the same name as the directory itself.
     @source nixpkgs:lib/filesystem.nix:157:5
     val haskellPathsInDir :: path -> { _: path, ... };
+    ## Return true if e evaluates to a path, and false otherwise.
+    @source nixpkgs:lib/filesystem.nix:29:5
+    val isPath :: a -> a is path;
     ## Given a directory, return a flattened list of all files within it
     ## recursively.
     @source nixpkgs:lib/filesystem.nix:242:5
@@ -1739,10 +1769,16 @@ module lib {
   val intersectLists :: [a] -> [a] -> [a];
   val intersperse :: a -> [a] -> [a];
   val isAttrs :: a -> a is { ... };
+  val isBool :: a -> a is bool;
   val isDerivation :: Any -> bool;
-  val isFunction :: Any -> bool;
+  val isFloat :: a -> a is float;
+  val isFunction :: a -> a is (b -> c);
+  val isInt :: a -> a is int;
+  val isList :: a -> a is [b];
   val isOption :: Any -> bool;
+  val isPath :: a -> a is path;
   val isStorePath :: Any -> bool;
+  val isString :: a -> a is string;
   val isStringLike :: Any -> bool;
   val isValidPosixName :: string -> bool;
   val join :: string -> [string] -> string;
