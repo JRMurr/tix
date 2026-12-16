@@ -2195,16 +2195,26 @@ impl CheckCtx<'_> {
 
 /// Whether a concrete type can be used in Nix string interpolation.
 ///
-/// In Nix, `"${expr}"` works for strings, paths, and attrsets (derivations).
-/// It does NOT work for int, bool, float, null, lists, or lambdas.
+/// In Nix, `"${expr}"` works for strings, paths, and attrsets with `outPath`
+/// or `__toString` (derivations). It does NOT work for int, bool, float,
+/// null, lists, or lambdas.
 fn is_type_interpolable(types: &crate::type_table::TypeTable, ty: &lang_ty::Ty<TyId>) -> bool {
     use lang_ty::{PrimitiveTy, Ty};
 
+    const COERCION_FIELDS: [&str; 2] = ["outPath", "__toString"];
+
     match ty {
-        Ty::Primitive(PrimitiveTy::String)
-        | Ty::Primitive(PrimitiveTy::Path)
-        | Ty::StrLit(_)
-        | Ty::AttrSet(_) => true,
+        Ty::Primitive(PrimitiveTy::String) | Ty::Primitive(PrimitiveTy::Path) | Ty::StrLit(_) => {
+            true
+        }
+        // Only a closed set is known to lack the coercion fields.
+        Ty::AttrSet(attr) => {
+            attr.open
+                || attr.dyn_ty.is_some()
+                || COERCION_FIELDS
+                    .iter()
+                    .any(|name| attr.fields.contains_key(*name))
+        }
         Ty::Named(_, inner) => match types.find_concrete_through_inter(*inner) {
             Some(ref inner_ty) => is_type_interpolable(types, inner_ty),
             None => true, // Unresolved inner type — give benefit of the doubt.

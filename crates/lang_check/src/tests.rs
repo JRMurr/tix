@@ -1329,6 +1329,18 @@ test_case!(
     String
 );
 
+// A closed set without `outPath` or `__toString` can't be coerced.
+diagnostic_msg!(
+    interpolation_plain_set_errors,
+    "\"${{ a = 1; }}\"",
+    contains "cannot be used in string interpolation"
+);
+test_case!(
+    interpolation_to_string_set_ok,
+    "let d = { __toString = self: \"x\"; }; in \"${d}\"",
+    String
+);
+
 test_case!(
     interpolation_nested,
     "let c = \"!\"; in \"a ${\"b ${c}\"}\"",
