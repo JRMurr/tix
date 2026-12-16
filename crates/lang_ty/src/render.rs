@@ -9,14 +9,21 @@ use crate::{OutputTy, OwnedTy, TyRef, TypeArena};
 /// Renders [`SNode`] graphs as display types, `Import`s copied in. Each
 /// `Import` occurrence is a var scope, shared by the `Import`s of its slot;
 /// its vars are numbered after every var of the rendered arenas.
+///
+/// An `OWN_SLOT` occurrence's scope is named by its enclosing scope and its
+/// rank among the root's `OWN_SLOT` occurrences, so roots alike share
+/// their copies.
 pub struct Renderer {
     target: TypeArena,
     /// Scopes handed out so far; [`ROOT_SCOPE`] is the rendered arena's.
     scopes: u32,
-    /// Scopes by enclosing scope and slot.
-    slots: FxHashMap<(u32, u32), u32>,
-    /// Copies by scope and node.
-    done: FxHashMap<(u32, NodeKey<SNode>), TyRef>,
+    /// Scopes by enclosing scope and slot, or by enclosing scope and rank
+    /// for `OWN_SLOT`.
+    slots: FxHashMap<(u32, Slot), u32>,
+    /// `OWN_SLOT` occurrences met so far in the current root.
+    rank: u32,
+    /// Copies by scope, node and `rank` before it, with the ranks it takes.
+    done: FxHashMap<(u32, NodeKey<SNode>, u32), (TyRef, u32)>,
     /// New ids of imported vars by scope.
     vars: FxHashMap<(u32, u32), u32>,
     /// Whether a node has no `Import` under it.
@@ -28,6 +35,13 @@ pub struct Renderer {
 
 const ROOT_SCOPE: u32 = 0;
 
+/// What names a scope within its enclosing one.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Slot {
+    Shared(u32),
+    Own(u32),
+}
+
 impl Renderer {
     /// A renderer for nodes of `arena`.
     pub fn new(arena: &SArena) -> Self {
@@ -35,6 +49,7 @@ impl Renderer {
             target: TypeArena::new(),
             scopes: ROOT_SCOPE,
             slots: FxHashMap::default(),
+            rank: 0,
             done: FxHashMap::default(),
             vars: FxHashMap::default(),
             import_free: FxHashMap::default(),
@@ -45,6 +60,7 @@ impl Renderer {
 
     /// `ty` of the arena given to [`Renderer::new`].
     pub fn render(&mut self, arena: &SArena, ty: SRef) -> TyRef {
+        self.rank = 0;
         self.copy(arena, ROOT_SCOPE, ty)
     }
 
@@ -53,30 +69,37 @@ impl Renderer {
         self.target
     }
 
-    /// Memoized only without `Import`s under it: each occurrence of one is
-    /// its own scope, so shared nodes holding one are copied per occurrence.
+    /// Without `Import`s under it, a copy is the same at any rank.
     fn copy(&mut self, arena: &SArena, scope: u32, ty: SRef) -> TyRef {
-        let key = (scope, node_key(arena, ty));
-        if let Some(&done) = self.done.get(&key) {
+        let before = self.rank;
+        let rank = match self.import_free(arena, ty) {
+            true => 0,
+            false => before,
+        };
+        let key = (scope, node_key(arena, ty), rank);
+        if let Some(&(done, taken)) = self.done.get(&key) {
+            self.rank += taken;
             return done;
         }
         let copy = crate::stack::with_stack(|| self.copy_node(arena, scope, ty));
-        if self.import_free(arena, ty) {
-            self.done.insert(key, copy);
-        }
+        self.done.insert(key, (copy, self.rank - before));
         copy
     }
 
     fn scope(&mut self, parent: u32, slot: u32) -> u32 {
-        let fresh = self.scopes + 1;
-        if slot != OWN_SLOT {
-            if let Some(&scope) = self.slots.get(&(parent, slot)) {
-                return scope;
+        let slot = match slot {
+            OWN_SLOT => {
+                self.rank += 1;
+                Slot::Own(self.rank)
             }
-            self.slots.insert((parent, slot), fresh);
+            shared => Slot::Shared(shared),
+        };
+        let fresh = self.scopes + 1;
+        let scope = *self.slots.entry((parent, slot)).or_insert(fresh);
+        if scope == fresh {
+            self.scopes = fresh;
         }
-        self.scopes = fresh;
-        fresh
+        scope
     }
 
     fn import_free(&mut self, arena: &SArena, ty: SRef) -> bool {
@@ -237,6 +260,30 @@ mod tests {
         };
         assert_eq!(shown(0), "[a -> a] -> a -> a");
         assert_eq!(shown(OWN_SLOT), "[a -> a] -> b -> b");
+    }
+
+    /// Roots alike share their copies of an import.
+    #[test]
+    fn shares_copies_across_roots() {
+        let mut arena = SArena::new();
+        let int = arena.intern(SNode::Primitive(PrimitiveTy::Int));
+        let id = arena.intern(SNode::Import(id_lambda(), OWN_SLOT));
+        let first = arena.intern(SNode::Lambda {
+            param: int,
+            body: id,
+        });
+        let second = arena.intern(SNode::List(id));
+
+        let mut renderer = super::Renderer::new(&arena);
+        renderer.render(&arena, first);
+        renderer.render(&arena, second);
+        let len = renderer.finish().len();
+
+        let mut alone = super::Renderer::new(&arena);
+        alone.render(&arena, first);
+        // `first` and `[ id ]` hold one copy of `id`: the list is all
+        // `second` adds.
+        assert_eq!(len, alone.finish().len() + 1);
     }
 
     /// An inlined `Import` keeps the precedence of its node.
