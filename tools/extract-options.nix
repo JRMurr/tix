@@ -21,15 +21,23 @@ let
   # We pattern-match on this name to produce a JSON-friendly representation.
   # Some types wrap inner types (listOf, attrsOf, nullOr, etc.) that we recurse
   # into. Unknown types fall through to `{ type = "anything"; }`.
+  #
+  # `functor.name` is tried first: it survives renames such as
+  # `strMatching "..." // { name = "kernelParam"; }` and names the base of
+  # `addCheck`-derived types (`ints.u16` is an `int`).
 
   extractType = depth: optType:
     let
-      name = optType.name or "";
+      byFunctor = extractNamed depth (optType.functor.name or "") optType;
     in
+    if byFunctor.type != "anything" then byFunctor
+    else extractNamed depth (optType.name or "") optType;
 
+  extractNamed = depth: name: optType:
     # --- Primitive types (extracted regardless of depth) ---
     if name == "str" || name == "separatedString" || name == "lines"
-            || name == "commas" || name == "envVar" || name == "nonEmptyStr" then
+            || name == "commas" || name == "envVar" || name == "nonEmptyStr"
+            || name == "singleLineStr" || name == "strMatching" then
       { type = "primitive"; value = "string"; }
 
     else if name == "int" || name == "ints.signed" || name == "ints.unsigned"
@@ -38,7 +46,7 @@ let
             || name == "ints.u32" || name == "port" then
       { type = "primitive"; value = "int"; }
 
-    else if name == "bool" then
+    else if name == "bool" || name == "boolByOr" then
       { type = "primitive"; value = "bool"; }
 
     else if name == "float" then

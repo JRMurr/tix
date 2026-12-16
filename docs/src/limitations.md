@@ -20,7 +20,7 @@ If no `with` scope has the field, a `MissingField` error is reported.
 
 Only string literals have [literal types](./type-system.md#literal-types); `1` and `true` are `int` and `bool`. Inferred types display literals as `string`, and discriminated unions don't narrow by field (`if shape.type == "circle"` narrows nothing, since narrowing only applies to local names).
 
-Enum option types in generated NixOS stubs are still `string`.
+Enum option types in generated NixOS stubs are still `string`. Option types the generator doesn't recognize (custom `mkOptionType`s, untyped options) are `any`.
 
 ### Dynamic field access
 

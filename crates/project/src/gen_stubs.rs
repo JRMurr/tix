@@ -307,7 +307,7 @@ fn type_to_tix_prec(ty: &NixosTypeInfo, ctx: Prec) -> String {
             }
         }
 
-        NixosTypeInfo::Anything => "{ ... }".to_string(),
+        NixosTypeInfo::Anything => "any".to_string(),
     }
 }
 
@@ -1862,9 +1862,11 @@ mod tests {
         assert_eq!(type_to_tix(&NixosTypeInfo::Package), "Derivation");
     }
 
+    /// Unknown types (and untyped placeholders of removed options) may be
+    /// anything, not just attrsets.
     #[test]
     fn tix_anything() {
-        assert_eq!(type_to_tix(&NixosTypeInfo::Anything), "{ ... }");
+        assert_eq!(type_to_tix(&NixosTypeInfo::Anything), "any");
     }
 
     /// NixOS format types (pkgs.formats.json/yaml/toml) produce oneOf unions
