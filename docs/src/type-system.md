@@ -365,9 +365,21 @@ merged = base // override;
 | `path` | `string` | `path` |
 | `string` | `path` | `string` |
 
-Other arithmetic operators (`-`, `*`, `/`) work on `int` and `float`.
+A record with `outPath` (a derivation, a flake input) counts as a `string` on the left of `+`. Other arithmetic operators (`-`, `*`, `/`) work on `int` and `float`.
 
-When tix can see the concrete types of the operands, it resolves the overload immediately. When the types are still polymorphic (e.g. in a generic function), resolution is deferred until more information is available.
+Comparisons (`<`, `<=`, `>`, `>=`) take two numbers (`int` and `float` mix), two strings, two paths or two lists, compared elementwise.
+
+An operand that can be one of several types, such as an `if`/`else`, is checked for each: `c: (if c then 1 else 2.0) + 1` is `bool -> int | float`, and an invalid member is an error. `//` treats a union of records the same way.
+
+When the types are still polymorphic (e.g. in a generic function), resolution waits until they are known. A `+` whose operands never become known shows as `Add(a, b)`; it resolves wherever the function is used, in other files too:
+
+```nix
+add = a: b: a + b;   # add :: a -> b -> Add(a, b)
+add 1 2              # int
+add "x" "y"          # string
+```
+
+`Add(a, b)` can be written in annotations. A `+` with a number operand shows as `number`, and `-`, `*`, `/` always do.
 
 ## Let polymorphism
 

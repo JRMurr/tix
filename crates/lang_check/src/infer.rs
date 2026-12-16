@@ -33,7 +33,7 @@ use crate::collect::{canonicalize_standalone_shared, Collector};
 use crate::diagnostic;
 use crate::diagnostic::TixDiagnostic;
 use crate::infer_expr::{
-    BinConstraint, PendingHasField, PendingMerge, PendingOverload, PendingWithFallback,
+    BinConstraint, DeferredOp, PendingHasField, PendingMerge, PendingOverload, PendingWithFallback,
 };
 use crate::storage::{InstanceVars, TypeEntry};
 use lang_ast::nameres::{DependentGroup, GroupedDefs};
@@ -73,6 +73,36 @@ enum SharedOperand {
     Keep,
     /// Resolving it against a default alone would pin the shared variable.
     Skip,
+}
+
+/// The primitive an operator reads `ty` as: a record with `outPath` or
+/// `__toString` is a string to `+`.
+fn operator_prim(op: lang_ast::OverloadBinOp, ty: &Ty<TyId>) -> Option<PrimitiveTy> {
+    match ty {
+        Ty::Primitive(prim) => Some(*prim),
+        Ty::AttrSet(attr) if op == lang_ast::OverloadBinOp::Add && attr.is_coercible() => {
+            Some(PrimitiveTy::String)
+        }
+        _ => None,
+    }
+}
+
+/// What a value compared with `member` must be: a number, string or path.
+fn compare_kind(member: &Ty<TyId>) -> Option<PrimitiveTy> {
+    match member {
+        Ty::Primitive(prim) if prim.is_number() => Some(PrimitiveTy::Number),
+        Ty::Primitive(prim @ (PrimitiveTy::String | PrimitiveTy::Path)) => Some(*prim),
+        _ => None,
+    }
+}
+
+/// Whether `<` orders the two: numbers, or two strings or two paths.
+fn comparable(l: PrimitiveTy, r: PrimitiveTy) -> bool {
+    match (l, r) {
+        _ if l.is_number() && r.is_number() => true,
+        (PrimitiveTy::String, PrimitiveTy::String) | (PrimitiveTy::Path, PrimitiveTy::Path) => true,
+        _ => false,
+    }
 }
 
 /// Read current process RSS from /proc/self/statm (Linux). Returns MB, or 0
@@ -426,6 +456,13 @@ impl CheckCtx<'_> {
                 .any(|&(original, copied)| original == copied && self.types.is_var(original));
                 if shared && on_shared == SharedOperand::Skip {
                     continue;
+                }
+                if let DeferredOp::Arith(op) = ov.op {
+                    let op_result = (op, constraint.lhs, constraint.rhs);
+                    self.types
+                        .storage
+                        .op_results
+                        .insert(constraint.ret, op_result);
                 }
                 copies.push(PendingOverload {
                     op: ov.op,
@@ -1326,6 +1363,8 @@ impl CheckCtx<'_> {
                 }
             }
 
+            // Resolving can defer more (list elements compared).
+            remaining.append(&mut self.deferred.active);
             self.deferred.active = remaining;
 
             if !made_progress {
@@ -1341,33 +1380,37 @@ impl CheckCtx<'_> {
         ov: &PendingOverload,
     ) -> Result<OverloadProgress, InferenceError> {
         let c = &ov.constraint;
-        let spec = crate::operators::overload_spec(ov.op);
-        // resolve_operand_concrete looks through Inter wrappers (so narrowed
-        // types like Inter(α, Int) are visible as Int), transparent Named
-        // layers, and Frozen imports.
-        let lhs_concrete = self.resolve_operand_concrete(c.lhs);
-        let rhs_concrete = self.resolve_operand_concrete(c.rhs);
+        let DeferredOp::Arith(op) = ov.op else {
+            return self.try_resolve_compare(c);
+        };
+        let spec = crate::operators::overload_spec(op);
+        let lhs = self.operand_members(c.lhs, Self::resolve_operand_concrete);
+        let rhs = self.operand_members(c.rhs, Self::resolve_operand_concrete);
 
-        // ---- Phase 1: Full Resolution — both operands concrete ----
-
-        if let (Some(lhs_ty), Some(rhs_ty)) = (&lhs_concrete, &rhs_concrete) {
-            let (Ty::Primitive(l), Ty::Primitive(r)) = (lhs_ty, rhs_ty) else {
-                return Err(InferenceError::InvalidBinOp(Box::new((
-                    ov.op,
-                    lhs_ty.clone(),
-                    rhs_ty.clone(),
-                ))));
-            };
-            let ret_prim = (spec.full_resolve)(l, r).ok_or_else(|| {
-                InferenceError::InvalidBinOp(Box::new((ov.op, lhs_ty.clone(), rhs_ty.clone())))
-            })?;
-
-            let ret_id = self.alloc_prim(ret_prim);
-            self.constrain(ret_id, c.ret)?;
-            self.constrain(c.ret, ret_id)?;
+        // ---- Phase 1: Full Resolution — both operands known ----
+        //
+        // Every pair of members has a result: an `if` of an `int` and a
+        // `float` gives both.
+        if !lhs.is_empty() && !rhs.is_empty() {
+            let mut results = Vec::new();
+            for l in &lhs {
+                for r in &rhs {
+                    let invalid =
+                        || InferenceError::InvalidBinOp(Box::new((op, l.clone(), r.clone())));
+                    let (Some(lp), Some(rp)) = (operator_prim(op, l), operator_prim(op, r)) else {
+                        return Err(invalid());
+                    };
+                    let result = (spec.full_resolve)(&lp, &rp).ok_or_else(invalid)?;
+                    if !results.contains(&result) {
+                        results.push(result);
+                    }
+                }
+            }
+            let results: Vec<TyId> = results.into_iter().map(|p| self.alloc_prim(p)).collect();
+            self.types.storage.op_results.remove(&c.ret);
+            self.constrain_results(&results, c.ret)?;
             return Ok(OverloadProgress::FullyResolved);
         }
-
         // ---- Phase 2: Partial Resolution — at least one operand unknown ----
         //
         // Track the constrain_cache size so we can detect whether partial
@@ -1381,20 +1424,21 @@ impl CheckCtx<'_> {
         // When one operand is a known numeric type, bound the unknown side and
         // result by Number. This gives e.g. `add 1` → `number -> number`
         // instead of `a -> b`.
-        let lhs_numeric = lhs_concrete
-            .as_ref()
-            .is_some_and(|t| matches!(t, Ty::Primitive(p) if p.is_number()));
-        let rhs_numeric = rhs_concrete
-            .as_ref()
-            .is_some_and(|t| matches!(t, Ty::Primitive(p) if p.is_number()));
+        let numeric = |members: &[Ty<TyId>]| {
+            !members.is_empty()
+                && members
+                    .iter()
+                    .all(|t| matches!(t, Ty::Primitive(p) if p.is_number()))
+        };
+        let (lhs_numeric, rhs_numeric) = (numeric(&lhs), numeric(&rhs));
 
         if lhs_numeric || rhs_numeric {
             let number = self.alloc_prim(PrimitiveTy::Number);
             // Only constrain the unknown side — the known side is already concrete.
-            if lhs_numeric && rhs_concrete.is_none() {
+            if lhs_numeric {
                 self.constrain(c.rhs, number)?;
             }
-            if rhs_numeric && lhs_concrete.is_none() {
+            if rhs_numeric {
                 self.constrain(c.lhs, number)?;
             }
             // Result bounded above by Number. We only add upper bound (not lower)
@@ -1406,8 +1450,12 @@ impl CheckCtx<'_> {
         //
         // Use the spec's early_ret_from_lhs to check if the lhs type alone
         // determines the return type (e.g. string + _ → string, path + _ → path).
-        if let Some(Ty::Primitive(lhs_prim)) = &lhs_concrete {
-            if let Some(ret_prim) = (spec.early_ret_from_lhs)(lhs_prim) {
+        let early: Vec<Option<PrimitiveTy>> = lhs
+            .iter()
+            .map(|l| operator_prim(op, l).and_then(|p| (spec.early_ret_from_lhs)(&p)))
+            .collect();
+        if let Some(&Some(ret_prim)) = early.first() {
+            if early.iter().all(|&ret| ret == Some(ret_prim)) {
                 let ret_id = self.alloc_prim(ret_prim);
                 self.constrain(ret_id, c.ret)?;
                 self.constrain(c.ret, ret_id)?;
@@ -1422,6 +1470,59 @@ impl CheckCtx<'_> {
             Ok(OverloadProgress::PartialProgress)
         } else {
             Ok(OverloadProgress::NoProgress)
+        }
+    }
+
+    /// Check `lhs < rhs`: every pair of members of one kind (lists
+    /// elementwise). With one side known, the other is of its kind.
+    fn try_resolve_compare(
+        &mut self,
+        c: &BinConstraint,
+    ) -> Result<OverloadProgress, InferenceError> {
+        let lhs = self.operand_members(c.lhs, Self::resolve_operand_concrete);
+        let rhs = self.operand_members(c.rhs, Self::resolve_operand_concrete);
+        if !lhs.is_empty() && !rhs.is_empty() {
+            for l in &lhs {
+                for r in &rhs {
+                    self.compare_pair(l, r, c.at_expr)?;
+                }
+            }
+            return Ok(OverloadProgress::FullyResolved);
+        }
+
+        let cache_size_before = self.types.constrain_cache.len();
+        for (known, other) in [(&lhs, c.rhs), (&rhs, c.lhs)] {
+            let mut kinds: Vec<PrimitiveTy> = known.iter().filter_map(compare_kind).collect();
+            kinds.dedup();
+            if let [kind] = kinds[..] {
+                let kind = self.alloc_prim(kind);
+                self.constrain(other, kind)?;
+            }
+        }
+        match self.types.constrain_cache.len() > cache_size_before {
+            true => Ok(OverloadProgress::PartialProgress),
+            false => Ok(OverloadProgress::NoProgress),
+        }
+    }
+
+    /// Check one pair of compared members. Lists compare elementwise.
+    fn compare_pair(
+        &mut self,
+        l: &Ty<TyId>,
+        r: &Ty<TyId>,
+        at_expr: lang_ast::ExprId,
+    ) -> Result<(), InferenceError> {
+        if let (Ty::List(l_elem), Ty::List(r_elem)) = (l, r) {
+            let (l_elem, r_elem) = (*l_elem, *r_elem);
+            self.defer_compare_at(l_elem, r_elem, at_expr);
+            return Ok(());
+        }
+        match (l, r) {
+            (Ty::Primitive(lp), Ty::Primitive(rp)) if comparable(*lp, *rp) => Ok(()),
+            _ => Err(InferenceError::TypeMismatch(Box::new((
+                l.clone(),
+                r.clone(),
+            )))),
         }
     }
 
@@ -1577,7 +1678,7 @@ impl CheckCtx<'_> {
     /// Resolve an operand for overload/merge resolution: look through Inter
     /// wrappers for a concrete type, unwrap transparent Named layers, and
     /// intern Frozen imports so the caller's match sees the real constructor.
-    fn resolve_operand_concrete(&mut self, id: TyId) -> Option<Ty<TyId>> {
+    pub(crate) fn resolve_operand_concrete(&mut self, id: TyId) -> Option<Ty<TyId>> {
         if let Some(prim) = self.types.narrowed_prim(id) {
             return Some(Ty::Primitive(prim));
         }
@@ -1670,26 +1771,87 @@ impl CheckCtx<'_> {
     fn try_resolve_merge(&mut self, mg: &PendingMerge) -> Result<bool, InferenceError> {
         // See resolve_operand_concrete: Inter, Named, and Frozen wrappers
         // are all looked through before the AttrSet match below.
-        let lhs_unwrapped = self.merge_operand(mg.lhs);
-        let rhs_unwrapped = self.merge_operand(mg.rhs);
-
-        match (lhs_unwrapped, rhs_unwrapped) {
-            (Some(Ty::AttrSet(lhs_attr)), Some(Ty::AttrSet(rhs_attr))) => {
-                let merged = lhs_attr.merge(rhs_attr);
-                let merged_id = self.alloc_concrete(Ty::AttrSet(merged));
-                self.constrain(merged_id, mg.ret)?;
-                self.constrain(mg.ret, merged_id)?;
-                Ok(true)
-            }
-            // One of several types (an imported union), like a var with
-            // several lower bounds: unresolved.
-            (Some(Ty::Union(..)), _) | (_, Some(Ty::Union(..))) => Ok(false),
-            (Some(lhs), Some(rhs)) => Err(InferenceError::InvalidAttrMerge(Box::new((
-                lhs.clone(),
-                rhs.clone(),
-            )))),
-            _ => Ok(false),
+        let lhs = self.operand_members(mg.lhs, Self::merge_operand);
+        let rhs = self.operand_members(mg.rhs, Self::merge_operand);
+        if lhs.is_empty() || rhs.is_empty() {
+            return Ok(false);
         }
+
+        // Every pair of members merges: an `if` of two records gives both.
+        let mut results = Vec::new();
+        for l in &lhs {
+            for r in &rhs {
+                let (Ty::AttrSet(l_attr), Ty::AttrSet(r_attr)) = (l, r) else {
+                    return Err(InferenceError::InvalidAttrMerge(Box::new((
+                        l.clone(),
+                        r.clone(),
+                    ))));
+                };
+                let merged = l_attr.clone().merge(r_attr.clone());
+                results.push(self.alloc_concrete(Ty::AttrSet(merged)));
+            }
+        }
+        self.constrain_results(&results, mg.ret)?;
+        Ok(true)
+    }
+
+    /// An operator's `results` flow into `ret`; one result is `ret` exactly.
+    fn constrain_results(&mut self, results: &[TyId], ret: TyId) -> Result<(), InferenceError> {
+        if let [result] = results {
+            self.constrain(*result, ret)?;
+            return self.constrain(ret, *result);
+        }
+        for &result in results {
+            self.constrain(result, ret)?;
+        }
+        Ok(())
+    }
+
+    /// The concrete types an operand may be: its lower bounds through
+    /// variables, unions, aliases and imports, without duplicates. Other
+    /// wrappers (narrowings, mapped records) are read whole by `whole`.
+    pub(crate) fn operand_members(
+        &mut self,
+        id: TyId,
+        whole: fn(&mut Self, TyId) -> Option<Ty<TyId>>,
+    ) -> Vec<Ty<TyId>> {
+        let mut members = Vec::new();
+        let mut stack = vec![id];
+        let mut visited = FxHashSet::default();
+        while let Some(ty) = stack.pop() {
+            if !visited.insert(ty) {
+                continue;
+            }
+            let member = match self.types.storage.get(ty) {
+                crate::storage::TypeEntry::Variable(var) => {
+                    stack.extend(var.lower_bounds.iter().rev());
+                    continue;
+                }
+                crate::storage::TypeEntry::Concrete(entry) => match entry {
+                    Ty::Union(a, b) => {
+                        stack.extend([*b, *a]);
+                        continue;
+                    }
+                    Ty::Named(_, inner) => {
+                        stack.push(*inner);
+                        continue;
+                    }
+                    Ty::Frozen(frozen) => {
+                        let frozen = frozen.clone();
+                        stack.push(self.materialize(&frozen));
+                        continue;
+                    }
+                    Ty::Inter(..) | Ty::Map { .. } | Ty::KeyOp(_) => whole(self, ty),
+                    entry => Some(entry.clone().demote_lit()),
+                },
+            };
+            if let Some(member) = member {
+                if !members.contains(&member) {
+                    members.push(member);
+                }
+            }
+        }
+        members
     }
 
     /// Compact the bounds graph for an SCC group's type slots.

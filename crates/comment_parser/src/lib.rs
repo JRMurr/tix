@@ -19,7 +19,7 @@ use std::sync::Arc;
 pub const SKIP_STUB_DIRS: &[&str] = &["contexts", "generated"];
 
 use derive_more::Debug;
-use lang_ty::{AttrSetTy, KeyOp, MapMods, PrimitiveTy};
+use lang_ty::{AttrSetTy, KeyOp, MapMods, OpTy, PrimitiveTy};
 
 use pest_derive::Parser;
 use smol_str::SmolStr;
@@ -334,6 +334,9 @@ pub enum ParsedTy {
     /// `Pick`/`Omit` is a type here, a literal key set once interned.
     #[debug("{_0:?}")]
     KeyOp(KeyOp<ParsedTyRef, ParsedTyRef>),
+    /// `Add(A, B)`.
+    #[debug("{_0:?}")]
+    Op(OpTy<ParsedTyRef>),
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
@@ -373,6 +376,7 @@ impl ParsedTy {
                     arg.0.visit(visit);
                 }
             }
+            ParsedTy::Op(op) => op.args.iter().for_each(|arg| arg.0.visit(visit)),
             ParsedTy::AttrSet(attr) => {
                 for val in attr.fields.values() {
                     val.0.visit(visit);
@@ -465,6 +469,7 @@ impl ParsedTy {
                     keys.0.collect_free_vars(set);
                 }
             }
+            ParsedTy::Op(op) => op.args.iter().for_each(|arg| arg.0.collect_free_vars(set)),
         }
     }
 
@@ -564,6 +569,9 @@ impl ParsedTy {
                 let rename = |arg: &ParsedTyRef| ParsedTyRef::from(arg.0.rename_generics(suffix));
                 ParsedTy::KeyOp(op.map_both(rename, rename))
             }
+            ParsedTy::Op(op) => {
+                ParsedTy::Op(op.map(|arg| ParsedTyRef::from(arg.0.rename_generics(suffix))))
+            }
         }
     }
 
@@ -600,6 +608,7 @@ impl ParsedTy {
             ParsedTy::App { args, .. } => args.iter().any(|arg| arg.0.contains_union()),
             // `Pick`/`Omit` keys are a set of names, not a value type.
             ParsedTy::KeyOp(op) => op.args().any(|arg| arg.0.contains_union()),
+            ParsedTy::Op(op) => op.args.iter().any(|arg| arg.0.contains_union()),
         }
     }
 

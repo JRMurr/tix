@@ -1,12 +1,12 @@
 af7ef534618658ac  ascii-table.nix.json
 be806f981651eded  basic.nix.json
-5c68aa4bfeebd97c  basic_let.nix.json
+e9e6c0eef948210f  basic_let.nix.json
 485c0ec0db099bec  hasattr_narrowing.nix.json
 cbc6ee1607ad0315  ignore.nix.json
 246d1ad98c775ccd  import/barrel.nix.json
 ea0f279cfb50d08e  import/default.nix.json
 64ab20a7798dd76e  import/lib.nix.json
-aeacb8fdf5114a49  import/main.nix.json
+2bf63ae1add66119  import/main.nix.json
 783fa995ed56aa86  import/other.nix.json
 d73f153f86c4ca28  inherit_from.nix.json
 270fedea940a3245  jump.nix.json
@@ -36,7 +36,7 @@ ce38e86412e05d9e  regress/bwrap_false_positive/network.nix.json
 ca07cf6bff2e0218  regress/null_tostring_call.nix.json
 1a189687b988d2ef  regress/null_tostring_lib.nix.json
 4a57b55476b2fcf7  row_poly.nix.json
-7d9ec77a263f4dfb  row_poly_deeper.nix.json
+4cef2f07e9096693  row_poly_deeper.nix.json
 edaa860db094c9b2  scratch.nix.json
 e92a0ffb3c77208c  shell_scripts.nix.json
 8a2027e58e8c3607  simple.nix.json

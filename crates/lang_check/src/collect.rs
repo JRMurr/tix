@@ -220,6 +220,58 @@ impl<'a> Canonicalizer<'a> {
         }
     }
 
+    /// A primitive upper bound of variable `id`.
+    fn prim_bound(&self, id: TyId) -> Option<PrimitiveTy> {
+        let var = self.table.get_var(id)?;
+        var.upper_bounds
+            .iter()
+            .find_map(|&b| match self.table.get(b) {
+                TypeEntry::Concrete(Ty::Primitive(prim)) => Some(*prim),
+                _ => None,
+            })
+    }
+
+    /// The primitive an arithmetic operand is known to be, for a display.
+    fn prim_hint(&self, id: TyId) -> Option<PrimitiveTy> {
+        match self.table.get(id) {
+            TypeEntry::Concrete(Ty::Primitive(prim)) => return Some(*prim),
+            TypeEntry::Concrete(Ty::StrLit(_)) => return Some(PrimitiveTy::String),
+            TypeEntry::Concrete(_) => return None,
+            TypeEntry::Variable(_) => {}
+        }
+        if let Some(&(op, ..)) = self.table.op_results.get(&id) {
+            if op != lang_ast::OverloadBinOp::Add {
+                return Some(PrimitiveTy::Number);
+            }
+        }
+        self.prim_bound(id)
+    }
+
+    /// `Add(a, b)` for the result of unresolved arithmetic `a + b`.
+    fn op_result(&mut self, ret: TyId) -> Option<SNode> {
+        let &(op, lhs, rhs) = self.table.op_results.get(&ret)?;
+        if self.mode == CanonMode::Display {
+            // What the result is known to be, if anything: `number` for
+            // `- * /` and `+` with a number, a string or path lhs's kind.
+            if op != lang_ast::OverloadBinOp::Add || self.prim_bound(ret).is_some() {
+                return None;
+            }
+            match (self.prim_hint(lhs), self.prim_hint(rhs)) {
+                (Some(l @ (PrimitiveTy::String | PrimitiveTy::Path)), _) => {
+                    return Some(SNode::Primitive(l));
+                }
+                (Some(p), _) | (_, Some(p)) if p.is_number() => {
+                    return Some(SNode::Primitive(PrimitiveTy::Number));
+                }
+                _ => {}
+            }
+        }
+        let lhs = self.canonicalize_child(lhs, Positive);
+        let rhs = self.canonicalize_child(rhs, Positive);
+        let kind = crate::operators::op_kind(op);
+        Some(SNode::Op(lang_ty::OpTy::new(kind, lhs, rhs)))
+    }
+
     /// A member of a narrowing intersection `α ∧ T`. At positive polarity, a
     /// var with no lower bounds would drop out as a bare var; its upper
     /// bounds (what it must be) say more: `(string | null) ∧ ¬null` reads
@@ -697,6 +749,16 @@ impl<'a> Canonicalizer<'a> {
                 .entry(rep_id)
                 .and_modify(|bits| *bits = bits.add(polarity))
                 .or_insert_with(|| PolarityBits::default().add(polarity));
+
+            if polarity == Positive {
+                // The result itself, or the expression slot it is equal to.
+                let result = std::iter::once(ty_id)
+                    .chain(v.lower_bounds.iter().copied())
+                    .find(|id| self.table.op_results.contains_key(id));
+                if let Some(op) = result.and_then(|result| self.op_result(result)) {
+                    return op;
+                }
+            }
 
             let is_cooccurring = self.cooccurring.contains(&rep_id);
 

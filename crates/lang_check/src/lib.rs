@@ -46,6 +46,9 @@ mod alias_app_tests;
 mod narrow_tests;
 
 #[cfg(test)]
+mod operator_tests;
+
+#[cfg(test)]
 mod stress_programs;
 
 #[cfg(test)]
@@ -167,6 +170,9 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
 
     match arena.get(ty_ref) {
         OutputTy::Primitive(p) => ParsedTy::Primitive(*p),
+        OutputTy::Op(op) => {
+            ParsedTy::Op(op.map(|&arg| ParsedTyRef::from(output_ty_to_parsed_ty(arena, arg))))
+        }
         OutputTy::StrLit(text) => ParsedTy::StrLit(text.clone()),
         OutputTy::TyVar(n) => {
             // Map variable index to a letter name: 0→"a", 1→"b", ...

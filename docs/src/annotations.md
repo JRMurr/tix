@@ -117,6 +117,7 @@ Casing matters: lowercase names like `a` and `b` are generic type variables (imp
 | `Pick(R, K)` | `R`'s fields named in `K`, a union of literals (`"a" \| "b"`) or a param of the enclosing alias (`type Only(r, k) = Pick(r, k);`) |
 | `Omit(R, K)` | `R`'s fields not named in `K` |
 | `Record(K, T)` | A field of type `T` for each key in `K`; `{ _: T }` if `K` is `string` |
+| `Add(A, B)` | Type of `a + b` for `a: A`, `b: B`, resolved once both are known |
 
 Precedence (low to high): `->` then `|` then `&` then `~` then atoms. Use parens to override.
 

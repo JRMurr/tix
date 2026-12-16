@@ -94,6 +94,9 @@ pub struct TypeStorage {
     /// slot and body slot as distinct free vars, severing caller-side
     /// polymorphism across file boundaries.
     pub(crate) equiv_pairs: Vec<(TyId, TyId)>,
+    /// The arithmetic a variable is the result of, while unresolved:
+    /// exported as an operator type (`Add(a, b)`).
+    pub(crate) op_results: rustc_hash::FxHashMap<TyId, (lang_ast::OverloadBinOp, TyId, TyId)>,
     /// Concrete types allocated while inferring a default value (`{ x ? d }`
     /// or `s.a or d`). A default is a value the code falls back to, not a
     /// declared type, so canonicalization's Negative empty-fallback skips
@@ -125,6 +128,7 @@ impl TypeStorage {
             entries: Vec::new(),
             current_level: 0,
             equiv_pairs: Vec::new(),
+            op_results: Default::default(),
             default_values: FxHashSet::default(),
             value_lits: FxHashSet::default(),
             own_upper: FxHashMap::default(),
@@ -138,6 +142,7 @@ impl TypeStorage {
             entries: Vec::with_capacity(cap),
             current_level: 0,
             equiv_pairs: Vec::new(),
+            op_results: Default::default(),
             default_values: FxHashSet::default(),
             value_lits: FxHashSet::default(),
             own_upper: FxHashMap::default(),

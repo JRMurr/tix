@@ -132,6 +132,18 @@ impl<'a, 'c> Writer<'a, 'c> {
                 }
                 self.push(")");
             }
+            OutputTy::Op(op) => {
+                let keyword = op.kind.keyword();
+                if self.at_depth_limit(depth) {
+                    self.push(&format!("{keyword}(...)"));
+                    return;
+                }
+                self.push(&format!("{keyword}("));
+                self.write(op.args[0], depth + 1);
+                self.push(", ");
+                self.write(op.args[1], depth + 1);
+                self.push(")");
+            }
             OutputTy::KeyOp(op) => {
                 let keyword = op.keyword();
                 if self.at_depth_limit(depth) {

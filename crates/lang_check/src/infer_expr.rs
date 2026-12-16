@@ -1090,32 +1090,41 @@ impl CheckCtx<'_> {
         self.alloc_concrete(Ty::Lambda { param, body })
     }
 
-    /// Constrain the operands of `<`, `<=`, `>`, `>=` to the same type.
-    ///
-    /// A narrowed operand `α ∧ T` only reads `α`: comparing it must not make
-    /// the other operand a lower bound of `α`, or that type leaks into every
-    /// use of the variable. So the other operand is checked against `T` alone.
-    fn constrain_ordered(&mut self, lhs: TyId, rhs: TyId) -> Result<(), LocatedError> {
-        let lhs_sink = self.narrowed_sink(lhs);
-        let rhs_sink = self.narrowed_sink(rhs);
-        if lhs_sink == lhs && rhs_sink == rhs {
-            return self.constrain_equal(lhs, rhs);
-        }
-
-        self.constrain_at(lhs, rhs_sink)?;
-        self.constrain_at(rhs, lhs_sink)
+    /// `ret` is `lhs op rhs`, resolved once the operands' types are known.
+    pub(crate) fn defer_arith(&mut self, op: OverloadBinOp, lhs: TyId, rhs: TyId, ret: TyId) {
+        self.types.storage.op_results.insert(ret, (op, lhs, rhs));
+        self.deferred
+            .active
+            .push(super::PendingConstraint::Overload(PendingOverload {
+                op: DeferredOp::Arith(op),
+                constraint: BinConstraint {
+                    lhs,
+                    rhs,
+                    ret,
+                    at_expr: self.current_expr,
+                },
+            }));
     }
 
-    /// The narrowing `T` of a narrowed reference `α ∧ T`, else `ty` itself.
-    fn narrowed_sink(&self, ty: TyId) -> TyId {
-        if !self.narrow_overrides.values().any(|&o| o == ty) {
-            return ty;
-        }
+    /// `lhs < rhs`, checked once both operands' types are known.
+    fn defer_compare(&mut self, lhs: TyId, rhs: TyId) {
+        self.defer_compare_at(lhs, rhs, self.current_expr);
+    }
 
-        match self.decompose_narrow_inter(ty) {
-            (_, Some(narrowing)) => narrowing,
-            (base, None) => base,
-        }
+    /// `lhs < rhs` at `at_expr`, checked once both operands' types are known.
+    pub(crate) fn defer_compare_at(&mut self, lhs: TyId, rhs: TyId, at_expr: ExprId) {
+        let ret = self.alloc_prim(PrimitiveTy::Bool);
+        self.deferred
+            .active
+            .push(super::PendingConstraint::Overload(PendingOverload {
+                op: DeferredOp::Compare,
+                constraint: BinConstraint {
+                    lhs,
+                    rhs,
+                    ret,
+                    at_expr,
+                },
+            }));
     }
 
     /// Decompose a narrowing override `Inter(base, constraint)` into its parts.
@@ -1289,13 +1298,10 @@ impl CheckCtx<'_> {
 
     /// An operand's concrete type for eager overload resolution, through
     /// narrowings (`x ∧ (int ∨ string) ∧ ¬string` is an `int`).
-    fn operand_concrete(&mut self, ty: TyId) -> Option<Ty<TyId>> {
-        if let Some(prim) = self.types.narrowed_prim(ty) {
-            return Some(Ty::Primitive(prim));
-        }
-        self.types
-            .find_concrete_through_inter(ty)
-            .map(Ty::demote_lit)
+    fn single_operand(&mut self, ty: TyId) -> Option<Ty<TyId>> {
+        let members = self.operand_members(ty, Self::resolve_operand_concrete);
+        let [member] = <[_; 1]>::try_from(members).ok()?;
+        Some(member)
     }
 
     fn infer_bin_op(&mut self, lhs: ExprId, rhs: ExprId, op: &BinOP) -> Result<TyId, LocatedError> {
@@ -1324,8 +1330,10 @@ impl CheckCtx<'_> {
                 // entries from accumulating and being carried across SCC
                 // groups — the main cause of exponential blowup in files
                 // like generators.nix and fileset/internal.nix.
-                let lhs_concrete = self.operand_concrete(lhs_ty);
-                let rhs_concrete = self.operand_concrete(rhs_ty);
+                // An operand of several types (an `if`) waits for the
+                // group: its result is one per member.
+                let lhs_concrete = self.single_operand(lhs_ty);
+                let rhs_concrete = self.single_operand(rhs_ty);
 
                 if let (Some(Ty::Primitive(lhs_prim)), Some(Ty::Primitive(rhs_prim))) =
                     (&lhs_concrete, &rhs_concrete)
@@ -1354,17 +1362,7 @@ impl CheckCtx<'_> {
                 // Push the overload for deferred full resolution, which
                 // will pin to the precise type (int vs float) when both
                 // operands become concrete.
-                self.deferred
-                    .active
-                    .push(super::PendingConstraint::Overload(PendingOverload {
-                        op: *overload_op,
-                        constraint: BinConstraint {
-                            lhs: lhs_ty,
-                            rhs: rhs_ty,
-                            ret: ret_ty,
-                            at_expr: self.current_expr,
-                        },
-                    }));
+                self.defer_arith(*overload_op, lhs_ty, rhs_ty, ret_ty);
                 Ok(ret_ty)
             }
 
@@ -1385,7 +1383,7 @@ impl CheckCtx<'_> {
             // Ordering — runtime errors on cross-type comparisons, so
             // bidirectional constraints are correct.
             BinOP::Normal(NormalBinOp::Expr(_)) => {
-                self.constrain_ordered(lhs_ty, rhs_ty)?;
+                self.defer_compare(lhs_ty, rhs_ty);
                 Ok(self.alloc_prim(PrimitiveTy::Bool))
             }
 
@@ -1573,8 +1571,17 @@ pub struct BinConstraint {
 
 #[derive(Debug, Clone)]
 pub struct PendingOverload {
-    pub op: OverloadBinOp,
+    pub op: DeferredOp,
     pub constraint: BinConstraint,
+}
+
+/// An operator resolved once its operands' types are known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredOp {
+    /// `+ - * /`.
+    Arith(OverloadBinOp),
+    /// `< <= > >=`: operands of one kind (numbers, strings, paths, lists).
+    Compare,
 }
 
 /// A deferred attrset merge constraint (`//` operator).

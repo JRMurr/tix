@@ -424,8 +424,6 @@ test_case!(
         bool = true;
         null = null;
         float = 3.14;
-        # add remains polymorphic with unresolved overload — variables for a, b, result
-        add = a: b: a + b;
         lst = [(1) (2)];
     }
     ",
@@ -435,7 +433,6 @@ test_case!(
     "bool": (Bool),
     "null": (Null),
     "float": (Float),
-    "add": ((# 0) -> (# 1) -> (# 2)),
     "lst": [Int]
     }
 );
@@ -591,8 +588,8 @@ test_case!(
 // With subtyping, row polymorphism is replaced by width subtyping.
 // An open attrset pattern (`{ ..., ... }`) means the function accepts
 // records with at least the specified fields.
-// Ordering operators constrain both sides to the same type, so `arg.foo < 10`
-// forces foo to Int and `arg.bar < ./test.nix` forces bar to Path.
+// Ordering operators constrain one side to the other's kind, so `arg.foo < 10`
+// makes foo a number and `arg.bar < ./test.nix` makes bar a path.
 test_case!(
     row_poly,
     "
@@ -600,7 +597,7 @@ test_case!(
     ",
     (({
         "bar": (Path),
-        "foo": (Int)
+        "foo": (Number)
         ; ...
     }) -> Bool)
 );
@@ -1798,11 +1795,9 @@ fn inherit_from_many_fields_no_quadratic_blowup() {
 // ==============================================================================
 
 // Mixed arithmetic chain: `a * 2` constrains `a` to Number via `*`, then
-// `(a * 2) + a` defers the `+` overload. The param is Number but the result
-// of `+` is only bounded above by Number (not pinned), so it canonicalizes
-// to a free var with Number upper bound — which the positive-position heuristic
-// resolves to Number.
-test_case!(arithmetic_chain, "a: a * 2 + a", (Number -> (# 0)));
+// `(a * 2) + a` defers the `+` overload, whose number operand makes the
+// result a number.
+test_case!(arithmetic_chain, "a: a * 2 + a", (Number -> Number));
 
 // Negation of arithmetic result.
 test_case!(negate_arithmetic, "a: -(a * 2)", (Number -> Number));
@@ -2775,28 +2770,18 @@ mod import_tests {
             ("/main.nix", "(import /add.nix) 1 2"),
             ("/add.nix", "a: b: a - b"),
         ]);
-        // Subtraction (not overloaded like +) constrains operands to Number,
-        // so the exported type is `number -> number -> number`.
-        // Applying to two ints gives number (not pinned to int since the
-        // imported OutputTy loses deferred overload context).
-        assert_eq!(ty, expected_ty!(Number));
+        // The exported `-` resolves at the use: two ints give an int.
+        assert_eq!(ty, expected_ty!(Int));
     }
 
-    // Import with overloaded + produces unconstrained vars since deferred
-    // overloads don't survive the OutputTy boundary between files.
+    // An imported `+` is exported as `Add(a, b)` and resolves at the use.
     #[test]
-    fn import_overloaded_add_limitation() {
+    fn import_overloaded_add() {
         let ty = get_multifile_root(&[
             ("/main.nix", "(import /add.nix) 1 2"),
             ("/add.nix", "a: b: a + b"),
         ]);
-        // The + overload in add.nix can't be resolved without concrete types,
-        // and the deferred overload info is lost in the OutputTy export.
-        // The result is a free type variable.
-        assert!(
-            matches!(ty.output_ty(), OutputTy::TyVar(_)),
-            "overloaded + across files produces unconstrained var, got: {ty}"
-        );
+        assert_eq!(ty, expected_ty!(Int));
     }
 
     /// Verify that `ImportResolution.targets` maps Apply, fun (Reference), and
@@ -7930,11 +7915,11 @@ test_case!(
 );
 
 // A `?` guard only says the field exists: merging the narrowed operand keeps
-// the operand's field, not the guard's `⊤`.
+// the operand's field, not the guard's `⊤`. The `else` record is merged too.
 #[test]
 fn merge_narrowed_operand_keeps_field() {
     get_inferred_root(
-        r#"src: ({ a = 0; } // (if src ? outPath then src else { })).outPath + "/x""#,
+        r#"src: ({ a = 0; } // (if src ? outPath then src else { outPath = ""; })).outPath + "/x""#,
     );
 }
 

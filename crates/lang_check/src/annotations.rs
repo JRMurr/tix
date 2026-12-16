@@ -294,6 +294,16 @@ impl CheckCtx<'_> {
                     None => self.alloc_concrete(Ty::KeyOp(op)),
                 }
             }
+            // Resolved where the operands become known, like a local one.
+            SNode::Op(op) => {
+                let op = op.clone();
+                let [lhs, rhs] = op
+                    .map(|&arg| self.intern_output_ty_inner(part, arg, iv, level))
+                    .args;
+                let ret = self.types.storage.new_var_at(level);
+                self.defer_arith(crate::operators::ast_op(op.kind), lhs, rhs, ret);
+                ret
+            }
         };
 
         // Variables are kept by `vars`; primitives are shared already.
@@ -937,6 +947,15 @@ impl CheckCtx<'_> {
                     None => self.intern_parsed_ty(&mapper.0, substitutions, st, memo),
                 };
                 self.intern_map(src, mapper, *mods)
+            }
+            // Resolved where the operands become known, like `a + b`.
+            ParsedTy::Op(op) => {
+                let [lhs, rhs] = op
+                    .map(|arg| self.intern_parsed_ty(&arg.0, substitutions, st, memo))
+                    .args;
+                let ret = self.new_var();
+                self.defer_arith(crate::operators::ast_op(op.kind), lhs, rhs, ret);
+                ret
             }
             ParsedTy::KeyOp(op) => {
                 let mut go = |arg: &comment_parser::ParsedTyRef| {

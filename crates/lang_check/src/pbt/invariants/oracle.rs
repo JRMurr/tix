@@ -292,7 +292,8 @@ fn inhabits(arena: &TypeArena, ty: TyRef, value: &Value) -> bool {
         | OutputTy::Top
         | OutputTy::Rec(_)
         | OutputTy::Map { .. }
-        | OutputTy::KeyOp(_) => true,
+        | OutputTy::KeyOp(_)
+        | OutputTy::Op(_) => true,
         OutputTy::Bottom | OutputTy::Lambda { .. } => false,
         OutputTy::Named(_, inner) => inhabits(arena, *inner, value),
         OutputTy::Pred(_) => value.is_boolean(),

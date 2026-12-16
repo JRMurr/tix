@@ -388,6 +388,7 @@ fn walk_parsed(
             go(&body.0);
         }
         ParsedTy::KeyOp(op) => op.args().chain(op.key_set()).for_each(|arg| go(&arg.0)),
+        ParsedTy::Op(op) => op.args.iter().for_each(|arg| go(&arg.0)),
         ParsedTy::AttrSet(attr) => {
             attr.fields.values().for_each(|field| go(&field.0));
             if let Some(dyn_ty) = &attr.dyn_ty {

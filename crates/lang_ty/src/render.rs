@@ -161,6 +161,10 @@ impl Renderer {
                 OutputTy::Intersection(members.iter().map(|&m| child(self, m)).collect())
             }
             SNode::KeyOp(op) => OutputTy::KeyOp(op.map(|&arg| child(self, arg))),
+            SNode::Op(op) => match crate::op::display_prim(arena, op) {
+                Some(prim) => OutputTy::Primitive(prim),
+                None => OutputTy::Op(op.map(|&arg| child(self, arg))),
+            },
         };
         self.target.intern(node)
     }

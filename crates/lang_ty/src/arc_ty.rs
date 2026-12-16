@@ -86,6 +86,10 @@ pub enum OutputTy {
     #[debug("{_0:?}")]
     KeyOp(crate::KeyOp<TyRef>),
 
+    /// Arithmetic whose operands are not known: `Add(a, b)`.
+    #[debug("{_0:?}")]
+    Op(crate::OpTy<TyRef>),
+
     /// Back-edge of a recursive alias: the nearest enclosing `Named` of
     /// this name. Displayed as the name.
     #[debug("Rec({_0:?})")]
@@ -260,6 +264,7 @@ impl crate::arena::TyNode for OutputTy {
                 members.iter().try_for_each(|&m| f(m))
             }
             OutputTy::KeyOp(op) => op.args().try_for_each(|&arg| f(arg)),
+            OutputTy::Op(op) => op.args.iter().try_for_each(|&arg| f(arg)),
         }
     }
 
@@ -287,6 +292,7 @@ impl crate::arena::TyNode for OutputTy {
                 members.iter_mut().for_each(f)
             }
             OutputTy::KeyOp(op) => op.args_mut().for_each(f),
+            OutputTy::Op(op) => op.args.iter_mut().for_each(f),
         }
     }
 

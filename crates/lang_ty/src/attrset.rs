@@ -156,6 +156,13 @@ impl<RefType> AttrSetTy<RefType> {
         self.optional_fields().contains(key)
     }
 
+    /// Whether Nix coerces it to a string: it has `outPath` or `__toString`.
+    pub fn is_coercible(&self) -> bool {
+        ["outPath", "__toString"]
+            .iter()
+            .any(|field| self.fields.contains_key(*field))
+    }
+
     /// The default value type of field `key` (`{ key ? d }`).
     pub fn default_of(&self, key: &str) -> Option<&RefType> {
         self.extras.defaults()?.get(key)

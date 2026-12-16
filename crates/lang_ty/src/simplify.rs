@@ -212,6 +212,12 @@ impl Analysis {
                 self.visit(arena, *src, positive);
                 self.visit(arena, *mapper, positive);
             }
+            // Results grow with the operands.
+            SNode::Op(op) => {
+                for &arg in &op.args {
+                    self.visit(arena, arg, positive);
+                }
+            }
             // `Record`'s keys are invariant: both polarities.
             SNode::KeyOp(op) => {
                 let invariant_keys = matches!(op, KeyOp::Record { .. });
@@ -543,6 +549,11 @@ fn apply_simplification_uncached(
             let op =
                 op.map(|&arg| apply_simplification(arena, arg, substitution, removable, cache));
             arena.intern(SNode::KeyOp(op))
+        }
+        SNode::Op(op) => {
+            let op =
+                op.map(|&arg| apply_simplification(arena, arg, substitution, removable, cache));
+            arena.intern(SNode::Op(op))
         }
     })
 }

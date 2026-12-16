@@ -364,3 +364,27 @@ fn nested_rec_set_stays_polymorphic_through_import() {
     );
     assert_eq!(project.signature(MAIN), "bool");
 }
+
+/// An imported `+` resolves at each use.
+#[test]
+fn imported_add_resolves_per_use() {
+    let out = check_with_lib("a: b: a + b", "let add = import ./lib.nix; in add 1 2");
+    assert_eq!(out.root, "int");
+    let out = check_with_lib("a: b: a + b", r#"(import ./lib.nix) "a" "b""#);
+    assert_eq!(out.root, "string");
+}
+
+/// An imported `*` on a defaulted field: the importer passing an `int`
+/// function must not see `number`.
+#[test]
+fn imported_mul_on_default_is_int() {
+    let lib = "{ f }: { lvl ? 0 }: f (lvl * 2)";
+    let main = indoc! {"
+        let
+          /** type: f :: int -> string */
+          f = throw \"f\";
+        in (import ./lib.nix { inherit f; }) { }
+    "};
+    let out = check_with_lib(lib, main);
+    assert!(out.errors.is_empty(), "errors {:?}", out.errors);
+}

@@ -670,6 +670,7 @@ impl TypeAliasRegistry {
             ParsedTy::Union(members) | ParsedTy::Intersection(members) => all(&mut members.iter()),
             ParsedTy::App { head, args } => all(&mut std::iter::once(head).chain(args)),
             ParsedTy::KeyOp(op) => all(&mut op.args().chain(op.key_set())),
+            ParsedTy::Op(op) => all(&mut op.args.iter()),
         }
     }
 
@@ -1263,6 +1264,11 @@ fn collect_references_inner(ty: &ParsedTy, depth: usize, refs: &mut Vec<(SmolStr
             collect_references_inner(&src.0, depth, refs);
             collect_references_inner(&mapper.0, depth, refs);
         }
+        ParsedTy::Op(op) => {
+            for arg in &op.args {
+                collect_references_inner(&arg.0, depth, refs);
+            }
+        }
         ParsedTy::Abs { body, .. } => collect_references_inner(&body.0, depth, refs),
         ParsedTy::App { head, args } => {
             collect_references_inner(&head.0, depth, refs);
@@ -1490,6 +1496,10 @@ fn parsed_ty_to_snode_inner(
                 arena.intern(arg)
             }))
         }
+        ParsedTy::Op(op) => SNode::Op(op.map(|arg| {
+            let arg = recurse!(&arg.0);
+            arena.intern(arg)
+        })),
         ParsedTy::Top => SNode::Top,
         ParsedTy::Bottom => SNode::Bottom,
         // Type-level operators are not resolvable at the ParsedTy→SNode level

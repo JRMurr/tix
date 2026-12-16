@@ -78,6 +78,10 @@ pub enum SNode {
     #[debug("{_0:?}")]
     KeyOp(KeyOp<SRef>),
 
+    /// Arithmetic whose operands were unknown where it was generalized.
+    #[debug("{_0:?}")]
+    Op(crate::OpTy<SRef>),
+
     /// Back-edge of a recursive alias: the nearest enclosing `Named` of
     /// this name.
     #[debug("Rec({_0:?})")]
@@ -123,6 +127,7 @@ impl TyNode for SNode {
                 members.iter().try_for_each(|&m| f(m))
             }
             SNode::KeyOp(op) => op.args().try_for_each(|&arg| f(arg)),
+            SNode::Op(op) => op.args.iter().try_for_each(|&arg| f(arg)),
         }
     }
 
@@ -149,6 +154,7 @@ impl TyNode for SNode {
             SNode::AttrSet(attr) => attr.for_each_child_mut(&mut |child| f(child)),
             SNode::Union(members) | SNode::Intersection(members) => members.iter_mut().for_each(f),
             SNode::KeyOp(op) => op.args_mut().for_each(f),
+            SNode::Op(op) => op.args.iter_mut().for_each(f),
         }
     }
 
@@ -246,6 +252,7 @@ impl SArena {
                 SNode::Intersection(members.iter().map(|&m| child(m)).collect())
             }
             OutputTy::KeyOp(op) => SNode::KeyOp(op.map(|&arg| child(arg))),
+            OutputTy::Op(op) => SNode::Op(op.map(|&arg| child(arg))),
         };
         let lifted = self.intern(node);
         done.insert(ty, lifted);
@@ -680,6 +687,7 @@ fn fingerprint(arena: &SArena, ty: SRef, memo: &mut FxHashMap<NodeKey<SNode>, u1
         SNode::Union(members) | SNode::Intersection(members) => hasher.add(members.len()),
         SNode::Map { mods, .. } => hasher.add(mods),
         SNode::KeyOp(op) => hasher.add(op.key_set()),
+        SNode::Op(op) => hasher.add(op.kind),
         SNode::Import(target, slot) => {
             // A canonical scheme's node indices are canonical too.
             if target.scheme.is_canonical() {
@@ -1141,6 +1149,7 @@ fn node_label(node: &SNode) -> u64 {
             op.keyword().hash(&mut hasher);
             op.key_set().hash(&mut hasher);
         }
+        SNode::Op(op) => op.kind.hash(&mut hasher),
         _ => {}
     }
     hasher.finish()
@@ -1180,6 +1189,11 @@ fn edges(node: &SNode) -> Vec<(u64, SRef)> {
         }
         SNode::KeyOp(op) => {
             for (i, &arg) in op.args().enumerate() {
+                edges.push((label(&|h| i.hash(h)), arg));
+            }
+        }
+        SNode::Op(op) => {
+            for (i, &arg) in op.args.iter().enumerate() {
                 edges.push((label(&|h| i.hash(h)), arg));
             }
         }
