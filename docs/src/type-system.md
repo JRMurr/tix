@@ -211,6 +211,7 @@ Tix infers a predicate type when the whole body is a test on the parameter:
   isCommand = v: builtins.isAttrs v && v ? _nargs;   # … -> _ is { _nargs: any, ... }
   notNull   = v: v != null;                          # a -> a is ~null
   isScalar  = v: builtins.isInt v || builtins.isString v;  # a -> a is int | string
+  hasConfig = p: p.config != null;                   # … -> _ is { config: ~null, ... }
   isShort   = v: builtins.isString v && builtins.stringLength v < 8;  # … -> bool
 }
 ```
@@ -222,7 +223,7 @@ in result: if tree.isCommand result then result._nargs else null
 # then-branch: result has field `_nargs`
 ```
 
-`isShort` is not a predicate: its second conjunct is not a test tix recognizes, so `false` would not mean "not a string". Only exact bodies are inferred — built from `is*` builtins, `x ? field`, `x == null`, calls to other predicates, and `&&`, `||`, `!`.
+`isShort` is not a predicate: its second conjunct is not a test tix recognizes, so `false` would not mean "not a string". Only exact bodies are inferred — built from `is*` builtins, `x ? field`, `x == null`, a test on a field (`x.f != null`), calls to other predicates, and `&&`, `||`, `!`.
 
 The `is*` builtins have predicate types themselves (`builtins.isString :: a -> a is string`), so a renamed one (`check = builtins.isString`) still narrows.
 

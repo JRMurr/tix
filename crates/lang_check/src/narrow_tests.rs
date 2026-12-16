@@ -300,3 +300,19 @@ fn filter_by_builtin_predicate() {
 fn filter_by_plain_function_keeps_elements() {
     assert_root("builtins.filter (x: x > 1) [ 1 2 ]", "[int]");
 }
+
+#[test]
+fn filter_by_field_test_narrows_field() {
+    assert_checks(indoc! {r#"
+        let ps = [ { config = null; } { config = "a"; } ];
+        in builtins.concatStringsSep "\n" (map (p: p.config) (builtins.filter (p: p.config != null) ps))
+    "#});
+}
+
+#[test]
+fn field_test_is_a_record_predicate() {
+    assert_root(
+        "p: p.config != null",
+        "{ config: a, ... } -> _ is { config: ~null, ... }",
+    );
+}

@@ -708,19 +708,42 @@ pub fn predicate_shape(
 ///
 /// Exact means the else-branch is the negation of the then-branch
 /// (`IsType`/`IsNotType`, `HasField`/`NotHasField`, `IsList`/`IsNotList`).
+/// A test on a field (`v.f != null`) is a record test: it holds exactly for
+/// `{ f: ~null, ... }`, and any other value gives `false` or throws.
 fn exact_test(info: &NarrowInfo, param: NameId) -> Option<PredShape> {
+    fn fact_on(
+        bindings: &[NarrowBinding],
+        param: NameId,
+    ) -> Option<(&[SmolStr], &NarrowPredicate)> {
+        match bindings {
+            [binding] if binding.name == param => Some((&binding.path, &binding.predicate)),
+            _ => None,
+        }
+    }
+
+    let (path, holds) = fact_on(&info.then_branch, param)?;
+    let (else_path, fails) = fact_on(&info.else_branch, param)?;
+    if path != else_path {
+        return None;
+    }
+
+    let shape = exact_pair(holds.clone(), fails.clone())?;
+    if path.is_empty() {
+        return Some(shape);
+    }
+
+    let field = path.iter().rev().fold(holds.clone(), |inner, key| {
+        NarrowPredicate::Field(key.clone(), Box::new(inner))
+    });
+    Some(PredShape::Test(field))
+}
+
+/// The test whose then-facts are `holds` and else-facts exactly `fails`.
+fn exact_pair(holds: NarrowPredicate, fails: NarrowPredicate) -> Option<PredShape> {
     use NarrowPredicate::*;
 
-    let predicate_on_param = |bindings: &[NarrowBinding]| match bindings {
-        [binding] if binding.name == param && binding.path.is_empty() => {
-            Some(binding.predicate.clone())
-        }
-        _ => None,
-    };
     let test = |predicate| PredShape::Test(predicate);
-
-    let holds = predicate_on_param(&info.then_branch)?;
-    match (holds, predicate_on_param(&info.else_branch)?) {
+    match (holds, fails) {
         (IsType(a), IsNotType(b)) if a == b => Some(test(IsType(a))),
         (IsAttrSet, IsNotAttrSet) => Some(test(IsAttrSet)),
         (IsList, IsNotList) => Some(test(IsList)),
