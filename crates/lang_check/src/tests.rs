@@ -11768,6 +11768,16 @@ fn check_with_shipped_lib(body: &str) -> Result<InferenceResult, Box<TixDiagnost
     check_str_with_aliases(&src, &registry).1
 }
 
+/// `lib.filter` with a predicate narrows the elements.
+#[test]
+fn shipped_filter_narrows_by_predicate() {
+    check_with_shipped_lib(indoc! {r#"
+        let deps = [ { name = "a"; } { name = "b"; rename = "c"; } ];
+        in map (d: d.rename) (lib.filter (d: d ? "rename") deps)
+    "#})
+    .expect("filtered deps have `rename`");
+}
+
 /// Each `pipe` stage may change the type.
 #[test]
 fn shipped_pipe_stages_change_type() {

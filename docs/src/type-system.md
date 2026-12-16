@@ -249,6 +249,15 @@ What each branch gets:
 - **then**: the argument is narrowed to `T`.
 - **else**: `T` is excluded (`a is string` excludes `string`; `a is { f: any, ... }` excludes values with `f`).
 
+A parameter can take a predicate whose `T` is a type variable, which then stands for what the argument asserts (`any` for a plain `a -> bool`). `builtins.filter` and `lib.filter` use this to narrow the elements they keep:
+
+```nix
+builtins.filter :: (a -> a is t) -> [a] -> [a & t]
+
+map (d: d.rename) (lib.filter (d: d ? rename) deps)       # each d has `rename`
+lib.concatStrings (builtins.filter (s: s != null) parts)  # no null left
+```
+
 ### Conditional library functions
 
 Several nixpkgs `lib` functions take a boolean guard as their first argument and only evaluate the second argument when the guard is true. Tix recognizes these and applies narrowing to the guarded argument:
@@ -415,7 +424,7 @@ Tix knows the types of ~75 Nix builtins, declared in [`builtins.tix`](https://gi
 
 ```
 builtins.map       :: (a -> b) -> [a] -> [b]
-builtins.filter    :: (a -> bool) -> [a] -> [a]
+builtins.filter    :: (a -> a is t) -> [a] -> [a & t]
 builtins.head      :: [a] -> a
 builtins.attrNames :: (r & { ... }) -> [Keys(r)]
 builtins.length    :: [a] -> int

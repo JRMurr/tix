@@ -20,7 +20,7 @@ val length :: [a] -> int;
 val elemAt :: [a] -> int -> a;
 val elem :: a -> [a] -> bool;
 val map :: (a -> b) -> [a] -> [b];
-val filter :: (a -> bool) -> [a] -> [a];
+val filter :: (a -> a is t) -> [a] -> [a & t];
 val foldl' :: (a -> b -> a) -> a -> [b] -> a;
 val genList :: (int -> a) -> int -> [a];
 val concatLists :: [[a]] -> [a];

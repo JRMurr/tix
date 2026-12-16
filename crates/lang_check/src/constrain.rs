@@ -98,6 +98,7 @@ impl CheckCtx<'_> {
         // trusted, never checked. Demoting here also keeps `Pred` out of
         // variable bounds, so it cannot leak into the return type of a
         // lambda whose argument it does not describe (`x: isCommand y`).
+        self.bind_pred_var(sub, sup)?;
         let sub = self.demote_pred(sub);
         let sup = self.demote_pred(sup);
 
@@ -196,6 +197,35 @@ impl CheckCtx<'_> {
             self.diags.missing_fields.insert((sup, field.clone()));
         }
         result
+    }
+
+    /// `sub <: t is v` for a variable `v` (`filter :: (a -> a is t) -> …`):
+    /// `v` is what `sub` asserts, `⊤` if it asserts nothing. A predicate
+    /// with a declared type stays trusted, unchecked.
+    fn bind_pred_var(&mut self, sub: TyId, sup: TyId) -> Result<(), InferenceError> {
+        let Some(asserted) = self.pred_of(sup) else {
+            return Ok(());
+        };
+        if !self.types.is_var(asserted) {
+            return Ok(());
+        }
+
+        let fact = match self.pred_of(sub) {
+            Some(fact) => fact,
+            None => self.types.alloc_concrete(Ty::Top),
+        };
+        self.constrain(fact, asserted)
+    }
+
+    /// `T` if `ty` is `Pred(T)`.
+    fn pred_of(&self, ty: TyId) -> Option<TyId> {
+        if self.types.is_var(ty) {
+            return None;
+        }
+        match self.types.concrete_ref(ty) {
+            Ty::Pred(asserted) => Some(*asserted),
+            _ => None,
+        }
     }
 
     /// `bool` if `ty` is a predicate type, `ty` otherwise.

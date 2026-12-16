@@ -524,7 +524,7 @@ module lib {
     ## Return a list consisting of the elements of list for which the function
     ## f returns true.
     @source nixpkgs:lib/lists.nix:25:5
-    val filter :: (a -> bool) -> [a] -> [a];
+    val filter :: (a -> a is t) -> [a] -> [a & t];
     ## Find the first element in the list matching the specified predicate or
     ## return default if no such element exists.
     @source nixpkgs:lib/lists.nix:650:5
@@ -1728,7 +1728,7 @@ module lib {
   val evalModules :: { ... } -> { ... };
   val extendDerivation :: bool -> Any -> Derivation -> Derivation;
   val fileContents :: (path | string) -> string;
-  val filter :: (a -> bool) -> [a] -> [a];
+  val filter :: (a -> a is t) -> [a] -> [a & t];
   val filterAttrs :: (string -> a -> bool) -> (r & { _: a, ... }) -> Partial(r);
   val filterAttrsRecursive :: (string -> Any -> bool) -> { ... } -> { ... };
   val findFirst :: (a -> bool) -> b -> [a] -> (a | b);

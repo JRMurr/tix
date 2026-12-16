@@ -270,3 +270,33 @@ fn narrowed_let_keeps_param_flowing_in() {
         "bool -> (null | { foo: a, ... }) -> a | int",
     );
 }
+
+// ==============================================================================
+// Higher-order predicates
+// ==============================================================================
+
+#[test]
+fn filter_not_null_drops_null() {
+    assert_checks(indoc! {r#"
+        let f = s: if s == "" then null else { name = s; };
+        in map (d: d.name) (builtins.filter (x: x != null) (map f [ "a" "" ]))
+    "#});
+}
+
+#[test]
+fn filter_has_field_narrows_elements() {
+    assert_checks(indoc! {r#"
+        let deps = [ { name = "a"; } { name = "b"; rename = "c"; } ];
+        in map (d: d.rename) (builtins.filter (d: d ? rename) deps)
+    "#});
+}
+
+#[test]
+fn filter_by_builtin_predicate() {
+    assert_root(r#"builtins.filter builtins.isString [ 1 "a" ]"#, "[string]");
+}
+
+#[test]
+fn filter_by_plain_function_keeps_elements() {
+    assert_root("builtins.filter (x: x > 1) [ 1 2 ]", "[int]");
+}

@@ -61,7 +61,7 @@ PREDICATE_MODULES = [None, "attrsets", "filesystem", "lists", "strings", "trivia
 MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     # lists builtins
     ("lists", "map"): "(a -> b) -> [a] -> [b]",
-    ("lists", "filter"): "(a -> bool) -> [a] -> [a]",
+    ("lists", "filter"): "(a -> a is t) -> [a] -> [a & t]",
     ("lists", "head"): "[a] -> a",
     ("lists", "tail"): "[a] -> [a]",
     ("lists", "length"): "[a] -> int",
@@ -99,7 +99,7 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     ("strings", "replaceStrings"): "[string] -> [string] -> string -> string",
     # Top-level re-exports of the above
     (None, "map"): "(a -> b) -> [a] -> [b]",
-    (None, "filter"): "(a -> bool) -> [a] -> [a]",
+    (None, "filter"): "(a -> a is t) -> [a] -> [a & t]",
     (None, "head"): "[a] -> a",
     (None, "tail"): "[a] -> [a]",
     (None, "length"): "[a] -> int",
