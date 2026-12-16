@@ -165,6 +165,9 @@ In this list `x` is a name or a field path (`x.a.b`).
 - `assert cond; body` — narrows in the body
 - `cond1 && cond2` — both narrowings apply in the then-branch
 - `cond1 || cond2` — both narrowings apply in the else-branch
+- `cond || throw "…"` (or `abort`) — narrows like `cond`
+- `cond1 -> cond2` — in the else-branch `cond1` holds and `cond2` fails
+- `ok`, a `let` binding of a condition (`ok = x != null;`) — narrows like the condition
 - `pred x` where `pred = v: cond` is a `let` or `rec` binding in the same file — narrows as `cond` with `v` replaced by `x` (up to 3 nested predicates)
 - `pred x` where `pred` has a [predicate type](#predicate-types) `a -> a is T` — from another file, an attrset field (`lib.isCommand x`), a stub, or an annotation
 

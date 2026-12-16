@@ -365,6 +365,10 @@ impl CheckCtx<'_> {
                     BinOP::Normal(NormalBinOp::Bool(BoolBinOp::Or)) => {
                         self.infer_bool_short_circuit(lhs, rhs, false)
                     }
+                    // `a -> b`: b only evaluates when a is true.
+                    BinOP::Normal(NormalBinOp::Bool(BoolBinOp::Implication)) => {
+                        self.infer_bool_short_circuit(lhs, rhs, true)
+                    }
                     _ => self.infer_bin_op(lhs, rhs, op),
                 }
             }

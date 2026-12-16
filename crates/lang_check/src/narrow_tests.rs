@@ -186,6 +186,36 @@ fn string_tag_in_list_elements() {
 // ==============================================================================
 
 #[test]
+fn implication_narrows_rhs() {
+    assert_checks("let f = x: x != null -> x.a == 1; in f null");
+}
+
+#[test]
+fn or_throw_narrows_assert() {
+    assert_checks(
+        r#"let f = x: assert x != null || throw "no"; builtins.stringLength x; in f null"#,
+    );
+}
+
+#[test]
+fn let_bound_condition_narrows() {
+    assert_checks(
+        "let f = x: let isEmpty = x == null; in if isEmpty then 0 else x.base; in f null",
+    );
+}
+
+#[test]
+fn inherited_predicate_alias_narrows() {
+    assert_checks(indoc! {"
+        { lib }:
+        let
+          inherit (lib) isString;
+          f = value: if isString value then builtins.stringLength value else 0;
+        in f null
+    "});
+}
+
+#[test]
 fn field_guard_survives_and_not_nesting() {
     assert_checks(indoc! {"
         let f = x: if !(x.a == null) && x.b != null then x.a.c + x.b.d else 0;

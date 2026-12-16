@@ -371,10 +371,38 @@ fn analyze_condition_inner(
             op: BinOP::Normal(NormalBinOp::Bool(crate::BoolBinOp::Or)),
         } => {
             let a = analyze(*lhs);
+            // `a || throw "…"` is true only where `a` is.
+            if diverges(module, name_res, binding_exprs, *rhs) {
+                return a;
+            }
             NarrowInfo {
                 then_branch: vec![], // can't determine which guard holds
                 else_branch: [a.else_branch, analyze(*rhs).else_branch].concat(),
             }
+        }
+
+        // ── a -> b — false only where a holds and b fails ───────────
+        Expr::BinOp {
+            lhs,
+            rhs,
+            op: BinOP::Normal(NormalBinOp::Bool(crate::BoolBinOp::Implication)),
+        } => NarrowInfo {
+            then_branch: vec![],
+            else_branch: [analyze(*lhs).then_branch, analyze(*rhs).else_branch].concat(),
+        },
+
+        // ── c, let-bound to a condition ─────────────────────────────
+        Expr::Reference(_) => {
+            if depth >= MAX_PREDICATE_INLINE_DEPTH {
+                return NarrowInfo::default();
+            }
+            let Some(ResolveResult::Definition(name)) = name_res.get(cond) else {
+                return NarrowInfo::default();
+            };
+            let Some(&value) = binding_exprs.get(name) else {
+                return NarrowInfo::default();
+            };
+            analyze_at(module, name_res, binding_exprs, value, depth + 1)
         }
 
         // ── is* builtins: isNull, isString, isInt, isAttrs, etc. ────
@@ -463,6 +491,15 @@ fn has_attr(module: &Mod, subject: &Subject, attrpath: &[ExprId]) -> NarrowInfo 
         then_branch,
         else_branch,
     }
+}
+
+/// `throw …` or `abort …`: never returns.
+fn diverges(module: &Mod, name_res: &NameRes, binding_exprs: &BindingExprs, expr: ExprId) -> bool {
+    let Expr::Apply { fun, .. } = &module[expr] else {
+        return false;
+    };
+    is_builtin_call(module, name_res, binding_exprs, *fun, "throw")
+        || is_builtin_call(module, name_res, binding_exprs, *fun, "abort")
 }
 
 /// `isCommand x` where `isCommand = v: <condition on v>` is a local binding:
@@ -980,7 +1017,8 @@ fn try_hasattr_builtin_call(
 /// This is the fallback for `lib.*.is*` patterns that can't be traced to a
 /// builtin — we rely on the naming convention instead. The bare-name and
 /// `builtins.*` paths are already handled by `is_builtin_call`, so this only
-/// fires for multi-segment Selects rooted on something other than `builtins`.
+/// fires for multi-segment Selects rooted on something other than `builtins`,
+/// or a same-named alias of one (`inherit (lib) isString`).
 fn try_select_chain_predicate(
     module: &Mod,
     name_res: &NameRes,
@@ -992,7 +1030,16 @@ fn try_select_chain_predicate(
         return None;
     }
 
-    let leaf_name = select_leaf(module, fun_expr)?;
+    let leaf_name = select_leaf(module, fun_expr).or_else(|| {
+        let Expr::Reference(alias) = &module[fun_expr] else {
+            return None;
+        };
+        let Some(ResolveResult::Definition(name)) = name_res.get(fun_expr) else {
+            return None;
+        };
+        let leaf = select_leaf(module, *binding_exprs.get(name)?)?;
+        (leaf == *alias).then_some(leaf)
+    })?;
 
     let subject = subject(module, name_res, arg_expr)?;
     Some((leaf_name, subject))
@@ -1517,6 +1564,40 @@ mod tests {
         let preds: Vec<_> = info.else_branch.iter().map(|b| &b.predicate).collect();
         assert!(preds.contains(&&NarrowPredicate::IsNotStrLit("m".into())));
         assert!(preds.contains(&&NarrowPredicate::HasField("t".into())));
+    }
+
+    #[test]
+    fn let_bound_condition_is_analyzed() {
+        let (info, module) = analyze("x: let ok = x != null; in if ok then x else x");
+        assert_binding(
+            &info.then_branch[0],
+            &module,
+            "x",
+            &NarrowPredicate::IsNotType(PrimitiveTy::Null),
+        );
+    }
+
+    #[test]
+    fn or_throw_keeps_then_facts() {
+        let (info, module) = analyze(r#"x: if x != null || throw "no" then x else x"#);
+        assert_binding(
+            &info.then_branch[0],
+            &module,
+            "x",
+            &NarrowPredicate::IsNotType(PrimitiveTy::Null),
+        );
+    }
+
+    #[test]
+    fn implication_fails_where_lhs_holds() {
+        let (info, module) = analyze("x: if x != null -> x.a == 1 then x else x");
+        assert!(info.then_branch.is_empty());
+        assert_binding(
+            &info.else_branch[0],
+            &module,
+            "x",
+            &NarrowPredicate::IsNotType(PrimitiveTy::Null),
+        );
     }
 
     // ==================================================================

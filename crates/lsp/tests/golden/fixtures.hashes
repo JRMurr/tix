@@ -26,7 +26,7 @@ a18b6fb6218f7553  nocheck.nix.json
 cba71fb435c98150  overload.nix.json
 1fa97dd0cbdbc6ee  rec.nix.json
 5d99ecb2c6c78cf0  rec_fun.nix.json
-74f612de1d329ae3  regress/bwrap_false_positive/bwrap.nix.json
+773f196d7383977e  regress/bwrap_false_positive/bwrap.nix.json
 ce38e86412e05d9e  regress/bwrap_false_positive/network.nix.json
 566ebfd9c06d2571  regress/narrow_null_guard.nix.json
 55716bd3cb10071e  regress/null_default_call.nix.json
