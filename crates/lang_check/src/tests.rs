@@ -701,6 +701,19 @@ error_case!(
     matches TixDiagnosticKind::TypeMismatch { .. }
 );
 
+// A union under `~` is an intersection of negations: the body is still checked.
+error_case!(
+    negated_union_annotation_checks_body,
+    "
+        let
+            /** type: f :: ~(int | null) -> int */
+            f = x: \"s\";
+        in
+        f
+    ",
+    matches TixDiagnosticKind::TypeMismatch { .. }
+);
+
 // ==============================================================================
 // Pattern field doc comment annotations
 // ==============================================================================
