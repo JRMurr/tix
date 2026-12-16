@@ -20,7 +20,8 @@
 // then relates it to record supertypes through `R`'s upper bound.
 
 use comment_parser::{ParsedTy, TypeVarValue};
-use lang_ty::{AttrSetTy, MapMods, OutputTy, PrimitiveTy, Ty, TyRef, TypeArena};
+use lang_ty::TyNode;
+use lang_ty::{AttrSetTy, MapMods, PrimitiveTy, SArena, SNode, SRef, Ty};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
@@ -96,7 +97,7 @@ impl CheckCtx<'_> {
             TypeEntry::Concrete(Ty::Frozen(frozen)) => {
                 let frozen = frozen.clone();
                 let root = frozen.ty.arena().unwrap_named(frozen.ty.node);
-                if !matches!(frozen.ty.arena().get(root), OutputTy::AttrSet(_)) {
+                if !matches!(frozen.ty.arena().get(root), SNode::AttrSet(_)) {
                     return None;
                 }
                 let materialized = self.materialize(&frozen);
@@ -411,11 +412,11 @@ fn walk_parsed(
 
 /// `TyVar`s of `scheme`'s node `ty` local to one of its mappers, cached in
 /// the scheme.
-pub(crate) fn output_mapper_locals(scheme: &lang_ty::Scheme, ty: TyRef) -> std::sync::Arc<[u32]> {
+pub(crate) fn output_mapper_locals(scheme: &lang_ty::Scheme, ty: SRef) -> std::sync::Arc<[u32]> {
     let arena = scheme.arena();
     // Cached either way: `ty` is a whole instance, walked per part.
     scheme.mapper_locals(ty, || {
-        if !arena.contains_map(ty) {
+        if !arena.any_imported_node(ty, &|node| matches!(node, SNode::Map { .. })) {
             return Vec::new();
         }
         let mut owners = FxHashMap::default();
@@ -426,19 +427,19 @@ pub(crate) fn output_mapper_locals(scheme: &lang_ty::Scheme, ty: TyRef) -> std::
 }
 
 fn walk_output(
-    arena: &TypeArena,
-    ty: TyRef,
-    owner: Owner<TyRef>,
-    owners: &mut FxHashMap<u32, Ownership<TyRef>>,
-    visited: &mut FxHashSet<(TyRef, Owner<TyRef>)>,
+    arena: &SArena,
+    ty: SRef,
+    owner: Owner<SRef>,
+    owners: &mut FxHashMap<u32, Ownership<SRef>>,
+    visited: &mut FxHashSet<(SRef, Owner<SRef>)>,
 ) {
     if !visited.insert((ty, owner)) {
         return;
     }
 
     match &arena[ty] {
-        OutputTy::TyVar(var) => record_owner(owners, *var, owner),
-        OutputTy::Map { src, mapper, .. } => {
+        SNode::TyVar(var) => record_owner(owners, *var, owner),
+        SNode::Map { src, mapper, .. } => {
             let (src, mapper) = (*src, *mapper);
             walk_output(arena, src, owner, owners, visited);
             walk_output(arena, mapper, Owner::Mapper(ty), owners, visited);
@@ -461,11 +462,11 @@ fn walk_output(
 /// records: each field `T[k := "name", a := field]`, optionality per `mods`.
 /// `None` otherwise.
 pub(crate) fn map_output_record(
-    arena: &mut TypeArena,
-    src: TyRef,
-    mapper: TyRef,
+    arena: &mut SArena,
+    src: SRef,
+    mapper: SRef,
     mods: MapMods,
-) -> Option<TyRef> {
+) -> Option<SRef> {
     let (key, value, body) = output_mapper_parts(arena, mapper)?;
     let mapper = OutputMapper {
         key,
@@ -479,13 +480,13 @@ pub(crate) fn map_output_record(
 /// A mapper `key -> value -> body` and its `mods`.
 #[derive(Clone, Copy)]
 struct OutputMapper {
-    key: TyRef,
-    value: TyRef,
-    body: TyRef,
+    key: SRef,
+    value: SRef,
+    body: SRef,
     mods: MapMods,
 }
 
-fn map_output_src(arena: &mut TypeArena, src: TyRef, mapper: OutputMapper) -> Option<TyRef> {
+fn map_output_src(arena: &mut SArena, src: SRef, mapper: OutputMapper) -> Option<SRef> {
     let OutputMapper {
         key,
         value,
@@ -494,18 +495,18 @@ fn map_output_src(arena: &mut TypeArena, src: TyRef, mapper: OutputMapper) -> Op
     } = mapper;
     let src = arena.unwrap_named(src);
     match arena.get(src).clone() {
-        OutputTy::AttrSet(attr) => {
+        SNode::AttrSet(attr) => {
             // `name` is `None` for the dyn field: `k := string`.
-            let apply = |arena: &mut TypeArena, name: Option<&SmolStr>, field: TyRef| {
+            let apply = |arena: &mut SArena, name: Option<&SmolStr>, field: SRef| {
                 let mut subst = FxHashMap::default();
-                if let OutputTy::TyVar(k) = arena[key] {
+                if let SNode::TyVar(k) = arena[key] {
                     let key_ty = match name {
-                        Some(name) => OutputTy::StrLit(name.clone()),
-                        None => OutputTy::Primitive(PrimitiveTy::String),
+                        Some(name) => SNode::StrLit(name.clone()),
+                        None => SNode::Primitive(PrimitiveTy::String),
                     };
                     subst.insert(k, arena.intern(key_ty));
                 }
-                if let OutputTy::TyVar(a) = arena[value] {
+                if let SNode::TyVar(a) = arena[value] {
                     subst.insert(a, field);
                 }
                 arena.substitute_vars(body, &subst)
@@ -516,29 +517,29 @@ fn map_output_src(arena: &mut TypeArena, src: TyRef, mapper: OutputMapper) -> Op
                 .map(|(name, &field)| (name.clone(), apply(arena, Some(name), field)))
                 .collect();
             let dyn_ty = attr.dyn_ty.map(|field| apply(arena, None, field));
-            Some(arena.intern(OutputTy::AttrSet(AttrSetTy {
+            Some(arena.intern(SNode::AttrSet(AttrSetTy {
                 fields,
                 dyn_ty,
                 open: attr.open,
                 extras: lang_ty::Extras::new(mods.optional_fields(&attr), Default::default()),
             })))
         }
-        OutputTy::Union(members) => {
+        SNode::Union(members) => {
             let mapped = members
                 .iter()
                 .map(|&member| map_output_src(arena, member, mapper))
                 .collect::<Option<Vec<_>>>()?;
-            Some(arena.intern(OutputTy::Union(mapped)))
+            Some(arena.intern(SNode::Union(mapped)))
         }
         _ => None,
     }
 }
 
-fn output_mapper_parts(arena: &TypeArena, mapper: TyRef) -> Option<(TyRef, TyRef, TyRef)> {
-    let OutputTy::Lambda { param: key, body } = arena[arena.unwrap_named(mapper)] else {
+fn output_mapper_parts(arena: &SArena, mapper: SRef) -> Option<(SRef, SRef, SRef)> {
+    let SNode::Lambda { param: key, body } = arena[arena.unwrap_named(mapper)] else {
         return None;
     };
-    let OutputTy::Lambda { param: value, body } = arena[arena.unwrap_named(body)] else {
+    let SNode::Lambda { param: value, body } = arena[arena.unwrap_named(body)] else {
         return None;
     };
     Some((key, value, body))
@@ -639,16 +640,16 @@ impl CheckCtx<'_> {
 mod tests {
     use std::sync::Arc;
 
-    use lang_ty::{OutputTy, OwnedTy, PrimitiveTy, Scheme, TypeArena};
+    use lang_ty::{Owned, PrimitiveTy, SArena, SNode, Scheme};
 
     /// Materializing walks an instance's whole type per part: a type
     /// without a `Map` must be walked once, not per part.
     #[test]
     fn map_free_locals_are_cached() {
-        let mut arena = TypeArena::new();
-        let int = arena.intern(OutputTy::Primitive(PrimitiveTy::Int));
-        let root = arena.intern(OutputTy::List(int));
-        let scheme = Scheme::wrap(OwnedTy::new(Arc::new(arena), root));
+        let mut arena = SArena::new();
+        let int = arena.intern(SNode::Primitive(PrimitiveTy::Int));
+        let root = arena.intern(SNode::List(int));
+        let scheme = Scheme::wrap(Owned::new(Arc::new(arena), root));
 
         assert!(super::output_mapper_locals(&scheme, root).is_empty());
         let cached = scheme.mapper_locals(root, || panic!("walked again"));

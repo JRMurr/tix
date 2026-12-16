@@ -9,7 +9,7 @@ Six crates under `crates/`, listed in pipeline order:
 | Crate | Role |
 |-------|------|
 | `lang_ast` | Parse Nix via rnix, lower to Tix AST, name resolution, SCC grouping |
-| `lang_ty` | Type representation: `Ty<R, VarType>` during inference, `OutputTy` for display |
+| `lang_ty` | Type representation: `Ty<R, VarType>` during inference, `SNode` for canonical types, `OutputTy` for display |
 | `comment_parser` | Parse type annotations from doc comments and `.tix` stub files |
 | `lang_check` | SimpleSub type inference engine — the core of the project |
 | `lsp` | LSP server: hover, completions, go-to-def, diagnostics, rename, etc. |
@@ -38,7 +38,7 @@ flowchart TD
         c. Per SCC: infer → constrain → extrude
         d. Infer root expression"]
         E --> F["⑤ Canonicalize
-        Ty‹TyId› → OutputTy (polarity-aware)"]
+        Ty‹TyId› → SNode (polarity-aware) → OutputTy"]
     end
 
     F --> G["⑥ Output
@@ -89,12 +89,12 @@ This is where SimpleSub runs. The main orchestrator (`CheckCtx::infer_prog_parti
 
 **Entry:** `Collector::finalize_inference()`
 
-Converts the internal bounds-based representation (`Ty<TyId>`) to a display-ready `OutputTy` tree. This is polarity-aware:
+Converts the internal bounds-based representation (`Ty<TyId>`) to a canonical `SNode` tree, where an imported type stays a reference (`Import`) to its scheme. This is polarity-aware:
 
 - **Positive positions** (outputs, covariant) — a variable expands to the union of its lower bounds. A variable bounded by `{int, string}` becomes `int | string`.
 - **Negative positions** (inputs, contravariant) — a variable expands to the intersection of its upper bounds.
 
-Negation types are normalized using Boolean algebra (De Morgan, double-negation elimination, contradiction/tautology detection). The result is an `InferenceResult` mapping every `NameId` and `ExprId` to its `OutputTy`.
+Negation types are normalized using Boolean algebra (De Morgan, double-negation elimination, contradiction/tautology detection). The file's signature stays in `SNode` form, as the scheme importers read. Every `NameId` and `ExprId` type is rendered (`lang_ty::Renderer`) to a display `OutputTy`, its imports copied in, for the `InferenceResult`.
 
 ### Phase 6: Output
 
@@ -106,7 +106,7 @@ When a file contains `import ./other.nix`, tix resolves it demand-driven:
 
 1. **Import table** — lowering records every literal import site (`import`, `builtins.import`, `callPackage`, annotation `import("..").T` and `typeof import(..)`); `lang_check::imports::import_table` resolves them to canonical paths (a directory means its `default.nix`). `tix check`, `tix inspect` and the LSP all consume this table. Dynamic imports (where the path is computed) remain unconstrained.
 2. **Demand-driven analysis** — when file A imports file B, B is inferred first (with cycle detection). In `tix check`, an `InferenceCoordinator` manages this and runs files in parallel via rayon; the LSP uses the salsa `file_signature` query instead (see [LSP architecture](#lsp-architecture)).
-3. **Type integration** — a file's exported type is a `Scheme` (`lang_ty/src/scheme.rs`): its root `OutputTy` with the per-node caches importers need (variable occurrences, mapper locals), compared by a 128-bit structural fingerprint. A recursive alias in it is kept as a back-edge (`Rec`) to the enclosing alias, which importers follow, so `pkgs.pkgs.hello` is still a `Derivation`. The importer wraps the scheme in a `Ty::Frozen` — a single TyId that lazily materializes parts on demand. When the importer accesses `lib.strings`, only that field's type is interned; the other 493 fields remain frozen. This prevents O(N) TyId allocations for large imports. Each import site, context arg and instantiation is an *instance*: all parts materialized from it (fields, a function's param and body) share its type variables, created only when a constraint reaches them. In the importer's types an import stays a reference (`Import`) to the imported type, with a *slot*: references with the same slot share the instance's variables. Parts holding variables the importer materialized are rebuilt, each such variable shown as what the importer bound it to. Exporting or displaying an import therefore costs the parts it materialized, not the size of the imported type. An import re-exported by the imported file is an `Import` inside it, with an instance of its own once materialized. Hover and signature help at a reference show the instance: `lib.id` applied to `1` shows `int -> int`. For `callPackage ./file.nix {}` patterns, tix recognizes the convention and peels the outer lambda layer.
+3. **Type integration** — a file's exported type is a `Scheme` (`lang_ty/src/scheme.rs`): its root `SNode` with the per-node caches importers need (variable occurrences, mapper locals), compared by a 128-bit structural fingerprint. A recursive alias in it is kept as a back-edge (`Rec`) to the enclosing alias, which importers follow, so `pkgs.pkgs.hello` is still a `Derivation`. The importer wraps the scheme in a `Ty::Frozen` — a single TyId that lazily materializes parts on demand. When the importer accesses `lib.strings`, only that field's type is interned; the other 493 fields remain frozen. This prevents O(N) TyId allocations for large imports. Each import site, context arg and instantiation is an *instance*: all parts materialized from it (fields, a function's param and body) share its type variables, created only when a constraint reaches them. In the importer's types an import stays a reference (`Import`) to the imported type, with a *slot*: references with the same slot share the instance's variables. Parts holding variables the importer materialized are rebuilt, each such variable shown as what the importer bound it to. Exporting an import therefore costs the parts it materialized, not the size of the imported type; displaying it copies in what the display reaches. An import re-exported by the imported file is an `Import` inside it, with an instance of its own once materialized. Hover and signature help at a reference show the instance: `lib.id` applied to `1` shows `int -> int`. For `callPackage ./file.nix {}` patterns, tix recognizes the convention and peels the outer lambda layer.
 
 In `tix check`, files outside the checked set (e.g. transitive nixpkgs imports) get `⊤` ([E013](./diagnostics/e013.md)) — inference stays local to the project boundary. The LSP infers any import target on disk.
 
@@ -155,7 +155,7 @@ For the full theory, see Parreaux's [The Simple Essence of Algebraic Subtyping](
 
 - **Bounds-based variables, not union-find**: type variables store upper/lower bounds; `constrain(sub, sup)` propagates bounds inline (no separate solve phase).
 - **Extrude replaces instantiate/generalize**: a reference copies the variables at or above the scheme's level to fresh variables at the current level, with both bound sets; the original is linked to each copy. Copies skip those links, so use sites don't feed each other.
-- **Two type representations**: `Ty<R, VarType>` during inference (includes `Neg`, `Inter`, `Union` for narrowing); `OutputTy` after canonicalization (has Union/Intersection/Neg).
+- **Three type representations**: `Ty<R, VarType>` during inference (includes `Neg`, `Inter`, `Union` for narrowing); `SNode` after canonicalization (has Union/Intersection/Neg, and `Import` for imported types), the form of exported schemes; `OutputTy` for display, rendered from `SNode` with imports inlined.
 - **Polarity-aware canonicalization**: positive positions expand to union of lower bounds; negative positions expand to intersection of upper bounds.
 - **SCC grouping**: mutually recursive bindings are grouped into strongly connected components and inferred together. Each SCC is fully inferred before moving to the next.
 - **Deferred overload resolution**: operators like `+` are resolved after the SCC group is fully inferred, when more type information is available.

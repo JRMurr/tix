@@ -886,14 +886,16 @@ fn run_verify_stubs(
     let mut mismatches = Vec::new();
 
     for (name, declared_ty, &(span_start, span_end)) in &val_decls {
-        let mut decl_arena = TypeArena::new();
-        let declared_output = parsed_ty_to_output_ty(declared_ty, &registry, &mut decl_arena, 0);
-        let declared_root = decl_arena.intern(declared_output);
+        let mut decl_nodes = lang_ty::SArena::new();
+        let declared = parsed_ty_to_snode(declared_ty, &registry, &mut decl_nodes, 0);
+        let declared = decl_nodes.intern(declared);
+        let declared = lang_ty::render(&decl_nodes, declared);
+        let (decl_arena, declared_root) = (&*declared.arena, declared.root);
         let mut diffs = Vec::new();
         compare_types(
             &inf_arena,
             root_ty,
-            &decl_arena,
+            decl_arena,
             declared_root,
             &format!("val {name}"),
             &mut diffs,
@@ -911,7 +913,7 @@ fn run_verify_stubs(
     Ok(mismatches)
 }
 
-use lang_check::aliases::parsed_ty_to_output_ty;
+use lang_check::aliases::parsed_ty_to_snode;
 
 /// Structural comparison of inferred vs declared types. Reports mismatches
 /// as human-readable strings. This is a best-effort check — it catches

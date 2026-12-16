@@ -37,15 +37,15 @@ mod project;
 
 use std::sync::Arc;
 
-use lang_ty::{OutputTy, OwnedTy, Scheme, TyRef, TypeArena};
+use lang_ty::{OutputTy, Owned, OwnedTy, SArena, SNode, Scheme, TyNode, TyRef, TypeArena};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::aliases::TypeAliasRegistry;
 use crate::{extract_file_signature, CheckBuilder};
 
-/// The exported type of a single-file program (what other files import).
+/// The exported type of a single-file program (what other files import),
+/// as displayed.
 fn signature_ty(src: &str) -> Option<OwnedTy> {
-    let entry = lang_ast::run_syntax_pipeline(src).module.entry_expr;
     let result = CheckBuilder::from_source(
         src,
         Arc::new(TypeAliasRegistry::default()),
@@ -53,10 +53,10 @@ fn signature_ty(src: &str) -> Option<OwnedTy> {
         Arc::default(),
     )
     .run();
-    extract_file_signature(&result, entry).map(|sig| sig.scheme.ty().clone())
+    extract_file_signature(&result).map(|sig| sig.scheme.ty().render())
 }
 
-/// Whether any node under `root` (inside `Import`s too) satisfies `pred`.
+/// Whether any node under `root` satisfies `pred`.
 fn any_node(arena: &TypeArena, root: TyRef, pred: &impl Fn(&TypeArena, &OutputTy) -> bool) -> bool {
     let mut seen = HashSet::default();
     let mut stack = vec![root];
@@ -65,11 +65,6 @@ fn any_node(arena: &TypeArena, root: TyRef, pred: &impl Fn(&TypeArena, &OutputTy
             continue;
         }
         let node = &arena[ty];
-        if let OutputTy::Import(target, _) = node {
-            if any_node(target.arena(), target.node, pred) {
-                return true;
-            }
-        }
         if pred(arena, node) {
             return true;
         }
@@ -103,9 +98,11 @@ fn has_shown_default(arena: &TypeArena, root: TyRef) -> bool {
     })
 }
 
-/// `ty` with every `Import` copied in.
-fn inline_imports(ty: &OwnedTy) -> OwnedTy {
-    ty.inline_imports()
+/// `ty` as a scheme of its own: every `Import` copied in.
+fn inlined(ty: &OwnedTy) -> Owned<SNode> {
+    let mut arena = SArena::new();
+    let root = arena.lift(&ty.arena, ty.root);
+    Owned::new(Arc::new(arena), root)
 }
 
 /// Scheme with union/intersection members flattened and deduplicated, so
@@ -113,5 +110,5 @@ fn inline_imports(ty: &OwnedTy) -> OwnedTy {
 fn flat_signature(arena: &TypeArena, root: TyRef) -> Arc<Scheme> {
     let mut arena = arena.clone();
     let root = arena.normalize_set_ops(root);
-    Scheme::new(&OwnedTy::new(Arc::new(arena), root))
+    Scheme::new(&inlined(&OwnedTy::new(Arc::new(arena), root)))
 }

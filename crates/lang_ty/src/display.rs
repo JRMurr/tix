@@ -1,97 +1,31 @@
 // ==============================================================================
 // Type display, with truncation
 // ==============================================================================
-//
-// An `Import` is displayed as the node it points to, in a scope of its own:
-// its variables are named apart from the owning type's. `Import`s of one
-// slot share a scope.
-
-use rustc_hash::FxHashMap;
 
 use crate::arc_ty::{
     needs_parens_in_intersection_member, needs_parens_in_lambda_param, needs_parens_in_neg,
     needs_parens_in_pred, needs_parens_in_union_member, quote_str_lit, tyvar_name, DisplayConfig,
-    OWN_SLOT, PRED_ANON_SUBJECT, UNKNOWN_TYVAR,
+    PRED_ANON_SUBJECT,
 };
 use crate::arena::{TyRef, TypeArena};
 use crate::{OutputTy, PrimitiveTy};
 
-/// An arena being displayed: the root's, or an `Import`'s target's.
-#[derive(Clone, Copy)]
-struct Scope<'a> {
-    arena: &'a TypeArena,
-    /// `ROOT_SCOPE`, or the `Import` occurrence's.
-    id: u32,
-    /// The imported node, for an `Import`'s scope.
-    node: TyRef,
-}
-
-const ROOT_SCOPE: u32 = 0;
-
-impl<'a> Scope<'a> {
-    /// The node `ty` stands for, through `Import`s.
-    fn shown(&self, ty: TyRef) -> &'a OutputTy {
-        match &self.arena[ty] {
-            OutputTy::Import(target, _) => Scope::import(target, 0).shown(target.node),
-            node => node,
-        }
-    }
-
-    fn import(target: &'a crate::SchemeRef, id: u32) -> Self {
-        Scope {
-            arena: target.arena(),
-            id,
-            node: target.node,
-        }
-    }
-}
-
-/// One past the largest variable of `ty`'s own.
-fn span(arena: &TypeArena, ty: TyRef) -> u32 {
-    let vars = arena.local_free_type_vars(ty);
-    vars.iter().max().map_or(0, |&max| max.saturating_add(1))
-}
-
-/// Names for the variables of `Import` scopes: each scope, at its first
-/// displayed variable, takes the range its node's variables span, after
-/// the owning type's and earlier scopes'.
-#[derive(Default)]
-struct Names {
-    /// First name past the ranges taken.
-    next: Option<u32>,
-    scope_count: u32,
-    /// Scopes by enclosing scope and slot.
-    slots: FxHashMap<(u32, u32), u32>,
-    /// Each scope's range: first name and length.
-    ranges: FxHashMap<u32, (u32, u32)>,
-    /// Names of variables past their scope's range (another `Import` of
-    /// the slot reached them).
-    vars: FxHashMap<(u32, u32), u32>,
-}
-
 pub(crate) struct Writer<'a, 'c> {
+    arena: &'a TypeArena,
     config: &'c DisplayConfig,
     out: String,
     budget_exceeded: bool,
-    names: Names,
-    root: Scope<'a>,
 }
 
 impl<'a, 'c> Writer<'a, 'c> {
     pub(crate) fn render(arena: &'a TypeArena, ty: TyRef, config: &'c DisplayConfig) -> String {
-        let root = Scope {
-            arena,
-            id: ROOT_SCOPE,
-            node: ty,
-        };
         let mut writer = Writer {
+            arena,
             config,
             out: String::new(),
             budget_exceeded: false,
-            names: Names::default(),
-            root,
         };
-        writer.write(root, ty, 0);
+        writer.write(ty, 0);
         writer.out
     }
 
@@ -119,94 +53,36 @@ impl<'a, 'c> Writer<'a, 'c> {
         self.out.push_str(s);
     }
 
-    /// The name of `var` in `scope`.
-    fn var_name(&mut self, scope: Scope, var: u32) -> String {
-        if scope.id == ROOT_SCOPE || var == UNKNOWN_TYVAR {
-            return tyvar_name(var);
-        }
-        let root = self.root;
-        let next = self
-            .names
-            .next
-            .get_or_insert_with(|| span(root.arena, root.node));
-        let (base, len) = *self.names.ranges.entry(scope.id).or_insert_with(|| {
-            let len = span(scope.arena, scope.node);
-            let base = *next;
-            *next = next.saturating_add(len);
-            (base, len)
-        });
-        if var < len {
-            return tyvar_name(base.saturating_add(var));
-        }
-        let name = *self.names.vars.entry((scope.id, var)).or_insert_with(|| {
-            let name = *next;
-            *next = next.saturating_add(1);
-            name
-        });
-        tyvar_name(name)
-    }
-
-    /// The scope of an `Import` in `parent`: shared per slot.
-    fn import_scope(&mut self, parent: u32, target: &'a crate::SchemeRef, slot: u32) -> Scope<'a> {
-        let names = &mut self.names;
-        let fresh = names.scope_count + 1;
-        if slot != OWN_SLOT {
-            if let Some(&id) = names.slots.get(&(parent, slot)) {
-                return Scope::import(target, id);
-            }
-            names.slots.insert((parent, slot), fresh);
-        }
-        names.scope_count = fresh;
-        Scope::import(target, fresh)
-    }
-
     /// `_`, or the name of the variable `param` is.
-    fn pred_subject(&mut self, scope: Scope<'a>, param: TyRef) -> String {
-        match &scope.arena[param] {
-            OutputTy::TyVar(var) => self.var_name(scope, *var),
-            OutputTy::Import(target, slot) => {
-                let inner = self.import_scope(scope.id, target, *slot);
-                self.pred_subject(inner, target.node)
-            }
+    fn pred_subject(&self, param: TyRef) -> String {
+        match &self.arena[param] {
+            OutputTy::TyVar(var) => tyvar_name(*var),
             _ => PRED_ANON_SUBJECT.to_string(),
         }
     }
 
     /// `ty`, in parens when `parens` holds for the node it stands for.
-    fn write_wrapped(
-        &mut self,
-        scope: Scope<'a>,
-        ty: TyRef,
-        depth: usize,
-        parens: fn(&OutputTy) -> bool,
-    ) {
-        if !parens(scope.shown(ty)) {
-            self.write(scope, ty, depth);
+    fn write_wrapped(&mut self, ty: TyRef, depth: usize, parens: fn(&OutputTy) -> bool) {
+        if !parens(&self.arena[ty]) {
+            self.write(ty, depth);
             return;
         }
         self.push("(");
-        self.write(scope, ty, depth);
+        self.write(ty, depth);
         self.push(")");
     }
 
-    fn write(&mut self, scope: Scope<'a>, ty: TyRef, depth: usize) {
+    fn write(&mut self, ty: TyRef, depth: usize) {
         if self.budget_exceeded {
             return;
         }
-        crate::stack::with_stack(|| self.write_node(scope, ty, depth));
+        crate::stack::with_stack(|| self.write_node(ty, depth));
     }
 
-    fn write_node(&mut self, scope: Scope<'a>, ty: TyRef, depth: usize) {
-        let arena = scope.arena;
+    fn write_node(&mut self, ty: TyRef, depth: usize) {
+        let arena = self.arena;
         match &arena[ty] {
-            OutputTy::Import(target, slot) => {
-                let inner = self.import_scope(scope.id, target, *slot);
-                self.write(inner, target.node, depth);
-            }
-            OutputTy::TyVar(var) => {
-                let name = self.var_name(scope, *var);
-                self.push(&name);
-            }
+            OutputTy::TyVar(var) => self.push(&tyvar_name(*var)),
             OutputTy::Primitive(p) => self.push(&p.to_string()),
             OutputTy::StrLit(text) => self.push(&quote_str_lit(text)),
             OutputTy::Rec(name) => self.push(name),
@@ -221,7 +97,7 @@ impl<'a, 'c> Writer<'a, 'c> {
                     return;
                 }
                 self.push("[");
-                self.write(scope, *inner, depth + 1);
+                self.write(*inner, depth + 1);
                 self.push("]");
             }
             OutputTy::Lambda { param, body } => {
@@ -230,16 +106,16 @@ impl<'a, 'c> Writer<'a, 'c> {
                     return;
                 }
                 let (param, body) = (*param, *body);
-                self.write_wrapped(scope, param, depth + 1, needs_parens_in_lambda_param);
+                self.write_wrapped(param, depth + 1, needs_parens_in_lambda_param);
                 self.push(" -> ");
 
                 let OutputTy::Pred(asserted) = arena[body] else {
-                    self.write(scope, body, depth + 1);
+                    self.write(body, depth + 1);
                     return;
                 };
-                let subject = self.pred_subject(scope, param);
+                let subject = self.pred_subject(param);
                 self.push(&format!("{subject} is "));
-                self.write_wrapped(scope, asserted, depth + 1, needs_parens_in_pred);
+                self.write_wrapped(asserted, depth + 1, needs_parens_in_pred);
             }
             OutputTy::Map { src, mapper, mods } => {
                 let keyword = mods.keyword().unwrap_or("Map");
@@ -248,11 +124,11 @@ impl<'a, 'c> Writer<'a, 'c> {
                     return;
                 }
                 self.push(&format!("{keyword}("));
-                self.write(scope, *src, depth + 1);
+                self.write(*src, depth + 1);
                 // `Partial`/`Required` have an implied identity mapper.
                 if mods.keyword().is_none() {
                     self.push(", ");
-                    self.write(scope, *mapper, depth + 1);
+                    self.write(*mapper, depth + 1);
                 }
                 self.push(")");
             }
@@ -267,7 +143,7 @@ impl<'a, 'c> Writer<'a, 'c> {
                     if i > 0 {
                         self.push(", ");
                     }
-                    self.write(scope, arg, depth + 1);
+                    self.write(arg, depth + 1);
                 }
                 if let Some(keys) = op.key_set() {
                     self.push(&format!(", {}", crate::display_key_set(keys)));
@@ -298,11 +174,11 @@ impl<'a, 'c> Writer<'a, 'c> {
                     }
                     let opt = if attr.is_optional(k) { "?" } else { "" };
                     self.push(&format!("{k}{opt}: "));
-                    self.write(scope, v, depth + 1);
+                    self.write(v, depth + 1);
                     // A default flows into its field, like an argument.
                     if let Some(default) = attr.shown_default(k) {
                         self.push(" = ");
-                        self.write(scope, default, depth + 1);
+                        self.write(default, depth + 1);
                     }
                 }
                 let mut first = attr.fields.is_empty();
@@ -312,7 +188,7 @@ impl<'a, 'c> Writer<'a, 'c> {
                     }
                     first = false;
                     self.push("_: ");
-                    self.write(scope, dyn_ty, depth + 1);
+                    self.write(dyn_ty, depth + 1);
                 }
                 if attr.open {
                     if !first {
@@ -323,25 +199,24 @@ impl<'a, 'c> Writer<'a, 'c> {
                 self.push(" }");
             }
             OutputTy::Union(members) => {
-                self.write_members(scope, members, " | ", depth, |node| {
+                self.write_members(members, " | ", depth, |node| {
                     needs_parens_in_union_member(node)
                 });
             }
             OutputTy::Intersection(members) => {
-                self.write_members(scope, members, " & ", depth, |node| {
+                self.write_members(members, " & ", depth, |node| {
                     needs_parens_in_intersection_member(node)
                 });
             }
             OutputTy::Neg(inner) => {
                 self.push("~");
-                self.write_wrapped(scope, *inner, depth, needs_parens_in_neg);
+                self.write_wrapped(*inner, depth, needs_parens_in_neg);
             }
         }
     }
 
     fn write_members(
         &mut self,
-        scope: Scope<'a>,
         members: &[TyRef],
         separator: &str,
         depth: usize,
@@ -364,7 +239,7 @@ impl<'a, 'c> Writer<'a, 'c> {
             if i > 0 {
                 self.push(separator);
             }
-            self.write_wrapped(scope, m, depth + 1, parens);
+            self.write_wrapped(m, depth + 1, parens);
         }
     }
 }

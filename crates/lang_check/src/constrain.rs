@@ -34,9 +34,8 @@ use super::{CheckCtx, InferenceError, LocatedError, Polarity, TyId};
 use crate::mapped::MapTy;
 use crate::storage::TypeEntry;
 use lang_ty::{
-    arc_ty::OutputTy,
     disjoint::{are_shapes_disjoint, ConstructorShape},
-    AttrSetTy, Frozen, KeyOp, PrimitiveTy, Ty,
+    AttrSetTy, Frozen, KeyOp, PrimitiveTy, SNode, Ty,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
@@ -67,7 +66,7 @@ impl CheckCtx<'_> {
     ///
     /// Also records the equivalence in storage so that later canonicalization
     /// can collapse `a` and `b` to a single representative in exported
-    /// `OutputTy::TyVar` emissions — otherwise let-bound bridges like
+    /// `SNode::TyVar` emissions — otherwise let-bound bridges like
     /// `let r = x; in r` export the param and body slot as distinct free
     /// vars and callers lose cross-file polymorphism.
     pub(crate) fn constrain_equal(&mut self, a: TyId, b: TyId) -> Result<(), LocatedError> {
@@ -660,7 +659,7 @@ impl CheckCtx<'_> {
         sup: &AttrSetTy<TyId>,
     ) -> Result<(), InferenceError> {
         let arena = frozen.ty.arena().clone();
-        let OutputTy::AttrSet(sub) = arena.get(arena.unwrap_named(frozen.ty.node)) else {
+        let SNode::AttrSet(sub) = arena.get(arena.unwrap_named(frozen.ty.node)) else {
             let materialized = self.materialize(frozen);
             let sup_id = self.alloc_concrete(Ty::AttrSet(sup.clone()));
             return self.constrain(materialized, sup_id);
@@ -717,7 +716,7 @@ impl CheckCtx<'_> {
     /// The members of `frozen`'s intersection, each frozen.
     fn frozen_members(&mut self, frozen: &Frozen) -> Vec<TyId> {
         let arena = frozen.ty.arena().clone();
-        let OutputTy::Intersection(members) = &arena[arena.unwrap_named(frozen.ty.node)] else {
+        let SNode::Intersection(members) = &arena[arena.unwrap_named(frozen.ty.node)] else {
             unreachable!("checked by `frozen_is_intersection`");
         };
         members
@@ -734,7 +733,7 @@ impl CheckCtx<'_> {
         frozen: &Frozen,
     ) -> Result<(), InferenceError> {
         let arena = frozen.ty.arena().clone();
-        let OutputTy::AttrSet(sup) = arena.get(arena.unwrap_named(frozen.ty.node)) else {
+        let SNode::AttrSet(sup) = arena.get(arena.unwrap_named(frozen.ty.node)) else {
             let materialized = self.materialize(frozen);
             let sub_id = self.alloc_concrete(Ty::AttrSet(sub.clone()));
             return self.constrain(sub_id, materialized);
@@ -796,7 +795,7 @@ impl CheckCtx<'_> {
         body: TyId,
     ) -> Result<(), InferenceError> {
         let arena = frozen.ty.arena().clone();
-        let OutputTy::Lambda {
+        let SNode::Lambda {
             param: frozen_param,
             body: frozen_body,
         } = *arena.get(arena.unwrap_named(frozen.ty.node))
@@ -829,7 +828,7 @@ fn frozen_is_intersection(frozen: &Frozen) -> bool {
     let arena = &frozen.ty.arena();
     matches!(
         arena[arena.unwrap_named(frozen.ty.node)],
-        OutputTy::Intersection(_)
+        SNode::Intersection(_)
     )
 }
 

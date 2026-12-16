@@ -35,13 +35,6 @@ impl RootTy {
         &self.arena[self.ty]
     }
 
-    /// With its `Import`s inlined, so test code can pattern-match on the
-    /// structure and use `child()` on its children.
-    pub fn resolve(&self) -> RootTy {
-        let inlined = OwnedTy::new(self.arena.clone(), self.ty).inline_imports();
-        RootTy::new(inlined.root, inlined.arena)
-    }
-
     /// Create a RootTy for a child TyRef (shares the same arena).
     pub fn child(&self, child: TyRef) -> RootTy {
         RootTy {
@@ -96,41 +89,6 @@ pub fn raw_to_root(raw: &RawTy) -> RootTy {
     let ty = intern_raw(&mut arena, raw);
     RootTy::new(ty, Arc::new(arena))
 }
-
-// ==============================================================================
-// Shared primitive OutputTy constructors (used by collect.rs tests)
-// ==============================================================================
-
-#[allow(dead_code)]
-mod output_ty_helpers {
-    use super::*;
-
-    pub fn prim(p: PrimitiveTy) -> OutputTy {
-        OutputTy::Primitive(p)
-    }
-    pub fn int() -> OutputTy {
-        prim(PrimitiveTy::Int)
-    }
-    pub fn string() -> OutputTy {
-        prim(PrimitiveTy::String)
-    }
-    pub fn bool_() -> OutputTy {
-        prim(PrimitiveTy::Bool)
-    }
-    pub fn float() -> OutputTy {
-        prim(PrimitiveTy::Float)
-    }
-    pub fn null() -> OutputTy {
-        prim(PrimitiveTy::Null)
-    }
-    pub fn number() -> OutputTy {
-        prim(PrimitiveTy::Number)
-    }
-    pub fn path() -> OutputTy {
-        prim(PrimitiveTy::Path)
-    }
-}
-pub use output_ty_helpers::*;
 
 /// Build a RootTy from arc_ty! tokens using a fresh arena.
 macro_rules! expected_ty {
@@ -240,18 +198,8 @@ pub fn check_multifile_with_aliases(
             );
             let (dep_result, _diags, _bailed_out) =
                 dep_check.infer_prog_partial(dep_r.grouped_defs.clone());
-            // Prefer the co-occurring-aware file signature when present (matches
-            // what `extract_file_signature` does in the real coordinator). Only
-            // fall back to the per-expression type when canonicalization bailed
-            // out (e.g. deadline exceeded).
-            if let Some(root_ty) = dep_result
-                .file_sig_ty
-                .or_else(|| dep_result.expr_ty_map.get(dep_r.module.entry_expr).copied())
-            {
-                ephemeral_stubs.insert(
-                    dep_path,
-                    lang_ty::Scheme::wrap(OwnedTy::new(dep_result.arena.clone(), root_ty)),
-                );
+            if let Some(signature) = dep_result.signature {
+                ephemeral_stubs.insert(dep_path, lang_ty::Scheme::wrap(signature));
             }
         }
     }
@@ -292,7 +240,7 @@ pub fn check_multifile_with_aliases(
         .expect("root expr should have a type");
 
     (
-        RootTy::new(root_ty, result.arena.clone()).resolve(),
+        RootTy::new(root_ty, result.arena.clone()),
         errors,
         diagnostics,
     )
@@ -356,11 +304,8 @@ pub fn check_multifile_fixpoint(
                 Arc::default(),
             );
             let (result, _diags, _bailed_out) = check.infer_prog_partial(r.grouped_defs.clone());
-            if let Some(&root_ty) = result.expr_ty_map.get(r.module.entry_expr) {
-                new_stubs.insert(
-                    file_path,
-                    lang_ty::Scheme::wrap(OwnedTy::new(result.arena.clone(), root_ty)),
-                );
+            if let Some(signature) = result.signature {
+                new_stubs.insert(file_path, lang_ty::Scheme::wrap(signature));
             }
         }
 
@@ -383,10 +328,8 @@ pub fn check_multifile_fixpoint(
     let result: HashMap<PathBuf, RootTy> = ephemeral_stubs
         .into_iter()
         .map(|(path, scheme)| {
-            (
-                path,
-                RootTy::new(scheme.ty().root, Arc::clone(scheme.arena())),
-            )
+            let shown = scheme.ty().render();
+            (path, RootTy::new(shown.root, shown.arena))
         })
         .collect();
 
@@ -2545,7 +2488,6 @@ mod import_tests {
         // Both files lack ephemeral stubs for each other, so imports resolve
         // to unconstrained type variables. The important thing is that
         // inference completes without panicking.
-        let ty = ty.resolve();
         assert!(
             matches!(ty.output_ty(), OutputTy::TyVar(_)),
             "cyclic import should degrade to TyVar, got: {ty}"
@@ -2993,7 +2935,6 @@ mod import_tests {
     #[test]
     fn import_polymorphic_unused() {
         let ty = get_multifile_root(&[("/main.nix", "import /id.nix"), ("/id.nix", "x: x")]);
-        let ty = ty.resolve();
         match ty.output_ty() {
             OutputTy::Lambda { .. } => { /* good — polymorphic lambda preserved */ }
             _ => panic!("expected lambda type for unused polymorphic import, got: {ty}"),
@@ -3015,7 +2956,6 @@ mod import_tests {
                 r#"x: if builtins.isNull x then 1 else "hello""#,
             ),
         ]);
-        let ty = ty.resolve();
         match ty.output_ty() {
             OutputTy::Lambda { body, .. } => {
                 let body_ty = ty.child(*body);
@@ -3186,7 +3126,6 @@ mod import_tests {
         // imported files. The imported type resolves structurally rather
         // than as Named("Foo"). In production, aliases come from StubConfig
         // and Named wrappers are preserved.
-        let ty = ty.resolve();
         match ty.output_ty() {
             OutputTy::AttrSet(attr) => {
                 assert!(
@@ -3297,10 +3236,7 @@ mod import_tests {
 
         // main.nix is { pkgs } -> result. Result should have bubblewrap_helper field.
         match ty.output_ty() {
-            OutputTy::Lambda { body, .. } => match lang_ty::OwnedTy::new(ty.arena.clone(), *body)
-                .through_imports()
-                .get()
-            {
+            OutputTy::Lambda { body, .. } => match &ty.arena[*body] {
                 OutputTy::AttrSet(attr) => {
                     assert!(
                         attr.fields.contains_key("bubblewrap_helper"),
@@ -3492,7 +3428,6 @@ mod import_tests {
             ),
             ("/pkg.nix", "{ }: { name = \"hello\"; }"),
         ]);
-        let ty = ty.resolve();
         match ty.output_ty() {
             OutputTy::AttrSet(attr) => {
                 let name = *attr.fields.get("name").expect("field name");
@@ -3520,7 +3455,6 @@ mod import_tests {
             ),
             ("/pkg.nix", "{ }: { version = 1; }"),
         ]);
-        let ty = ty.resolve();
         match ty.output_ty() {
             OutputTy::AttrSet(attr) => {
                 let version = *attr.fields.get("version").expect("field version");
@@ -3699,7 +3633,6 @@ mod import_tests {
                 "#,
             ),
         ]);
-        let ty = ty.resolve();
         match ty.output_ty() {
             OutputTy::AttrSet(_) => {}
             _ => panic!("expected attrset, got: {ty}"),
@@ -4356,7 +4289,7 @@ fn context_args_preserve_alias_provenance() {
         .expect("config should have an inferred type");
     let config_ty = RootTy::new(config_ref, inference.arena.clone());
 
-    match config_ty.resolve().output_ty() {
+    match config_ty.output_ty() {
         OutputTy::Named(name, _) => {
             assert_eq!(
                 name.as_str(),
@@ -4652,21 +4585,21 @@ fn callpackage_self_reference_param_normalizes_vars() {
     assert_eq!(ty.to_string(), "{ buildPackages: Pkgs, x: a } -> a");
 }
 
-/// A context arg's type variables display after the file's own, and the
-/// same whatever the file allocated before freezing it.
+/// A context arg's type variables display apart from the file's own, and
+/// the same whatever the file allocated before freezing it.
 #[test]
-fn context_arg_vars_display_after_local_vars() {
+fn context_arg_vars_display_apart_from_local_vars() {
     let mut registry = TypeAliasRegistry::with_builtins();
     let ctx = registry
         .load_context_stubs("val f :: a -> a;")
         .expect("stub should parse");
 
     for (src, expected) in [
-        ("{ f, x }: x", "{ f: b -> b, x: a } -> a"),
-        ("{ f, x, y }: [ x y ]", "{ f: b -> b, x: a, y: a } -> [a]"),
+        ("{ f, x }: x", "{ f: a -> a, x: b } -> b"),
+        ("{ f, x, y }: [ x y ]", "{ f: a -> a, x: b, y: b } -> [b]"),
         (
             "{ f, x, y }: { inherit x y; }",
-            "{ f: c -> c, x: a, y: b } -> { x: a, y: b }",
+            "{ f: a -> a, x: b, y: c } -> { x: b, y: c }",
         ),
     ] {
         let ty = get_inferred_root_with_aliases_and_context(src, &registry, ctx.clone());
@@ -4706,7 +4639,7 @@ fn assert_callpackage_pkgs_is_alias(mut registry: TypeAliasRegistry) {
         .expect("pkgs should have an inferred type");
     let pkgs_ty = RootTy::new(pkgs_ref, inference.arena.clone());
 
-    match pkgs_ty.resolve().output_ty() {
+    match pkgs_ty.output_ty() {
         OutputTy::Named(name, _) => {
             assert_eq!(
                 name.as_str(),
@@ -4789,7 +4722,7 @@ fn callpackage_context_loads_pkgs_from_builtin_stubs_dir() {
     match root_ty.output_ty() {
         OutputTy::Lambda { body, .. } => {
             // The body is just `emilua`, which should be Derivation.
-            match root_ty.child(*body).resolve().output_ty() {
+            match root_ty.child(*body).output_ty() {
                 OutputTy::Named(name, _) => {
                     assert_eq!(
                         name.as_str(),
@@ -10314,9 +10247,9 @@ fn import_type_basic() {
 #[test]
 fn typeof_import_basic() {
     // Simulate file A inferred as int
-    let mut arena = lang_ty::TypeArena::new();
-    let int_ref = arena.intern(lang_ty::OutputTy::Primitive(lang_ty::PrimitiveTy::Int));
-    let owned = lang_ty::OwnedTy::new(Arc::new(arena), int_ref);
+    let mut arena = lang_ty::SArena::new();
+    let int_ref = arena.intern(lang_ty::SNode::Primitive(lang_ty::PrimitiveTy::Int));
+    let owned = lang_ty::Owned::new(Arc::new(arena), int_ref);
 
     let mut typeof_imports = rustc_hash::FxHashMap::default();
     typeof_imports.insert(
@@ -10365,9 +10298,9 @@ fn typeof_import_basic() {
 /// typeof import("/a.nix") constrains: if A inferred as int, but body is string → error.
 #[test]
 fn typeof_import_constrains() {
-    let mut arena = lang_ty::TypeArena::new();
-    let int_ref = arena.intern(lang_ty::OutputTy::Primitive(lang_ty::PrimitiveTy::Int));
-    let owned = lang_ty::OwnedTy::new(Arc::new(arena), int_ref);
+    let mut arena = lang_ty::SArena::new();
+    let int_ref = arena.intern(lang_ty::SNode::Primitive(lang_ty::PrimitiveTy::Int));
+    let owned = lang_ty::Owned::new(Arc::new(arena), int_ref);
 
     let mut typeof_imports = rustc_hash::FxHashMap::default();
     typeof_imports.insert(
@@ -10955,18 +10888,12 @@ fn filter_ignored_diagnostics_suppresses_target_line() {
 // polymorphic builtin (toString, string interpolation).
 // ==============================================================================
 
-/// Inspect the formatted exported `file_sig_ty` for a source. Mirrors what
-/// `extract_file_signature` does for cross-file callers, falling back to the
-/// per-expression type only when canonicalization bailed out.
+/// The formatted exported signature of a source, as cross-file callers see it.
 fn formatted_file_sig(src: &str) -> String {
     let registry = TypeAliasRegistry::default();
-    let (module, inference) = check_str_with_aliases(src, &registry);
+    let (_, inference) = check_str_with_aliases(src, &registry);
     let inference = inference.expect("no type error");
-    let sig_ref = inference
-        .file_sig_ty
-        .or_else(|| inference.expr_ty_map.get(module.entry_expr).copied())
-        .expect("file_sig_ty or root expr type should be present");
-    format!("{}", OwnedTy::new(inference.arena.clone(), sig_ref))
+    inference.signature.expect("a signature").to_string()
 }
 
 /// `{ x ? null }: builtins.toString x` — `toString` is `a -> string`, so the

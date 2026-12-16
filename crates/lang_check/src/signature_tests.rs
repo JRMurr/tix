@@ -19,7 +19,6 @@ use crate::aliases::TypeAliasRegistry;
 use crate::{extract_file_signature, CheckBuilder};
 
 pub(crate) fn try_signature_of(src: &str) -> Option<Arc<Scheme>> {
-    let entry = lang_ast::run_syntax_pipeline(src).module.entry_expr;
     let result = CheckBuilder::from_source(
         src,
         Arc::new(TypeAliasRegistry::default()),
@@ -27,7 +26,7 @@ pub(crate) fn try_signature_of(src: &str) -> Option<Arc<Scheme>> {
         Arc::default(),
     )
     .run();
-    let sig = extract_file_signature(&result, entry)?;
+    let sig = extract_file_signature(&result)?;
     Some(Scheme::new(sig.scheme.ty()))
 }
 

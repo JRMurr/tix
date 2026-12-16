@@ -294,7 +294,6 @@ fn inhabits(arena: &TypeArena, ty: TyRef, value: &Value) -> bool {
         | OutputTy::Map { .. }
         | OutputTy::KeyOp(_) => true,
         OutputTy::Bottom | OutputTy::Lambda { .. } => false,
-        OutputTy::Import(target, _) => inhabits(target.arena(), target.node, value),
         OutputTy::Named(_, inner) => inhabits(arena, *inner, value),
         OutputTy::Pred(_) => value.is_boolean(),
         OutputTy::Primitive(prim) => prim_inhabits(*prim, value),

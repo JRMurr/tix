@@ -247,7 +247,6 @@ fn output_ty_to_parsed_ty(arena: &lang_ty::TypeArena, ty_ref: TyRef) -> ParsedTy
         )),
         OutputTy::Top => ParsedTy::Top,
         OutputTy::Bottom => ParsedTy::Bottom,
-        OutputTy::Import(target, _) => owned_ty_to_parsed_ty(&target.owned()),
     }
 }
 
@@ -550,10 +549,9 @@ pub struct InferenceResult {
     pub expr_ty_map: ArenaMap<ExprId, TyRef>,
     /// Types names declare by doc-comment annotation.
     pub declared_ty_map: ArenaMap<NameId, TyRef>,
-    /// Entry expression type with co-occurring variable preservation.
-    /// Used by `extract_file_signature` for cross-file polymorphism.
-    /// `None` when no co-occurring variables were detected (use expr_ty_map).
-    pub file_sig_ty: Option<TyRef>,
+    /// The entry expression's type as importers see it. `None` when
+    /// inference bailed out.
+    pub signature: Option<lang_ty::Owned<lang_ty::SNode>>,
     /// Type slots inference allocated: a cost measure for tests.
     pub type_slots: usize,
 }
@@ -743,7 +741,7 @@ pub enum InferenceMode {
     /// Canonicalize every name and expression (hover, inlay hints, inspect).
     #[default]
     Full,
-    /// Canonicalize only the file signature (`file_sig_ty`). `name_ty_map`
+    /// Canonicalize only the file signature. `name_ty_map`
     /// and `expr_ty_map` stay empty. For importers and batch checking, which
     /// need only the exported type and diagnostics.
     SignatureOnly,
@@ -838,25 +836,13 @@ pub fn run_inference(inputs: &InferenceInputs) -> CheckResult {
     check_result
 }
 
-/// Extract a compacted `FileSignature` from a `CheckResult`. Returns `None`
-/// if inference failed or the root expression has no type.
+/// The file's `FileSignature`, if inference produced one.
 ///
-/// `tix check` uses it to build the `OwnedTy` cached in `InferenceCoordinator`.
-pub fn extract_file_signature(
-    check_result: &CheckResult,
-    entry_expr: lang_ast::ExprId,
-) -> Option<FileSignature> {
-    check_result.inference.as_ref().and_then(|inf| {
-        // Prefer the co-occurring-aware file signature type when available.
-        // This preserves polymorphism for cross-file function signatures
-        // (e.g., `{ param ? null }: param` exports as `{ param?: a } -> a | null`).
-        let root_ref = inf
-            .file_sig_ty
-            .or_else(|| inf.expr_ty_map.get(entry_expr).copied())?;
-        let root_ty = OwnedTy::new(inf.arena.clone(), root_ref).compact();
-        Some(FileSignature {
-            scheme: lang_ty::Scheme::wrap(root_ty),
-        })
+/// `tix check` caches it in `InferenceCoordinator`.
+pub fn extract_file_signature(check_result: &CheckResult) -> Option<FileSignature> {
+    let signature = check_result.inference.as_ref()?.signature.clone()?;
+    Some(FileSignature {
+        scheme: lang_ty::Scheme::wrap(signature),
     })
 }
 
@@ -1081,7 +1067,7 @@ struct DisplayRecord {
     /// concrete bounds.
     /// Arc so lambda pattern fields can share the function's arena instead of
     /// deep-copying it per field.
-    early_canonical: ArenaMap<NameId, (Arc<TypeArena>, TyRef)>,
+    early_canonical: ArenaMap<NameId, (Arc<lang_ty::SArena>, lang_ty::SRef)>,
 
     /// DSU shared by the `early_canonical` snapshots, synced per use.
     early_equiv: collect::EquivDsu,

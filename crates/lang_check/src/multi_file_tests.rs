@@ -256,7 +256,7 @@ fn top_and_bottom_absorb_in_any_member_order() {
     assert_eq!(sig("any | (null & bool)"), sig("(null & bool) | any"));
 }
 
-/// Sibling imports keep apart: each names its vars past the others'.
+/// Sibling imports keep their vars apart.
 #[test]
 fn sibling_imports_name_vars_apart() {
     let project = Project::new(&[
@@ -268,7 +268,7 @@ fn sibling_imports_name_vars_apart() {
     ]);
     assert_eq!(
         project.signature(MAIN),
-        "{ f: b -> b, g: c -> c, h: a -> a }"
+        "{ f: a -> a, g: b -> b, h: c -> c }"
     );
 }
 

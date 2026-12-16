@@ -139,7 +139,7 @@ fn infer_bundle(
 
     let check_result = lang_check::run_inference(&inputs);
 
-    if let Some(sig) = lang_check::extract_file_signature(&check_result, inputs.module.entry_expr) {
+    if let Some(sig) = lang_check::extract_file_signature(&check_result) {
         coordinator.set_signature(file_path, sig);
     }
     cache_typeof_exports(coordinator, file_path, &inputs);

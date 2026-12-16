@@ -21,10 +21,10 @@ use comment_parser::{ParsedTy, ParsedTyRef, TypeVarValue};
 use lang_ast::imports::{AnnotationAnchor, ImportCallee, ImportKind};
 use lang_ast::nameres::ResolveResult;
 use lang_ast::{ExprId, Module, NameId, NameResolution};
-use lang_ty::{AttrSetTy, OutputTy, OwnedTy, Scheme, SchemeRef, TypeArena};
+use lang_ty::{AttrSetTy, Owned, SArena, SNode, Scheme, SchemeRef};
 use smol_str::SmolStr;
 
-use crate::aliases::{parsed_ty_to_output_ty, TypeAliasRegistry};
+use crate::aliases::{parsed_ty_to_snode, TypeAliasRegistry};
 
 // ==============================================================================
 // Import Table
@@ -194,8 +194,8 @@ pub fn canonical_path(base_dir: &Path, written: &str) -> Option<PathBuf> {
 /// (e.g. a plain attrset), the type is returned as-is.
 pub(crate) fn extract_return_type(ty: &SchemeRef) -> SchemeRef {
     match ty.get() {
-        OutputTy::Lambda { body, .. } => ty.at(*body),
-        OutputTy::Named(_, inner) => extract_return_type(&ty.at(*inner)),
+        SNode::Lambda { body, .. } => ty.at(*body),
+        SNode::Named(_, inner) => extract_return_type(&ty.at(*inner)),
         _ => ty.clone(),
     }
 }
@@ -288,10 +288,10 @@ fn resolve_angle_bracket_type(path: &str, registry: &TypeAliasRegistry) -> Optio
         _ => return None,
     };
 
-    let mut arena = TypeArena::new();
-    let output_ty = parsed_ty_to_output_ty(&parsed_ty, registry, &mut arena, 0);
-    let root = arena.intern(output_ty);
-    Some(OwnedTy::new(Arc::new(arena), root).into())
+    let mut arena = SArena::new();
+    let node = parsed_ty_to_snode(&parsed_ty, registry, &mut arena, 0);
+    let root = arena.intern(node);
+    Some(Owned::new(Arc::new(arena), root).into())
 }
 
 /// Resolve import types through `lookup`, which maps a canonical target to

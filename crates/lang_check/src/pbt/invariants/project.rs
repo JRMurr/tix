@@ -74,7 +74,7 @@ impl Project {
         FileOutcome {
             signature: result
                 .signature
-                .map(|sig| Scheme::new(&super::inline_imports(sig.scheme.ty()))),
+                .map(|sig| Scheme::new(&super::inlined(&sig.scheme.ty().render()))),
             has_error,
         }
     }

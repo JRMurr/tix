@@ -12,7 +12,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use super::TyId;
-use lang_ty::{Ty, TyRef};
+use lang_ty::{SRef, Ty};
 
 /// A type variable with directional bounds and a level for let-polymorphism.
 #[derive(Debug, Clone)]
@@ -39,7 +39,7 @@ pub(crate) struct Instance {
     /// Level of the variables it materializes.
     pub(crate) level: u32,
     /// The whole imported type, in the arena of its parts.
-    pub(crate) root: lang_ty::TyRef,
+    pub(crate) root: lang_ty::SRef,
     /// Allocated on first materialization.
     pub(crate) vars: Option<Box<InstanceVars>>,
 }
@@ -50,12 +50,12 @@ pub(crate) struct InstanceVars {
     /// The imported type's variables.
     pub(crate) vars: FxHashMap<u32, TyId>,
     /// Materialized nodes of the imported arena.
-    pub(crate) nodes: FxHashMap<TyRef, TyId>,
+    pub(crate) nodes: FxHashMap<SRef, TyId>,
     /// Instances of the `Import`s inside it.
     pub(crate) nested: FxHashMap<Nested, u32>,
     /// Recursive aliases by node, frozen: their back-edges reach the same
     /// part.
-    pub(crate) aliases: FxHashMap<TyRef, TyId>,
+    pub(crate) aliases: FxHashMap<SRef, TyId>,
 }
 
 /// Which instance an `Import` of an imported arena stands for.
@@ -64,11 +64,11 @@ pub(crate) enum Nested {
     /// Shared by the `Import`s of a slot.
     Slot(u32),
     /// An `Import` of its own slot.
-    Node(TyRef),
+    Node(SRef),
 }
 
 impl Nested {
-    pub(crate) fn of(node: TyRef, slot: u32) -> Self {
+    pub(crate) fn of(node: SRef, slot: u32) -> Self {
         match slot {
             lang_ty::OWN_SLOT => Nested::Node(node),
             slot => Nested::Slot(slot),
@@ -88,7 +88,7 @@ pub struct TypeStorage {
     entries: Vec<TypeEntry>,
     pub(crate) current_level: u32,
     /// Pairs recorded by `constrain_equal`. Used at canonicalization time to
-    /// build a DSU so equivalent TyIds emit the same `OutputTy::TyVar(id)`
+    /// build a DSU so equivalent TyIds emit the same `SNode::TyVar(id)`
     /// and thus collapse to a single free variable under `normalize_vars`.
     /// Without this, `{ x ? null }: let r = x; in r` exports with the param
     /// slot and body slot as distinct free vars, severing caller-side
@@ -199,7 +199,7 @@ impl TypeStorage {
     }
 
     /// A new instance of the type at `root`, whose variables live at `level`.
-    pub(crate) fn new_instance(&mut self, level: u32, root: lang_ty::TyRef) -> u32 {
+    pub(crate) fn new_instance(&mut self, level: u32, root: lang_ty::SRef) -> u32 {
         let inst = self.instances.len() as u32;
         self.instances.push(Instance {
             level,

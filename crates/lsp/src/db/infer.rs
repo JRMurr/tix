@@ -65,9 +65,8 @@ pub fn file_signature(db: &dyn Db, file: SourceFile) -> FileSig {
 
     // An open file's full check has its signature too.
     if file.open(db) {
-        let entry = module_data(db, file).module.entry_expr;
         return match check_file(db, file).get() {
-            Some(result) => sig_of_result(&result, entry),
+            Some(result) => sig_of_result(&result),
             None => FileSig::Untyped,
         };
     }
@@ -79,11 +78,11 @@ pub fn file_signature(db: &dyn Db, file: SourceFile) -> FileSig {
         inference_inputs(db, file, data, InferenceMode::SignatureOnly)
     });
     let result = infer(db, file, &inputs);
-    sig_of_result(&result, inputs.module.entry_expr)
+    sig_of_result(&result)
 }
 
-fn sig_of_result(result: &CheckResult, entry: lang_ast::ExprId) -> FileSig {
-    match lang_check::extract_file_signature(result, entry) {
+fn sig_of_result(result: &CheckResult) -> FileSig {
+    match lang_check::extract_file_signature(result) {
         Some(sig) => FileSig::Typed(Scheme::new(sig.scheme.ty())),
         None => FileSig::Untyped,
     }

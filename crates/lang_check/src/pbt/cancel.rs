@@ -40,7 +40,7 @@ fn render(result: &CheckResult) -> String {
         .expr_ty_map
         .iter()
         .map(|(id, ty)| format!("{id:?}: {}", inf.arena.display(*ty)));
-    let sig = inf.file_sig_ty.map(|ty| inf.arena.display(ty).to_string());
+    let sig = inf.signature.as_ref().map(ToString::to_string);
     let lines: Vec<String> = names.chain(exprs).collect();
 
     format!(

@@ -155,7 +155,7 @@ mod frozen {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use lang_ty::{OwnedTy, Ty};
+    use lang_ty::Ty;
 
     use crate::aliases::TypeAliasRegistry;
     use crate::{CheckCtx, Polarity, TyId};
@@ -169,7 +169,7 @@ mod frozen {
             interned,
             Polarity::Positive,
         );
-        ctx.intern_frozen(&OwnedTy::new(Arc::new(arena), root).into())
+        ctx.intern_frozen(&lang_ty::Owned::new(Arc::new(arena), root).into())
     }
 
     fn record(ctx: &mut CheckCtx<'_>, field: TyId) -> TyId {

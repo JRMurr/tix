@@ -3,7 +3,7 @@
 // ==============================================================================
 //
 // Converts parsed type annotations (doc comments, .tix stubs) and imported
-// OutputTy values into inference-side TyIds: alias expansion, recursive-alias
+// SNode values into inference-side TyIds: alias expansion, recursive-alias
 // knot tying, frozen import wrapping, and annotation-bound propagation.
 // Split out of lib.rs; all methods are on CheckCtx.
 
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use comment_parser::{ParsedTy, ParsedTyRef, TypeVarValue};
 
 use lang_ast::{Expr, ExprId, NameId};
-use lang_ty::{Frozen, OutputTy, SchemeRef, TyRef};
+use lang_ty::{Frozen, SNode, SRef, SchemeRef};
 use rustc_hash::FxHashMap as HashMap;
 use smol_str::SmolStr;
 
@@ -55,7 +55,7 @@ impl CheckCtx<'_> {
     // ==========================================================================
 
     // ==========================================================================
-    // OutputTy interning (import results → internal types)
+    // SNode interning (import results → internal types)
     // ==========================================================================
 
     /// `ty` as a new instance at the current level. Wraps it in one
@@ -78,7 +78,7 @@ impl CheckCtx<'_> {
     /// `node` of `frozen`'s arena, in the same instance. Records,
     /// functions, aliases and intersections stay frozen; the rest is
     /// materialized.
-    pub(crate) fn frozen_part(&mut self, frozen: &Frozen, node: TyRef) -> TyId {
+    pub(crate) fn frozen_part(&mut self, frozen: &Frozen, node: SRef) -> TyId {
         let storage = &self.types.storage;
         let iv = storage.instance(frozen.inst).vars.as_ref();
         if let Some(&done) = iv.and_then(|iv| iv.nodes.get(&node)) {
@@ -90,7 +90,7 @@ impl CheckCtx<'_> {
             inst: frozen.inst,
         };
         match part.ty.get() {
-            OutputTy::Rec(name) => match frozen.ty.scheme.rec_binder(name) {
+            SNode::Rec(name) => match frozen.ty.scheme.rec_binder(name) {
                 Some(binder) => {
                     let inst = self.types.storage.instance_mut(frozen.inst);
                     let mut iv = inst.vars.take().unwrap_or_default();
@@ -100,10 +100,10 @@ impl CheckCtx<'_> {
                 }
                 None => self.new_var(),
             },
-            OutputTy::AttrSet(_)
-            | OutputTy::Lambda { .. }
-            | OutputTy::Named(..)
-            | OutputTy::Intersection(_) => {
+            SNode::AttrSet(_)
+            | SNode::Lambda { .. }
+            | SNode::Named(..)
+            | SNode::Intersection(_) => {
                 // Parts share the instance's vars, materialized or not.
                 let inst = self.types.storage.instance_mut(frozen.inst);
                 inst.vars.get_or_insert_default();
@@ -140,7 +140,7 @@ impl CheckCtx<'_> {
 
     /// Alias `node` of `frozen`'s scheme, frozen: one part per instance, so
     /// that back-edges to it close the cycle.
-    fn frozen_alias(&mut self, frozen: &Frozen, node: TyRef, iv: &mut InstanceVars) -> TyId {
+    fn frozen_alias(&mut self, frozen: &Frozen, node: SRef, iv: &mut InstanceVars) -> TyId {
         if let Some(&done) = iv.aliases.get(&node) {
             return done;
         }
@@ -156,7 +156,7 @@ impl CheckCtx<'_> {
     /// the instance `iv` of that arena: one per slot.
     fn nested_frozen(
         &mut self,
-        node: TyRef,
+        node: SRef,
         target: &SchemeRef,
         slot: u32,
         iv: &mut InstanceVars,
@@ -173,12 +173,12 @@ impl CheckCtx<'_> {
     fn intern_output_ty_inner(
         &mut self,
         part: &Frozen,
-        ty: TyRef,
+        ty: SRef,
         iv: &mut InstanceVars,
         level: u32,
     ) -> TyId {
-        // Preserve DAG sharing: if we already interned this TyRef, reuse it.
-        // Without this, shared subtrees in the TypeArena expand exponentially
+        // Preserve DAG sharing: if we already interned this SRef, reuse it.
+        // Without this, shared subtrees in the SArena expand exponentially
         // (e.g. common.nix's output type caused a 1.5GB allocation on chromium).
         // Checked before the stack guard so cache hits skip it.
         if let Some(&cached) = iv.nodes.get(&ty) {
@@ -190,29 +190,29 @@ impl CheckCtx<'_> {
     fn intern_output_ty_guarded(
         &mut self,
         part: &Frozen,
-        ty: TyRef,
+        ty: SRef,
         iv: &mut InstanceVars,
         level: u32,
     ) -> TyId {
         let result = match &part.ty.arena()[ty] {
-            OutputTy::TyVar(n) => *iv
+            SNode::TyVar(n) => *iv
                 .vars
                 .entry(*n)
                 .or_insert_with(|| self.types.storage.new_var_at(level)),
-            OutputTy::Primitive(prim) => self.alloc_prim(*prim),
-            OutputTy::StrLit(text) => self.types.alloc_str_lit(text.clone(), LitOrigin::Declared),
-            OutputTy::List(inner) => {
+            SNode::Primitive(prim) => self.alloc_prim(*prim),
+            SNode::StrLit(text) => self.types.alloc_str_lit(text.clone(), LitOrigin::Declared),
+            SNode::List(inner) => {
                 let inner = *inner;
                 let elem = self.intern_output_ty_inner(part, inner, iv, level);
                 self.alloc_concrete(Ty::List(elem))
             }
-            OutputTy::Lambda { param, body } => {
+            SNode::Lambda { param, body } => {
                 let (param, body) = (*param, *body);
                 let p = self.intern_output_ty_inner(part, param, iv, level);
                 let b = self.intern_output_ty_inner(part, body, iv, level);
                 self.alloc_concrete(Ty::Lambda { param: p, body: b })
             }
-            OutputTy::AttrSet(attr) => {
+            SNode::AttrSet(attr) => {
                 let fields_vec: Vec<_> = attr.fields.iter().map(|(k, &v)| (k.clone(), v)).collect();
                 let dyn_ty = attr.dyn_ty;
                 let open = attr.open;
@@ -236,11 +236,11 @@ impl CheckCtx<'_> {
                     extras: lang_ty::Extras::new(optional_fields, defaults),
                 }))
             }
-            OutputTy::Union(members) => {
+            SNode::Union(members) => {
                 let members = members.clone();
                 self.intern_output_set_op(part, &members, SetOp::Union, iv, level)
             }
-            OutputTy::Intersection(members) => {
+            SNode::Intersection(members) => {
                 let members = members.clone();
                 self.intern_output_set_op(part, &members, SetOp::Inter, iv, level)
             }
@@ -249,7 +249,7 @@ impl CheckCtx<'_> {
             // variables) instead of interning the potentially-monomorphized
             // inner type from the exporting file. This prevents monomorphized
             // generics in dep files from polluting the importing file's types.
-            OutputTy::Named(name, inner) => {
+            SNode::Named(name, inner) => {
                 let (name, inner) = (name.clone(), *inner);
                 if let Some(alias_body) = self.type_aliases.get(&name).cloned() {
                     let fresh_inner = self.intern_fresh_ty(alias_body);
@@ -260,33 +260,33 @@ impl CheckCtx<'_> {
                 }
             }
             // Negation: intern the inner type and wrap in Ty::Neg.
-            OutputTy::Neg(inner) => {
+            SNode::Neg(inner) => {
                 let inner = *inner;
                 let inner_id = self.intern_output_ty_inner(part, inner, iv, level);
                 self.alloc_concrete(Ty::Neg(inner_id))
             }
-            OutputTy::Bottom => self.types.alloc_bottom(),
-            OutputTy::Top => self.types.alloc_top(),
+            SNode::Bottom => self.types.alloc_bottom(),
+            SNode::Top => self.types.alloc_top(),
             // The alias it refers back to, frozen: materialized on demand.
-            OutputTy::Rec(name) => match part.ty.scheme.rec_binder(name) {
+            SNode::Rec(name) => match part.ty.scheme.rec_binder(name) {
                 Some(binder) => self.frozen_alias(part, binder, iv),
                 None => self.types.storage.new_var_at(level),
             },
-            OutputTy::Import(target, slot) => {
+            SNode::Import(target, slot) => {
                 let (target, slot) = (target.clone(), *slot);
                 self.nested_frozen(ty, &target, slot, iv, level)
             }
-            OutputTy::Pred(asserted) => {
+            SNode::Pred(asserted) => {
                 let asserted = self.intern_output_ty_guarded(part, *asserted, iv, level);
                 self.alloc_concrete(Ty::Pred(asserted))
             }
-            OutputTy::Map { src, mapper, mods } => {
+            SNode::Map { src, mapper, mods } => {
                 let (src, mapper, mods) = (*src, *mapper, *mods);
                 let src = self.intern_output_ty_inner(part, src, iv, level);
                 let mapper = self.intern_output_ty_inner(part, mapper, iv, level);
                 self.intern_map(src, mapper, mods)
             }
-            OutputTy::KeyOp(op) => {
+            SNode::KeyOp(op) => {
                 let op = op.clone();
                 let op = op.map(|&arg| self.intern_output_ty_inner(part, arg, iv, level));
                 match self.reduce_key_op(&op) {
@@ -299,7 +299,7 @@ impl CheckCtx<'_> {
         // Variables are kept by `vars`; primitives are shared already.
         if !matches!(
             part.ty.arena()[ty],
-            OutputTy::TyVar(_) | OutputTy::Primitive(_) | OutputTy::Top | OutputTy::Bottom
+            SNode::TyVar(_) | SNode::Primitive(_) | SNode::Top | SNode::Bottom
         ) {
             iv.nodes.insert(ty, result);
         }
@@ -311,7 +311,7 @@ impl CheckCtx<'_> {
     fn intern_output_set_op(
         &mut self,
         part: &Frozen,
-        members: &[TyRef],
+        members: &[SRef],
         op: SetOp,
         iv: &mut InstanceVars,
         level: u32,

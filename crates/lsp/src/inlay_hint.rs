@@ -330,7 +330,7 @@ mod tests {
     }
 
     /// An imported function partly applied: hints name the import's vars
-    /// apart from the binding's own without inlining, as hover does.
+    /// apart from the binding's own, as hover does.
     #[test]
     fn import_hint_names_vars_apart() {
         use crate::test_util::{TempProject, TestDb};
@@ -352,8 +352,8 @@ mod tests {
             [
                 " :: { pair: a -> ... -> ... }",
                 " :: a",
-                " :: a -> c -> { ... 2 fields ... }",
-                " :: b -> { x: int, y: b }",
+                " :: a -> b -> { ... 2 fields ... }",
+                " :: a -> { x: int, y: a }",
             ]
         );
     }

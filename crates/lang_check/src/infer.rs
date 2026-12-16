@@ -39,7 +39,7 @@ use crate::storage::{InstanceVars, TypeEntry};
 use lang_ast::nameres::{DependentGroup, GroupedDefs};
 use lang_ast::Expr;
 use lang_ty::simplify::simplify;
-use lang_ty::{Frozen, OutputTy, PrimitiveTy, Ty, TyRef, TypeArena};
+use lang_ty::{Frozen, PrimitiveTy, SArena, SNode, SRef, Ty};
 
 /// What an extrusion does with the variables it copies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,29 +96,26 @@ enum OverloadProgress {
     NoProgress,
 }
 
-/// Walk an OutputTy function type to extract the AttrSet field types from
-/// the parameter position. Returns a map of field name → TyRef within
+/// Walk a function type to extract the AttrSet field types from
+/// the parameter position. Returns a map of field name → SRef within
 /// the same arena, or None if the type isn't a function with an AttrSet param.
-fn extract_lambda_param_fields(
-    arena: &TypeArena,
-    func_ty: TyRef,
-) -> Option<lang_ty::FieldMap<TyRef>> {
+fn extract_lambda_param_fields(arena: &SArena, func_ty: SRef) -> Option<lang_ty::FieldMap<SRef>> {
     let mut ty = &arena[func_ty];
     // Unwrap Named wrappers
-    while let OutputTy::Named(_, inner) = ty {
+    while let SNode::Named(_, inner) = ty {
         ty = &arena[*inner];
     }
     let param_ref = match ty {
-        OutputTy::Lambda { param, .. } => *param,
+        SNode::Lambda { param, .. } => *param,
         _ => return None,
     };
     // Unwrap Named on param
     let mut param_ty = &arena[param_ref];
-    while let OutputTy::Named(_, inner) = param_ty {
+    while let SNode::Named(_, inner) = param_ty {
         param_ty = &arena[*inner];
     }
     match param_ty {
-        OutputTy::AttrSet(attr) => Some(attr.fields.clone()),
+        SNode::AttrSet(attr) => Some(attr.fields.clone()),
         _ => None,
     }
 }
@@ -265,7 +262,7 @@ impl CheckCtx<'_> {
 
         if stop_after_group.is_some() {
             // Force bailed_out so finalize_inference skips expr
-            // canonicalization and file_sig_ty computation.
+            // canonicalization and the signature.
             self.budget.force_bail();
         }
 
@@ -542,7 +539,7 @@ impl CheckCtx<'_> {
             // originals, the frozen type stays resident.
             let root = arena.normalize_vars(root);
             let (arena, root) = arena.compact(root);
-            lang_ty::OwnedTy::new(Arc::new(arena), root).into()
+            lang_ty::Owned::new(Arc::new(arena), root).into()
         });
         self.new_frozen(&owned, level)
     }
@@ -1565,7 +1562,7 @@ impl CheckCtx<'_> {
                 let owned = frozen.ty.through_imports();
                 let root = owned.arena().unwrap_named(owned.node);
                 match owned.arena().get(root) {
-                    lang_ty::OutputTy::AttrSet(attr) => WithEnvKeys {
+                    lang_ty::SNode::AttrSet(attr) => WithEnvKeys {
                         fields: attr.fields.keys().cloned().collect(),
                         closed: !attr.open && attr.dyn_ty.is_none(),
                     },
@@ -1998,11 +1995,10 @@ impl CheckCtx<'_> {
                         ty_id,
                         crate::Polarity::Positive,
                     );
-                    let arena = Arc::new(arena);
                     diagnostics.push(diagnostic::TixDiagnostic {
                         at_expr: expr_id,
                         kind: diagnostic::TixDiagnosticKind::InvalidInterpolation {
-                            actual: diagnostic::DiagTy(lang_ty::OwnedTy::new(arena, ty_ref)),
+                            actual: diagnostic::DiagTy(lang_ty::render(&arena, ty_ref)),
                         },
                     });
                 }

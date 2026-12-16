@@ -365,3 +365,10 @@ impl Default for RecursiveParams {
         }
     }
 }
+
+/// [`intern_raw`] into an [`SArena`](crate::SArena).
+pub fn intern_raw_s(arena: &mut crate::SArena, raw: &RawTy) -> crate::SRef {
+    let mut display = TypeArena::new();
+    let root = intern_raw(&mut display, raw);
+    arena.lift(&display, root)
+}

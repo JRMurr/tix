@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use lang_ast::lint::Lint;
 use lang_ast::{AstPtr, Expr, ExprId, Module, OverloadBinOp};
-use lang_ty::{DisplayConfig, OutputTy, OwnedTy, TypeArena};
+use lang_ty::{
+    DisplayConfig, OutputTy, OwnedTy, Renderer, SArena, SNode, SRef, TyNode, TyRef, TypeArena,
+};
 use smol_str::SmolStr;
 
 use crate::collect::{canonicalize_standalone_lits, ValueLits};
@@ -616,25 +618,25 @@ pub fn suggest_similar<'a>(
 // InferenceError → TixDiagnostic conversion
 // ==============================================================================
 
-/// Canonicalize a `Ty<TyId>` into an arena-interned `TyRef`.
+/// Canonicalize a `Ty<TyId>` into an arena-interned `SRef`.
 ///
 /// Compound types (Lambda, List, AttrSet, etc.) require their child `TyId`s to
 /// be canonicalized via `canonicalize_standalone` and then interned so that the
-/// resulting `TyRef` children are valid indices into the same arena.
+/// resulting `SRef` children are valid indices into the same arena.
 ///
 /// Leaf types (Primitive, TyVar) are interned directly without recursion.
 /// `Frozen` types are imported from their own arena into the local one.
 fn canonicalize_ty_structural(
     ty: &lang_ty::Ty<TyId>,
     table: &TypeStorage,
-    arena: &mut TypeArena,
+    arena: &mut SArena,
     lit: LitDisplay,
-) -> lang_ty::TyRef {
-    // Inline helper: canonicalize a child TyId and intern the resulting OutputTy.
+) -> SRef {
+    // Inline helper: canonicalize a child TyId and intern the resulting node.
     // Defined as a macro rather than a closure to avoid borrow-checker complaints
     // about `arena` being captured by the closure while also needed in the match arms.
     //
-    // TODO: once canonicalize_standalone is updated to accept a `&mut TypeArena`
+    // TODO: once canonicalize_standalone is updated to accept a `&mut SArena`
     // and return `TyRef` directly, remove the `arena.intern(...)` wrapper here.
     macro_rules! child {
         ($ty_id:expr, $pol:expr) => {{
@@ -649,22 +651,22 @@ fn canonicalize_ty_structural(
     }
 
     match ty {
-        lang_ty::Ty::Primitive(p) => arena.intern(OutputTy::Primitive(*p)),
-        lang_ty::Ty::Top => arena.intern(OutputTy::Top),
-        lang_ty::Ty::Bottom => arena.intern(OutputTy::Bottom),
+        lang_ty::Ty::Primitive(p) => arena.intern(SNode::Primitive(*p)),
+        lang_ty::Ty::Top => arena.intern(SNode::Top),
+        lang_ty::Ty::Bottom => arena.intern(SNode::Bottom),
         lang_ty::Ty::StrLit(text) => match lit {
-            LitDisplay::Exact => arena.intern(OutputTy::StrLit(text.clone())),
-            LitDisplay::Widened => arena.intern(OutputTy::Primitive(lang_ty::PrimitiveTy::String)),
+            LitDisplay::Exact => arena.intern(SNode::StrLit(text.clone())),
+            LitDisplay::Widened => arena.intern(SNode::Primitive(lang_ty::PrimitiveTy::String)),
         },
-        lang_ty::Ty::TyVar(x) => arena.intern(OutputTy::TyVar(*x)),
+        lang_ty::Ty::TyVar(x) => arena.intern(SNode::TyVar(*x)),
         lang_ty::Ty::List(elem) => {
             let c_elem = child!(*elem, Polarity::Positive);
-            arena.intern(OutputTy::List(c_elem))
+            arena.intern(SNode::List(c_elem))
         }
         lang_ty::Ty::Lambda { param, body } => {
             let c_param = child!(*param, Polarity::Negative);
             let c_body = child!(*body, Polarity::Positive);
-            arena.intern(OutputTy::Lambda {
+            arena.intern(SNode::Lambda {
                 param: c_param,
                 body: c_body,
             })
@@ -680,7 +682,7 @@ fn canonicalize_ty_structural(
                 .collect();
             let dyn_ty = attr.dyn_ty.map(|d| child!(d, Polarity::Positive));
             // Defaults are left out: they are noise in an error message.
-            arena.intern(OutputTy::AttrSet(lang_ty::AttrSetTy {
+            arena.intern(SNode::AttrSet(lang_ty::AttrSetTy {
                 fields,
                 dyn_ty,
                 open: attr.open,
@@ -689,40 +691,40 @@ fn canonicalize_ty_structural(
         }
         lang_ty::Ty::Neg(inner) => {
             let c_inner = child!(*inner, Polarity::Positive);
-            arena.intern(OutputTy::Neg(c_inner))
+            arena.intern(SNode::Neg(c_inner))
         }
         lang_ty::Ty::Pred(asserted) => {
             let c_asserted = child!(*asserted, Polarity::Positive);
-            arena.intern(OutputTy::Pred(c_asserted))
+            arena.intern(SNode::Pred(c_asserted))
         }
         lang_ty::Ty::Inter(a, b) => {
             let ca = child!(*a, Polarity::Positive);
             let cb = child!(*b, Polarity::Positive);
-            arena.intern(OutputTy::Intersection(vec![ca, cb]))
+            arena.intern(SNode::Intersection(vec![ca, cb]))
         }
         lang_ty::Ty::Union(a, b) => {
             let ca = child!(*a, Polarity::Positive);
             let cb = child!(*b, Polarity::Positive);
-            arena.intern(OutputTy::Union(vec![ca, cb]))
+            arena.intern(SNode::Union(vec![ca, cb]))
         }
         lang_ty::Ty::Named(name, inner) => {
             let c = child!(*inner, Polarity::Positive);
-            arena.intern(OutputTy::Named(name.clone(), c))
+            arena.intern(SNode::Named(name.clone(), c))
         }
-        // Frozen types carry their own arena; reference it zero-copy.
+        // An imported part: its scheme node.
         lang_ty::Ty::Frozen(frozen) => {
-            arena.intern(OutputTy::Import(frozen.ty.clone(), lang_ty::OWN_SLOT))
+            arena.intern(SNode::Import(frozen.ty.clone(), lang_ty::OWN_SLOT))
         }
         lang_ty::Ty::Map { src, mapper, mods } => {
             let src = child!(*src, Polarity::Positive);
             let mapper = child!(*mapper, Polarity::Positive);
             let mods = *mods;
-            arena.intern(OutputTy::Map { src, mapper, mods })
+            arena.intern(SNode::Map { src, mapper, mods })
         }
         lang_ty::Ty::KeyOp(op) => {
             let op = op.map(|&arg| child!(arg, Polarity::Positive));
             crate::key_ops::reduce_output_key_op(arena, &op, None)
-                .unwrap_or_else(|| arena.intern(OutputTy::KeyOp(op)))
+                .unwrap_or_else(|| arena.intern(SNode::KeyOp(op)))
         }
     }
 }
@@ -736,8 +738,8 @@ enum LitDisplay {
 }
 
 /// Whether a literal string type occurs in `ty`.
-fn mentions_str_lit(arena: &TypeArena, ty: lang_ty::TyRef) -> bool {
-    if matches!(arena.get(ty), OutputTy::StrLit(_)) {
+fn mentions_str_lit(arena: &SArena, ty: SRef) -> bool {
+    if matches!(arena.get(ty), SNode::StrLit(_)) {
         return true;
     }
 
@@ -748,8 +750,15 @@ fn mentions_str_lit(arena: &TypeArena, ty: lang_ty::TyRef) -> bool {
     found
 }
 
+/// `a` and `b` of `arena`, rendered into one display arena.
+fn render_pair(arena: &SArena, a: SRef, b: SRef) -> (Arc<TypeArena>, TyRef, TyRef) {
+    let mut renderer = Renderer::new(arena);
+    let (a, b) = (renderer.render(arena, a), renderer.render(arena, b));
+    (Arc::new(renderer.finish()), a, b)
+}
+
 /// Wrap a `TyRef` and the arena it lives in as a self-contained `DiagTy`.
-fn make_diag_ty(arena: Arc<TypeArena>, ty: lang_ty::TyRef) -> DiagTy {
+fn make_diag_ty(arena: Arc<TypeArena>, ty: TyRef) -> DiagTy {
     DiagTy(OwnedTy::new(arena, ty))
 }
 
@@ -850,7 +859,7 @@ fn error_to_diagnostic(
 ) -> TixDiagnostic {
     let kind = match &error.payload {
         InferenceError::TypeMismatch(pair) => {
-            let mut arena = TypeArena::new();
+            let mut arena = SArena::new();
             let expected =
                 canonicalize_ty_structural(&pair.1, table, &mut arena, LitDisplay::Exact);
             // `"c"` against `"a" | "b"`, but `string` against `int`.
@@ -860,7 +869,7 @@ fn error_to_diagnostic(
                 LitDisplay::Widened
             };
             let actual = canonicalize_ty_structural(&pair.0, table, &mut arena, actual_lit);
-            let arena = Arc::new(arena);
+            let (arena, expected, actual) = render_pair(&arena, expected, actual);
 
             // When expected=path and actual=string, check if the expression is
             // a StringInterpolation — suggest using path concatenation instead.
@@ -889,12 +898,12 @@ fn error_to_diagnostic(
             }
         }
         InferenceError::InvalidBinOp(triple) => {
-            let mut arena = TypeArena::new();
+            let mut arena = SArena::new();
             let lhs_ty =
                 canonicalize_ty_structural(&triple.1, table, &mut arena, LitDisplay::Widened);
             let rhs_ty =
                 canonicalize_ty_structural(&triple.2, table, &mut arena, LitDisplay::Widened);
-            let arena = Arc::new(arena);
+            let (arena, lhs_ty, rhs_ty) = render_pair(&arena, lhs_ty, rhs_ty);
             TixDiagnosticKind::InvalidBinOp {
                 op: triple.0,
                 lhs_ty: make_diag_ty(Arc::clone(&arena), lhs_ty),
@@ -902,12 +911,12 @@ fn error_to_diagnostic(
             }
         }
         InferenceError::InvalidAttrMerge(pair) => {
-            let mut arena = TypeArena::new();
+            let mut arena = SArena::new();
             let lhs_ty =
                 canonicalize_ty_structural(&pair.0, table, &mut arena, LitDisplay::Widened);
             let rhs_ty =
                 canonicalize_ty_structural(&pair.1, table, &mut arena, LitDisplay::Widened);
-            let arena = Arc::new(arena);
+            let (arena, lhs_ty, rhs_ty) = render_pair(&arena, lhs_ty, rhs_ty);
             TixDiagnosticKind::InvalidAttrMerge {
                 lhs_ty: make_diag_ty(Arc::clone(&arena), lhs_ty),
                 rhs_ty: make_diag_ty(Arc::clone(&arena), rhs_ty),

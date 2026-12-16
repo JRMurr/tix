@@ -12,7 +12,7 @@
 use lang_ast::nameres::ResolveResult;
 use lang_ast::narrow::{CallOutcome, NarrowPredicate, PredShape};
 use lang_ast::{Expr, ExprId, Literal, NameId};
-use lang_ty::{Frozen, OutputTy, Ty};
+use lang_ty::{Frozen, SNode, Ty};
 use smol_str::SmolStr;
 
 use super::{CheckCtx, TyId};
@@ -187,10 +187,10 @@ impl CheckCtx<'_> {
                 }
             }
             Shallow::Imported(frozen) => {
-                let OutputTy::Lambda { body, .. } = frozen.ty.get() else {
+                let SNode::Lambda { body, .. } = frozen.ty.get() else {
                     return None;
                 };
-                let OutputTy::Pred(asserted) = frozen.ty.arena().get(*body) else {
+                let SNode::Pred(asserted) = frozen.ty.arena().get(*body) else {
                     return None;
                 };
                 Some(self.frozen_part(&frozen, *asserted))
@@ -258,7 +258,7 @@ impl CheckCtx<'_> {
                 _ => None,
             },
             Shallow::Imported(frozen) => {
-                let OutputTy::AttrSet(attr) = frozen.ty.get() else {
+                let SNode::AttrSet(attr) = frozen.ty.get() else {
                     return None;
                 };
                 let field = *attr.fields.get(key)?;
@@ -304,7 +304,7 @@ fn is_field_test(shape: &PredShape) -> bool {
 /// import: that is another instance.
 fn shallow_frozen(frozen: &Frozen) -> Option<Frozen> {
     let root = frozen.ty.arena().unwrap_named(frozen.ty.node);
-    if matches!(frozen.ty.arena().get(root), OutputTy::Import(..)) {
+    if matches!(frozen.ty.arena().get(root), SNode::Import(..)) {
         return None;
     }
     Some(Frozen {

@@ -96,7 +96,7 @@ Crates under `crates/`, listed in pipeline order:
 | Crate | Role |
 |-------|------|
 | `lang_ast` | Parse Nix via rnix, lower to Tix AST, name resolution, SCC grouping |
-| `lang_ty` | Type representation: `Ty<R, VarType>` for inference, `OutputTy` with Union/Intersection for output |
+| `lang_ty` | Type representation: `Ty<R, VarType>` for inference, `SNode` for canonical (scheme) types, `OutputTy` for display |
 | `comment_parser` | Parse type annotations from doc comments (pest grammar) |
 | `lang_check` | SimpleSub type inference engine — the core of the project |
 | `project` (`tix_project`) | Shared by CLI and LSP: `tix.toml` config, context resolution, diagnostic filter, stub loading, stub generation (`gen_stubs`, `store_stubs`) |
@@ -118,7 +118,7 @@ Nix source → [lang_ast::lower] Parse with rnix → Tix AST
                │   │   └─ [solve] Set operations (∧ left, ∨ right, ¬) by normal forms
                │   ├─ Resolve deferred overloads/merges
                │   └─ [extrude] Level-based generalization
-               └─ [collect::Collector] Canonicalize to OutputTy
+               └─ [collect::Collector] Canonicalize to SNode; render to OutputTy
            → CLI prints bindings and root type
 ```
 
@@ -126,14 +126,14 @@ Nix source → [lang_ast::lower] Parse with rnix → Tix AST
 
 - **Bounds-based variables, not union-find**: type variables store upper/lower bounds; `constrain(sub, sup)` propagates bounds inline (no separate solve phase).
 - **Extrude replaces instantiate/generalize**: a reference copies the variables at or above the scheme's level (`PolyTy`) to fresh variables with both bound sets, and links original <: copy; copies skip those links. Nested groups get deeper levels so enclosing params stay shared.
-- **Two type representations**: `Ty<R, VarType>` during inference (includes `Neg`, `Inter`, `Union` for narrowing, `Named` for alias tracking); `OutputTy` after canonicalization (has Union/Intersection/Neg/Named).
-- **Named is fully transparent**: `Named(name, inner)` is semantically identical to `inner`. Constrain unwraps it, extrude re-wraps it, canonicalize converts it to `OutputTy::Named`. Alias names flow structurally through the type system — no side-channel needed.
+- **Three type representations**: `Ty<R, VarType>` during inference (includes `Neg`, `Inter`, `Union` for narrowing, `Named` for alias tracking); `SNode` after canonicalization (has Union/Intersection/Neg/Named, and `Import` for imported types), the form of schemes; `OutputTy`, the display form: `SNode` without `Import`, rendered by `lang_ty::Renderer` (`render.rs`), which inlines imports.
+- **Named is fully transparent**: `Named(name, inner)` is semantically identical to `inner`. Constrain unwraps it, extrude re-wraps it, canonicalize converts it to `SNode::Named`. Alias names flow structurally through the type system — no side-channel needed.
 - **Set operations solve by normal forms**: `constrain` handles structural pairs itself; a constraint with `∧` on the left, `∨` on the right or `¬` becomes `nf(S) ∧ ¬nf(T)` in DNF (`nf/`), each conjunct emptied by isolating a variable (MLstruct) or checked per head (`solve.rs`). No member routing. See `docs/internal/bas-solver-design.md`.
 - **Annotations are declared types**: a binding checks `inferred <: declared` (`bind_annotated` in `annotations.rs`) and references see the declared type. Lambda params equate with theirs. Intersections of functions are display-only.
 - **Polarity-aware canonicalization**: positive positions expand to union of lower bounds; negative positions expand to intersection of upper bounds.
 - **Overload resolution is deferred**: operators like `+` and `*` are resolved after the SCC group is fully inferred.
-- **Exported types are schemes**: `lang_ty::Scheme` (`scheme.rs`) holds a file's exported `OwnedTy`, its per-node occurrence/mapper-local caches and a 128-bit fingerprint (salsa and coordinator equality). `SchemeRef` is a node of one. A recursive alias revisited during canonicalization becomes `OutputTy::Rec(name)`, resolved per scheme by `Scheme::rec_binder`.
-- **Imports stay frozen**: an import is `Ty::Frozen { ty, inst }`, a `SchemeRef` plus an instance (`storage.rs` `Instance`) holding the variables materialized so far; extrude copies instances like variables. Canonicalized, it is `OutputTy::Import(SchemeRef, slot)`: `Import`s of one slot share vars, `OWN_SLOT` ones have their own. Collect rebuilds the parts of an instance holding materialized vars, those vars as their bounds; the rest stay `Import`s of the instance's slot. `OwnedTy::inline_imports` copies them in.
+- **Exported types are schemes**: `lang_ty::Scheme` (`scheme.rs`) holds a file's exported `Owned<SNode>`, its per-node occurrence/mapper-local caches and a 128-bit fingerprint (salsa and coordinator equality). `SchemeRef` is a node of one. A recursive alias revisited during canonicalization becomes `SNode::Rec(name)`, resolved per scheme by `Scheme::rec_binder`.
+- **Imports stay frozen**: an import is `Ty::Frozen { ty, inst }`, a `SchemeRef` plus an instance (`storage.rs` `Instance`) holding the variables materialized so far; extrude copies instances like variables. Canonicalized, it is `SNode::Import(SchemeRef, slot)`: `Import`s of one slot share vars, `OWN_SLOT` ones have their own. Collect rebuilds the parts of an instance holding materialized vars, those vars as their bounds; the rest stay `Import`s of the instance's slot. Rendering copies them in.
 - **Recursive aliases tie the knot with a placeholder var**: `intern_alias_ref` hands back-references a fresh var and pins it to the finished `Named` (only when a List/Lambda/AttrSet guards the cycle; unguarded cycles degrade to `any`). Compaction can pin that var into a var-free cycle, so extrude has a placeholder for `Named` just like Lambda/AttrSet.
 
 ### LSP architecture
@@ -150,7 +150,7 @@ Nix source → [lang_ast::lower] Parse with rnix → Tix AST
 - `lang_check/src/constrain.rs` — core subtyping constraint function
 - `lang_check/src/solve.rs` — normal-form solving of set operations
 - `lang_check/src/nf/` — normal forms and canonical `Union`/`Inter` constructors (`mk_union`, `mk_inter`)
-- `lang_check/src/collect.rs` — canonicalization from bounds to OutputTy
+- `lang_check/src/collect.rs` — canonicalization from bounds to SNode
 - `lang_check/src/storage.rs` — bounds-based type variable storage
 - `lang_check/src/builtins.rs` — builtin types, declared in `lang_check/src/builtins.tix` (compiled in, not a stub dir file)
 

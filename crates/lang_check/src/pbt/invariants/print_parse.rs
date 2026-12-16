@@ -9,12 +9,12 @@ use comment_parser::{parse_and_collect, parse_tix_file, ParsedTy, TixDeclaration
 use hegel::TestCase;
 use lang_ty::hegel_gen::printable_raw_tys;
 use lang_ty::raw_ty::intern_raw;
-use lang_ty::{OwnedTy, TypeArena};
+use lang_ty::{OwnedTy, SArena, TypeArena};
 
 use super::{
     flat_signature, has_compound_negation, has_shown_default, programs::program, signature_ty,
 };
-use crate::aliases::{parsed_ty_to_output_ty, TypeAliasRegistry};
+use crate::aliases::{parsed_ty_to_snode, TypeAliasRegistry};
 
 const DEPTH: u32 = 3;
 
@@ -68,17 +68,16 @@ fn assert_roundtrips_with(
     let parsed = parse(grammar, &printed)
         .unwrap_or_else(|err| panic!("{grammar:?} rejects printed `{printed}`: {err}\n{context}"));
 
-    let mut arena = TypeArena::new();
-    let back = parsed_ty_to_output_ty(&parsed, registry, &mut arena, 0);
-    let back = arena.intern(back);
+    let mut nodes = SArena::new();
+    let back = parsed_ty_to_snode(&parsed, registry, &mut nodes, 0);
+    let back = nodes.intern(back);
+    let back = lang_ty::render(&nodes, back);
 
     let expected = flat_signature(&ty.arena, ty.root);
-    let actual = flat_signature(&arena, back);
+    let actual = flat_signature(&back.arena, back.root);
     assert_eq!(
-        expected,
-        actual,
-        "printed: {printed}\nreparsed: {}\n{context}",
-        arena.display(back)
+        expected, actual,
+        "printed: {printed}\nreparsed: {back}\n{context}"
     );
 }
 

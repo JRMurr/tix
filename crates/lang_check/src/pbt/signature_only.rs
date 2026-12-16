@@ -23,10 +23,9 @@ fn check(text: &str, mode: InferenceMode) -> CheckResult {
 fn assert_same_signature(text: NixTextStr) {
     let full = check(&text, InferenceMode::Full);
     let sig_only = check(&text, InferenceMode::SignatureOnly);
-    let entry = lang_ast::run_syntax_pipeline(&text).module.entry_expr;
 
-    let full_sig = crate::extract_file_signature(&full, entry).map(|s| s.scheme.ty().clone());
-    let only_sig = crate::extract_file_signature(&sig_only, entry).map(|s| s.scheme.ty().clone());
+    let full_sig = crate::extract_file_signature(&full).map(|s| s.scheme.ty().clone());
+    let only_sig = crate::extract_file_signature(&sig_only).map(|s| s.scheme.ty().clone());
     match (&full_sig, &only_sig) {
         (Some(a), Some(b)) => assert!(
             a.structurally_eq(b),
@@ -58,5 +57,5 @@ fn signature_only_skips_maps() {
     let inf = result.inference.expect("inference result");
     assert!(inf.name_ty_map.iter().next().is_none());
     assert!(inf.expr_ty_map.iter().next().is_none());
-    assert!(inf.file_sig_ty.is_some());
+    assert!(inf.signature.is_some());
 }

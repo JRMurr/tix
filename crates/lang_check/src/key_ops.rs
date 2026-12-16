@@ -28,7 +28,7 @@
 // lower bounds and rewrites the operator.
 
 use comment_parser::{ParsedTy, ParsedTyRef};
-use lang_ty::{AttrSetTy, KeyOp, KeySet, OutputTy, PrimitiveTy, RecordKeys, Ty, TyRef, TypeArena};
+use lang_ty::{AttrSetTy, KeyOp, KeySet, PrimitiveTy, RecordKeys, SArena, SNode, SRef, Ty};
 use rustc_hash::FxHashSet;
 use smol_str::SmolStr;
 
@@ -401,41 +401,41 @@ fn removed_required_field(
 /// records. `record_keys` is `Record`'s key set, computed by the caller (it
 /// must see literals that display widens to `string`).
 pub(crate) fn reduce_output_key_op(
-    arena: &mut TypeArena,
-    op: &KeyOp<TyRef>,
+    arena: &mut SArena,
+    op: &KeyOp<SRef>,
     record_keys: Option<RecordKeys>,
-) -> Option<TyRef> {
+) -> Option<SRef> {
     if let KeyOp::Record { value, .. } = *op {
         let record = AttrSetTy::of_keys(&record_keys?, value);
-        return Some(arena.intern(OutputTy::AttrSet(record)));
+        return Some(arena.intern(SNode::AttrSet(record)));
     }
 
     let src = *op.src().expect("Keys/Pick/Omit have a record argument");
     let records = output_records(arena, src)?;
-    let reduced: Vec<TyRef> = records
+    let reduced: Vec<SRef> = records
         .iter()
         .map(|record| match op {
             KeyOp::Keys(_) => output_record_keys(arena, &record.record_keys()),
             KeyOp::Pick(_, keys) => {
-                let picked = record.pick(keys, || arena.intern(OutputTy::Top));
-                arena.intern(OutputTy::AttrSet(picked))
+                let picked = record.pick(keys, || arena.intern(SNode::Top));
+                arena.intern(SNode::AttrSet(picked))
             }
-            KeyOp::Omit(_, keys) => arena.intern(OutputTy::AttrSet(record.omit(keys))),
+            KeyOp::Omit(_, keys) => arena.intern(SNode::AttrSet(record.omit(keys))),
             KeyOp::Record { .. } => unreachable!("handled above"),
         })
         .collect();
 
     Some(match reduced.as_slice() {
         [single] => *single,
-        _ => arena.intern(OutputTy::Union(reduced)),
+        _ => arena.intern(SNode::Union(reduced)),
     })
 }
 
 /// `ty` as records: one, or a union's members.
-fn output_records(arena: &TypeArena, ty: TyRef) -> Option<Vec<AttrSetTy<TyRef>>> {
+fn output_records(arena: &SArena, ty: SRef) -> Option<Vec<AttrSetTy<SRef>>> {
     match &arena[arena.unwrap_named(ty)] {
-        OutputTy::AttrSet(attr) => Some(vec![attr.clone()]),
-        OutputTy::Union(members) => {
+        SNode::AttrSet(attr) => Some(vec![attr.clone()]),
+        SNode::Union(members) => {
             let mut records = Vec::new();
             for &member in members {
                 records.extend(output_records(arena, member)?);
@@ -446,18 +446,18 @@ fn output_records(arena: &TypeArena, ty: TyRef) -> Option<Vec<AttrSetTy<TyRef>>>
     }
 }
 
-fn output_record_keys(arena: &mut TypeArena, keys: &RecordKeys) -> TyRef {
+fn output_record_keys(arena: &mut SArena, keys: &RecordKeys) -> SRef {
     let RecordKeys::Named(names) = keys else {
-        return arena.intern(OutputTy::Primitive(PrimitiveTy::String));
+        return arena.intern(SNode::Primitive(PrimitiveTy::String));
     };
-    let lits: Vec<TyRef> = names
+    let lits: Vec<SRef> = names
         .iter()
-        .map(|name| arena.intern(OutputTy::StrLit(name.clone())))
+        .map(|name| arena.intern(SNode::StrLit(name.clone())))
         .collect();
     match lits.as_slice() {
-        [] => arena.intern(OutputTy::Bottom),
+        [] => arena.intern(SNode::Bottom),
         [single] => *single,
-        _ => arena.intern(OutputTy::Union(lits)),
+        _ => arena.intern(SNode::Union(lits)),
     }
 }
 

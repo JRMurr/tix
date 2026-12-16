@@ -2,7 +2,7 @@
 // Co-occurrence Simplification (SimpleSub §4.2)
 // ==============================================================================
 //
-// Simplifies canonicalized OutputTy by:
+// Simplifies canonicalized types (`SNode`s) by:
 // 1. Polarity analysis — track which polarities each variable appears in
 // 2. Co-occurrence grouping — merge variables that always appear together
 // 3. Apply and collapse — substitute merged vars, remove polar-only vars
@@ -17,8 +17,7 @@ use std::collections::BTreeSet;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::arena::TyRef;
-use crate::{KeyOp, OutputTy, TypeArena};
+use crate::{KeyOp, SArena, SNode, SRef};
 
 // ==============================================================================
 // Polarity tracking
@@ -48,7 +47,7 @@ impl Polarity {
 enum Site {
     /// A direct member of this union (positive) or intersection (negative),
     /// shared with its other members.
-    Shared(TyRef),
+    Shared(SRef),
     /// Anywhere else. No other var occurs at the same spot.
     Alone,
 }
@@ -58,7 +57,7 @@ enum Site {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Parent<'a> {
     /// The set op and all its members.
-    PolarSetOp(TyRef, &'a [TyRef]),
+    PolarSetOp(SRef, &'a [SRef]),
     Other,
 }
 
@@ -68,15 +67,15 @@ struct VarInfo {
     positive_sites: BTreeSet<Site>,
     negative_sites: BTreeSet<Site>,
     /// Non-var members sharing every positive site; `None` before the first.
-    positive_partners: Option<FxHashSet<TyRef>>,
+    positive_partners: Option<FxHashSet<SRef>>,
     /// Non-var members sharing every negative site; `None` before the first.
-    negative_partners: Option<FxHashSet<TyRef>>,
+    negative_partners: Option<FxHashSet<SRef>>,
     /// A direct member of a union in negative position.
     in_negative_union: bool,
 }
 
 impl VarInfo {
-    fn record(&mut self, arena: &TypeArena, pol: Polarity, parent: Parent<'_>) {
+    fn record(&mut self, arena: &SArena, pol: Polarity, parent: Parent<'_>) {
         self.polarity = Some(self.polarity.map_or(pol, |p| p.merge(pol)));
 
         let (site, partners) = match parent {
@@ -85,7 +84,7 @@ impl VarInfo {
                 members
                     .iter()
                     .copied()
-                    .filter(|&m| !matches!(arena[m], OutputTy::TyVar(_)))
+                    .filter(|&m| !matches!(arena[m], SNode::TyVar(_)))
                     .collect(),
             ),
             Parent::Other => (Site::Alone, FxHashSet::default()),
@@ -135,21 +134,21 @@ impl VarInfo {
 #[derive(Default)]
 struct Analysis {
     vars: FxHashMap<u32, VarInfo>,
-    visited: FxHashSet<(TyRef, bool)>,
+    visited: FxHashSet<(SRef, bool)>,
 }
 
 impl Analysis {
-    fn visit(&mut self, arena: &TypeArena, ty: TyRef, positive: bool) {
+    fn visit(&mut self, arena: &SArena, ty: SRef, positive: bool) {
         self.visit_in(arena, ty, positive, Parent::Other);
     }
 
-    fn visit_in(&mut self, arena: &TypeArena, ty: TyRef, positive: bool, parent: Parent<'_>) {
+    fn visit_in(&mut self, arena: &SArena, ty: SRef, positive: bool, parent: Parent<'_>) {
         let pol = if positive {
             Polarity::Positive
         } else {
             Polarity::Negative
         };
-        if let OutputTy::TyVar(v) = &arena[ty] {
+        if let SNode::TyVar(v) = &arena[ty] {
             self.vars.entry(*v).or_default().record(arena, pol, parent);
             return;
         }
@@ -158,19 +157,19 @@ impl Analysis {
         }
 
         crate::stack::with_stack(|| match &arena[ty] {
-            OutputTy::TyVar(_)
-            | OutputTy::Primitive(_)
-            | OutputTy::StrLit(_)
-            | OutputTy::Rec(_)
-            | OutputTy::Import(..)
-            | OutputTy::Bottom
-            | OutputTy::Top => {}
-            OutputTy::List(inner) => self.visit(arena, *inner, positive),
-            OutputTy::Lambda { param, body } => {
+            SNode::TyVar(_)
+            | SNode::Primitive(_)
+            | SNode::StrLit(_)
+            | SNode::Rec(_)
+            | SNode::Import(..)
+            | SNode::Bottom
+            | SNode::Top => {}
+            SNode::List(inner) => self.visit(arena, *inner, positive),
+            SNode::Lambda { param, body } => {
                 self.visit(arena, *param, !positive);
                 self.visit(arena, *body, positive);
             }
-            OutputTy::AttrSet(attr) => {
+            SNode::AttrSet(attr) => {
                 for &v in attr.fields.values() {
                     self.visit(arena, v, positive);
                 }
@@ -182,19 +181,19 @@ impl Analysis {
                     self.visit(arena, v, !positive);
                 }
             }
-            OutputTy::Union(members) => {
+            SNode::Union(members) => {
                 let parent = match positive {
                     true => Parent::PolarSetOp(ty, members),
                     false => Parent::Other,
                 };
                 for &m in members {
-                    if let (false, OutputTy::TyVar(v)) = (positive, &arena[m]) {
+                    if let (false, SNode::TyVar(v)) = (positive, &arena[m]) {
                         self.vars.entry(*v).or_default().in_negative_union = true;
                     }
                     self.visit_in(arena, m, positive, parent);
                 }
             }
-            OutputTy::Intersection(members) => {
+            SNode::Intersection(members) => {
                 let parent = match positive {
                     true => Parent::Other,
                     false => Parent::PolarSetOp(ty, members),
@@ -205,16 +204,16 @@ impl Analysis {
             }
             // An alias displays as its name: vars inside it are not seen, so
             // they neither keep a var nor get rewritten.
-            OutputTy::Named(..) => {}
-            OutputTy::Pred(inner) => self.visit(arena, *inner, positive),
-            OutputTy::Neg(inner) => self.visit(arena, *inner, !positive),
+            SNode::Named(..) => {}
+            SNode::Pred(inner) => self.visit(arena, *inner, positive),
+            SNode::Neg(inner) => self.visit(arena, *inner, !positive),
             // The mapper is applied like a function in the Map's position.
-            OutputTy::Map { src, mapper, .. } => {
+            SNode::Map { src, mapper, .. } => {
                 self.visit(arena, *src, positive);
                 self.visit(arena, *mapper, positive);
             }
             // `Record`'s keys are invariant: both polarities.
-            OutputTy::KeyOp(op) => {
+            SNode::KeyOp(op) => {
                 let invariant_keys = matches!(op, KeyOp::Record { .. });
                 for (i, &arg) in op.args().enumerate() {
                     self.visit(arena, arg, positive);
@@ -303,18 +302,18 @@ fn removable_vars(
 }
 
 fn is_removable_var_member(
-    arena: &TypeArena,
-    ty: &OutputTy,
+    arena: &SArena,
+    ty: &SNode,
     substitution: &FxHashMap<u32, u32>,
     removable: &FxHashSet<u32>,
 ) -> bool {
     match ty {
-        OutputTy::TyVar(v) => {
+        SNode::TyVar(v) => {
             let resolved = substitution.get(v).copied().unwrap_or(*v);
             removable.contains(&resolved)
         }
-        OutputTy::Neg(inner) => {
-            if let OutputTy::TyVar(v) = &arena[*inner] {
+        SNode::Neg(inner) => {
+            if let SNode::TyVar(v) = &arena[*inner] {
                 let resolved = substitution.get(v).copied().unwrap_or(*v);
                 removable.contains(&resolved)
             } else {
@@ -328,7 +327,7 @@ fn is_removable_var_member(
 /// Remove duplicate set-op members, keeping first occurrences in order.
 /// TyRefs are hash-consed, so ref equality is node equality; the members are
 /// not sorted here, so plain `dedup()` (adjacent-only) would miss duplicates.
-fn dedup_members(members: &mut Vec<TyRef>) {
+fn dedup_members(members: &mut Vec<SRef>) {
     let mut seen = FxHashSet::default();
     members.retain(|&m| seen.insert(m));
 }
@@ -337,15 +336,15 @@ fn dedup_members(members: &mut Vec<TyRef>) {
 /// whether the empty-removable fallback set is in effect (the only way
 /// `removable` varies within one pass). The arena is a hash-consed DAG, so
 /// shared nodes would otherwise be re-simplified exponentially often.
-type SimplifyCache = FxHashMap<(TyRef, bool), TyRef>;
+type SimplifyCache = FxHashMap<(SRef, bool), SRef>;
 
 fn apply_simplification(
-    arena: &mut TypeArena,
-    ty: TyRef,
+    arena: &mut SArena,
+    ty: SRef,
     substitution: &FxHashMap<u32, u32>,
     removable: &FxHashSet<u32>,
     cache: &mut SimplifyCache,
-) -> TyRef {
+) -> SRef {
     let key = (ty, removable.is_empty());
     if let Some(&cached) = cache.get(&key) {
         return cached;
@@ -356,37 +355,37 @@ fn apply_simplification(
 }
 
 fn apply_simplification_uncached(
-    arena: &mut TypeArena,
-    ty: TyRef,
+    arena: &mut SArena,
+    ty: SRef,
     substitution: &FxHashMap<u32, u32>,
     removable: &FxHashSet<u32>,
     cache: &mut SimplifyCache,
-) -> TyRef {
+) -> SRef {
     let node = arena[ty].clone();
     crate::stack::with_stack(|| match &node {
-        OutputTy::TyVar(v) => {
+        SNode::TyVar(v) => {
             let resolved = substitution.get(v).copied().unwrap_or(*v);
-            arena.intern(OutputTy::TyVar(resolved))
+            arena.intern(SNode::TyVar(resolved))
         }
-        OutputTy::Primitive(_)
-        | OutputTy::StrLit(_)
-        | OutputTy::Rec(_)
-        | OutputTy::Import(..)
-        | OutputTy::Bottom
-        | OutputTy::Top => ty,
-        OutputTy::List(inner) => {
+        SNode::Primitive(_)
+        | SNode::StrLit(_)
+        | SNode::Rec(_)
+        | SNode::Import(..)
+        | SNode::Bottom
+        | SNode::Top => ty,
+        SNode::List(inner) => {
             let new_inner = apply_simplification(arena, *inner, substitution, removable, cache);
-            arena.intern(OutputTy::List(new_inner))
+            arena.intern(SNode::List(new_inner))
         }
-        OutputTy::Lambda { param, body } => {
+        SNode::Lambda { param, body } => {
             let new_param = apply_simplification(arena, *param, substitution, removable, cache);
             let new_body = apply_simplification(arena, *body, substitution, removable, cache);
-            arena.intern(OutputTy::Lambda {
+            arena.intern(SNode::Lambda {
                 param: new_param,
                 body: new_body,
             })
         }
-        OutputTy::AttrSet(attr) => {
+        SNode::AttrSet(attr) => {
             let fields: Vec<_> = attr.fields.iter().map(|(k, &v)| (k.clone(), v)).collect();
             let dyn_ty = attr.dyn_ty;
             let optional_fields = attr.optional_fields().clone();
@@ -413,43 +412,40 @@ fn apply_simplification_uncached(
                     )
                 })
                 .collect();
-            arena.intern(OutputTy::AttrSet(crate::AttrSetTy {
+            arena.intern(SNode::AttrSet(crate::AttrSetTy {
                 fields: new_fields,
                 dyn_ty: new_dyn_ty,
                 open,
                 extras: crate::Extras::new(optional_fields, new_defaults),
             }))
         }
-        OutputTy::Union(members) => {
+        SNode::Union(members) => {
             let members = members.clone();
-            let simplified: Vec<TyRef> = members
+            let simplified: Vec<SRef> = members
                 .iter()
                 .filter_map(|&m| {
                     if is_removable_var_member(arena, &arena[m], substitution, removable) {
                         return None;
                     }
                     let s = apply_simplification(arena, m, substitution, removable, cache);
-                    if matches!(&arena[s], OutputTy::Bottom) {
+                    if matches!(&arena[s], SNode::Bottom) {
                         return None;
                     }
-                    if matches!(&arena[s], OutputTy::Top) {
-                        return Some(arena.intern(OutputTy::Top));
+                    if matches!(&arena[s], SNode::Top) {
+                        return Some(arena.intern(SNode::Top));
                     }
                     Some(s)
                 })
                 .collect();
 
-            if simplified
-                .iter()
-                .any(|&m| matches!(arena[m], OutputTy::Top))
-            {
-                return arena.intern(OutputTy::Top);
+            if simplified.iter().any(|&m| matches!(arena[m], SNode::Top)) {
+                return arena.intern(SNode::Top);
             }
 
             // Flatten nested unions
             let mut flat = Vec::with_capacity(simplified.len());
             for &m in &simplified {
-                if let OutputTy::Union(inner) = &arena[m] {
+                if let SNode::Union(inner) = &arena[m] {
                     flat.extend(inner.iter().copied());
                 } else {
                     flat.push(m);
@@ -466,19 +462,19 @@ fn apply_simplification_uncached(
                     cache,
                 ),
                 1 => flat[0],
-                _ => arena.intern(OutputTy::Union(flat)),
+                _ => arena.intern(SNode::Union(flat)),
             }
         }
-        OutputTy::Intersection(members) => {
+        SNode::Intersection(members) => {
             let members = members.clone();
-            let simplified: Vec<TyRef> = members
+            let simplified: Vec<SRef> = members
                 .iter()
                 .filter_map(|&m| {
                     if is_removable_var_member(arena, &arena[m], substitution, removable) {
                         return None;
                     }
                     let s = apply_simplification(arena, m, substitution, removable, cache);
-                    if matches!(&arena[s], OutputTy::Top) {
+                    if matches!(&arena[s], SNode::Top) {
                         return None;
                     }
                     Some(s)
@@ -487,15 +483,15 @@ fn apply_simplification_uncached(
 
             if simplified
                 .iter()
-                .any(|&m| matches!(arena[m], OutputTy::Bottom))
+                .any(|&m| matches!(arena[m], SNode::Bottom))
             {
-                return arena.intern(OutputTy::Bottom);
+                return arena.intern(SNode::Bottom);
             }
 
             // Flatten nested intersections
             let mut flat = Vec::with_capacity(simplified.len());
             for &m in &simplified {
-                if let OutputTy::Intersection(inner) = &arena[m] {
+                if let SNode::Intersection(inner) = &arena[m] {
                     flat.extend(inner.iter().copied());
                 } else {
                     flat.push(m);
@@ -512,12 +508,12 @@ fn apply_simplification_uncached(
                     cache,
                 ),
                 1 => flat[0],
-                _ => arena.intern(OutputTy::Intersection(flat)),
+                _ => arena.intern(SNode::Intersection(flat)),
             }
         }
         // Vars inside an alias are not analyzed, so leave them alone; only
         // normalize (dedup, flatten) the inner type.
-        OutputTy::Named(name, inner) => {
+        SNode::Named(name, inner) => {
             let name = name.clone();
             let none = FxHashMap::default();
             let new_inner = apply_simplification(
@@ -527,26 +523,26 @@ fn apply_simplification_uncached(
                 &FxHashSet::default(),
                 &mut SimplifyCache::default(),
             );
-            arena.intern(OutputTy::Named(name, new_inner))
+            arena.intern(SNode::Named(name, new_inner))
         }
-        OutputTy::Neg(inner) => {
+        SNode::Neg(inner) => {
             let new_inner = apply_simplification(arena, *inner, substitution, removable, cache);
-            arena.intern(OutputTy::Neg(new_inner))
+            arena.intern(SNode::Neg(new_inner))
         }
-        OutputTy::Pred(inner) => {
+        SNode::Pred(inner) => {
             let new_inner = apply_simplification(arena, *inner, substitution, removable, cache);
-            arena.intern(OutputTy::Pred(new_inner))
+            arena.intern(SNode::Pred(new_inner))
         }
-        OutputTy::Map { src, mapper, mods } => {
+        SNode::Map { src, mapper, mods } => {
             let mods = *mods;
             let src = apply_simplification(arena, *src, substitution, removable, cache);
             let mapper = apply_simplification(arena, *mapper, substitution, removable, cache);
-            arena.intern(OutputTy::Map { src, mapper, mods })
+            arena.intern(SNode::Map { src, mapper, mods })
         }
-        OutputTy::KeyOp(op) => {
+        SNode::KeyOp(op) => {
             let op =
                 op.map(|&arg| apply_simplification(arena, arg, substitution, removable, cache));
-            arena.intern(OutputTy::KeyOp(op))
+            arena.intern(SNode::KeyOp(op))
         }
     })
 }
@@ -557,7 +553,7 @@ fn apply_simplification_uncached(
 
 /// Simplify a type using co-occurrence analysis. Takes a mutable arena
 /// because simplification may intern new type nodes.
-pub fn simplify(arena: &mut TypeArena, ty: TyRef) -> TyRef {
+pub fn simplify(arena: &mut SArena, ty: SRef) -> SRef {
     let mut result = simplify_once(arena, ty);
     for _ in 0..5 {
         let next = simplify_once(arena, result);
@@ -569,7 +565,7 @@ pub fn simplify(arena: &mut TypeArena, ty: TyRef) -> TyRef {
     result
 }
 
-fn simplify_once(arena: &mut TypeArena, ty: TyRef) -> TyRef {
+fn simplify_once(arena: &mut SArena, ty: SRef) -> SRef {
     let mut analysis = Analysis::default();
     analysis.visit(arena, ty, true);
     let vars = analysis.vars;
@@ -592,22 +588,22 @@ fn simplify_once(arena: &mut TypeArena, ty: TyRef) -> TyRef {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arc_ty;
+    use crate::s_ty;
 
     #[test]
     fn simplify_identity_fn() {
-        let mut arena = TypeArena::new();
-        let ty = arc_ty!(&mut arena, (# 0) -> (# 0));
+        let mut arena = SArena::new();
+        let ty = s_ty!(&mut arena, (# 0) -> (# 0));
         let result = simplify(&mut arena, ty);
         assert_eq!(result, ty);
     }
 
     #[test]
     fn simplify_removes_positive_only_var_from_union() {
-        let mut arena = TypeArena::new();
-        let int_ref = arc_ty!(&mut arena, Int);
-        let var_ref = arena.intern(OutputTy::TyVar(42));
-        let ty = arena.intern(OutputTy::Union(vec![int_ref, var_ref]));
+        let mut arena = SArena::new();
+        let int_ref = s_ty!(&mut arena, Int);
+        let var_ref = arena.intern(SNode::TyVar(42));
+        let ty = arena.intern(SNode::Union(vec![int_ref, var_ref]));
         let result = simplify(&mut arena, ty);
         assert_eq!(result, int_ref);
     }
@@ -616,25 +612,25 @@ mod tests {
     /// `bool`.
     #[test]
     fn simplify_removes_sandwiched_var() {
-        let mut arena = TypeArena::new();
-        let bool_ref = arc_ty!(&mut arena, Bool);
-        let var_ref = arena.intern(OutputTy::TyVar(0));
-        let param = arena.intern(OutputTy::Intersection(vec![var_ref, bool_ref]));
-        let body = arena.intern(OutputTy::Union(vec![var_ref, bool_ref]));
-        let ty = arena.intern(OutputTy::Lambda { param, body });
+        let mut arena = SArena::new();
+        let bool_ref = s_ty!(&mut arena, Bool);
+        let var_ref = arena.intern(SNode::TyVar(0));
+        let param = arena.intern(SNode::Intersection(vec![var_ref, bool_ref]));
+        let body = arena.intern(SNode::Union(vec![var_ref, bool_ref]));
+        let ty = arena.intern(SNode::Lambda { param, body });
         let result = simplify(&mut arena, ty);
-        assert_eq!(result, arc_ty!(&mut arena, Bool -> Bool));
+        assert_eq!(result, s_ty!(&mut arena, Bool -> Bool));
     }
 
     /// A negative-only var in a union is kept: `(a | int) -> int` accepts
     /// anything, `int -> int` does not.
     #[test]
     fn simplify_keeps_negative_var_in_union() {
-        let mut arena = TypeArena::new();
-        let int_ref = arc_ty!(&mut arena, Int);
-        let var_ref = arena.intern(OutputTy::TyVar(0));
-        let param = arena.intern(OutputTy::Union(vec![var_ref, int_ref]));
-        let ty = arena.intern(OutputTy::Lambda {
+        let mut arena = SArena::new();
+        let int_ref = s_ty!(&mut arena, Int);
+        let var_ref = arena.intern(SNode::TyVar(0));
+        let param = arena.intern(SNode::Union(vec![var_ref, int_ref]));
+        let ty = arena.intern(SNode::Lambda {
             param,
             body: int_ref,
         });
@@ -645,11 +641,11 @@ mod tests {
     /// A var alone in one polarity is not sandwiched: `(a & number) -> a`.
     #[test]
     fn simplify_keeps_var_alone_in_one_polarity() {
-        let mut arena = TypeArena::new();
-        let number_ref = arc_ty!(&mut arena, Number);
-        let var_ref = arena.intern(OutputTy::TyVar(0));
-        let param = arena.intern(OutputTy::Intersection(vec![var_ref, number_ref]));
-        let ty = arena.intern(OutputTy::Lambda {
+        let mut arena = SArena::new();
+        let number_ref = s_ty!(&mut arena, Number);
+        let var_ref = arena.intern(SNode::TyVar(0));
+        let param = arena.intern(SNode::Intersection(vec![var_ref, number_ref]));
+        let ty = arena.intern(SNode::Lambda {
             param,
             body: var_ref,
         });
@@ -659,114 +655,114 @@ mod tests {
 
     #[test]
     fn simplify_does_not_merge_different_occurrences() {
-        let mut arena = TypeArena::new();
-        let ty = arc_ty!(&mut arena, ((# 0) -> (# 1)) -> ((# 0) -> (# 1)));
+        let mut arena = SArena::new();
+        let ty = s_ty!(&mut arena, ((# 0) -> (# 1)) -> ((# 0) -> (# 1)));
         let result = simplify(&mut arena, ty);
         assert_eq!(result, ty);
     }
 
     #[test]
     fn simplify_all_intersection_members_removable() {
-        let mut arena = TypeArena::new();
-        let v10 = arena.intern(OutputTy::TyVar(10));
-        let v11 = arena.intern(OutputTy::TyVar(11));
-        let ty = arena.intern(OutputTy::Intersection(vec![v10, v11]));
+        let mut arena = SArena::new();
+        let v10 = arena.intern(SNode::TyVar(10));
+        let v11 = arena.intern(SNode::TyVar(11));
+        let ty = arena.intern(SNode::Intersection(vec![v10, v11]));
         let result = simplify(&mut arena, ty);
-        assert_eq!(arena[result], OutputTy::TyVar(10));
+        assert_eq!(arena[result], SNode::TyVar(10));
     }
 
     #[test]
     fn simplify_all_union_members_removable() {
-        let mut arena = TypeArena::new();
-        let v20 = arena.intern(OutputTy::TyVar(20));
-        let v21 = arena.intern(OutputTy::TyVar(21));
-        let ty = arena.intern(OutputTy::Union(vec![v20, v21]));
+        let mut arena = SArena::new();
+        let v20 = arena.intern(SNode::TyVar(20));
+        let v21 = arena.intern(SNode::TyVar(21));
+        let ty = arena.intern(SNode::Union(vec![v20, v21]));
         let result = simplify(&mut arena, ty);
-        assert_eq!(arena[result], OutputTy::TyVar(20));
+        assert_eq!(arena[result], SNode::TyVar(20));
     }
 
     #[test]
     fn simplify_preserves_different_occurrence_vars() {
-        let mut arena = TypeArena::new();
-        let ty = arc_ty!(&mut arena, (# 0) -> (# 1));
+        let mut arena = SArena::new();
+        let ty = s_ty!(&mut arena, (# 0) -> (# 1));
         let result = simplify(&mut arena, ty);
         assert_eq!(result, ty);
     }
 
     #[test]
     fn simplify_neg_flips_polarity_in_union() {
-        let mut arena = TypeArena::new();
-        let neg_var = arc_ty!(&mut arena, neg!(# 5));
-        let int_ref = arc_ty!(&mut arena, Int);
-        let ty = arena.intern(OutputTy::Union(vec![neg_var, int_ref]));
+        let mut arena = SArena::new();
+        let neg_var = s_ty!(&mut arena, neg!(# 5));
+        let int_ref = s_ty!(&mut arena, Int);
+        let ty = arena.intern(SNode::Union(vec![neg_var, int_ref]));
         let result = simplify(&mut arena, ty);
         assert_eq!(result, int_ref);
     }
 
     #[test]
     fn simplify_neg_both_polarities_preserved() {
-        let mut arena = TypeArena::new();
-        let v3 = arena.intern(OutputTy::TyVar(3));
-        let neg_v3 = arena.intern(OutputTy::Neg(v3));
-        let ty = arena.intern(OutputTy::Intersection(vec![v3, neg_v3]));
+        let mut arena = SArena::new();
+        let v3 = arena.intern(SNode::TyVar(3));
+        let neg_v3 = arena.intern(SNode::Neg(v3));
+        let ty = arena.intern(SNode::Intersection(vec![v3, neg_v3]));
         let result = simplify(&mut arena, ty);
         assert_eq!(result, ty);
     }
 
     #[test]
     fn simplify_neg_in_intersection_removed() {
-        let mut arena = TypeArena::new();
-        let int_ref = arc_ty!(&mut arena, Int);
-        let neg_var = arc_ty!(&mut arena, neg!(# 7));
-        let ty = arena.intern(OutputTy::Intersection(vec![int_ref, neg_var]));
+        let mut arena = SArena::new();
+        let int_ref = s_ty!(&mut arena, Int);
+        let neg_var = s_ty!(&mut arena, neg!(# 7));
+        let ty = arena.intern(SNode::Intersection(vec![int_ref, neg_var]));
         let result = simplify(&mut arena, ty);
         assert_eq!(result, int_ref);
     }
 
     #[test]
     fn simplify_neg_preserves_concrete() {
-        let mut arena = TypeArena::new();
-        let ty = arc_ty!(&mut arena, neg!(Null));
+        let mut arena = SArena::new();
+        let ty = s_ty!(&mut arena, neg!(Null));
         let result = simplify(&mut arena, ty);
         assert_eq!(result, ty);
     }
 
     #[test]
     fn simplify_top_absorbing_for_union() {
-        let mut arena = TypeArena::new();
-        let int_ref = arc_ty!(&mut arena, Int);
-        let top_ref = arc_ty!(&mut arena, Top);
-        let ty = arena.intern(OutputTy::Union(vec![int_ref, top_ref]));
+        let mut arena = SArena::new();
+        let int_ref = s_ty!(&mut arena, Int);
+        let top_ref = s_ty!(&mut arena, Top);
+        let ty = arena.intern(SNode::Union(vec![int_ref, top_ref]));
         let result = simplify(&mut arena, ty);
         assert_eq!(result, top_ref);
     }
 
     #[test]
     fn simplify_top_identity_for_intersection() {
-        let mut arena = TypeArena::new();
-        let int_ref = arc_ty!(&mut arena, Int);
-        let top_ref = arc_ty!(&mut arena, Top);
-        let ty = arena.intern(OutputTy::Intersection(vec![int_ref, top_ref]));
+        let mut arena = SArena::new();
+        let int_ref = s_ty!(&mut arena, Int);
+        let top_ref = s_ty!(&mut arena, Top);
+        let ty = arena.intern(SNode::Intersection(vec![int_ref, top_ref]));
         let result = simplify(&mut arena, ty);
         assert_eq!(result, int_ref);
     }
 
     #[test]
     fn simplify_top_alone_in_intersection() {
-        let mut arena = TypeArena::new();
-        let top_ref = arc_ty!(&mut arena, Top);
-        let v42 = arena.intern(OutputTy::TyVar(42));
-        let ty = arena.intern(OutputTy::Intersection(vec![top_ref, v42]));
+        let mut arena = SArena::new();
+        let top_ref = s_ty!(&mut arena, Top);
+        let v42 = arena.intern(SNode::TyVar(42));
+        let ty = arena.intern(SNode::Intersection(vec![top_ref, v42]));
         let result = simplify(&mut arena, ty);
         assert_eq!(result, top_ref);
     }
 
-    fn var(arena: &mut TypeArena, v: u32) -> TyRef {
-        arena.intern(OutputTy::TyVar(v))
+    fn var(arena: &mut SArena, v: u32) -> SRef {
+        arena.intern(SNode::TyVar(v))
     }
 
-    fn record(arena: &mut TypeArena, fields: &[(&str, TyRef)]) -> TyRef {
-        arena.intern(OutputTy::AttrSet(crate::AttrSetTy {
+    fn record(arena: &mut SArena, fields: &[(&str, SRef)]) -> SRef {
+        arena.intern(SNode::AttrSet(crate::AttrSetTy {
             fields: fields.iter().map(|&(k, v)| (k.into(), v)).collect(),
             dyn_ty: None,
             open: false,
@@ -774,11 +770,11 @@ mod tests {
         }))
     }
 
-    fn lambda(arena: &mut TypeArena, param: TyRef, body: TyRef) -> TyRef {
-        arena.intern(OutputTy::Lambda { param, body })
+    fn lambda(arena: &mut SArena, param: SRef, body: SRef) -> SRef {
+        arena.intern(SNode::Lambda { param, body })
     }
 
-    fn show(arena: &mut TypeArena, ty: TyRef) -> String {
+    fn show(arena: &mut SArena, ty: SRef) -> String {
         let result = simplify(arena, ty);
         arena.display(result).to_string()
     }
@@ -787,13 +783,13 @@ mod tests {
     /// occurrence of `a` is next to `b` in an intersection and vice versa.
     #[test]
     fn merges_vars_always_intersected() {
-        let mut arena = TypeArena::new();
+        let mut arena = SArena::new();
         let (a, b) = (var(&mut arena, 0), var(&mut arena, 1));
-        let param = arena.intern(OutputTy::Intersection(vec![a, b]));
+        let param = arena.intern(SNode::Intersection(vec![a, b]));
         let body = record(&mut arena, &[("x", a), ("y", b)]);
         let ty = lambda(&mut arena, param, body);
 
-        let mut expected_arena = TypeArena::new();
+        let mut expected_arena = SArena::new();
         let a = var(&mut expected_arena, 0);
         let body = record(&mut expected_arena, &[("x", a), ("y", a)]);
         let expected = lambda(&mut expected_arena, a, body);
@@ -804,13 +800,13 @@ mod tests {
     /// `{ x: a, y: b } -> (a | b)` is `{ x: a, y: a } -> a`.
     #[test]
     fn merges_vars_always_united() {
-        let mut arena = TypeArena::new();
+        let mut arena = SArena::new();
         let (a, b) = (var(&mut arena, 0), var(&mut arena, 1));
         let param = record(&mut arena, &[("x", a), ("y", b)]);
-        let body = arena.intern(OutputTy::Union(vec![a, b]));
+        let body = arena.intern(SNode::Union(vec![a, b]));
         let ty = lambda(&mut arena, param, body);
 
-        let mut expected_arena = TypeArena::new();
+        let mut expected_arena = SArena::new();
         let a = var(&mut expected_arena, 0);
         let param = record(&mut expected_arena, &[("x", a), ("y", a)]);
         let expected = lambda(&mut expected_arena, param, a);
@@ -822,9 +818,9 @@ mod tests {
     /// `b`, so the two stay apart.
     #[test]
     fn keeps_vars_apart_elsewhere() {
-        let mut arena = TypeArena::new();
+        let mut arena = SArena::new();
         let (a, b) = (var(&mut arena, 0), var(&mut arena, 1));
-        let param = arena.intern(OutputTy::Intersection(vec![a, b]));
+        let param = arena.intern(SNode::Intersection(vec![a, b]));
         let fields = record(&mut arena, &[("x", a), ("y", b)]);
         let inner = lambda(&mut arena, a, fields);
         let ty = lambda(&mut arena, param, inner);
@@ -837,10 +833,10 @@ mod tests {
     /// doesn't license a merge (`a & b` is not `a`).
     #[test]
     fn keeps_positive_intersection() {
-        let mut arena = TypeArena::new();
+        let mut arena = SArena::new();
         let (a, b) = (var(&mut arena, 0), var(&mut arena, 1));
         let param = record(&mut arena, &[("x", a), ("y", b)]);
-        let body = arena.intern(OutputTy::Intersection(vec![a, b]));
+        let body = arena.intern(SNode::Intersection(vec![a, b]));
         let ty = lambda(&mut arena, param, body);
 
         let before = arena.display(ty).to_string();
@@ -848,8 +844,8 @@ mod tests {
     }
 
     /// `t(n+1) = t(n) -> t(n)`: `n` distinct nodes, `2^n` paths.
-    fn shared_lambdas(depth: usize) -> (TypeArena, TyRef) {
-        let mut arena = TypeArena::new();
+    fn shared_lambdas(depth: usize) -> (SArena, SRef) {
+        let mut arena = SArena::new();
         let mut ty = var(&mut arena, 0);
         for _ in 0..depth {
             ty = lambda(&mut arena, ty, ty);
@@ -882,14 +878,15 @@ mod tests {
 mod hegel_tests {
     use super::*;
     use crate::hegel_gen::raw_tys;
-    use crate::raw_ty::intern_raw;
+    use crate::raw_ty::intern_raw_s;
+    use crate::TyNode;
 
     const DEPTH: u32 = 4;
 
-    fn interned(tc: &hegel::TestCase) -> (TypeArena, TyRef) {
+    fn interned(tc: &hegel::TestCase) -> (SArena, SRef) {
         let raw = tc.draw(raw_tys(DEPTH));
-        let mut arena = TypeArena::new();
-        let root = intern_raw(&mut arena, &raw);
+        let mut arena = SArena::new();
+        let root = intern_raw_s(&mut arena, &raw);
         (arena, root)
     }
 
@@ -922,12 +919,12 @@ mod hegel_tests {
     /// node equality).
     #[hegel::test]
     fn simplify_leaves_no_duplicate_members(tc: hegel::TestCase) {
-        fn assert_no_dups(arena: &TypeArena, ty: TyRef, seen: &mut FxHashSet<TyRef>) {
+        fn assert_no_dups(arena: &SArena, ty: SRef, seen: &mut FxHashSet<SRef>) {
             if !seen.insert(ty) {
                 return;
             }
-            if let OutputTy::Union(members) | OutputTy::Intersection(members) = &arena[ty] {
-                let unique: FxHashSet<TyRef> = members.iter().copied().collect();
+            if let SNode::Union(members) | SNode::Intersection(members) = &arena[ty] {
+                let unique: FxHashSet<SRef> = members.iter().copied().collect();
                 assert_eq!(
                     unique.len(),
                     members.len(),

@@ -129,8 +129,7 @@ pub fn hover(
                 // TypeArena; import the displayed subtree into a small scratch
                 // arena (O(subtree)) instead of cloning the whole shared arena.
                 // Skip entirely when no normalization is needed (common case).
-                // An `Import` root stands for a node of a frozen arena.
-                let src = ty_at(&inference.arena, ty_ref).through_imports();
+                let src = ty_at(&inference.arena, ty_ref);
                 let ty_str = if !is_param_ref && !src.arena.needs_var_normalization(src.root) {
                     src.arena.display_truncated(src.root, &dc)
                 } else {

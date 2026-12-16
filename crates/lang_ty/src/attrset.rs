@@ -4,7 +4,6 @@ use std::ops::ControlFlow;
 use derive_more::Debug;
 use smol_str::SmolStr;
 
-use crate::arc_ty::TyRef;
 use crate::field_map::FieldMap;
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -270,13 +269,13 @@ impl<RefType: Clone + Debug> AttrSetTy<RefType> {
     }
 }
 
-impl PartialOrd for AttrSetTy<TyRef> {
+impl<R: Ord> PartialOrd for AttrSetTy<R> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for AttrSetTy<TyRef> {
+impl<R: Ord> Ord for AttrSetTy<R> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.fields
             .cmp(&other.fields)
@@ -286,17 +285,32 @@ impl Ord for AttrSetTy<TyRef> {
     }
 }
 
-impl AttrSetTy<TyRef> {
+impl<R: Copy + PartialEq> AttrSetTy<R> {
     /// The default to display after field `key`'s type: none when it
     /// adds nothing (it is the field's type itself).
-    pub fn shown_default(&self, key: &SmolStr) -> Option<TyRef> {
+    pub fn shown_default(&self, key: &SmolStr) -> Option<R> {
         let default = *self.default_of(key)?;
         (self.fields.get(key) != Some(&default)).then_some(default)
     }
 
-    /// Build an AttrSetTy from pre-interned TyRef children.
-    pub fn from_internal<'a>(iter: impl IntoIterator<Item = (&'a str, TyRef)>, open: bool) -> Self {
-        let fields: FieldMap<TyRef> = iter
+    /// The same record with every child replaced by `f`'s result, in
+    /// child order.
+    pub fn map<S>(&self, mut f: impl FnMut(R) -> S) -> AttrSetTy<S> {
+        AttrSetTy {
+            fields: self
+                .fields
+                .iter()
+                .map(|(k, &v)| (k.clone(), f(v)))
+                .collect(),
+            dyn_ty: self.dyn_ty.map(&mut f),
+            open: self.open,
+            extras: self.extras.map(|&d| f(d)),
+        }
+    }
+
+    /// Build an AttrSetTy from pre-interned children.
+    pub fn from_internal<'a>(iter: impl IntoIterator<Item = (&'a str, R)>, open: bool) -> Self {
+        let fields: FieldMap<R> = iter
             .into_iter()
             .map(|(name, ty)| (SmolStr::from(name), ty))
             .collect();
@@ -312,7 +326,7 @@ impl AttrSetTy<TyRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{arc_ty, TypeArena};
+    use crate::{arc_ty, TyRef, TypeArena};
 
     /// Helper: build a simple closed AttrSetTy from field name-type pairs using an arena.
     fn make_attrset(arena: &mut TypeArena, fields: &[(&str, crate::OutputTy)]) -> AttrSetTy<TyRef> {
@@ -597,9 +611,9 @@ mod hegel_tests {
 fn attrset_stays_small() {
     use std::mem::size_of;
     assert!(
-        size_of::<AttrSetTy<TyRef>>() <= 48,
+        size_of::<AttrSetTy<crate::TyRef>>() <= 48,
         "{}",
-        size_of::<AttrSetTy<TyRef>>()
+        size_of::<AttrSetTy<crate::TyRef>>()
     );
     assert!(
         size_of::<crate::OutputTy>() <= 48,

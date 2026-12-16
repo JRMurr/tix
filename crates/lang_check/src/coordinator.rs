@@ -555,7 +555,7 @@ impl InferenceCoordinator {
         let check_result = run_inference(&inputs);
 
         // Extract root type as the file's signature.
-        let signature = crate::extract_file_signature(&check_result, inputs.module.entry_expr);
+        let signature = crate::extract_file_signature(&check_result);
 
         Some(CoordinatedResult {
             check_result,
@@ -628,23 +628,22 @@ mod tests {
     use super::*;
     use crate::aliases::TypeAliasRegistry;
     use indoc::indoc;
-    use lang_ty::{OutputTy, TypeArena};
+    use lang_ty::{SArena, SNode};
     use std::io::Write;
 
-    /// Helper: create a FileSignature from an OutputTy value.
-    fn make_sig(ty: OutputTy) -> FileSignature {
-        let mut arena = TypeArena::new();
+    /// Helper: create a FileSignature from a node.
+    fn make_sig(ty: SNode) -> FileSignature {
+        let mut arena = SArena::new();
         let root = arena.intern(ty);
         FileSignature {
-            scheme: Scheme::wrap(lang_ty::OwnedTy::new(Arc::new(arena), root)),
+            scheme: Scheme::wrap(lang_ty::Owned::new(Arc::new(arena), root)),
         }
     }
 
-    /// Helper: compare an OwnedTy to an OutputTy structurally.
-    fn owned_ty_eq(scheme: &Scheme, expected: &OutputTy) -> bool {
-        let ty = scheme.ty().get();
-        match ty {
-            OutputTy::Import(target, _) => target.get() == expected,
+    /// Whether `scheme`'s root, under an `Import`, is `expected`.
+    fn owned_ty_eq(scheme: &Scheme, expected: &SNode) -> bool {
+        match scheme.ty().get() {
+            SNode::Import(target, _) => target.get() == expected,
             other => other == expected,
         }
     }
@@ -687,7 +686,7 @@ mod tests {
     fn passive_set_get_roundtrip() {
         let coord = InferenceCoordinator::new();
         let path = PathBuf::from("/tmp/test_passive.nix");
-        let sig = make_sig(OutputTy::Primitive(lang_ty::PrimitiveTy::Int));
+        let sig = make_sig(SNode::Primitive(lang_ty::PrimitiveTy::Int));
 
         assert!(coord.get_signature(&path).is_none());
         coord.set_signature(&path, sig);
@@ -695,7 +694,7 @@ mod tests {
         assert!(retrieved.is_some());
         assert!(owned_ty_eq(
             &retrieved.unwrap(),
-            &OutputTy::Primitive(lang_ty::PrimitiveTy::Int)
+            &SNode::Primitive(lang_ty::PrimitiveTy::Int)
         ));
     }
 
@@ -703,8 +702,8 @@ mod tests {
     fn set_signature_returns_changed() {
         let coord = InferenceCoordinator::new();
         let path = PathBuf::from("/tmp/test_changed.nix");
-        let sig_int = make_sig(OutputTy::Primitive(lang_ty::PrimitiveTy::Int));
-        let sig_str = make_sig(OutputTy::Primitive(lang_ty::PrimitiveTy::String));
+        let sig_int = make_sig(SNode::Primitive(lang_ty::PrimitiveTy::Int));
+        let sig_str = make_sig(SNode::Primitive(lang_ty::PrimitiveTy::String));
 
         // Clone shares the same Arc, so PartialEq (ptr-based) will match.
         let sig_int_clone = sig_int.clone();
@@ -935,7 +934,7 @@ mod tests {
             .expect("a.nix should be cached");
         assert!(owned_ty_eq(
             &a_ty,
-            &OutputTy::Primitive(lang_ty::PrimitiveTy::Int)
+            &SNode::Primitive(lang_ty::PrimitiveTy::Int)
         ));
     }
 
@@ -985,12 +984,12 @@ mod tests {
         let b_ty = coord.get_signature(&b_path).expect("b.nix cached");
         assert!(owned_ty_eq(
             &b_ty,
-            &OutputTy::Primitive(lang_ty::PrimitiveTy::String)
+            &SNode::Primitive(lang_ty::PrimitiveTy::String)
         ));
         let c_ty = coord.get_signature(&c_path).expect("c.nix cached");
         assert!(owned_ty_eq(
             &c_ty,
-            &OutputTy::Primitive(lang_ty::PrimitiveTy::String)
+            &SNode::Primitive(lang_ty::PrimitiveTy::String)
         ));
     }
 
