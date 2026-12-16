@@ -200,6 +200,21 @@ safe = x: x == null || x + 1 > 0;
 safe = x: x != null && isString x.name;
 ```
 
+### Let-bindings used under a guard
+
+A `let` value is evaluated only where it is used. When every use of a binding is under a guard, tix checks the value under it too, so a value derived from a narrowed variable is narrowed as well:
+
+```nix
+{ shell ? null }:
+let
+  shell_ = import shell;        # checked with shell non-null
+  devShell = shell_ { };        # used only below: also checked under the guard
+in
+if shell != null then devShell else null
+```
+
+A use inside another binding's value counts that binding's guards. A binding also used outside the guard is not narrowed.
+
 ### Predicate types
 
 A function's type can say what a `true` result proves about its argument: `a -> a is T` means "returns `true` exactly when the argument is a `T`". Calling it in a condition narrows the argument, wherever the function comes from.

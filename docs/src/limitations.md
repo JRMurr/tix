@@ -31,6 +31,7 @@ Dynamic attrset field access (`x.${name}`) selects one field only when `name` is
 Narrowing works well for most common patterns (see [Type System](./type-system.md#type-narrowing)), but has some gaps:
 
 - **Derived values**: `let n = x.a; in if n != null then x.a.b` narrows `n`, not `x.a`.
+- **Derived values used both inside and outside a guard**: `let r = f x; in [ (if x != null then r else 0) r ]` checks `r` without the guard everywhere. A binding used only under a guard is narrowed ([details](./type-system.md#let-bindings-used-under-a-guard)).
 - **Disjunctions over several variables**: `x == null || y == null` narrows nothing in the then-branch.
 - **Predicate types** (`a -> a is T`, see [Type System](./type-system.md#predicate-types)):
   - Inferred only for bodies made entirely of recognized tests. `v: isString v && f v` is `bool` across files; declare the type or test at the call site.

@@ -345,3 +345,54 @@ fn null_key_guard_narrows_nested_let() {
         in f { }
     "#});
 }
+
+// ==============================================================================
+// Let-bindings used only under a guard
+// ==============================================================================
+
+// A `let` value is evaluated only where it is used: if every use is under a
+// guard, so is the value.
+#[test]
+fn binding_used_only_under_guard_is_narrowed() {
+    assert_checks(
+        r#"c: let u = if c then null else "a"; r = u; in if u != null then "${r}" else """#,
+    );
+}
+
+#[test]
+fn binding_used_under_guard_in_another_binding() {
+    assert_checks(indoc! {r#"
+        { shell ? null }:
+        let
+          maybeImport = obj: if builtins.isPath obj then import obj else obj;
+          shell_ = maybeImport shell;
+          outputs = system: if shell != null then { devShell = shell_ { inherit system; }; } else { };
+        in outputs "x86_64-linux"
+    "#});
+}
+
+#[test]
+fn guard_reaches_bindings_through_guarded_binding() {
+    assert_checks(indoc! {r#"
+        let
+          base = null;
+          tree = base.components;
+          result = [ tree ];
+          empty = base == null;
+        in if empty then [ ] else result
+    "#});
+}
+
+#[test]
+fn binding_also_used_unguarded_is_not_narrowed() {
+    assert_fails(indoc! {r#"
+        c: let u = if c then null else { a = 1; }; r = u.a; in [ (if u != null then r else 0) r ]
+    "#});
+}
+
+#[test]
+fn binding_used_only_under_guard_selects_field() {
+    assert_checks(
+        "c: let u = if c then null else { a = 1; }; r = u.a; in if u != null then r else 0",
+    );
+}
