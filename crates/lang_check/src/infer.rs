@@ -2002,7 +2002,9 @@ impl CheckCtx<'_> {
                     entry => Some(entry.clone().demote_lit()),
                 },
             };
-            if let Some(member) = member {
+            // `never` has no values: no pair to check (a branch narrowed
+            // away).
+            if let Some(member) = member.filter(|m| *m != Ty::Bottom) {
                 if !members.contains(&member) {
                     members.push(member);
                 }
@@ -2418,9 +2420,7 @@ fn is_type_interpolable(types: &crate::type_table::TypeTable, ty: &lang_ty::Ty<T
             Some(ref inner_ty) => is_type_interpolable(types, inner_ty),
             None => true, // Unresolved inner type — give benefit of the doubt.
         },
-        // Frozen types come from imports/stubs — can't inspect cheaply,
-        // assume interpolable (derivations are common).
-        Ty::Frozen(_) => true,
+        Ty::Frozen(frozen) => is_scheme_interpolable(&frozen.ty),
         // A field `x ? f` only knows is present: unknown, like a variable.
         Ty::Top => true,
         // A mapped record, like an attrset; keys are strings.
@@ -2431,6 +2431,21 @@ fn is_type_interpolable(types: &crate::type_table::TypeTable, ty: &lang_ty::Ty<T
         // Everything else (int, bool, float, null, list, lambda, neg, tyvar)
         // is not interpolable.
         _ => false,
+    }
+}
+
+/// `is_type_interpolable` for a scheme node: only a node known not to be
+/// interpolable (by its head, or every member of a union) is rejected.
+fn is_scheme_interpolable(ty: &lang_ty::SchemeRef) -> bool {
+    use lang_ty::{PrimitiveTy, SNode};
+
+    let ty = ty.through_imports();
+    match ty.get() {
+        SNode::Primitive(PrimitiveTy::String | PrimitiveTy::Path) => true,
+        SNode::Primitive(_) | SNode::List(_) | SNode::Lambda { .. } => false,
+        SNode::Union(members) => members.iter().any(|&m| is_scheme_interpolable(&ty.at(m))),
+        SNode::Named(_, inner) => is_scheme_interpolable(&ty.at(*inner)),
+        _ => true,
     }
 }
 

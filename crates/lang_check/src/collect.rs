@@ -297,38 +297,56 @@ impl<'a> Canonicalizer<'a> {
         self.prim_bound(id)
     }
 
-    /// `Add(a, b)` for the result of unresolved arithmetic `a + b`.
+    /// `Add(a, b)` for the result of unresolved arithmetic `a + b`, and
+    /// `Merge(a, b)` for `a // b`.
     fn op_result(&mut self, ret: TyId) -> Option<SNode> {
-        if let Some(&(lhs, rhs)) = self.table.merge_results.get(&ret) {
-            let lhs = self.canonicalize_child(lhs, Positive);
-            let rhs = self.canonicalize_child(rhs, Positive);
-            return Some(SNode::Op(lang_ty::OpTy::new(
-                lang_ty::OpKind::Merge,
-                lhs,
-                rhs,
-            )));
-        }
-        let &(op, lhs, rhs) = self.table.op_results.get(&ret)?;
-        if self.mode == CanonMode::Display {
-            // What the result is known to be, if anything: `number` for
-            // `- * /` and `+` with a number, a string or path lhs's kind.
-            if op != lang_ast::OverloadBinOp::Add || self.prim_bound(ret).is_some() {
-                return None;
-            }
-            match (self.prim_hint(lhs), self.prim_hint(rhs)) {
-                (Some(l @ (PrimitiveTy::String | PrimitiveTy::Path)), _) => {
-                    return Some(SNode::Primitive(l));
+        let (kind, lhs, rhs) = match self.table.merge_results.get(&ret) {
+            Some(&(lhs, rhs)) => (lang_ty::OpKind::Merge, lhs, rhs),
+            None => {
+                let &(op, lhs, rhs) = self.table.op_results.get(&ret)?;
+                if self.mode == CanonMode::Display {
+                    if let Some(shown) = self.arith_display(op, ret, lhs, rhs) {
+                        return shown;
+                    }
                 }
-                (Some(p), _) | (_, Some(p)) if p.is_number() => {
-                    return Some(SNode::Primitive(PrimitiveTy::Number));
-                }
-                _ => {}
+                (crate::operators::op_kind(op), lhs, rhs)
             }
-        }
+        };
         let lhs = self.canonicalize_child(lhs, Positive);
         let rhs = self.canonicalize_child(rhs, Positive);
-        let kind = crate::operators::op_kind(op);
+        // An operand with no values: the operator never runs (its branch
+        // is narrowed away), nor yields one.
+        if [lhs, rhs]
+            .iter()
+            .any(|&arg| self.arena[arg] == SNode::Bottom)
+        {
+            return Some(SNode::Bottom);
+        }
         Some(SNode::Op(lang_ty::OpTy::new(kind, lhs, rhs)))
+    }
+
+    /// What a display shows for the result of arithmetic, if not the
+    /// operator: `number` for `- * /` and `+` with a number, a string or
+    /// path lhs's kind; `None` inside for the result's own bounds.
+    fn arith_display(
+        &mut self,
+        op: lang_ast::OverloadBinOp,
+        ret: TyId,
+        lhs: TyId,
+        rhs: TyId,
+    ) -> Option<Option<SNode>> {
+        if op != lang_ast::OverloadBinOp::Add || self.prim_bound(ret).is_some() {
+            return Some(None);
+        }
+        match (self.prim_hint(lhs), self.prim_hint(rhs)) {
+            (Some(l @ (PrimitiveTy::String | PrimitiveTy::Path)), _) => {
+                Some(Some(SNode::Primitive(l)))
+            }
+            (Some(p), _) | (_, Some(p)) if p.is_number() => {
+                Some(Some(SNode::Primitive(PrimitiveTy::Number)))
+            }
+            _ => None,
+        }
     }
 
     /// A member of a narrowing intersection `α ∧ T`. At positive polarity, a

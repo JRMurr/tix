@@ -200,7 +200,7 @@ impl CheckCtx<'_> {
 
     /// Peel variables (via their single lower bound), aliases and import
     /// wrappers off `ty`.
-    fn shallow(&self, mut ty: TyId) -> Option<Shallow> {
+    fn shallow(&mut self, mut ty: TyId) -> Option<Shallow> {
         for _ in 0..MAX_SHALLOW_DEPTH {
             if self.types.is_var(ty) {
                 ty = self.types.resolve_to_single_concrete_id(ty)?;
@@ -208,7 +208,19 @@ impl CheckCtx<'_> {
 
             match self.types.concrete_ref(ty) {
                 Ty::Named(_, inner) => ty = *inner,
-                Ty::Frozen(frozen) => return shallow_frozen(frozen).map(Shallow::Imported),
+                Ty::Frozen(frozen) => {
+                    let frozen = frozen.clone();
+                    let root = frozen.ty.arena().unwrap_named(frozen.ty.node);
+                    if !matches!(frozen.ty.arena().get(root), SNode::Import(..)) {
+                        let ty = frozen.ty.at(root);
+                        return Some(Shallow::Imported(Frozen {
+                            ty,
+                            inst: frozen.inst,
+                        }));
+                    }
+                    // A node of another scheme, with its own instance.
+                    ty = self.frozen_part(&frozen, root);
+                }
                 _ => return Some(Shallow::Local(ty)),
             }
         }
@@ -298,17 +310,4 @@ fn is_attrset_test(shape: &PredShape) -> bool {
 
 fn is_field_test(shape: &PredShape) -> bool {
     matches!(shape, PredShape::Test(NarrowPredicate::HasField(_)))
-}
-
-/// `frozen` without its aliases. `None` past an alias of a re-exported
-/// import: that is another instance.
-fn shallow_frozen(frozen: &Frozen) -> Option<Frozen> {
-    let root = frozen.ty.arena().unwrap_named(frozen.ty.node);
-    if matches!(frozen.ty.arena().get(root), SNode::Import(..)) {
-        return None;
-    }
-    Some(Frozen {
-        ty: frozen.ty.at(root),
-        inst: frozen.inst,
-    })
 }

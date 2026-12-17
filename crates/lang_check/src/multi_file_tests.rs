@@ -454,3 +454,18 @@ fn narrowed_let_of_param_accepts_caller_value() {
     let out = check_with_lib(lib, r#"(import ./lib.nix).get { k = [ 1 ]; } "k""#);
     assert!(out.errors.is_empty(), "errors {:?}", out.errors);
 }
+
+#[test]
+fn imported_lambda_rejected_in_interpolation() {
+    let outcome = check_with_lib("x: x", r#""${import ./lib.nix}""#);
+    assert_eq!(outcome.errors, ["invalid-interpolation"]);
+}
+
+/// A branch an imported predicate narrows to `never` is dead: its
+/// arithmetic is not checked.
+#[test]
+fn imported_never_predicate_branch_is_dead() {
+    let lib = "v: builtins.isString v && v == null";
+    let main = "let p = import ./lib.nix; in x: if p x then x + 1 else 0";
+    assert_eq!(check_with_lib(lib, main).errors, Vec::<&str>::new());
+}
