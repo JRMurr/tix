@@ -13093,6 +13093,19 @@ fn failed_operator_reported_once() {
     assert_eq!(error_count(src), 1);
 }
 
+/// A binding whose type is another binding's whole scheme keeps its own
+/// outer vars apart from that scheme's vars: `sections` is not `m`.
+#[test]
+fn local_scheme_of_whole_scheme_keeps_outer_apart() {
+    let src = indoc::indoc! {"
+        let
+          t = s: s;
+        in
+        m: let g = if m > 1 then t else t; in { sections ? { } }: g sections
+    "};
+    assert_eq!(error_count(src), 0);
+}
+
 #[test]
 fn repeated_failed_constraint_reported_twice() {
     let src = indoc::indoc! {"

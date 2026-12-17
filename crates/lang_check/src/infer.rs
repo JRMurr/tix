@@ -679,6 +679,12 @@ impl CheckCtx<'_> {
             unreachable!("new_frozen allocates a Frozen");
         };
         let inst = frozen.inst;
+
+        // A scheme that is an import instantiates the imported type: its
+        // vars are numbered apart from the outer vars and constraints here.
+        if matches!(scheme.ty.get(), SNode::Import(..)) {
+            return id;
+        }
         let iv = self
             .types
             .storage
@@ -687,11 +693,6 @@ impl CheckCtx<'_> {
             .get_or_insert_default();
         for &(n, var) in scheme.outer.iter() {
             iv.vars.insert(n, var);
-        }
-
-        // A scheme reached through an import has no constraints of its own.
-        if matches!(scheme.ty.get(), SNode::Import(..)) {
-            return id;
         }
         for &(lhs, rhs, at) in scheme.compares.iter() {
             let lhs = self.materialize(&Frozen {
