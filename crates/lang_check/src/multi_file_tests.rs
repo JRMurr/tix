@@ -469,3 +469,22 @@ fn imported_never_predicate_branch_is_dead() {
     let main = "let p = import ./lib.nix; in x: if p x then x + 1 else 0";
     assert_eq!(check_with_lib(lib, main).errors, Vec::<&str>::new());
 }
+
+/// A field selected twice keeps both uses linked to it.
+#[test]
+fn field_selected_twice_exports_linked() {
+    let lib = "r: { x = r.bar; y = r.bar; sum = r.foo + r.bar; }";
+    let main = "(import ./lib.nix) { foo = 1; bar = 2; }";
+    assert_eq!(
+        check_with_lib(lib, main).root,
+        "{ sum: int, x: int, y: int }"
+    );
+}
+
+/// An imported operator no use reached shows its result once its operands
+/// are known.
+#[test]
+fn unreached_imported_add_shows_result() {
+    let outcome = check_with_lib("r: { sum = r.bar + 1; }", "(import ./lib.nix) { bar = 2; }");
+    assert_eq!(outcome.root, "{ sum: int }");
+}

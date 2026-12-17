@@ -204,6 +204,8 @@ struct Canonicalizer<'a> {
     /// Vars given to a local scheme instance's unmaterialized vars when an
     /// export inlines it, by scope (`InlineScope`) and scheme var.
     inlined_vars: FxHashMap<(InlineScope, u32), u32>,
+    /// `op_inflow`, built on first use.
+    op_inflow: Option<FxHashMap<TyId, TyId>>,
 }
 
 /// Whose vars an inlined local scheme's are: an instance's, or those of an
@@ -249,6 +251,7 @@ impl<'a> Canonicalizer<'a> {
             floor_members: FxHashMap::default(),
             failed_defaults: FxHashSet::default(),
             inlined_vars: FxHashMap::default(),
+            op_inflow: None,
         }
     }
 
@@ -661,6 +664,13 @@ impl<'a> Canonicalizer<'a> {
                         false => SNode::Intersection(members),
                     }
                 }
+                SNode::Op(op) => {
+                    let op = op.map(|&arg| walk(self, arg, polarity, binders));
+                    match ground_op(&self.arena, &op) {
+                        Some(prim) => SNode::Primitive(prim),
+                        None => SNode::Op(op),
+                    }
+                }
                 other => other.map_children(&mut |child| walk(self, child, polarity, binders)),
             };
             self.arena.intern(out)
@@ -900,14 +910,7 @@ impl<'a> Canonicalizer<'a> {
                 .or_insert_with(|| PolarityBits::default().add(polarity));
 
             if polarity == Positive {
-                // The result itself, or the expression slot it is equal to.
-                let result = std::iter::once(ty_id)
-                    .chain(v.lower_bounds.iter().copied())
-                    .find(|id| {
-                        self.table.op_results.contains_key(id)
-                            || self.table.merge_results.contains_key(id)
-                    });
-                if let Some(op) = result.and_then(|result| self.op_result(result)) {
+                if let Some(op) = self.op_flowing_in(ty_id) {
                     return op;
                 }
             }
@@ -989,6 +992,65 @@ impl<'a> Canonicalizer<'a> {
             };
             self.canonicalize_concrete(ty_id, &ty, polarity)
         }
+    }
+
+    /// The operator whose result `id` is: the result itself, one flowing
+    /// into it (a lower bound), or one reaching it through variables with
+    /// no lower bounds of their own. Var-var bounds are recorded on the
+    /// lower side only (`r <: u` as `r`'s upper bound), so those are found
+    /// from the results (`op_inflow`).
+    fn op_flowing_in(&mut self, id: TyId) -> Option<SNode> {
+        let table = self.table;
+        let is_result =
+            |id: TyId| table.op_results.contains_key(&id) || table.merge_results.contains_key(&id);
+        if is_result(id) {
+            return self.op_result(id);
+        }
+        let v = table.get_var(id)?;
+        let result = match v
+            .lower_bounds
+            .iter()
+            .copied()
+            .find(|&lower| is_result(lower))
+        {
+            Some(result) => result,
+            None if v.lower_bounds.is_empty() => *self.op_inflow().get(&id)?,
+            None => return None,
+        };
+        self.op_result(result)
+    }
+
+    /// For each variable with no lower bounds that an unresolved operator's
+    /// result flows into, through such variables only: that result.
+    fn op_inflow(&mut self) -> &FxHashMap<TyId, TyId> {
+        let table = self.table;
+        self.op_inflow.get_or_insert_with(|| {
+            let mut inflow = FxHashMap::default();
+            // The earliest result wins a var reached from several.
+            let mut results: Vec<TyId> = table
+                .op_results
+                .keys()
+                .chain(table.merge_results.keys())
+                .copied()
+                .collect();
+            results.sort_unstable();
+            for result in results {
+                let mut todo = vec![result];
+                while let Some(var) = todo.pop() {
+                    // Not across instantiation links: a copy is another use.
+                    for &upper in table.upper_bounds_below(var, 0) {
+                        let reached = table
+                            .get_var(upper)
+                            .is_some_and(|u| u.lower_bounds.is_empty());
+                        if reached && !inflow.contains_key(&upper) {
+                            inflow.insert(upper, result);
+                            todo.push(upper);
+                        }
+                    }
+                }
+            }
+            inflow
+        })
     }
 
     /// `id`'s own bounds at `polarity`.
@@ -1108,6 +1170,14 @@ impl<'a> Canonicalizer<'a> {
         }
     }
 
+    /// How record intersections merge a var field: see `FieldVars`.
+    fn field_vars_with<'s>(&self, cooccurring: &'s FxHashSet<TyId>) -> FieldVars<'s> {
+        match self.mode {
+            CanonMode::Display => FieldVars::Replace,
+            CanonMode::Export => FieldVars::Keep(cooccurring),
+        }
+    }
+
     /// `factor_shared_from_intersection` for display; export keeps the
     /// intersection as is.
     fn factor_shared(&mut self, members: Vec<SNode>) -> Vec<SNode> {
@@ -1189,7 +1259,10 @@ impl<'a> Canonicalizer<'a> {
                 let concrete = narrow_non_attrsets(&mut self.arena, concrete);
                 // Merge multiple attrsets into one (intersection of records =
                 // record with all fields).
-                let concrete = merge_attrset_intersection(&mut self.arena, concrete);
+                let cooccurring = std::mem::take(&mut self.cooccurring);
+                let vars = self.field_vars_with(&cooccurring);
+                let concrete = merge_attrset_intersection(&mut self.arena, concrete, vars);
+                self.cooccurring = cooccurring;
                 // Remove redundant negations: when an intersection contains a
                 // concrete type T and Neg(S) where T and S are provably disjoint,
                 // the negation adds no information. E.g. `{name: string} & ~null`
@@ -1509,7 +1582,10 @@ impl<'a> Canonicalizer<'a> {
                     }
                     Negative => {
                         let c = narrow_non_attrsets(&mut self.arena, concrete);
-                        let c = merge_attrset_intersection(&mut self.arena, c);
+                        let cooccurring = std::mem::take(&mut self.cooccurring);
+                        let vars = self.field_vars_with(&cooccurring);
+                        let c = merge_attrset_intersection(&mut self.arena, c, vars);
+                        self.cooccurring = cooccurring;
                         remove_redundant_negations(&self.arena, c)
                     }
                 };
@@ -2099,7 +2175,7 @@ fn factor_shared_from_intersection(arena: &mut SArena, members: Vec<SNode>) -> V
     intersection_parts.extend(non_unions);
     // `~{ ... } | { a?: b, ... } & { c?: d, ... }` reads better merged.
     let intersection_parts: SmallVec<[SNode; 8]> =
-        merge_attrset_intersection(arena, intersection_parts.into_vec()).into();
+        merge_attrset_intersection(arena, intersection_parts.into_vec(), FieldVars::Replace).into();
 
     if intersection_parts.is_empty() {
         // All union members were shared — result is just the shared union.
@@ -2600,6 +2676,18 @@ fn outside_key(vars: &[u32]) -> u64 {
     hasher.finish()
 }
 
+/// The result of arithmetic `op` on known primitive operands.
+fn ground_op(arena: &SArena, op: &lang_ty::OpTy<SRef>) -> Option<PrimitiveTy> {
+    let ast_op = crate::operators::ast_op(op.kind)?;
+    let prim = |arg: SRef| match &arena[arena.unwrap_named(arg)] {
+        SNode::Primitive(prim) => Some(*prim),
+        SNode::StrLit(..) => Some(PrimitiveTy::String),
+        _ => None,
+    };
+    let (lhs, rhs) = (prim(op.args[0])?, prim(op.args[1])?);
+    (crate::operators::overload_spec(ast_op).full_resolve)(&lhs, &rhs)
+}
+
 fn should_drop_filler(m: &SNode, cooccurring: &FxHashSet<TyId>, storage_len: usize) -> bool {
     match m {
         SNode::TyVar(n) => *n as usize >= storage_len || !cooccurring.contains(&TyId::from(*n)),
@@ -2625,7 +2713,23 @@ fn flatten_intersection(arena: &SArena, members: Vec<SNode>) -> Vec<SNode> {
 /// Merge multiple attrsets in an intersection into a single attrset.
 /// The intersection of `{ foo: int }` and `{ bar: string }` is `{ foo: int, bar: string }`.
 /// For overlapping fields, the field types are intersected.
-fn merge_attrset_intersection(arena: &mut SArena, members: Vec<SNode>) -> Vec<SNode> {
+/// How `merge_attrset_intersection` treats a field that is a bare var in one
+/// record and something else in another.
+#[derive(Debug, Clone, Copy)]
+enum FieldVars<'s> {
+    /// The other type replaces the var: a display shows what is known.
+    Replace,
+    /// The field is their intersection if the var co-occurs (is in the
+    /// set): an export keeps it, which links the field to where its value
+    /// is used.
+    Keep(&'s FxHashSet<TyId>),
+}
+
+fn merge_attrset_intersection(
+    arena: &mut SArena,
+    members: Vec<SNode>,
+    vars: FieldVars,
+) -> Vec<SNode> {
     let mut attrsets: SmallVec<[AttrSetTy<SRef>; 4]> = SmallVec::new();
     let mut others: SmallVec<[SNode; 8]> = SmallVec::new();
 
@@ -2665,7 +2769,12 @@ fn merge_attrset_intersection(arena: &mut SArena, members: Vec<SNode>) -> Vec<SN
                 merged_fields.insert(k.clone(), *v);
                 continue;
             };
-            if matches!(arena[*existing], SNode::TyVar(_)) {
+            let replaced = match (&arena[*existing], vars) {
+                (SNode::TyVar(_), FieldVars::Replace) => true,
+                (&SNode::TyVar(var), FieldVars::Keep(kept)) => !kept.contains(&TyId(var)),
+                _ => false,
+            };
+            if replaced {
                 *existing = *v;
             } else if *existing != *v {
                 *existing = arena.intern(SNode::Intersection(vec![*existing, *v]));
@@ -3970,7 +4079,7 @@ mod tests {
         let r2 = s_ty!(&mut a, { "y": String });
         let m1 = a[r1].clone();
         let m2 = a[r2].clone();
-        let result = merge_attrset_intersection(&mut a, vec![m1, m2]);
+        let result = merge_attrset_intersection(&mut a, vec![m1, m2], FieldVars::Replace);
         assert_eq!(result.len(), 1, "should merge into one attrset: {result:?}");
         match &result[0] {
             SNode::AttrSet(attr) => {
@@ -3989,7 +4098,7 @@ mod tests {
         let r2 = s_ty!(&mut a, { "x": Int });
         let m1 = a[r1].clone();
         let m2 = a[r2].clone();
-        let result = merge_attrset_intersection(&mut a, vec![m1, m2]);
+        let result = merge_attrset_intersection(&mut a, vec![m1, m2], FieldVars::Replace);
         assert_eq!(result.len(), 1);
         match &result[0] {
             SNode::AttrSet(attr) => {
@@ -4006,7 +4115,7 @@ mod tests {
         let r2 = s_ty!(&mut a, { "x": String });
         let m1 = a[r1].clone();
         let m2 = a[r2].clone();
-        let result = merge_attrset_intersection(&mut a, vec![m1, m2]);
+        let result = merge_attrset_intersection(&mut a, vec![m1, m2], FieldVars::Replace);
         assert_eq!(result.len(), 1);
         match &result[0] {
             SNode::AttrSet(attr) => {
@@ -4027,7 +4136,7 @@ mod tests {
         let m1 = SNode::AttrSet(AttrSetTy::from_internal([("x", tyvar_ref)], false));
         let r2 = s_ty!(&mut a, { "x": Int });
         let m2 = a[r2].clone();
-        let result = merge_attrset_intersection(&mut a, vec![m1, m2]);
+        let result = merge_attrset_intersection(&mut a, vec![m1, m2], FieldVars::Replace);
         assert_eq!(result.len(), 1);
         match &result[0] {
             SNode::AttrSet(attr) => {
@@ -4048,7 +4157,7 @@ mod tests {
         let mut bb = AttrSetTy::<SRef>::new();
         bb.dyn_ty = Some(str_ref);
         let members = vec![SNode::AttrSet(aa), SNode::AttrSet(bb)];
-        let result = merge_attrset_intersection(&mut a, members);
+        let result = merge_attrset_intersection(&mut a, members, FieldVars::Replace);
         assert_eq!(result.len(), 1);
         match &result[0] {
             SNode::AttrSet(attr) => {
@@ -4070,7 +4179,8 @@ mod tests {
         let r2 = s_ty!(&mut a, { "y": String; ... });
         let open1 = a[r1].clone();
         let open2 = a[r2].clone();
-        let result_both_open = merge_attrset_intersection(&mut a, vec![open1, open2]);
+        let result_both_open =
+            merge_attrset_intersection(&mut a, vec![open1, open2], FieldVars::Replace);
         assert_eq!(result_both_open.len(), 1);
         match &result_both_open[0] {
             SNode::AttrSet(attr) => assert!(attr.open, "both open → result open"),
@@ -4081,7 +4191,8 @@ mod tests {
         let r4 = s_ty!(&mut a, { "y": String });
         let open = a[r3].clone();
         let closed = a[r4].clone();
-        let result_mixed = merge_attrset_intersection(&mut a, vec![open, closed]);
+        let result_mixed =
+            merge_attrset_intersection(&mut a, vec![open, closed], FieldVars::Replace);
         assert_eq!(result_mixed.len(), 1);
         match &result_mixed[0] {
             SNode::AttrSet(attr) => assert!(!attr.open, "one closed → result closed"),
@@ -4099,8 +4210,11 @@ mod tests {
         a.set_optional_fields(BTreeSet::from([smol_str::SmolStr::from("x")]));
         let mut b = AttrSetTy::<SRef>::from_internal([("x", int_ref)], false);
         b.set_optional_fields(BTreeSet::from([smol_str::SmolStr::from("x")]));
-        let result =
-            merge_attrset_intersection(&mut ar, vec![SNode::AttrSet(a), SNode::AttrSet(b)]);
+        let result = merge_attrset_intersection(
+            &mut ar,
+            vec![SNode::AttrSet(a), SNode::AttrSet(b)],
+            FieldVars::Replace,
+        );
         match &result[0] {
             SNode::AttrSet(attr) => {
                 assert!(
@@ -4115,8 +4229,11 @@ mod tests {
         let mut c = AttrSetTy::<SRef>::from_internal([("x", int_ref)], false);
         c.set_optional_fields(BTreeSet::from([smol_str::SmolStr::from("x")]));
         let d = AttrSetTy::<SRef>::from_internal([("x", int_ref)], false);
-        let result2 =
-            merge_attrset_intersection(&mut ar, vec![SNode::AttrSet(c), SNode::AttrSet(d)]);
+        let result2 = merge_attrset_intersection(
+            &mut ar,
+            vec![SNode::AttrSet(c), SNode::AttrSet(d)],
+            FieldVars::Replace,
+        );
         match &result2[0] {
             SNode::AttrSet(attr) => {
                 assert!(
@@ -4141,6 +4258,7 @@ mod tests {
         let result = merge_attrset_intersection(
             &mut ar,
             vec![SNode::AttrSet(with_x), SNode::AttrSet(with_y)],
+            FieldVars::Replace,
         );
         let SNode::AttrSet(attr) = &result[0] else {
             panic!("expected AttrSet, got: {:?}", result[0]);

@@ -87,6 +87,12 @@ fn unresolved_add_shows_operator() {
     assert_root("a: b: a * b", "number -> number -> number");
 }
 
+/// The result stays an operator where an expression it flows into is used.
+#[test]
+fn unresolved_add_through_slots() {
+    assert_root("a: b: [(a + b)]", "a -> b -> [Add(a, b)]");
+}
+
 #[test]
 fn annotated_add_resolves_per_use() {
     let src = r#"
