@@ -2189,9 +2189,9 @@ impl CheckCtx<'_> {
     /// off from `g`. SimpleSub extrudes such types to the owner's level;
     /// lowering is the conservative version: they are not quantified.
     ///
-    /// A module slot below the current level is skipped: it belongs to an
-    /// enclosing lambda not inferred yet, whose final level is set later by
-    /// `set_slot_level`.
+    /// A lambda param's slot sits below its final level while the groups
+    /// nested in its lambda run before its own: its final level counts
+    /// (`param_levels`, recorded with local schemes).
     pub(crate) fn lower_escapes_into(&mut self, owner: TyId, bound: TyId) {
         let Some(v) = self.types.storage.get_var(owner) else {
             return;
@@ -2201,12 +2201,10 @@ impl CheckCtx<'_> {
         if level >= current {
             return;
         }
-        if !self.is_module_slot(owner) {
-            self.lower_escaped([bound], level);
-            return;
-        }
-        // A lambda param's final level is known up front.
-        if let Some(&level) = self.param_levels.get(&owner) {
+        // Without local schemes, a module slot below the current level may
+        // belong to an enclosing lambda not inferred yet.
+        if !self.is_module_slot(owner) || local_schemes_enabled() {
+            let level = self.param_levels.get(&owner).copied().unwrap_or(level);
             if level < current {
                 self.lower_escaped([bound], level);
             }
