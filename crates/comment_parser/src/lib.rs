@@ -10,6 +10,7 @@ mod type_expr_collect;
 pub use doc::{is_inline_alias, parse_doc, DocAnnotations, DocError};
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -339,7 +340,9 @@ pub enum ParsedTy {
     Op(OpTy<ParsedTyRef>),
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
 pub enum TypeVarValue {
     Generic(SmolStr),   // A generic with a given identifier
     Reference(SmolStr), // A reference to a different Type, should be resolved during checking
@@ -404,14 +407,15 @@ impl ParsedTy {
         }
     }
 
-    /// Collect all free type variables in this type.
-    pub fn free_vars(&self) -> std::collections::HashSet<TypeVarValue> {
-        let mut set = std::collections::HashSet::new();
+    /// Collect all free type variables in this type, ordered (callers
+    /// allocate inference variables in this order).
+    pub fn free_vars(&self) -> BTreeSet<TypeVarValue> {
+        let mut set = BTreeSet::new();
         self.collect_free_vars(&mut set);
         set
     }
 
-    fn collect_free_vars(&self, set: &mut std::collections::HashSet<TypeVarValue>) {
+    fn collect_free_vars(&self, set: &mut BTreeSet<TypeVarValue>) {
         match self {
             ParsedTy::TyVar(var) => {
                 set.insert(var.clone());
@@ -773,6 +777,22 @@ macro_rules! known_ty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Inference allocates a fresh variable per free var in this order, so
+    /// it must not vary between runs.
+    #[test]
+    fn free_vars_ordered() {
+        let (_, ty) =
+            parse_inline_type_alias("type T = h -> g -> f -> e -> d -> c -> b -> a;").unwrap();
+        let names: Vec<_> = ty
+            .free_vars()
+            .into_iter()
+            .map(|var| match var {
+                TypeVarValue::Generic(name) | TypeVarValue::Reference(name) => name,
+            })
+            .collect();
+        assert_eq!(names, ["a", "b", "c", "d", "e", "f", "g", "h"]);
+    }
 
     #[test]
     fn context_annotation_valid() {
