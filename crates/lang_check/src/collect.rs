@@ -1091,9 +1091,11 @@ impl<'a> Canonicalizer<'a> {
                 bounds.extend(self.own_bounds(b, polarity));
             }
         }
-        // Only a narrowing splits a class's bounds: elsewhere they agree
-        // (`constrain_equal` links both ways), and merging costs.
-        if !seen.iter().any(|m| self.table.narrowed.contains(m)) {
+        // Lower bounds reach every member through the links, so only a
+        // narrowing splits them; merging costs. Upper bounds stay on the
+        // member they were added to: links are upper bounds only.
+        let split = polarity == Negative || seen.iter().any(|m| self.table.narrowed.contains(m));
+        if !split {
             self.class_bounds.insert((rep, polarity), None);
             return own;
         }
