@@ -13208,3 +13208,37 @@ fn materialized_map_keeps_outer_var_shared() {
     let errors: Vec<_> = result.diagnostics.iter().map(|d| d.kind.name()).collect();
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+/// A `with` env bound to an enclosing param through a let: its fields are
+/// the param's, looked up in nested `with`s too.
+#[test]
+#[ignore = "needs local schemes (TIX_LOCAL_SCHEMES=1)"]
+fn nested_with_of_let_bound_param_field() {
+    let src = "{ lib }: let inherit (lib) types; in with types; [ nullOr (with types; attrsOf) ]";
+    check_str(src)
+        .1
+        .expect("`attrsOf` may be a field of `lib.types`");
+}
+
+/// A local helper's arithmetic on its param resolves per use, not to the
+/// `number` its operands are bounded by.
+#[test]
+#[ignore = "needs local schemes (TIX_LOCAL_SCHEMES=1)"]
+fn local_recursive_arith_resolves_per_use() {
+    let src = indoc! {"
+        {
+          /** type: toBaseDigits :: int -> int -> [int] */
+          toBaseDigits = base: i:
+            let
+              go = i:
+                if i < base then [ i ]
+                else
+                  let
+                    r = i - ((i / base) * base);
+                    q = (i - r) / base;
+                  in go q ++ [ r ];
+            in go i;
+        }
+    "};
+    check_str(src).1.expect("`go i` is an `[int]`");
+}

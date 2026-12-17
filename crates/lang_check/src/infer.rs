@@ -1793,7 +1793,7 @@ impl CheckCtx<'_> {
     /// The field names of a `with` env, through aliases and frozen imports;
     /// `None` while it is not concrete. A non-attrset has no fields and is
     /// closed.
-    fn with_env_keys(&self, env_ty: TyId) -> Option<WithEnvKeys> {
+    fn with_env_keys(&mut self, env_ty: TyId) -> Option<WithEnvKeys> {
         let mut concrete = self.types.find_concrete_through_inter(env_ty)?;
         while let Ty::Named(_, inner) = concrete {
             concrete = self.types.find_concrete_through_inter(inner)?;
@@ -1812,7 +1812,12 @@ impl CheckCtx<'_> {
                         fields: attr.fields.keys().cloned().collect(),
                         closed: !attr.open && attr.dyn_ty.is_none(),
                     },
-                    _ => WithEnvKeys::NONE,
+                    // A var (of the instance, or of the enclosing scope for a
+                    // local scheme) or other wrapper: what it stands for.
+                    _ => {
+                        let materialized = self.materialize(&frozen);
+                        return self.with_env_keys(materialized);
+                    }
                 }
             }
             _ => WithEnvKeys::NONE,
@@ -1995,6 +2000,8 @@ impl CheckCtx<'_> {
                         None => whole(self, ty),
                     },
                     Ty::Inter(..) | Ty::KeyOp(_) => whole(self, ty),
+                    // A mapper's local, known only per field: unknown here.
+                    Ty::TyVar(_) => continue,
                     entry => Some(entry.clone().demote_lit()),
                 },
             };

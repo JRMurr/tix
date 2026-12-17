@@ -217,6 +217,9 @@ enum InlineScope {
     Nested(Box<InlineScope>, SRef, u32),
 }
 
+/// Slots followed down to an operator's result (`op_flowing_in`).
+const MAX_SLOT_CHAIN: usize = 16;
+
 /// Members from which a `Union` or `Inter` chain is canonicalized at once.
 const LONG_SET_OP_CHAIN: usize = 1024;
 
@@ -1003,21 +1006,27 @@ impl<'a> Canonicalizer<'a> {
         let table = self.table;
         let is_result =
             |id: TyId| table.op_results.contains_key(&id) || table.merge_results.contains_key(&id);
-        if is_result(id) {
-            return self.op_result(id);
+        let mut current = id;
+        // A chain of slots each holding just the next (`x = e`): bounded,
+        // as a cycle of them would be one class.
+        for _ in 0..MAX_SLOT_CHAIN {
+            if is_result(current) {
+                return self.op_result(current);
+            }
+            let v = table.get_var(current)?;
+            if let Some(result) = v.lower_bounds.iter().copied().find(|&l| is_result(l)) {
+                return self.op_result(result);
+            }
+            match v.lower_bounds[..] {
+                [] => {
+                    let result = *self.op_inflow().get(&current)?;
+                    return self.op_result(result);
+                }
+                [single] if table.get_var(single).is_some() => current = single,
+                _ => return None,
+            }
         }
-        let v = table.get_var(id)?;
-        let result = match v
-            .lower_bounds
-            .iter()
-            .copied()
-            .find(|&lower| is_result(lower))
-        {
-            Some(result) => result,
-            None if v.lower_bounds.is_empty() => *self.op_inflow().get(&id)?,
-            None => return None,
-        };
-        self.op_result(result)
+        None
     }
 
     /// For each variable with no lower bounds that an unresolved operator's
@@ -1351,7 +1360,11 @@ impl<'a> Canonicalizer<'a> {
             return SNode::TyVar(self.rep(var_id).0);
         }
 
-        // Positive position: look for atom-only upper bounds.
+        // Positive position: look for atom-only upper bounds. Not in a
+        // signature: a value bounded by `number` may be an `int`.
+        if self.mode == CanonMode::Export {
+            return SNode::TyVar(self.rep(var_id).0);
+        }
         if let Some(v) = self.table.get_var(var_id) {
             let atom_uppers: Vec<TyId> = v
                 .upper_bounds
