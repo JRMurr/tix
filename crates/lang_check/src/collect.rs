@@ -262,7 +262,7 @@ impl<'a> Canonicalizer<'a> {
     /// export does not refer to a local binding's scheme, internal to its
     /// inference and numbered by it.
     fn inlines(&self, frozen: &Frozen) -> bool {
-        self.mode == CanonMode::Export && self.floor.is_none() && !frozen.ty.scheme.is_canonical()
+        self.mode == CanonMode::Export && self.floor.is_none() && frozen.ty.scheme.is_local()
     }
 
     /// The var standing for unmaterialized var `var` of instance `inst`,
@@ -278,7 +278,7 @@ impl<'a> Canonicalizer<'a> {
     fn inline_scheme(&mut self, ty: &lang_ty::SchemeRef, scope: InlineScope) -> SRef {
         lang_ast::stack::with_stack(|| match ty.get() {
             &SNode::TyVar(var) => self.inlined_var(scope, var),
-            SNode::Import(target, slot) if !target.scheme.is_canonical() => {
+            SNode::Import(target, slot) if target.scheme.is_local() => {
                 let target = target.through_imports();
                 let nested = InlineScope::Nested(Box::new(scope.clone()), ty.node, *slot);
                 self.inline_scheme(&target, nested)
@@ -595,7 +595,7 @@ impl<'a> Canonicalizer<'a> {
                 SNode::Import(target, nested_slot) => {
                     let key = Nested::of(node, *nested_slot, target);
                     let Some(&inst) = iv.nested.get(&key) else {
-                        if inline && !target.scheme.is_canonical() {
+                        if inline && target.scheme.is_local() {
                             let scope = InlineScope::Nested(
                                 Box::new(InlineScope::Instance(frozen.inst)),
                                 node,
@@ -1257,6 +1257,7 @@ impl<'a> Canonicalizer<'a> {
         let had_concrete = !concrete.is_empty();
         let concrete = match polarity {
             Positive => {
+                let concrete = merge_complements(&mut self.arena, concrete);
                 if is_tautology(&self.arena, &concrete) {
                     return SNode::Top;
                 }
@@ -1948,6 +1949,57 @@ fn negate_output_ty(arena: &mut SArena, inner: SNode) -> SNode {
         // Leaf or compound type that isn't union/intersection/neg — just wrap.
         other => SNode::Neg(arena.intern(other)),
     })
+}
+
+/// Merge union members `A ∧ T` and `A ∧ ¬T` into `A`, repeatedly:
+/// `(a ∧ null) ∨ (a ∧ ¬null)` is `a`.
+fn merge_complements(arena: &mut SArena, mut members: Vec<SNode>) -> Vec<SNode> {
+    while let Some((i, j, rest)) = complement_pair(arena, &members) {
+        members.swap_remove(j);
+        members[i] = match rest.as_slice() {
+            [single] => arena[*single].clone(),
+            _ => SNode::Intersection(rest),
+        };
+    }
+    members
+}
+
+/// Two intersections among `members` differing only in one `T` against
+/// `¬T`, with their shared members.
+fn complement_pair(arena: &SArena, members: &[SNode]) -> Option<(usize, usize, Vec<SRef>)> {
+    let complement = |x: SRef, y: SRef| matches!(arena[y], SNode::Neg(inner) if inner == x);
+    for (i, left) in members.iter().enumerate() {
+        let SNode::Intersection(left) = left else {
+            continue;
+        };
+        for (j, right) in members.iter().enumerate().skip(i + 1) {
+            let SNode::Intersection(right) = right else {
+                continue;
+            };
+            if left.len() != right.len() {
+                continue;
+            }
+            let only_left: Vec<SRef> = left
+                .iter()
+                .filter(|m| !right.contains(m))
+                .copied()
+                .collect();
+            let only_right: Vec<SRef> = right
+                .iter()
+                .filter(|m| !left.contains(m))
+                .copied()
+                .collect();
+            let ([x], [y]) = (only_left.as_slice(), only_right.as_slice()) else {
+                continue;
+            };
+            if !complement(*x, *y) && !complement(*y, *x) {
+                continue;
+            }
+            let rest = left.iter().filter(|m| *m != x).copied().collect();
+            return Some((i, j, rest));
+        }
+    }
+    None
 }
 
 /// Whether union `members` holds some `T` and `¬T`: `T ∨ ¬T` is ⊤.
@@ -4014,6 +4066,22 @@ mod tests {
     }
 
     // -- factor_shared_from_intersection tests --------------------------------
+
+    #[test]
+    fn merge_complements_drops_split() {
+        // (a & null) | (a & ~null) | int → a | int
+        let mut a = SArena::new();
+        let var = a.intern(SNode::TyVar(0));
+        let null_ref = a.intern(null());
+        let not_null = a.intern(SNode::Neg(null_ref));
+        let members = vec![
+            SNode::Intersection(vec![var, null_ref]),
+            int(),
+            SNode::Intersection(vec![not_null, var]),
+        ];
+        let result = merge_complements(&mut a, members);
+        assert_eq!(result, vec![SNode::TyVar(0), int()]);
+    }
 
     #[test]
     fn factor_shared_basic() {

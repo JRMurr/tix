@@ -520,3 +520,21 @@ fn imported_optional_field_missing_not_available() {
         ["missing field `a`, did you mean `b`? (available fields: `b`)"]
     );
 }
+
+/// An export refers to an imported file's scheme instead of copying it:
+/// copies grow with every file along an import chain.
+#[test]
+fn export_keeps_import_of_file_scheme() {
+    let lib = "{ f = x: { inherit x; }; g = 1; }";
+    let main = "let lib = import ./lib.nix; in { inherit (lib) f; h = lib.f 1; }";
+    let project = Project::new(&[("lib.nix", lib), (MAIN, main)]);
+    let result = InferenceCoordinator::new()
+        .demand_file(&project.path(MAIN), &Provider)
+        .expect("file infers");
+    let scheme = result.signature.expect("main exports").scheme;
+    let arena = &scheme.ty().arena;
+    let imports = (0..arena.len() as u32)
+        .map(|i| arena.get(la_arena::Idx::from_raw(la_arena::RawIdx::from_u32(i))))
+        .filter(|node| matches!(node, lang_ty::SNode::Import(..)));
+    assert!(imports.count() > 0, "export: {scheme}");
+}

@@ -307,6 +307,9 @@ pub(crate) fn scopes_in_scheme(target: &SchemeRef, slot: u32) -> bool {
 pub struct Scheme {
     ty: Owned<SNode>,
     canonical: bool,
+    /// A let binding's type, not a file's: copied into exports, never
+    /// referenced from them.
+    local: bool,
     fingerprint: OnceLock<u128>,
     /// [`Scheme::occurrences`] by node. Schemes shared between files
     /// (imports, context args) compute each once.
@@ -384,10 +387,18 @@ impl Scheme {
         Arc::new(Self::build(ty, false, OnceLock::new()))
     }
 
+    /// A let binding's type, as it is ([`Scheme::is_local`]).
+    pub fn local(ty: Owned<SNode>) -> Arc<Self> {
+        let mut scheme = Self::build(ty, false, OnceLock::new());
+        scheme.local = true;
+        Arc::new(scheme)
+    }
+
     fn build(ty: Owned<SNode>, canonical: bool, fingerprint: OnceLock<u128>) -> Self {
         Self {
             ty,
             canonical,
+            local: false,
             fingerprint,
             occurrences: Mutex::default(),
             mapper_locals: Mutex::default(),
@@ -411,6 +422,10 @@ impl Scheme {
 
     pub fn is_canonical(&self) -> bool {
         self.canonical
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.local
     }
 
     /// Equal for equal schemes; unequal ones collide with probability 2^-128.

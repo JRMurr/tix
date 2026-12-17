@@ -636,8 +636,8 @@ impl CheckCtx<'_> {
             .zip(canon.operands.chunks(2))
             .map(|(&(_, _, at), refs)| (refs[0], refs[1], at))
             .collect();
-        let scheme: lang_ty::SchemeRef =
-            lang_ty::Owned::new(Arc::new(canon.arena), canon.root).into();
+        let scheme = lang_ty::Scheme::local(lang_ty::Owned::new(Arc::new(canon.arena), canon.root));
+        let scheme = lang_ty::SchemeRef::new(scheme, canon.root);
         let outer = canon.outer.into();
         let scheme = crate::LocalScheme {
             ty: scheme,
