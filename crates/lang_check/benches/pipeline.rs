@@ -10,6 +10,8 @@ use lang_check::{check_source_with_aliases, CheckBuilder, InferenceMode};
 use lang_ty::simplify::simplify;
 use lang_ty::{AttrSetTy, PrimitiveTy, SArena, SNode, SRef};
 
+// `Scenario::growth` is for the scaling guard only.
+#[allow(dead_code)]
 #[path = "../src/stress_programs.rs"]
 mod stress_programs;
 
