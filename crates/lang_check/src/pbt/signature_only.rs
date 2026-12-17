@@ -59,3 +59,10 @@ fn signature_only_skips_maps() {
     assert!(inf.expr_ty_map.iter().next().is_none());
     assert!(inf.signature.is_some());
 }
+
+/// A local scheme reached through an instance with no materialized vars
+/// is inlined into the export, which then holds no per-check scheme.
+#[test]
+fn signature_only_inlines_unmaterialized_local() {
+    assert_same_signature("let a = { b = let c = [ (p: true) ]; in c; }.b; in a".into());
+}

@@ -536,6 +536,10 @@ impl<'a> Canonicalizer<'a> {
         let table = self.table;
         // Never split into parts: its vars are its own.
         let Some(iv) = table.instance(frozen.inst).vars.as_deref() else {
+            if self.inlines(frozen) {
+                let scope = InlineScope::Instance(frozen.inst);
+                return self.inline_scheme(&frozen.ty.at(node), scope);
+            }
             return self.import(frozen, node, OWN_SLOT);
         };
         let next = self.slots.len() as u32;
