@@ -97,9 +97,6 @@ narrowing displays. One bound set per class during inference would fix it.
 
 ## Known gaps
 
-- `shipped_cartesian_product_field_types` fails: a `Map` over a concrete
-  record loses its mapper-local bounds in export. This already happens for
-  imports; local schemes expose it.
 - Omitted pattern defaults are re-checked per call, in each instance. With a
   large default against a narrowed field (crate2nix's `{ crateConfigs ?
   crates }`) devenv's `Cargo.nix` costs +34% instructions (+10% CPU, -63%

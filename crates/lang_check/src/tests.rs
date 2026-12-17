@@ -12300,6 +12300,19 @@ fn map_concrete_src() {
     assert_eq!(ty.to_string(), "{ a: bool, b?: bool }");
 }
 
+/// A mapper whose value param is a pattern (`[e]`) binds its locals from
+/// each field, in display and in a let binding's scheme.
+#[test]
+fn map_concrete_src_value_pattern() {
+    let registry = registry_from_tix("val m :: Map({ a: [int], b: [string] }, k -> [e] -> e);");
+    let ty = get_inferred_root_with_aliases("m", &registry);
+    assert_eq!(ty.to_string(), "{ a: int, b: string }");
+
+    let registry = registry_from_tix("val m :: r -> Map(r, k -> [e] -> e);");
+    let ty = get_inferred_root_with_aliases("let e = m { size = [ 1 ]; }; in e.size", &registry);
+    assert_eq!(ty.to_string(), "int");
+}
+
 #[test]
 fn map_concrete_src_alias() {
     let registry = registry_from_tix(indoc! {"

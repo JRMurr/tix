@@ -529,9 +529,7 @@ fn map_output_src(arena: &mut SArena, src: SRef, mapper: OutputMapper) -> Option
                     };
                     subst.insert(k, arena.intern(key_ty));
                 }
-                if let SNode::TyVar(a) = arena[value] {
-                    subst.insert(a, field);
-                }
+                bind_value(arena, value, field, &mut subst);
                 arena.substitute_vars(body, &subst)
             };
             let fields = attr
@@ -555,6 +553,46 @@ fn map_output_src(arena: &mut SArena, src: SRef, mapper: OutputMapper) -> Option
             Some(arena.intern(SNode::Union(mapped)))
         }
         _ => None,
+    }
+}
+
+/// Bind the locals of the mapper's value param to the parts of `field`
+/// they match, as `field <: value` does in inference (`apply_mapper`): `a`
+/// is the field itself, `[e]` the element of a list field. A local matched
+/// by several parts (a union field) is their union.
+fn bind_value(arena: &mut SArena, value: SRef, field: SRef, subst: &mut FxHashMap<u32, SRef>) {
+    let mut parts: FxHashMap<u32, Vec<SRef>> = FxHashMap::default();
+    match_value(arena, value, field, &mut parts);
+    for (var, parts) in parts {
+        let bound = match parts.as_slice() {
+            [one] => *one,
+            _ => arena.intern(SNode::Union(parts)),
+        };
+        subst.insert(var, bound);
+    }
+}
+
+fn match_value(arena: &SArena, pattern: SRef, field: SRef, parts: &mut FxHashMap<u32, Vec<SRef>>) {
+    let pattern = arena.unwrap_named(pattern);
+    if let SNode::TyVar(var) = arena[pattern] {
+        parts.entry(var).or_default().push(field);
+        return;
+    }
+    match (&arena[pattern], &arena[arena.unwrap_named(field)]) {
+        (_, SNode::Union(members)) => {
+            for &member in members {
+                match_value(arena, pattern, member, parts);
+            }
+        }
+        (&SNode::List(pattern), &SNode::List(field)) => match_value(arena, pattern, field, parts),
+        (SNode::AttrSet(pattern), SNode::AttrSet(field)) => {
+            for (name, &pattern) in &pattern.fields {
+                if let Some(&field) = field.fields.get(name) {
+                    match_value(arena, pattern, field, parts);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
