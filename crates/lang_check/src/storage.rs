@@ -24,6 +24,9 @@ pub struct TypeVariable {
     /// The binding level — used to determine which variables are polymorphic.
     /// Variables created at a deeper level than the current scope are generalizable.
     pub level: u32,
+    /// An operator's result, or a variable one flows into
+    /// (`TypeStorage::op_inflow`): its upper bounds carry it on.
+    carries_op: bool,
 }
 
 /// Each slot in the type storage is either a variable (with bounds) or a concrete type.
@@ -103,6 +106,11 @@ pub struct TypeStorage {
     /// The `lhs // rhs` a variable is the result of, still unresolved when
     /// its group was generalized: kept in local schemes as `Merge(a, b)`.
     pub(crate) merge_results: rustc_hash::FxHashMap<TyId, (TyId, TyId)>,
+    /// For variables with no lower bounds that an operator's result flows
+    /// into through such variables: that result, the first to arrive.
+    /// Var-var bounds are recorded on the lower side only, so this is
+    /// kept as they are added rather than searched for.
+    pub(crate) op_inflow: FxHashMap<TyId, TyId>,
     /// Concrete types allocated while inferring a default value (`{ x ? d }`
     /// or `s.a or d`). A default is a value the code falls back to, not a
     /// declared type, so canonicalization's Negative empty-fallback skips
@@ -139,6 +147,7 @@ impl TypeStorage {
             equiv_pairs: Vec::new(),
             op_results: Default::default(),
             merge_results: Default::default(),
+            op_inflow: FxHashMap::default(),
             default_values: FxHashSet::default(),
             value_lits: FxHashSet::default(),
             own_upper: FxHashMap::default(),
@@ -155,6 +164,7 @@ impl TypeStorage {
             equiv_pairs: Vec::new(),
             op_results: Default::default(),
             merge_results: Default::default(),
+            op_inflow: FxHashMap::default(),
             default_values: FxHashSet::default(),
             value_lits: FxHashSet::default(),
             own_upper: FxHashMap::default(),
@@ -205,6 +215,7 @@ impl TypeStorage {
             lower_bounds: SmallVec::new(),
             upper_bounds: SmallVec::new(),
             level: self.current_level,
+            carries_op: false,
         }));
         id
     }
@@ -317,6 +328,61 @@ impl TypeStorage {
         }
         if let Some(own) = self.own_upper.get_mut(&var) {
             own.bounds.push(bound);
+        }
+        if self.get_var(var).is_some_and(|v| v.carries_op) {
+            let result = self.op_inflow.get(&var).copied().unwrap_or(var);
+            self.spread_inflow(result, bound);
+        }
+    }
+
+    /// Record `ret` as the result of `op(lhs, rhs)`.
+    pub(crate) fn set_op_result(&mut self, ret: TyId, op: (lang_ast::OverloadBinOp, TyId, TyId)) {
+        self.op_results.insert(ret, op);
+        self.spread_from(ret);
+    }
+
+    /// Record `ret` as the result of `lhs // rhs`.
+    pub(crate) fn set_merge_result(&mut self, ret: TyId, operands: (TyId, TyId)) {
+        self.merge_results.insert(ret, operands);
+        self.spread_from(ret);
+    }
+
+    /// Carry `result` from `ret` to the variables already above it.
+    fn spread_from(&mut self, ret: TyId) {
+        let TypeEntry::Variable(v) = &mut self.entries[ret.0 as usize] else {
+            return;
+        };
+        v.carries_op = true;
+        let uppers: SmallVec<[TyId; 4]> = self.upper_bounds_below(ret, 0).iter().copied().collect();
+        for upper in uppers {
+            self.spread_inflow(ret, upper);
+        }
+    }
+
+    /// Mark `var` as carrying `result` if nothing else flows into it yet.
+    fn take_inflow(&mut self, result: TyId, var: TyId) -> bool {
+        let TypeEntry::Variable(v) = &mut self.entries[var.0 as usize] else {
+            return false;
+        };
+        if v.carries_op || !v.lower_bounds.is_empty() {
+            return false;
+        }
+        v.carries_op = true;
+        self.op_inflow.insert(var, result);
+        true
+    }
+
+    /// Carry `result` into `var` and on up through variables with no lower
+    /// bounds, not across instantiation links: a copy is another use.
+    fn spread_inflow(&mut self, result: TyId, var: TyId) {
+        if !self.take_inflow(result, var) {
+            return;
+        }
+        let mut todo: SmallVec<[TyId; 8]> = SmallVec::from_slice(self.upper_bounds_below(var, 0));
+        while let Some(var) = todo.pop() {
+            if self.take_inflow(result, var) {
+                todo.extend_from_slice(self.upper_bounds_below(var, 0));
+            }
         }
     }
 

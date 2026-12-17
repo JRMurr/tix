@@ -369,8 +369,7 @@ impl CheckCtx<'_> {
             if let super::PendingConstraint::Merge(mg) = constraint {
                 self.types
                     .storage
-                    .merge_results
-                    .insert(mg.ret, (mg.lhs, mg.rhs));
+                    .set_merge_result(mg.ret, (mg.lhs, mg.rhs));
             }
         }
     }
@@ -480,10 +479,7 @@ impl CheckCtx<'_> {
                 }
                 if let DeferredOp::Arith(op) = ov.op {
                     let op_result = (op, constraint.lhs, constraint.rhs);
-                    self.types
-                        .storage
-                        .op_results
-                        .insert(constraint.ret, op_result);
+                    self.types.storage.set_op_result(constraint.ret, op_result);
                 }
                 copies.push(PendingOverload {
                     op: ov.op,

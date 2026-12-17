@@ -204,8 +204,6 @@ struct Canonicalizer<'a> {
     /// Vars given to a local scheme instance's unmaterialized vars when an
     /// export inlines it, by scope (`InlineScope`) and scheme var.
     inlined_vars: FxHashMap<(InlineScope, u32), u32>,
-    /// `op_inflow`, built on first use.
-    op_inflow: Option<FxHashMap<TyId, TyId>>,
 }
 
 /// Whose vars an inlined local scheme's are: an instance's, or those of an
@@ -254,7 +252,6 @@ impl<'a> Canonicalizer<'a> {
             floor_members: FxHashMap::default(),
             failed_defaults: FxHashSet::default(),
             inlined_vars: FxHashMap::default(),
-            op_inflow: None,
         }
     }
 
@@ -1001,7 +998,7 @@ impl<'a> Canonicalizer<'a> {
     /// into it (a lower bound), or one reaching it through variables with
     /// no lower bounds of their own. Var-var bounds are recorded on the
     /// lower side only (`r <: u` as `r`'s upper bound), so those are found
-    /// from the results (`op_inflow`).
+    /// as they are added (`TypeStorage::op_inflow`).
     fn op_flowing_in(&mut self, id: TyId) -> Option<SNode> {
         let table = self.table;
         let is_result =
@@ -1019,7 +1016,7 @@ impl<'a> Canonicalizer<'a> {
             }
             match v.lower_bounds[..] {
                 [] => {
-                    let result = *self.op_inflow().get(&current)?;
+                    let result = *table.op_inflow.get(&current)?;
                     return self.op_result(result);
                 }
                 [single] if table.get_var(single).is_some() => current = single,
@@ -1027,39 +1024,6 @@ impl<'a> Canonicalizer<'a> {
             }
         }
         None
-    }
-
-    /// For each variable with no lower bounds that an unresolved operator's
-    /// result flows into, through such variables only: that result.
-    fn op_inflow(&mut self) -> &FxHashMap<TyId, TyId> {
-        let table = self.table;
-        self.op_inflow.get_or_insert_with(|| {
-            let mut inflow = FxHashMap::default();
-            // The earliest result wins a var reached from several.
-            let mut results: Vec<TyId> = table
-                .op_results
-                .keys()
-                .chain(table.merge_results.keys())
-                .copied()
-                .collect();
-            results.sort_unstable();
-            for result in results {
-                let mut todo = vec![result];
-                while let Some(var) = todo.pop() {
-                    // Not across instantiation links: a copy is another use.
-                    for &upper in table.upper_bounds_below(var, 0) {
-                        let reached = table
-                            .get_var(upper)
-                            .is_some_and(|u| u.lower_bounds.is_empty());
-                        if reached && !inflow.contains_key(&upper) {
-                            inflow.insert(upper, result);
-                            todo.push(upper);
-                        }
-                    }
-                }
-            }
-            inflow
-        })
     }
 
     /// `id`'s own bounds at `polarity`.

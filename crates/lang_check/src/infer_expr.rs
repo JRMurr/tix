@@ -1127,7 +1127,7 @@ impl CheckCtx<'_> {
     }
 
     pub(crate) fn defer_arith(&mut self, op: OverloadBinOp, lhs: TyId, rhs: TyId, ret: TyId) {
-        self.types.storage.op_results.insert(ret, (op, lhs, rhs));
+        self.types.storage.set_op_result(ret, (op, lhs, rhs));
         self.deferred
             .active
             .push(super::PendingConstraint::Overload(PendingOverload {
