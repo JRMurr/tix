@@ -13106,6 +13106,14 @@ fn local_scheme_of_whole_scheme_keeps_outer_apart() {
     assert_eq!(error_count(src), 0);
 }
 
+// `h`'s type escapes into `lib.r`'s bounds through `s x`: it is not
+// generic, and calling `f` connects `1` to the result.
+test_case!(
+    escaped_let_result_stays_linked,
+    "let f = lib: x: let s = lib.r; h = s x; in h; in f { r = b: b; } 1",
+    Int
+);
+
 #[test]
 fn repeated_failed_constraint_reported_twice() {
     let src = indoc::indoc! {"
