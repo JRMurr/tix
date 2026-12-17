@@ -225,6 +225,10 @@ impl CheckCtx<'_> {
             errors.push(err);
         }
 
+        if local_schemes_enabled() {
+            self.record_param_levels(&groups);
+        }
+
         let n_groups = groups.len();
         for (i, group) in groups.into_iter().enumerate() {
             if stop_after_group.is_some_and(|stop| i > stop) {
@@ -581,6 +585,67 @@ impl CheckCtx<'_> {
         self.new_frozen(&owned, level)
     }
 
+    /// Canonicalize generalized `name`'s type `ty` to a scheme whose
+    /// variables below `floor` stay shared.
+    fn build_local_scheme(
+        &mut self,
+        name: lang_ast::NameId,
+        ty: TyId,
+        floor: u32,
+    ) -> crate::LocalScheme {
+        let (arena, root, outer) = crate::collect::canonicalize_local_scheme(
+            &self.types.storage,
+            ty,
+            floor,
+            &mut self.scheme_equiv,
+        );
+        let scheme: lang_ty::SchemeRef = lang_ty::Owned::new(Arc::new(arena), root).into();
+        let outer = outer.into_iter().map(|(rep, var)| (rep.0, var)).collect();
+        let scheme = crate::LocalScheme { ty: scheme, outer };
+        self.local_schemes.insert(name, scheme.clone());
+        scheme
+    }
+
+    /// `name`'s local scheme, built on its first use: by then the enclosing
+    /// lambdas' params have their final levels, and what escaped into them
+    /// is no longer quantified (`lower_escapes_into`).
+    fn local_scheme(&mut self, name: lang_ast::NameId, poly: PolyTy) -> Option<crate::LocalScheme> {
+        if !local_schemes_enabled() {
+            return None;
+        }
+        if let Some(scheme) = self.local_schemes.get(&name) {
+            return Some(scheme.clone());
+        }
+        // Already lazy: a context arg.
+        if matches!(
+            self.types.storage.get(poly.ty),
+            TypeEntry::Concrete(Ty::Frozen(_))
+        ) {
+            return None;
+        }
+        Some(self.build_local_scheme(name, poly.ty, poly.level))
+    }
+
+    /// A lazy instance of node `ty` of a local scheme at the current level.
+    fn instantiate_local(&mut self, scheme: &crate::LocalScheme, ty: &lang_ty::SchemeRef) -> TyId {
+        let level = self.types.storage.current_level;
+        let id = self.new_frozen(ty, level);
+        let TypeEntry::Concrete(Ty::Frozen(frozen)) = self.types.storage.get(id) else {
+            unreachable!("new_frozen allocates a Frozen");
+        };
+        let inst = frozen.inst;
+        let iv = self
+            .types
+            .storage
+            .instance_mut(inst)
+            .vars
+            .get_or_insert_default();
+        for &(n, var) in scheme.outer.iter() {
+            iv.vars.insert(n, var);
+        }
+        id
+    }
+
     /// A fresh instance of `scheme`.
     pub(crate) fn instantiate_scheme(&mut self, scheme: PolyTy) -> TyId {
         self.extrude_above(scheme.ty, scheme.level, scheme.end, None)
@@ -922,6 +987,9 @@ impl CheckCtx<'_> {
     /// variables. `None` if the name is not generalized yet.
     pub(crate) fn instantiate_name(&mut self, name: lang_ast::NameId) -> Option<TyId> {
         let poly = *self.poly_type_env.get(name)?;
+        if let Some(scheme) = self.local_scheme(name, poly) {
+            return Some(self.instantiate_local(&scheme, &scheme.ty));
+        }
         Some(self.extrude_above(poly.ty, poly.level, poly.end, Some(name)))
     }
 
@@ -935,6 +1003,24 @@ impl CheckCtx<'_> {
         keys: &[smol_str::SmolStr],
     ) -> Option<(TyId, usize)> {
         let poly = *self.poly_type_env.get(name)?;
+
+        if let Some(scheme) = self.local_scheme(name, poly) {
+            let mut node = scheme.ty.clone();
+            let mut depth = 0;
+            for key in keys {
+                let field = match node.get() {
+                    SNode::AttrSet(set) if !set.is_optional(key) => set.fields.get(key).copied(),
+                    _ => None,
+                };
+                let Some(field) = field else { break };
+                node = node.at(field);
+                depth += 1;
+            }
+            if depth == 0 {
+                return None;
+            }
+            return Some((self.instantiate_local(&scheme, &node), depth));
+        }
 
         let mut field = poly.ty;
         let mut depth = 0;
@@ -1920,6 +2006,38 @@ impl CheckCtx<'_> {
         }
     }
 
+    /// The level each lambda param slot gets once its binding's group runs:
+    /// that of the innermost binding whose value holds the lambda (0 for
+    /// one in no binding). Groups run at `depth + 1`.
+    fn record_param_levels(&mut self, groups: &lang_ast::nameres::GroupedDefs) {
+        let mut defs: Vec<(u32, lang_ast::ExprId)> = Vec::new();
+        for group in groups {
+            let level = group.iter().map(|d| d.depth()).min().unwrap_or_default() + 1;
+            defs.extend(group.iter().map(|d| (level, d.expr())));
+        }
+        // Deeper bindings last: their level wins.
+        defs.sort_by_key(|&(level, _)| level);
+
+        let module = self.syntax.module;
+        for (level, root) in defs {
+            let mut stack = vec![root];
+            while let Some(expr) = stack.pop() {
+                if let Expr::Lambda { param, pat, .. } = &module[expr] {
+                    let fields = pat.iter().flat_map(|p| p.fields.iter());
+                    let names = param
+                        .iter()
+                        .copied()
+                        .chain(fields.filter_map(|&(name, _)| name));
+                    for name in names {
+                        let slot = self.ty_for_name_direct(name);
+                        self.param_levels.insert(slot, level);
+                    }
+                }
+                module[expr].walk_child_exprs(|child| stack.push(child));
+            }
+        }
+    }
+
     /// Recursively lift the pre-allocated slots of every expression under
     /// `expr`, and of every name it defines, to the current level. This
     /// ensures that during extrusion, these slots are treated as polymorphic
@@ -2000,10 +2118,20 @@ impl CheckCtx<'_> {
             return;
         };
         let level = v.level;
-        if level >= self.types.storage.current_level || self.is_module_slot(owner) {
+        let current = self.types.storage.current_level;
+        if level >= current {
             return;
         }
-        self.lower_escaped([bound], level);
+        if !self.is_module_slot(owner) {
+            self.lower_escaped([bound], level);
+            return;
+        }
+        // A lambda param's final level is known up front.
+        if let Some(&level) = self.param_levels.get(&owner) {
+            if level < current {
+                self.lower_escaped([bound], level);
+            }
+        }
     }
 
     /// Lower to `level` the variables above it reachable from `roots`
@@ -2256,4 +2384,11 @@ impl WithEnvKeys {
         fields: Vec::new(),
         closed: true,
     };
+}
+
+/// Prototype switch: references to local generic bindings instantiate
+/// canonical schemes lazily.
+fn local_schemes_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TIX_LOCAL_SCHEMES").is_some())
 }

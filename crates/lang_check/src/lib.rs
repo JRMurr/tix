@@ -536,6 +536,14 @@ pub(crate) struct PendingDefault {
     at: ExprId,
 }
 
+/// A generalized local binding's canonical type, and the variables of the
+/// enclosing scope it shares (not instantiated per use).
+#[derive(Debug, Clone)]
+pub(crate) struct LocalScheme {
+    pub(crate) ty: lang_ty::SchemeRef,
+    pub(crate) outer: std::sync::Arc<[(u32, TyId)]>,
+}
+
 /// A generalized name's type: variables at or above `level` (the level its
 /// SCC group was inferred at) are quantified; lower ones belong to enclosing
 /// scopes still being inferred and are shared by every instance.
@@ -1166,6 +1174,16 @@ pub struct CheckCtx<'db> {
     /// Maps generalized names to their polymorphic schemes.
     poly_type_env: ArenaMap<NameId, PolyTy>,
 
+    /// Generalized local bindings canonicalized once: references are lazy
+    /// instances of these, like imports.
+    local_schemes: FxHashMap<NameId, LocalScheme>,
+
+    /// DSU shared by `local_schemes`' canonicalizations.
+    scheme_equiv: collect::EquivDsu,
+
+    /// Final level of each lambda param slot (see `record_param_levels`).
+    param_levels: FxHashMap<TyId, u32>,
+
     /// Constraints whose resolution is deferred until operand types are known.
     deferred: DeferredConstraints,
 
@@ -1253,6 +1271,9 @@ impl<'db> CheckCtx<'db> {
             diags: Diagnostics::default(),
             types: TypeTable::with_capacity(module.names().len() + module.exprs().len()),
             poly_type_env: ArenaMap::new(),
+            local_schemes: FxHashMap::default(),
+            scheme_equiv: collect::EquivDsu::default(),
+            param_levels: FxHashMap::default(),
             display: DisplayRecord::default(),
             deferred: DeferredConstraints::default(),
             defaults: Defaults::default(),

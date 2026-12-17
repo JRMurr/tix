@@ -61,17 +61,20 @@ pub(crate) struct InstanceVars {
 /// Which instance an `Import` of an imported arena stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Nested {
-    /// Shared by the `Import`s of a slot.
-    Slot(u32),
+    /// Shared by the `Import`s of a slot, of one scheme (by arena).
+    Slot(u32, usize),
     /// An `Import` of its own slot.
     Node(SRef),
 }
 
 impl Nested {
-    pub(crate) fn of(node: SRef, slot: u32) -> Self {
+    pub(crate) fn of(node: SRef, slot: u32, target: &lang_ty::SchemeRef) -> Self {
         match slot {
             lang_ty::OWN_SLOT => Nested::Node(node),
-            slot => Nested::Slot(slot),
+            slot => {
+                let scheme = std::sync::Arc::as_ptr(target.through_imports().arena()) as usize;
+                Nested::Slot(slot, scheme)
+            }
         }
     }
 }

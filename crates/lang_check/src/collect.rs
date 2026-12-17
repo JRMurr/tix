@@ -190,6 +190,14 @@ struct Canonicalizer<'a> {
     /// `class_bounds` of each class, by representative.
     /// `None` for a class no narrowing splits.
     class_bounds: FxHashMap<(TyId, Polarity), Option<SmallVec<[TyId; 4]>>>,
+    /// Variables below this level are kept as themselves, unexpanded: a
+    /// local scheme shares them with the enclosing scope.
+    floor: Option<u32>,
+    /// The variables kept for `floor`: each representative emitted, and a
+    /// variable below the floor in its class.
+    outer: FxHashMap<TyId, TyId>,
+    /// `below_floor` by representative.
+    floor_members: FxHashMap<TyId, Option<TyId>>,
 }
 
 /// Members from which a `Union` or `Inter` chain is canonicalized at once.
@@ -221,7 +229,41 @@ impl<'a> Canonicalizer<'a> {
             frozen_nodes: FxHashMap::default(),
             has_import: FxHashMap::default(),
             class_bounds: FxHashMap::default(),
+            floor: None,
+            outer: FxHashMap::default(),
+            floor_members: FxHashMap::default(),
         }
+    }
+
+    /// A variable of `id`'s class (`rep`) below `floor`: the class belongs
+    /// to the enclosing scope. Searched through the bounds that link the
+    /// class's members.
+    fn below_floor(&mut self, id: TyId, rep: TyId, floor: u32) -> Option<TyId> {
+        if let Some(&known) = self.floor_members.get(&rep) {
+            return known;
+        }
+        let mut stack = vec![id];
+        let mut seen = FxHashSet::default();
+        let mut found = None;
+        while let Some(member) = stack.pop() {
+            if !seen.insert(member) {
+                continue;
+            }
+            let Some(var) = self.table.get_var(member) else {
+                continue;
+            };
+            if var.level < floor {
+                found = Some(member);
+                break;
+            }
+            for &b in var.lower_bounds.iter().chain(&var.upper_bounds) {
+                if self.table.get_var(b).is_some() && self.rep(b) == rep {
+                    stack.push(b);
+                }
+            }
+        }
+        self.floor_members.insert(rep, found);
+        found
     }
 
     /// A primitive upper bound of variable `id`.
@@ -296,6 +338,11 @@ impl<'a> Canonicalizer<'a> {
     /// The plain (no `&` or `~`) expansion of a var's upper bounds, if it
     /// has no lower bounds: what it must be, when nothing flows in.
     fn plain_requirement(&mut self, id: TyId) -> Option<SNode> {
+        // A local scheme is exact: nothing flows into a quantified var once
+        // generalized, so with no lower bounds it is `⊥`.
+        if self.floor.is_some() {
+            return None;
+        }
         let only_upper = self
             .table
             .get_var(id)
@@ -458,7 +505,7 @@ impl<'a> Canonicalizer<'a> {
                     };
                 }
                 SNode::Import(target, nested_slot) => {
-                    let key = Nested::of(node, *nested_slot);
+                    let key = Nested::of(node, *nested_slot, target);
                     let Some(&inst) = iv.nested.get(&key) else {
                         return self.import(frozen, node, slot);
                     };
@@ -725,6 +772,14 @@ impl<'a> Canonicalizer<'a> {
         // Vec (Vec<TyId> ~ Vec<u32>, cheap); for concrete types, the Ty value.
         // This avoids cloning the unused bounds Vec for variables.
         if let Some(v) = self.table.get_var(ty_id) {
+            if let Some(floor) = self.floor {
+                let rep = self.rep(ty_id);
+                if let Some(var) = self.below_floor(ty_id, rep, floor) {
+                    self.outer.insert(rep, var);
+                    return SNode::TyVar(rep.0);
+                }
+            }
+
             // Check if any bound (either polarity) is a concrete Named type.
             // Named bounds are injected by apply_type_annotation /
             // propagate_annotation_bounds for display purposes. Named bounds
@@ -784,7 +839,9 @@ impl<'a> Canonicalizer<'a> {
             let concrete_bounds: SmallVec<[TyId; 4]> = bounds
                 .iter()
                 .copied()
-                .filter(|&b| !matches!(self.table.get(b), TypeEntry::Variable(_)))
+                .filter(|&b| {
+                    !matches!(self.table.get(b), TypeEntry::Variable(_)) || self.outer_bound(b)
+                })
                 .collect();
 
             if is_cooccurring {
@@ -917,11 +974,30 @@ impl<'a> Canonicalizer<'a> {
         bounds
     }
 
+    /// Whether variable bound `b` belongs to the enclosing scope of a local
+    /// scheme: a type the scheme keeps.
+    fn outer_bound(&mut self, b: TyId) -> bool {
+        let Some(floor) = self.floor else {
+            return false;
+        };
+        let rep = self.rep(b);
+        self.below_floor(b, rep, floor).is_some()
+    }
+
+    /// Whether `m` is a variable of the enclosing scope (`floor`): a fixed
+    /// type to the scheme, never filler.
+    fn is_outer(&self, m: &SNode) -> bool {
+        matches!(m, SNode::TyVar(var) if self.outer.contains_key(&TyId(*var)))
+    }
+
     /// Whether `m` is filler in a union at `polarity`. A variable is kept
     /// at negative polarity: dropping it would narrow what a function
     /// accepts (`(a | int) -> int` is not `int -> int`).
     fn drops_union_member(&self, m: &SNode, polarity: Polarity) -> bool {
         if polarity == Negative && matches!(m, SNode::TyVar(_)) {
+            return false;
+        }
+        if self.is_outer(m) {
             return false;
         }
         should_drop_filler(m, &self.cooccurring, self.table.len())
@@ -933,6 +1009,7 @@ impl<'a> Canonicalizer<'a> {
     /// links the narrowed value to its source.
     fn drops_inter_member(&self, m: &SNode, polarity: Polarity) -> bool {
         match (m, polarity, self.mode) {
+            _ if self.is_outer(m) => false,
             (SNode::TyVar(_), Positive, CanonMode::Display) => true,
             _ => should_drop_filler(m, &self.cooccurring, self.table.len()),
         }
@@ -999,7 +1076,9 @@ impl<'a> Canonicalizer<'a> {
         //    Cooccurring TyVars survive — see `should_drop_filler`.
         let concrete: Vec<SNode> = flattened
             .into_iter()
-            .filter(|m| !should_drop_filler(m, &self.cooccurring, self.table.len()))
+            .filter(|m| {
+                self.is_outer(m) || !should_drop_filler(m, &self.cooccurring, self.table.len())
+            })
             .collect();
 
         // 4. Polarity-specific normalization.
@@ -1260,6 +1339,16 @@ impl<'a> Canonicalizer<'a> {
                 if members.contains(&SNode::Bottom) {
                     return SNode::Bottom;
                 }
+                // In a local scheme a var nothing flows into is `⊥`, which
+                // absorbs too.
+                if self.floor.is_some()
+                    && polarity == Positive
+                    && members.iter().any(|m| {
+                        matches!(m, SNode::TyVar(_)) && self.drops_inter_member(m, polarity)
+                    })
+                {
+                    return SNode::Bottom;
+                }
                 // Filter bare TyVar, Bottom, and Top. Keep all members
                 // around for fallback if every concrete member is filtered out.
                 // See `drops_inter_member`.
@@ -1465,6 +1554,38 @@ pub(crate) fn canonicalize_standalone_shared(
     );
     *equiv = shared;
     (arena, ty)
+}
+
+/// A local generic binding's type as a scheme: export canonicalization with
+/// the variables below `floor` kept as themselves (returned), shared with
+/// the enclosing scope.
+pub(crate) fn canonicalize_local_scheme(
+    table: &TypeStorage,
+    ty_id: TyId,
+    floor: u32,
+    equiv: &mut EquivDsu,
+) -> (SArena, SRef, FxHashMap<TyId, TyId>) {
+    let mut shared = std::mem::take(equiv);
+    shared.sync(table);
+    let mut canon = Canonicalizer::new_with_equiv(table, shared)
+        .with_value_lits(ValueLits::Exact)
+        .with_mode(CanonMode::Export);
+    canon.floor = Some(floor);
+    let ty = canon.canonicalize_child(ty_id, Positive);
+    let cooccurring = canon.detected_cooccurring();
+    if cooccurring.is_empty() {
+        *equiv = canon.equiv;
+        return (canon.arena, ty, canon.outer);
+    }
+
+    let mut canon2 = Canonicalizer::new_with_equiv(table, canon.equiv)
+        .with_cooccurring(cooccurring)
+        .with_value_lits(ValueLits::Exact)
+        .with_mode(CanonMode::Export);
+    canon2.floor = Some(floor);
+    let ty2 = canon2.canonicalize_child(ty_id, Positive);
+    *equiv = canon2.equiv;
+    (canon2.arena, ty2, canon2.outer)
 }
 
 /// `canonicalize_two_pass` with a caller-owned DSU, handed back for reuse.

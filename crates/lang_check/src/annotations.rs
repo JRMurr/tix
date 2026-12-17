@@ -165,7 +165,7 @@ impl CheckCtx<'_> {
         let ty = target.through_imports();
         let inst = *iv
             .nested
-            .entry(Nested::of(node, slot))
+            .entry(Nested::of(node, slot, target))
             .or_insert_with(|| self.types.storage.new_instance(level, ty.node));
         self.alloc_concrete(Ty::Frozen(Frozen { ty, inst }))
     }
