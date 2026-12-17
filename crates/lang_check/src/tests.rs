@@ -1863,6 +1863,13 @@ fn dynamic_select_let_bound_literal_key() {
     assert_eq!(ty.to_string(), "int");
 }
 
+// A let-bound literal key inside a lambda still selects its field.
+#[test]
+fn dynamic_select_let_bound_literal_key_in_lambda() {
+    let ty = get_inferred_root(r#"c: let n = "fe"; in c.${n}"#);
+    assert_eq!(ty.to_string(), "{ fe: a, ... } -> a");
+}
+
 #[test]
 fn dynamic_select_narrowed_literal_key() {
     let registry = registry_from_tix(LITERAL_KEY_STUB);
@@ -13061,6 +13068,29 @@ fn error_count(src: &str) -> usize {
     );
     let (_, diagnostics, _) = check.infer_prog_partial(r.grouped_defs);
     diagnostics.iter().filter(|d| !d.kind.is_warning()).count()
+}
+
+/// A narrowed-away negation (`x ∧ ¬path`) is no merge operand: `x` may
+/// still be a record.
+#[test]
+fn merge_of_narrowed_negation_is_unknown() {
+    let src = indoc::indoc! {"
+        x:
+        let
+          f = d: d // { };
+          v = if builtins.isPath x then { } else x;
+          w = if v.k or false then v else { };
+        in f w
+    "};
+    assert_eq!(error_count(src), 0);
+}
+
+/// An operator that failed where it is written is not tried again at each
+/// use of the binding holding its result.
+#[test]
+fn failed_operator_reported_once() {
+    let src = r#"node: let s = { lastModified = 1; }; o = s + ("/" + node.dir); in o + "/f""#;
+    assert_eq!(error_count(src), 1);
 }
 
 #[test]

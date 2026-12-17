@@ -1178,8 +1178,9 @@ pub struct CheckCtx<'db> {
     poly_type_env: ArenaMap<NameId, PolyTy>,
 
     /// Generalized local bindings canonicalized once: references are lazy
-    /// instances of these, like imports.
-    local_schemes: FxHashMap<NameId, LocalScheme>,
+    /// instances of these, like imports. `None` for a type without vars:
+    /// nothing to instantiate.
+    local_schemes: FxHashMap<NameId, Option<LocalScheme>>,
 
     /// Operator nodes of instances whose operand vars were just
     /// materialized, to defer (`materialize`).

@@ -277,7 +277,7 @@ impl<N: TyNode> NodeArena<N> {
 
     /// Returns true if any node in this type graph matches `pred`.
     /// Short-circuits on first hit. Uses a visited set for DAG safety.
-    pub(crate) fn any_node_matches(&self, ty: Idx<N>, pred: &impl Fn(&N) -> bool) -> bool {
+    pub fn any_node_matches(&self, ty: Idx<N>, pred: &impl Fn(&N) -> bool) -> bool {
         let mut visited = FxHashSet::default();
         self.any_node_matches_inner(ty, pred, &mut visited)
     }

@@ -609,7 +609,7 @@ impl CheckCtx<'_> {
         name: lang_ast::NameId,
         ty: TyId,
         floor: u32,
-    ) -> crate::LocalScheme {
+    ) -> Option<crate::LocalScheme> {
         // Comparisons have no result in the type to carry them: the scheme
         // keeps them as constraints on its operands.
         let compares: Vec<(TyId, TyId, lang_ast::ExprId)> = self
@@ -636,6 +636,13 @@ impl CheckCtx<'_> {
             .zip(canon.operands.chunks(2))
             .map(|(&(_, _, at), refs)| (refs[0], refs[1], at))
             .collect();
+        let open = |node: &lang_ty::SNode| {
+            lang_ty::TyNode::var(node).is_some() || matches!(node, lang_ty::SNode::Import(..))
+        };
+        if !canon.arena.any_node_matches(canon.root, &open) {
+            self.local_schemes.insert(name, None);
+            return None;
+        }
         let scheme = lang_ty::Scheme::local(lang_ty::Owned::new(Arc::new(canon.arena), canon.root));
         let scheme = lang_ty::SchemeRef::new(scheme, canon.root);
         let outer = canon.outer.into();
@@ -644,8 +651,8 @@ impl CheckCtx<'_> {
             outer,
             compares,
         };
-        self.local_schemes.insert(name, scheme.clone());
-        scheme
+        self.local_schemes.insert(name, Some(scheme.clone()));
+        Some(scheme)
     }
 
     /// `name`'s local scheme, built on its first use: by then the enclosing
@@ -656,7 +663,7 @@ impl CheckCtx<'_> {
             return None;
         }
         if let Some(scheme) = self.local_schemes.get(&name) {
-            return Some(scheme.clone());
+            return scheme.clone();
         }
         // Already lazy: a context arg.
         if matches!(
@@ -665,7 +672,7 @@ impl CheckCtx<'_> {
         ) {
             return None;
         }
-        Some(self.build_local_scheme(name, poly.ty, poly.level))
+        self.build_local_scheme(name, poly.ty, poly.level)
     }
 
     /// A lazy instance of node `ty` of a local scheme at the current level.
@@ -1537,6 +1544,9 @@ impl CheckCtx<'_> {
         // Every pair of members has a result: an `if` of an `int` and a
         // `float` gives both.
         if !lhs.is_empty() && !rhs.is_empty() {
+            // Resolved either way: a failure is reported here, not again
+            // wherever a scheme would carry the operator.
+            self.types.storage.op_results.remove(&c.ret);
             let mut results = Vec::new();
             for l in &lhs {
                 for r in &rhs {
@@ -1552,7 +1562,6 @@ impl CheckCtx<'_> {
                 }
             }
             let results: Vec<TyId> = results.into_iter().map(|p| self.alloc_prim(p)).collect();
-            self.types.storage.op_results.remove(&c.ret);
             self.constrain_results(&results, c.ret)?;
             return Ok(OverloadProgress::FullyResolved);
         }
@@ -1841,6 +1850,11 @@ impl CheckCtx<'_> {
             let frozen = frozen.clone();
             let materialized = self.materialize(&frozen);
             return self.resolve_operand_concrete(materialized);
+        }
+        // A negation is a fact, not a type to resolve on: one reached
+        // through a frozen narrowing (`α ∧ ¬path`) leaves the operand unknown.
+        if matches!(current, Ty::Neg(_)) {
+            return None;
         }
         if let Ty::Map { src, mapper, mods } = current {
             // The mapped record once `src` is one concrete record.
