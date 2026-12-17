@@ -201,6 +201,18 @@ struct Canonicalizer<'a> {
     /// Defaults left out of a local scheme: their definition-site check
     /// failed and was reported there.
     failed_defaults: FxHashSet<TyId>,
+    /// Vars given to a local scheme instance's unmaterialized vars when an
+    /// export inlines it, by scope (`InlineScope`) and scheme var.
+    inlined_vars: FxHashMap<(InlineScope, u32), u32>,
+}
+
+/// Whose vars an inlined local scheme's are: an instance's, or those of an
+/// `Import` (node, slot) under another scope. A slot shares vars across its
+/// `Import`s; an `OWN_SLOT` one's are keyed by its node.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum InlineScope {
+    Instance(u32),
+    Nested(Box<InlineScope>, SRef, u32),
 }
 
 /// Members from which a `Union` or `Inter` chain is canonicalized at once.
@@ -236,7 +248,42 @@ impl<'a> Canonicalizer<'a> {
             outer: FxHashMap::default(),
             floor_members: FxHashMap::default(),
             failed_defaults: FxHashSet::default(),
+            inlined_vars: FxHashMap::default(),
         }
+    }
+
+    /// Whether `frozen` is rebuilt in full rather than imported: a file's
+    /// export does not refer to a local binding's scheme, internal to its
+    /// inference and numbered by it.
+    fn inlines(&self, frozen: &Frozen) -> bool {
+        self.mode == CanonMode::Export && self.floor.is_none() && !frozen.ty.scheme.is_canonical()
+    }
+
+    /// The var standing for unmaterialized var `var` of instance `inst`,
+    /// numbered past every storage var.
+    fn inlined_var(&mut self, scope: InlineScope, var: u32) -> SRef {
+        let next = (self.table.len() + self.inlined_vars.len()) as u32;
+        let var = *self.inlined_vars.entry((scope, var)).or_insert(next);
+        self.arena.intern(SNode::TyVar(var))
+    }
+
+    /// `ty`, a node of a local scheme no instance materialized, copied in
+    /// with its vars those of `scope`.
+    fn inline_scheme(&mut self, ty: &lang_ty::SchemeRef, scope: InlineScope) -> SRef {
+        lang_ast::stack::with_stack(|| match ty.get() {
+            &SNode::TyVar(var) => self.inlined_var(scope, var),
+            SNode::Import(target, slot) if !target.scheme.is_canonical() => {
+                let target = target.through_imports();
+                let nested = InlineScope::Nested(Box::new(scope.clone()), ty.node, *slot);
+                self.inline_scheme(&target, nested)
+            }
+            node => {
+                let out = node
+                    .clone()
+                    .map_children(&mut |child| self.inline_scheme(&ty.at(child), scope.clone()));
+                self.arena.intern(out)
+            }
+        })
     }
 
     /// A variable of `id`'s class (`rep`) below `floor`: the class belongs
@@ -499,7 +546,8 @@ impl<'a> Canonicalizer<'a> {
         // is of its own slot: one node for every instance.
         let shares = !outside.is_empty() || self.has_import(&arena, node);
         let part_slot = if shares { slot } else { OWN_SLOT };
-        if !pred && !nested && !self.materialized_under(frozen, node, iv) {
+        let inline = self.inlines(frozen);
+        if !inline && !pred && !nested && !self.materialized_under(frozen, node, iv) {
             return self.import(frozen, node, part_slot);
         }
         let key = (frozen.inst, node, polarity, outside_key(outside));
@@ -532,12 +580,23 @@ impl<'a> Canonicalizer<'a> {
                 SNode::TyVar(var) => {
                     return match self.materialized(iv, *var) {
                         Some(id) => self.canonicalize_child(id, polarity),
+                        None if inline => {
+                            self.inlined_var(InlineScope::Instance(frozen.inst), *var)
+                        }
                         None => self.import(frozen, node, part_slot),
                     };
                 }
                 SNode::Import(target, nested_slot) => {
                     let key = Nested::of(node, *nested_slot, target);
                     let Some(&inst) = iv.nested.get(&key) else {
+                        if inline && !target.scheme.is_canonical() {
+                            let scope = InlineScope::Nested(
+                                Box::new(InlineScope::Instance(frozen.inst)),
+                                node,
+                                *nested_slot,
+                            );
+                            return self.inline_scheme(&target.through_imports(), scope);
+                        }
                         return self.import(frozen, node, slot);
                     };
                     let nested = Frozen {
@@ -1623,12 +1682,7 @@ pub(crate) fn canonicalize_local_scheme(
     let cooccurring = canon.detected_cooccurring();
     if cooccurring.is_empty() {
         *equiv = canon.equiv;
-        return LocalCanon {
-            arena: canon.arena,
-            root: ty,
-            operands: refs,
-            outer: canon.outer,
-        };
+        return LocalCanon::renumbered(canon.arena, ty, refs, &canon.outer);
     }
 
     let mut canon2 = Canonicalizer::new_with_equiv(table, canon.equiv)
@@ -1643,12 +1697,7 @@ pub(crate) fn canonicalize_local_scheme(
         .map(|&op| canon2.canonicalize_child(op, Positive))
         .collect();
     *equiv = canon2.equiv;
-    LocalCanon {
-        arena: canon2.arena,
-        root: ty2,
-        operands: refs,
-        outer: canon2.outer,
-    }
+    LocalCanon::renumbered(canon2.arena, ty2, refs, &canon2.outer)
 }
 
 /// A local binding's canonical type (`canonicalize_local_scheme`).
@@ -1657,9 +1706,34 @@ pub(crate) struct LocalCanon {
     pub(crate) root: SRef,
     /// The constraint operands asked for, in the same arena.
     pub(crate) operands: Vec<SRef>,
-    /// Variables of the enclosing scope: each representative emitted, and
-    /// the variable it stands for.
-    pub(crate) outer: FxHashMap<TyId, TyId>,
+    /// Variables of the enclosing scope: each scheme var standing for one,
+    /// and the variable.
+    pub(crate) outer: Vec<(u32, TyId)>,
+}
+
+impl LocalCanon {
+    /// Vars numbered by first appearance, as in an export: storage ids
+    /// would make equal schemes differ with the order of inference.
+    fn renumbered(
+        mut arena: SArena,
+        root: SRef,
+        operands: Vec<SRef>,
+        outer: &FxHashMap<TyId, TyId>,
+    ) -> Self {
+        let roots: Vec<SRef> = std::iter::once(root).chain(operands).collect();
+        let (roots, subs) = lang_ty::scheme::renumber_roots(&mut arena, &roots);
+        let mut outer: Vec<(u32, TyId)> = outer
+            .iter()
+            .filter_map(|(rep, &var)| Some((*subs.get(&rep.0)?, var)))
+            .collect();
+        outer.sort_unstable();
+        LocalCanon {
+            arena,
+            root: roots[0],
+            operands: roots[1..].to_vec(),
+            outer,
+        }
+    }
 }
 
 /// `canonicalize_two_pass` with a caller-owned DSU, handed back for reuse.

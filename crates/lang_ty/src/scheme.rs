@@ -407,7 +407,7 @@ impl Scheme {
         SchemeRef::new(Arc::clone(self), self.ty.root)
     }
 
-    pub(crate) fn is_canonical(&self) -> bool {
+    pub fn is_canonical(&self) -> bool {
         self.canonical
     }
 
@@ -941,6 +941,27 @@ impl CanonState<'_> {
 /// Append `ty`'s vars not yet in `vars`, in first-appearance preorder,
 /// skipping `Import`s. Linear: a revisited node's vars are already in, and
 /// hash-consing gives each var one node.
+/// Number the vars under `roots` by first appearance from 0, as one type:
+/// the renumbered roots, and each old var's new number.
+pub fn renumber_roots(arena: &mut SArena, roots: &[SRef]) -> (Vec<SRef>, Substitutions) {
+    let mut vars = Vec::new();
+    let mut visited = FxHashSet::default();
+    for &root in roots {
+        first_vars(arena, root, &mut vars, &mut visited);
+    }
+    let subs: Substitutions = vars
+        .iter()
+        .enumerate()
+        .map(|(i, &var)| (var, i as u32))
+        .collect();
+    let mut cache = FxHashMap::default();
+    let roots = roots
+        .iter()
+        .map(|&root| arena.normalize_inner_cached(root, &subs, &mut cache))
+        .collect();
+    (roots, subs)
+}
+
 fn first_vars(arena: &SArena, ty: SRef, vars: &mut Vec<u32>, visited: &mut FxHashSet<SRef>) {
     if !visited.insert(ty) {
         return;
