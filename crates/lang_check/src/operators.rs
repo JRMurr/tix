@@ -28,12 +28,13 @@ pub struct OverloadSpec {
 }
 
 /// The syntax of an exported operator.
-pub fn ast_op(kind: lang_ty::OpKind) -> OverloadBinOp {
+pub fn ast_op(kind: lang_ty::OpKind) -> Option<OverloadBinOp> {
     match kind {
-        lang_ty::OpKind::Add => OverloadBinOp::Add,
-        lang_ty::OpKind::Sub => OverloadBinOp::Sub,
-        lang_ty::OpKind::Mul => OverloadBinOp::Mul,
-        lang_ty::OpKind::Div => OverloadBinOp::Div,
+        lang_ty::OpKind::Add => Some(OverloadBinOp::Add),
+        lang_ty::OpKind::Sub => Some(OverloadBinOp::Sub),
+        lang_ty::OpKind::Mul => Some(OverloadBinOp::Mul),
+        lang_ty::OpKind::Div => Some(OverloadBinOp::Div),
+        lang_ty::OpKind::Merge => None,
     }
 }
 

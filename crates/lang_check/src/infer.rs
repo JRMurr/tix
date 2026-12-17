@@ -355,7 +355,24 @@ impl CheckCtx<'_> {
             self.types.constrain_cache.len(),
             self.types.storage.len(),
         ));
+        self.keep_unresolved_merges();
         Ok(())
+    }
+
+    /// Keep the merges still unresolved as `Merge(a, b)` results, resolved
+    /// at each use of their scheme (a local binding's, or the file's).
+    fn keep_unresolved_merges(&mut self) {
+        if !local_schemes_enabled() {
+            return;
+        }
+        for constraint in &self.deferred.active {
+            if let super::PendingConstraint::Merge(mg) = constraint {
+                self.types
+                    .storage
+                    .merge_results
+                    .insert(mg.ret, (mg.lhs, mg.rhs));
+            }
+        }
     }
 
     /// Check each pending pattern default against how the body uses its
@@ -593,15 +610,44 @@ impl CheckCtx<'_> {
         ty: TyId,
         floor: u32,
     ) -> crate::LocalScheme {
-        let (arena, root, outer) = crate::collect::canonicalize_local_scheme(
+        // Comparisons have no result in the type to carry them: the scheme
+        // keeps them as constraints on its operands.
+        let compares: Vec<(TyId, TyId, lang_ast::ExprId)> = self
+            .deferred
+            .carried
+            .get(&name)
+            .into_iter()
+            .flatten()
+            .filter(|ov| ov.op == DeferredOp::Compare)
+            .map(|ov| (ov.constraint.lhs, ov.constraint.rhs, ov.constraint.at_expr))
+            .collect();
+        let operands: Vec<TyId> = compares.iter().flat_map(|&(l, r, _)| [l, r]).collect();
+
+        let canon = crate::collect::canonicalize_local_scheme(
             &self.types.storage,
             ty,
             floor,
+            &self.defaults.failed,
+            &operands,
             &mut self.scheme_equiv,
         );
-        let scheme: lang_ty::SchemeRef = lang_ty::Owned::new(Arc::new(arena), root).into();
-        let outer = outer.into_iter().map(|(rep, var)| (rep.0, var)).collect();
-        let scheme = crate::LocalScheme { ty: scheme, outer };
+        let compares = compares
+            .iter()
+            .zip(canon.operands.chunks(2))
+            .map(|(&(_, _, at), refs)| (refs[0], refs[1], at))
+            .collect();
+        let scheme: lang_ty::SchemeRef =
+            lang_ty::Owned::new(Arc::new(canon.arena), canon.root).into();
+        let outer = canon
+            .outer
+            .into_iter()
+            .map(|(rep, var)| (rep.0, var))
+            .collect();
+        let scheme = crate::LocalScheme {
+            ty: scheme,
+            outer,
+            compares,
+        };
         self.local_schemes.insert(name, scheme.clone());
         scheme
     }
@@ -642,6 +688,22 @@ impl CheckCtx<'_> {
             .get_or_insert_default();
         for &(n, var) in scheme.outer.iter() {
             iv.vars.insert(n, var);
+        }
+
+        // A scheme reached through an import has no constraints of its own.
+        if matches!(scheme.ty.get(), SNode::Import(..)) {
+            return id;
+        }
+        for &(lhs, rhs, at) in scheme.compares.iter() {
+            let lhs = self.materialize(&Frozen {
+                ty: scheme.ty.at(lhs),
+                inst,
+            });
+            let rhs = self.materialize(&Frozen {
+                ty: scheme.ty.at(rhs),
+                inst,
+            });
+            self.defer_compare_at(lhs, rhs, at);
         }
         id
     }
@@ -724,6 +786,7 @@ impl CheckCtx<'_> {
 
         // Move unresolved overloads to the per-name carried map — they'll be
         // re-instantiated per call-site during extrusion of that name.
+        self.keep_unresolved_merges();
         let remaining = std::mem::take(&mut self.deferred.active);
         let group_names: Vec<lang_ast::NameId> = group.iter().map(|d| d.name()).collect();
         for constraint in remaining {

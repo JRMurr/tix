@@ -301,7 +301,7 @@ impl CheckCtx<'_> {
                     .map(|&arg| self.intern_output_ty_inner(part, arg, iv, level))
                     .args;
                 let ret = self.types.storage.new_var_at(level);
-                self.defer_arith(crate::operators::ast_op(op.kind), lhs, rhs, ret);
+                self.defer_op(op.kind, lhs, rhs, ret);
                 ret
             }
         };
@@ -954,7 +954,7 @@ impl CheckCtx<'_> {
                     .map(|arg| self.intern_parsed_ty(&arg.0, substitutions, st, memo))
                     .args;
                 let ret = self.new_var();
-                self.defer_arith(crate::operators::ast_op(op.kind), lhs, rhs, ret);
+                self.defer_op(op.kind, lhs, rhs, ret);
                 ret
             }
             ParsedTy::KeyOp(op) => {

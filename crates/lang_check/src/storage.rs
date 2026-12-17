@@ -100,6 +100,9 @@ pub struct TypeStorage {
     /// The arithmetic a variable is the result of, while unresolved:
     /// exported as an operator type (`Add(a, b)`).
     pub(crate) op_results: rustc_hash::FxHashMap<TyId, (lang_ast::OverloadBinOp, TyId, TyId)>,
+    /// The `lhs // rhs` a variable is the result of, still unresolved when
+    /// its group was generalized: kept in local schemes as `Merge(a, b)`.
+    pub(crate) merge_results: rustc_hash::FxHashMap<TyId, (TyId, TyId)>,
     /// Concrete types allocated while inferring a default value (`{ x ? d }`
     /// or `s.a or d`). A default is a value the code falls back to, not a
     /// declared type, so canonicalization's Negative empty-fallback skips
@@ -135,6 +138,7 @@ impl TypeStorage {
             current_level: 0,
             equiv_pairs: Vec::new(),
             op_results: Default::default(),
+            merge_results: Default::default(),
             default_values: FxHashSet::default(),
             value_lits: FxHashSet::default(),
             own_upper: FxHashMap::default(),
@@ -150,6 +154,7 @@ impl TypeStorage {
             current_level: 0,
             equiv_pairs: Vec::new(),
             op_results: Default::default(),
+            merge_results: Default::default(),
             default_values: FxHashSet::default(),
             value_lits: FxHashSet::default(),
             own_upper: FxHashMap::default(),

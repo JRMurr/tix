@@ -18,6 +18,8 @@ pub enum OpKind {
     Sub,
     Mul,
     Div,
+    /// `a // b`.
+    Merge,
 }
 
 impl OpKind {
@@ -27,13 +29,16 @@ impl OpKind {
             OpKind::Sub => "Sub",
             OpKind::Mul => "Mul",
             OpKind::Div => "Div",
+            OpKind::Merge => "Merge",
         }
     }
 
-    /// The kind an annotation writes as `keyword`: only `Add`, the one a
-    /// display shows.
+    /// The kind an annotation writes as `keyword`: `Add` or `Merge`, the
+    /// ones a display shows.
     pub fn written(keyword: &str) -> Option<OpKind> {
-        (keyword == OpKind::Add.keyword()).then_some(OpKind::Add)
+        [OpKind::Add, OpKind::Merge]
+            .into_iter()
+            .find(|kind| kind.keyword() == keyword)
     }
 
     /// `- * /`: numbers only.
@@ -71,6 +76,9 @@ impl<R> OpTy<R> {
 /// `- * /` give a `number`, and so does `+` with a number operand; `+` with
 /// a string or path lhs gives that. `None` to show the operator.
 pub fn display_prim(arena: &SArena, op: &OpTy<SRef>) -> Option<PrimitiveTy> {
+    if op.kind == OpKind::Merge {
+        return None;
+    }
     if op.kind.is_numeric() {
         return Some(PrimitiveTy::Number);
     }

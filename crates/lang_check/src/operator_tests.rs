@@ -138,6 +138,17 @@ fn compare_in_scheme_checks_uses() {
     assert_checks(r#"let lt = a: b: a < b; in [ (lt 1 2.0) (lt "a" "b") ]"#);
 }
 
+/// An unresolved `//` in a generalized binding resolves at each use.
+#[test]
+#[ignore = "needs local schemes (TIX_LOCAL_SCHEMES=1)"]
+fn merge_in_scheme_resolves_per_use() {
+    let src = r#"
+        let f = a: b: a // b;
+        in [ (f { x = 1; } { y = "s"; }) (f { z = true; } { }) ]
+    "#;
+    assert_root(src, "[{ x: int, y: string } | { z: bool }]");
+}
+
 // ==============================================================================
 // String coercion
 // ==============================================================================

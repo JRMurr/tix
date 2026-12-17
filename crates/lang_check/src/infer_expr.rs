@@ -1104,6 +1104,28 @@ impl CheckCtx<'_> {
     }
 
     /// `ret` is `lhs op rhs`, resolved once the operands' types are known.
+    /// `ret` is the result of operator `kind` on `lhs` and `rhs`, resolved
+    /// once they are known.
+    pub(crate) fn defer_op(&mut self, kind: lang_ty::OpKind, lhs: TyId, rhs: TyId, ret: TyId) {
+        let Some(op) = crate::operators::ast_op(kind) else {
+            self.defer_merge(lhs, rhs, ret);
+            return;
+        };
+        self.defer_arith(op, lhs, rhs, ret);
+    }
+
+    /// `ret = lhs // rhs`, resolved once both are known.
+    fn defer_merge(&mut self, lhs: TyId, rhs: TyId, ret: TyId) {
+        self.deferred
+            .active
+            .push(super::PendingConstraint::Merge(BinConstraint {
+                lhs,
+                rhs,
+                ret,
+                at_expr: self.current_expr,
+            }));
+    }
+
     pub(crate) fn defer_arith(&mut self, op: OverloadBinOp, lhs: TyId, rhs: TyId, ret: TyId) {
         self.types.storage.op_results.insert(ret, (op, lhs, rhs));
         self.deferred
@@ -1425,14 +1447,7 @@ impl CheckCtx<'_> {
             BinOP::Normal(NormalBinOp::AttrUpdate) => {
                 // attr merge: we'll handle this as a pending constraint
                 let ret_ty = self.new_var();
-                self.deferred
-                    .active
-                    .push(super::PendingConstraint::Merge(BinConstraint {
-                        lhs: lhs_ty,
-                        rhs: rhs_ty,
-                        ret: ret_ty,
-                        at_expr: self.current_expr,
-                    }));
+                self.defer_merge(lhs_ty, rhs_ty, ret_ty);
                 Ok(ret_ty)
             }
         }

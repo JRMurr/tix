@@ -198,6 +198,9 @@ struct Canonicalizer<'a> {
     outer: FxHashMap<TyId, TyId>,
     /// `below_floor` by representative.
     floor_members: FxHashMap<TyId, Option<TyId>>,
+    /// Defaults left out of a local scheme: their definition-site check
+    /// failed and was reported there.
+    failed_defaults: FxHashSet<TyId>,
 }
 
 /// Members from which a `Union` or `Inter` chain is canonicalized at once.
@@ -232,6 +235,7 @@ impl<'a> Canonicalizer<'a> {
             floor: None,
             outer: FxHashMap::default(),
             floor_members: FxHashMap::default(),
+            failed_defaults: FxHashSet::default(),
         }
     }
 
@@ -295,6 +299,15 @@ impl<'a> Canonicalizer<'a> {
 
     /// `Add(a, b)` for the result of unresolved arithmetic `a + b`.
     fn op_result(&mut self, ret: TyId) -> Option<SNode> {
+        if let Some(&(lhs, rhs)) = self.table.merge_results.get(&ret) {
+            let lhs = self.canonicalize_child(lhs, Positive);
+            let rhs = self.canonicalize_child(rhs, Positive);
+            return Some(SNode::Op(lang_ty::OpTy::new(
+                lang_ty::OpKind::Merge,
+                lhs,
+                rhs,
+            )));
+        }
         let &(op, lhs, rhs) = self.table.op_results.get(&ret)?;
         if self.mode == CanonMode::Display {
             // What the result is known to be, if anything: `number` for
@@ -813,7 +826,10 @@ impl<'a> Canonicalizer<'a> {
                 // The result itself, or the expression slot it is equal to.
                 let result = std::iter::once(ty_id)
                     .chain(v.lower_bounds.iter().copied())
-                    .find(|id| self.table.op_results.contains_key(id));
+                    .find(|id| {
+                        self.table.op_results.contains_key(id)
+                            || self.table.merge_results.contains_key(id)
+                    });
                 if let Some(op) = result.and_then(|result| self.op_result(result)) {
                     return op;
                 }
@@ -1246,8 +1262,14 @@ impl<'a> Canonicalizer<'a> {
                 }
                 let dyn_ty = attr.dyn_ty.map(|d| self.canonicalize_child(d, polarity));
                 // A default flows into its field: flipped like a lambda param.
-                let defaults = attr
+                let failed = std::mem::take(&mut self.failed_defaults);
+                let kept: Vec<_> = attr
                     .defaults()
+                    .filter(|(_, v)| !failed.contains(v))
+                    .collect();
+                self.failed_defaults = failed;
+                let defaults = kept
+                    .into_iter()
                     .map(|(k, &v)| (k.clone(), self.canonicalize_child(v, polarity.flip())))
                     .collect();
                 SNode::AttrSet(AttrSetTy {
@@ -1558,24 +1580,37 @@ pub(crate) fn canonicalize_standalone_shared(
 
 /// A local generic binding's type as a scheme: export canonicalization with
 /// the variables below `floor` kept as themselves (returned), shared with
-/// the enclosing scope.
+/// the enclosing scope. `operands` (its constraints' operands) are
+/// canonicalized with it, sharing its variables.
 pub(crate) fn canonicalize_local_scheme(
     table: &TypeStorage,
     ty_id: TyId,
     floor: u32,
+    failed_defaults: &FxHashSet<TyId>,
+    operands: &[TyId],
     equiv: &mut EquivDsu,
-) -> (SArena, SRef, FxHashMap<TyId, TyId>) {
+) -> LocalCanon {
     let mut shared = std::mem::take(equiv);
     shared.sync(table);
     let mut canon = Canonicalizer::new_with_equiv(table, shared)
         .with_value_lits(ValueLits::Exact)
         .with_mode(CanonMode::Export);
     canon.floor = Some(floor);
+    canon.failed_defaults = failed_defaults.clone();
     let ty = canon.canonicalize_child(ty_id, Positive);
+    let refs = operands
+        .iter()
+        .map(|&op| canon.canonicalize_child(op, Positive))
+        .collect();
     let cooccurring = canon.detected_cooccurring();
     if cooccurring.is_empty() {
         *equiv = canon.equiv;
-        return (canon.arena, ty, canon.outer);
+        return LocalCanon {
+            arena: canon.arena,
+            root: ty,
+            operands: refs,
+            outer: canon.outer,
+        };
     }
 
     let mut canon2 = Canonicalizer::new_with_equiv(table, canon.equiv)
@@ -1583,9 +1618,30 @@ pub(crate) fn canonicalize_local_scheme(
         .with_value_lits(ValueLits::Exact)
         .with_mode(CanonMode::Export);
     canon2.floor = Some(floor);
+    canon2.failed_defaults = std::mem::take(&mut canon.failed_defaults);
     let ty2 = canon2.canonicalize_child(ty_id, Positive);
+    let refs = operands
+        .iter()
+        .map(|&op| canon2.canonicalize_child(op, Positive))
+        .collect();
     *equiv = canon2.equiv;
-    (canon2.arena, ty2, canon2.outer)
+    LocalCanon {
+        arena: canon2.arena,
+        root: ty2,
+        operands: refs,
+        outer: canon2.outer,
+    }
+}
+
+/// A local binding's canonical type (`canonicalize_local_scheme`).
+pub(crate) struct LocalCanon {
+    pub(crate) arena: SArena,
+    pub(crate) root: SRef,
+    /// The constraint operands asked for, in the same arena.
+    pub(crate) operands: Vec<SRef>,
+    /// Variables of the enclosing scope: each representative emitted, and
+    /// the variable it stands for.
+    pub(crate) outer: FxHashMap<TyId, TyId>,
 }
 
 /// `canonicalize_two_pass` with a caller-owned DSU, handed back for reuse.

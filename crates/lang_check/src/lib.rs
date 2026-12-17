@@ -542,6 +542,9 @@ pub(crate) struct PendingDefault {
 pub(crate) struct LocalScheme {
     pub(crate) ty: lang_ty::SchemeRef,
     pub(crate) outer: std::sync::Arc<[(u32, TyId)]>,
+    /// Comparisons `lhs < rhs` of its operand nodes, checked per instance,
+    /// and where each was written.
+    pub(crate) compares: std::sync::Arc<[(lang_ty::SRef, lang_ty::SRef, ExprId)]>,
 }
 
 /// A generalized name's type: variables at or above `level` (the level its
