@@ -277,8 +277,8 @@ fn check(src: &str) -> Checked {
         .iter()
         .any(|d| d.kind.severity() == Severity::Error);
     let root = result.inference.as_ref().and_then(|inf| {
-        let root = inf.expr_ty_map.get(entry).copied()?;
-        Some((inf.arena.clone(), root))
+        let root = inf.expr_ty(entry)?;
+        Some((root.arena, root.root))
     });
     Checked { has_error, root }
 }

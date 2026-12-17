@@ -580,7 +580,7 @@ fn test_narrowing_assert_enables_operation(tc: TestCase) {
 // ==============================================================================
 //
 // Type alias annotations on names (via `# type: x :: Alias`) must survive
-// inference and appear consistently in both name_ty_map and expr_ty_map at
+// inference and appear consistently in both name_ty_map and expression types at
 // every usage site. This catches provenance loss through extrusion,
 // constraint propagation, and canonicalization.
 
@@ -716,7 +716,7 @@ fn pat_field_annotation(tc: &TestCase) -> (String, String) {
     (alias_name.to_string(), format!("{header}{body}"))
 }
 
-/// Debug-formatted `expr_ty_map` entries for every `Expr::Reference` to `name`.
+/// Debug-formatted expression types for every `Expr::Reference` to `name`.
 fn reference_types(
     module: &lang_ast::Module,
     inference: &crate::InferenceResult,
@@ -726,9 +726,8 @@ fn reference_types(
         .exprs()
         .filter_map(|(expr_id, expr)| match expr {
             Expr::Reference(n) if n == name => inference
-                .expr_ty_map
-                .get(expr_id)
-                .map(|ty| format!("{:?}", inference.arena[*ty])),
+                .expr_ty(expr_id)
+                .map(|ty| format!("{:?}", ty.arena[ty.root])),
             _ => None,
         })
         .collect()

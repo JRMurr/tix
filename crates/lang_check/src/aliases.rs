@@ -2756,8 +2756,8 @@ mod hegel_tests {
         let (module, result) = crate::tests::check_str_with_aliases(nix, &registry);
         match result {
             Ok(inference) => {
-                let root = inference.expr_ty_map[module.entry_expr];
-                inference.arena.display(root).to_string()
+                let root = inference.expr_ty(module.entry_expr).expect("root type");
+                root.arena.display(root.root).to_string()
             }
             Err(diagnostic) => format!("error: {}", diagnostic.kind),
         }

@@ -29,7 +29,7 @@ impl crate::InferenceResult {
         Self {
             arena: Arc::new(lang_ty::TypeArena::new()),
             name_ty_map: la_arena::ArenaMap::default(),
-            expr_ty_map: la_arena::ArenaMap::default(),
+            exprs: crate::ExprTypes::default(),
             declared_ty_map: la_arena::ArenaMap::default(),
             signature: None,
             type_slots: 0,

@@ -229,8 +229,7 @@ fn find_name_type_by_text(
             if let Some(&lambda_expr_id) =
                 analysis.syntax.module_indices.param_to_lambda.get(&name_id)
             {
-                if let Some(&lambda_ty_ref) = inference.expr_ty_map.get(lambda_expr_id) {
-                    let lambda_ty = ty_at(&inference.arena, lambda_ty_ref);
+                if let Some(lambda_ty) = inference.expr_ty(lambda_expr_id) {
                     if let Some(param_ty) = extract_lambda_param(&lambda_ty) {
                         let resolved = if name.kind == NameKind::PatField {
                             // PatField: extract the specific field from the param type.
@@ -321,7 +320,7 @@ fn try_dot_completion(
 
 /// Resolve the type of a base expression for dot completion.
 ///
-/// Tries expr_ty_map first. If that yields a bare type variable (common for
+/// Tries the expression's type first. If that yields a bare type variable (common for
 /// lambda parameters whose concrete type only exists at call sites), falls
 /// back to:
 /// 1. name_ty_map via name resolution (helps for let-bindings with richer names).
@@ -333,12 +332,9 @@ fn resolve_base_type(
     inference: &lang_check::InferenceResult,
     base_expr_id: ExprId,
 ) -> Option<OwnedTy> {
-    let expr_ty = || {
-        let &ty_ref = inference.expr_ty_map.get(base_expr_id)?;
-        Some(ty_at(&inference.arena, ty_ref))
-    };
+    let expr_ty = || inference.expr_ty(base_expr_id);
 
-    // Primary: direct expr_ty_map lookup.
+    // Primary: the expression's own type.
     if let Some(ty) = expr_ty() {
         if !collect_attrset_fields(&ty).is_empty() {
             return Some(ty);
@@ -350,7 +346,7 @@ fn resolve_base_type(
     let name_id = match resolve_result {
         ResolveResult::Definition(name_id) => *name_id,
         _ => {
-            // For `with` expressions, try the expr_ty_map type even if it
+            // For `with` expressions, try the expression's type even if it
             // has no attrset fields (it may still be useful after segment resolution).
             return expr_ty();
         }
@@ -370,8 +366,7 @@ fn resolve_base_type(
     if matches!(name.kind, NameKind::Param | NameKind::PatField) {
         if let Some(&lambda_expr_id) = analysis.syntax.module_indices.param_to_lambda.get(&name_id)
         {
-            if let Some(&lambda_ty_ref) = inference.expr_ty_map.get(lambda_expr_id) {
-                let lambda_ty = ty_at(&inference.arena, lambda_ty_ref);
+            if let Some(lambda_ty) = inference.expr_ty(lambda_expr_id) {
                 log::debug!(
                     "dot_completion fallback: lambda ty={lambda_ty} for param {:?}",
                     name.text
@@ -393,7 +388,7 @@ fn resolve_base_type(
         }
     }
 
-    // Last resort: return whatever expr_ty_map has, even if it's a TyVar.
+    // Last resort: the expression's type, even if it's a TyVar.
     expr_ty()
 }
 
@@ -610,10 +605,7 @@ fn try_callsite_completion(
         .source_map
         .expr_for_node(AstPtr::new(fun_expr.syntax()))
     {
-        Some(fun_expr_id) => {
-            let &ty_ref = inference.expr_ty_map.get(fun_expr_id)?;
-            ty_at(&inference.arena, ty_ref)
-        }
+        Some(fun_expr_id) => inference.expr_ty(fun_expr_id)?,
         None => {
             let fun_name_text = extract_ident_text(&fun_expr)?;
             find_name_type_by_text(analysis, inference, &fun_name_text)?
@@ -824,10 +816,7 @@ fn try_expected_type_completion(
         .source_map
         .expr_for_node(AstPtr::new(fun_expr.syntax()))
     {
-        Some(fun_expr_id) => {
-            let &ty_ref = inference.expr_ty_map.get(fun_expr_id)?;
-            ty_at(&inference.arena, ty_ref)
-        }
+        Some(fun_expr_id) => inference.expr_ty(fun_expr_id)?,
         None => {
             let fun_name_text = extract_ident_text(&fun_expr)?;
             find_name_type_by_text(analysis, inference, &fun_name_text)?
@@ -1003,8 +992,7 @@ fn try_inherit_completion(
         let expr_node = from.expr()?;
         let expr_ptr = AstPtr::new(expr_node.syntax());
         let expr_id = analysis.syntax.source_map.expr_for_node(expr_ptr)?;
-        let &ty_ref = inference.expr_ty_map.get(expr_id)?;
-        let fields = collect_attrset_fields(&ty_at(&inference.arena, ty_ref));
+        let fields = collect_attrset_fields(&inference.expr_ty(expr_id)?);
 
         let items = fields
             .iter()
@@ -1326,8 +1314,7 @@ fn collect_visible_names(
         } else if let Some(with_expr_id) = scope_data.as_with() {
             // The With expression's env is the first child.
             if let Expr::With { env, .. } = &analysis.syntax.module[with_expr_id] {
-                if let Some(&env_ty_ref) = inference.expr_ty_map.get(*env) {
-                    let env_ty = ty_at(&inference.arena, env_ty_ref);
+                if let Some(env_ty) = inference.expr_ty(*env) {
                     for (field_name, field_ty) in collect_attrset_fields(&env_ty) {
                         result.entry(field_name).or_insert(Some(field_ty));
                     }
@@ -1372,8 +1359,7 @@ fn collect_visible_names_no_inference(
         } else if let Some(with_expr_id) = scope_data.as_with() {
             if let Some(inf) = inference {
                 if let Expr::With { env, .. } = &analysis.syntax.module[with_expr_id] {
-                    if let Some(&env_ty_ref) = inf.expr_ty_map.get(*env) {
-                        let env_ty = ty_at(&inf.arena, env_ty_ref);
+                    if let Some(env_ty) = inf.expr_ty(*env) {
                         for (field_name, field_ty) in collect_attrset_fields(&env_ty) {
                             result.entry(field_name).or_insert(Some(field_ty));
                         }

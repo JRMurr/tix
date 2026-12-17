@@ -367,8 +367,8 @@ fn imported_alias_application() {
 
     let (result, diagnostics, _) = check.infer_prog_partial(r.grouped_defs);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    let root = result.expr_ty_map[r.module.entry_expr];
-    assert_eq!(result.arena.display(root).to_string(), "{ value: int }");
+    let root = result.expr_ty(r.module.entry_expr).expect("root type");
+    assert_eq!(root.arena.display(root.root).to_string(), "{ value: int }");
 }
 
 /// Aliases declared in a module are visible to its vals.

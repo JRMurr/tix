@@ -225,7 +225,8 @@ mod tests {
         let check = &snap.inference.as_ref().expect("inference").check_result;
         let inf = check.inference.as_ref().expect("inference result");
         let entry = snap.syntax.module.entry_expr;
-        inf.arena.display(inf.expr_ty_map[entry]).to_string()
+        let root = inf.expr_ty(entry).expect("root type");
+        root.arena.display(root.root).to_string()
     }
 
     #[test]

@@ -754,7 +754,7 @@ mod tests {
 
         let result = coord.demand_file(&path, &provider).unwrap();
         let inference = result.check_result.inference.unwrap();
-        assert!(inference.expr_ty_map.iter().next().is_none());
+        assert!(inference.exprs.is_empty());
         assert_eq!(result.signature.unwrap().scheme.to_string(), "int");
     }
 

@@ -727,12 +727,8 @@ fn run_gen_stub(
     let (arena, root_ty) = result
         .inference
         .as_ref()
-        .and_then(|inf| {
-            inf.expr_ty_map
-                .get(entry_expr)
-                .copied()
-                .map(|ty| (inf.arena.clone(), ty))
-        })
+        .and_then(|inf| inf.expr_ty(entry_expr))
+        .map(|ty| (ty.arena, ty.root))
         .ok_or("Failed to infer root type for file")?;
 
     // Format as a .tix val declaration.
@@ -870,12 +866,8 @@ fn run_verify_stubs(
     let (inf_arena, root_ty) = result
         .inference
         .as_ref()
-        .and_then(|inf| {
-            inf.expr_ty_map
-                .get(syntax.module.entry_expr)
-                .copied()
-                .map(|ty| (inf.arena.clone(), ty))
-        })
+        .and_then(|inf| inf.expr_ty(syntax.module.entry_expr))
+        .map(|ty| (ty.arena, ty.root))
         .ok_or(VerifyStubsError::NoRootType {
             path: file_path.clone(),
         })?;
@@ -1489,16 +1481,11 @@ fn collect_bindings_and_root(
             );
         }
 
-        root_type = inference
-            .expr_ty_map
-            .get(module.entry_expr)
-            .copied()
-            .map(|ty| {
-                inference
-                    .arena
-                    .display_truncated(ty, display_config)
-                    .to_string()
-            });
+        root_type = inference.expr_ty(module.entry_expr).map(|ty| {
+            ty.arena
+                .display_truncated(ty.root, display_config)
+                .to_string()
+        });
     }
 
     (bindings, root_type)

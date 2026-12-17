@@ -25,6 +25,12 @@ pub struct RootTy {
     pub arena: Arc<TypeArena>,
 }
 
+impl From<lang_ty::OwnedTy> for RootTy {
+    fn from(ty: lang_ty::OwnedTy) -> Self {
+        Self::new(ty.root, ty.arena)
+    }
+}
+
 impl RootTy {
     pub fn new(ty: TyRef, arena: Arc<TypeArena>) -> Self {
         Self { ty, arena }
@@ -117,21 +123,19 @@ pub fn check_str_with_aliases(
 pub fn get_inferred_root_with_aliases(src: &str, aliases: &TypeAliasRegistry) -> RootTy {
     let (module, inference) = check_str_with_aliases(src, aliases);
     let inference = inference.expect("No type error");
-    let ty = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
+    let ty = inference
+        .expr_ty(module.entry_expr)
         .expect("No type for root module entry");
-    RootTy::new(ty, inference.arena.clone())
+    RootTy::from(ty)
 }
 
 pub fn get_inferred_root(src: &str) -> RootTy {
     let (module, inference) = check_str(src);
     let inference = inference.expect("No type error");
-    let ty = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
+    let ty = inference
+        .expr_ty(module.entry_expr)
         .expect("No type for root module entry");
-    RootTy::new(ty, inference.arena.clone())
+    RootTy::from(ty)
 }
 
 pub fn get_check_error(src: &str) -> TixDiagnosticKind {
@@ -234,16 +238,11 @@ pub fn check_multifile_with_aliases(
     let (result, diagnostics, _bailed_out) =
         entry_check.infer_prog_partial(entry_r.grouped_defs.clone());
 
-    let root_ty = *result
-        .expr_ty_map
-        .get(entry_r.module.entry_expr)
+    let root_ty = result
+        .expr_ty(entry_r.module.entry_expr)
         .expect("root expr should have a type");
 
-    (
-        RootTy::new(root_ty, result.arena.clone()),
-        errors,
-        diagnostics,
-    )
+    (RootTy::from(root_ty), errors, diagnostics)
 }
 
 pub fn check_multifile(files: &[(&str, &str)]) -> (RootTy, Vec<crate::imports::ImportError>) {
@@ -1794,11 +1793,8 @@ fn inherit_from_many_fields_no_quadratic_blowup() {
     let (module, result) = check_str(&src);
     let inference = result.expect("inference should succeed");
     // Verify the result is an attrset with the expected fields.
-    let root_ref = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
-        .expect("root type");
-    let root = &inference.arena[root_ref];
+    let root_ref = inference.expr_ty(module.entry_expr).expect("root type");
+    let root = &root_ref.arena[root_ref.root];
     match root {
         lang_ty::OutputTy::AttrSet(attr) => {
             assert_eq!(attr.fields.len(), n, "should have {n} fields");
@@ -2203,11 +2199,10 @@ fn alias_with_union_in_param_checks_branches() {
         .inference
         .expect("inference should succeed with union-alias annotation");
 
-    let root_ref = *inference
-        .expr_ty_map
-        .get(r.module.entry_expr)
+    let root_ref = inference
+        .expr_ty(r.module.entry_expr)
         .expect("root should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
     assert_eq!(
         root_ty,
         expected_ty!(String),
@@ -2263,11 +2258,10 @@ fn nested_alias_with_union_in_param_checks_branches() {
         .inference
         .expect("inference should succeed with nested union-alias annotation");
 
-    let root_ref = *inference
-        .expr_ty_map
-        .get(r.module.entry_expr)
+    let root_ref = inference
+        .expr_ty(r.module.entry_expr)
         .expect("root should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
     assert_eq!(
         root_ty,
         expected_ty!(String),
@@ -3817,9 +3811,8 @@ fn alias_provenance_survives_extrusion() {
             if let Expr::Reference(name) = expr {
                 if name == "g" {
                     return inference
-                        .expr_ty_map
-                        .get(expr_id)
-                        .map(|ty| format!("{}", inference.arena.display(*ty)));
+                        .expr_ty(expr_id)
+                        .map(|ty| format!("{}", ty.arena.display(ty.root)));
                 }
             }
             None
@@ -4034,11 +4027,10 @@ pub fn get_inferred_root_with_context(
 ) -> RootTy {
     let (module, result) = check_str_with_context(src, context_args);
     let inference = result.inference.expect("inference should succeed");
-    let ty = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
+    let ty = inference
+        .expr_ty(module.entry_expr)
         .expect("root expr should have a type");
-    RootTy::new(ty, inference.arena.clone())
+    RootTy::from(ty)
 }
 
 pub fn get_inferred_root_with_aliases_and_context(
@@ -4048,11 +4040,10 @@ pub fn get_inferred_root_with_aliases_and_context(
 ) -> RootTy {
     let (module, result) = check_str_with_aliases_and_context(src, aliases, context_args);
     let inference = result.inference.expect("inference should succeed");
-    let ty = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
+    let ty = inference
+        .expr_ty(module.entry_expr)
         .expect("root expr should have a type");
-    RootTy::new(ty, inference.arena.clone())
+    RootTy::from(ty)
 }
 
 /// Inline aliases stay in their file: they shadow stub aliases there, and
@@ -4078,8 +4069,8 @@ fn inline_alias_scoped_to_its_file() {
         )
         .run();
         let inference = result.inference.expect("inference should succeed");
-        let ty = inference.expr_ty_map[module.entry_expr];
-        format!("{}", RootTy::new(ty, inference.arena.clone()))
+        let ty = inference.expr_ty(module.entry_expr).expect("root type");
+        format!("{}", RootTy::from(ty))
     };
 
     let stub = "{ port, ... }: port.num";
@@ -4381,7 +4372,7 @@ fn context_arg_cache_follows_alias_changes() {
     let body = |registry: &TypeAliasRegistry| {
         let (module, result) = check_str_with_aliases_and_context(src, registry, context());
         let inference = result.inference.expect("inference succeeds");
-        let root = RootTy::new(inference.expr_ty_map[module.entry_expr], inference.arena);
+        let root = RootTy::from(inference.expr_ty(module.entry_expr).expect("root type"));
         let OutputTy::Lambda { body, .. } = root.output_ty() else {
             panic!("expected a lambda, got {root}");
         };
@@ -4498,8 +4489,8 @@ fn scheme_reference_keeps_its_type() {
         .find(|(_, e)| matches!(e, Expr::Reference(name) if name == "lib"))
         .map(|(id, _)| id)
         .expect("`lib` reference");
-    let ty = inference.expr_ty_map[lib_ref];
-    assert_eq!(inference.arena.display(ty).to_string(), "Lib");
+    let ty = inference.expr_ty(lib_ref).expect("`lib` type");
+    assert_eq!(ty.arena.display(ty.root).to_string(), "Lib");
 }
 
 // Names resolved through `with <poly let binding>` are instantiated per lookup.
@@ -4706,11 +4697,10 @@ fn assert_callpackage_pkgs_is_alias(mut registry: TypeAliasRegistry) {
     }
 
     // The body should resolve to int: pkgs.lib is Lib, lib.id is a -> a, id 42 is int.
-    let root_ref = *inference
-        .expr_ty_map
-        .get(r.module.entry_expr)
+    let root_ref = inference
+        .expr_ty(r.module.entry_expr)
         .expect("root expr should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
     match root_ty.output_ty() {
         OutputTy::Lambda { body, .. } => {
             assert_eq!(
@@ -4769,11 +4759,10 @@ fn callpackage_context_loads_pkgs_from_builtin_stubs_dir() {
     .run();
     let inference = result.inference.expect("inference should succeed");
 
-    let root_ref = *inference
-        .expr_ty_map
-        .get(r.module.entry_expr)
+    let root_ref = inference
+        .expr_ty(r.module.entry_expr)
         .expect("root expr should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
     match root_ty.output_ty() {
         OutputTy::Lambda { body, .. } => {
             // The body is just `emilua`, which should be Derivation.
@@ -6140,15 +6129,12 @@ fn wrapper_foldl_like_nixpkgs() {
     "};
     let (module, result) = check_str(src);
     let inference = result.expect("should not produce a type error");
-    let root = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
-        .expect("root type");
+    let root = inference.expr_ty(module.entry_expr).expect("root type");
 
     // Verify the root is an attrset — the key assertion is that inference
     // succeeds without the "expected [X], got int" errors that occurred
     // before the fix.
-    match &inference.arena[root] {
+    match &root.arena[root.root] {
         OutputTy::AttrSet { .. } => {}
         other => panic!("expected attrset, got: {other:?}"),
     }
@@ -6823,11 +6809,10 @@ fn annotation_arity_mismatch_skipped_with_warning() {
         .expect("inference should succeed despite arity mismatch");
 
     // Root should be string (string + string = string).
-    let root_ref = *inference
-        .expr_ty_map
-        .get(mod_.entry_expr)
+    let root_ref = inference
+        .expr_ty(mod_.entry_expr)
         .expect("root should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
     assert_eq!(
         root_ty,
         expected_ty!(String),
@@ -6893,11 +6878,10 @@ fn union_param_annotation_checks_branches() {
         .inference
         .expect("inference should succeed with union annotation");
 
-    let root_ref = *inference
-        .expr_ty_map
-        .get(mod_.entry_expr)
+    let root_ref = inference
+        .expr_ty(mod_.entry_expr)
         .expect("root should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
     // The body returns "list" (string) or value; with the call f "x" "hello",
     // the result should be string.
     assert_eq!(
@@ -7367,11 +7351,10 @@ fn intersection_annotation_accepted() {
         .inference
         .expect("inference should succeed with intersection annotation");
 
-    let root_ref = *inference
-        .expr_ty_map
-        .get(mod_.entry_expr)
+    let root_ref = inference
+        .expr_ty(mod_.entry_expr)
         .expect("root should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
     // The call `dispatch 42` infers from the body: isInt narrows to int,
     // x + 1 produces int.
     assert_eq!(
@@ -8409,9 +8392,8 @@ fn narrow_null_guard_expr_ty_is_string() {
             if let Expr::Reference(ref name) = expr {
                 if name == "name" {
                     return inference
-                        .expr_ty_map
-                        .get(expr_id)
-                        .map(|&ty| inference.arena[ty].clone());
+                        .expr_ty(expr_id)
+                        .map(|ty| ty.arena[ty.root].clone());
                 }
             }
             None
@@ -9274,11 +9256,10 @@ fn pkgs_annotation_with_nested_union_resolves_field_access() {
     let (module, inference) = check_str_with_aliases(nix_src, &registry);
     let inference = inference.expect("should not produce a type error");
 
-    let root_ref = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
+    let root_ref = inference
+        .expr_ty(module.entry_expr)
         .expect("root should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
 
     let formatted = format!("{root_ty}");
     assert!(
@@ -9315,11 +9296,10 @@ fn non_function_let_binding_with_nested_union_resolves_field_access() {
     let (module, inference) = check_str_with_aliases(nix_src, &registry);
     let inference = inference.expect("should not produce a type error");
 
-    let root_ref = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
+    let root_ref = inference
+        .expr_ty(module.entry_expr)
         .expect("root should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
 
     let formatted = format!("{root_ty}");
     assert!(
@@ -9360,11 +9340,10 @@ fn function_union_alias_annotation_checks_branches() {
         .inference
         .expect("inference should succeed with union-alias annotation on function");
 
-    let root_ref = *inference
-        .expr_ty_map
-        .get(r.module.entry_expr)
+    let root_ref = inference
+        .expr_ty(r.module.entry_expr)
         .expect("root should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
     assert_eq!(
         root_ty,
         expected_ty!(String),
@@ -9499,11 +9478,10 @@ fn intersection_annotation_in_stub_produces_concrete_inter() {
 
     let (module, inference) = check_str_with_aliases(nix_src, &registry);
     let inference = inference.expect("inference should succeed with intersection annotation");
-    let root_ref = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
+    let root_ref = inference
+        .expr_ty(module.entry_expr)
         .expect("root type should exist");
-    let formatted = format!("{}", inference.arena.display(root_ref));
+    let formatted = format!("{}", root_ref.arena.display(root_ref.root));
     assert!(
         formatted.contains("name") && formatted.contains("string"),
         "expected `name: string` in output, got: {formatted}"
@@ -9528,11 +9506,10 @@ fn extrude_caches_changed_concrete_types() {
 
     let (module, inference) = check_str(nix_src);
     let inference = inference.expect("inference should succeed");
-    let root_ref = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
+    let root_ref = inference
+        .expr_ty(module.entry_expr)
         .expect("root type should exist");
-    let formatted = format!("{}", inference.arena.display(root_ref));
+    let formatted = format!("{}", root_ref.arena.display(root_ref.root));
     // All three fields should be present with [int] type.
     for field in ["a", "b", "c"] {
         assert!(
@@ -10242,7 +10219,7 @@ fn import_type_constrains() {
     let (result, diagnostics, _) = check.infer_prog_partial(r.grouped_defs);
     // Config is { x: int } but x = "hello" is string — should produce diagnostics
     assert!(
-        !diagnostics.is_empty() || result.expr_ty_map.get(r.module.entry_expr).is_none(),
+        !diagnostics.is_empty() || result.expr_ty(r.module.entry_expr).is_none(),
         "import type mismatch should produce error or diagnostic"
     );
 }
@@ -10287,11 +10264,10 @@ fn import_type_basic() {
         diagnostics.is_empty(),
         "matching types should not produce diagnostics: {diagnostics:?}"
     );
-    let ty = *result
-        .expr_ty_map
-        .get(r.module.entry_expr)
+    let ty = result
+        .expr_ty(r.module.entry_expr)
         .expect("should have root type");
-    let root = RootTy::new(ty, result.arena.clone());
+    let root = RootTy::from(ty);
     assert_eq!(format!("{root}"), "int");
 }
 
@@ -10343,11 +10319,10 @@ fn typeof_import_basic() {
         diagnostics.is_empty(),
         "matching types should have no diagnostics: {diagnostics:?}"
     );
-    let ty = *result
-        .expr_ty_map
-        .get(r.module.entry_expr)
+    let ty = result
+        .expr_ty(r.module.entry_expr)
         .expect("should have root type");
-    let root = RootTy::new(ty, result.arena.clone());
+    let root = RootTy::from(ty);
     assert_eq!(format!("{root}"), "int");
 }
 
@@ -13305,4 +13280,32 @@ fn local_recursive_arith_resolves_per_use() {
         }
     "};
     check_str(src).1.expect("`go i` is an `[int]`");
+}
+
+/// Expression types render on demand, not into the shared arena of name
+/// types: rendering each up front copied its imports in per expression
+/// (all-packages.nix: 300k nodes held per open file).
+#[test]
+fn expr_types_render_on_demand() {
+    let src = r#"let x = 1; in builtins.length [ [ [ "s" true ] ] ]"#;
+    let (module, inference) = check_str(src);
+    let inference = inference.expect("inference");
+    let expected = "[[[string | bool]]]";
+
+    let arena = &inference.arena;
+    let held = (0..arena.len()).any(|i| {
+        let node = la_arena::Idx::from_raw(la_arena::RawIdx::from(i as u32));
+        arena.display(node).to_string() == expected
+    });
+    assert!(!held, "expression types stay out of the name arena");
+
+    // Lowered inner first: the last list is the outermost.
+    let list = module
+        .exprs()
+        .filter(|(_, e)| matches!(e, Expr::List(_)))
+        .map(|(id, _)| id)
+        .last()
+        .expect("list expr");
+    let ty = inference.expr_ty(list).expect("list type");
+    assert_eq!(ty.arena.display(ty.root).to_string(), expected);
 }

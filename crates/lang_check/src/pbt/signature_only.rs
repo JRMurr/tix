@@ -56,7 +56,7 @@ fn signature_only_skips_maps() {
     let result = check("let f = x: x; in f 1", InferenceMode::SignatureOnly);
     let inf = result.inference.expect("inference result");
     assert!(inf.name_ty_map.iter().next().is_none());
-    assert!(inf.expr_ty_map.iter().next().is_none());
+    assert!(inf.exprs.is_empty());
     assert!(inf.signature.is_some());
 }
 

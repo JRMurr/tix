@@ -17,7 +17,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-use super::{CancelCheck, CheckCtx, InferenceMode, InferenceResult, Polarity, TyId};
+use super::{CancelCheck, CheckCtx, ExprTypes, InferenceMode, InferenceResult, Polarity, TyId};
 use crate::storage::{InstanceVars, Nested, TypeEntry, TypeStorage};
 use lang_ast::{Expr, NameKind};
 use lang_ty::simplify::simplify;
@@ -3057,7 +3057,6 @@ impl<'db> Collector<'db> {
         // Display types: imports inlined.
         let mut renderer = Renderer::new(&canon.arena);
         let mut name_ty_map = rendered(&name_ty_map, &mut renderer, &canon.arena);
-        let mut expr_ty_map = rendered(&expr_ty_map, &mut renderer, &canon.arena);
         let declared_ty_map = rendered(&declared_ty_map, &mut renderer, &canon.arena);
         let mut arena = renderer.finish();
 
@@ -3065,12 +3064,16 @@ impl<'db> Collector<'db> {
         for (_, ty_ref) in name_ty_map.iter_mut() {
             *ty_ref = arena.normalize_vars(*ty_ref);
         }
+        // Done interning: the result is shared read-only.
+        arena.drop_index();
 
-        // Normalize vars for the entry expression.
-        if let Some(entry_ref) = expr_ty_map.get(self.ctx.syntax.module.entry_expr) {
-            let normalized = arena.normalize_vars(*entry_ref);
-            expr_ty_map.insert(self.ctx.syntax.module.entry_expr, normalized);
-        }
+        let mut canon_arena = std::mem::take(&mut canon.arena);
+        canon_arena.drop_index();
+        let exprs = ExprTypes::new(
+            Arc::new(canon_arena),
+            expr_ty_map,
+            self.ctx.syntax.module.entry_expr,
+        );
 
         // Compute a co-occurring-aware type for the entry expression,
         // used as the cross-file signature (FileSignature). Uses the
@@ -3089,7 +3092,7 @@ impl<'db> Collector<'db> {
         InferenceResult {
             arena: std::sync::Arc::new(arena),
             name_ty_map,
-            expr_ty_map,
+            exprs,
             declared_ty_map,
             signature,
             type_slots: self.ctx.types.storage.len(),
@@ -3112,7 +3115,7 @@ impl<'db> Collector<'db> {
         InferenceResult {
             arena: std::sync::Arc::new(TypeArena::new()),
             name_ty_map: ArenaMap::new(),
-            expr_ty_map: ArenaMap::new(),
+            exprs: ExprTypes::default(),
             declared_ty_map: ArenaMap::new(),
             signature,
             type_slots: self.ctx.types.storage.len(),

@@ -564,9 +564,10 @@ pub(crate) struct PolyTy {
 
 #[derive(Debug, Clone)]
 pub struct InferenceResult {
+    /// Display types of names (and declared types).
     pub arena: Arc<TypeArena>,
     pub name_ty_map: ArenaMap<NameId, TyRef>,
-    pub expr_ty_map: ArenaMap<ExprId, TyRef>,
+    pub exprs: ExprTypes,
     /// Types names declare by doc-comment annotation.
     pub declared_ty_map: ArenaMap<NameId, TyRef>,
     /// The entry expression's type as importers see it. `None` when
@@ -580,7 +581,7 @@ impl PartialEq for InferenceResult {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.arena, &other.arena)
             && self.name_ty_map == other.name_ty_map
-            && self.expr_ty_map == other.expr_ty_map
+            && self.exprs == other.exprs
     }
 }
 impl Eq for InferenceResult {}
@@ -590,8 +591,64 @@ impl InferenceResult {
         self.name_ty_map.get(name).copied()
     }
 
-    pub fn ty_for_expr(&self, expr: ExprId) -> Option<TyRef> {
-        self.expr_ty_map.get(expr).copied()
+    /// `expr`'s display type.
+    pub fn expr_ty(&self, expr: ExprId) -> Option<OwnedTy> {
+        self.exprs.get(expr)
+    }
+}
+
+/// Expression types, canonical, rendered for display on demand. Rendering
+/// copies imports in, per instance: rendering every expression up front
+/// held most of a large file's result (all-packages.nix: 300k nodes).
+#[derive(Debug, Clone, Default)]
+pub struct ExprTypes {
+    arena: Arc<lang_ty::SArena>,
+    tys: ArenaMap<ExprId, lang_ty::SRef>,
+    /// Rendered with its vars numbered from 0.
+    entry: Option<ExprId>,
+}
+
+impl PartialEq for ExprTypes {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.arena, &other.arena) && self.tys == other.tys
+    }
+}
+impl Eq for ExprTypes {}
+
+impl ExprTypes {
+    pub(crate) fn new(
+        arena: Arc<lang_ty::SArena>,
+        tys: ArenaMap<ExprId, lang_ty::SRef>,
+        entry: ExprId,
+    ) -> Self {
+        Self {
+            arena,
+            tys,
+            entry: Some(entry),
+        }
+    }
+
+    /// `expr`'s type, rendered.
+    pub fn get(&self, expr: ExprId) -> Option<OwnedTy> {
+        let ty = *self.tys.get(expr)?;
+        let mut renderer = lang_ty::Renderer::new(&self.arena);
+        let mut root = renderer.render(&self.arena, ty);
+        let mut arena = renderer.finish();
+        if self.entry == Some(expr) {
+            root = arena.normalize_vars(root);
+        }
+        Some(OwnedTy::new(Arc::new(arena), root))
+    }
+
+    /// Every expression's type, each rendered.
+    pub fn iter(&self) -> impl Iterator<Item = (ExprId, OwnedTy)> + '_ {
+        self.tys
+            .iter()
+            .filter_map(|(expr, _)| Some((expr, self.get(expr)?)))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tys.iter().next().is_none()
     }
 }
 
@@ -788,7 +845,7 @@ pub enum InferenceMode {
     #[default]
     Full,
     /// Canonicalize only the file signature. `name_ty_map`
-    /// and `expr_ty_map` stay empty. For importers and batch checking, which
+    /// and `exprs` stay empty. For importers and batch checking, which
     /// need only the exported type and diagnostics.
     SignatureOnly,
 }

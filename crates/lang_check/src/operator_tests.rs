@@ -186,8 +186,8 @@ mod hegel_tests {
     fn result_members(src: &str) -> Option<Vec<String>> {
         let root = crate::check_source(src).ok()?;
         let module = lang_ast::run_syntax_pipeline(src).module;
-        let ty = *root.expr_ty_map.get(module.entry_expr)?;
-        let shown = crate::tests::RootTy::new(ty, root.arena.clone()).to_string();
+        let ty = root.expr_ty(module.entry_expr)?;
+        let shown = crate::tests::RootTy::from(ty).to_string();
         let body = shown.strip_prefix("bool -> ")?;
         let mut members: Vec<String> = body.split(" | ").map(str::to_owned).collect();
         members.sort();
