@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use dashmap::DashMap;
 use lang_check::aliases::TypeAliasRegistry;
+use lang_check::InferenceLimits;
 use salsa::Durability;
 
 use crate::config::DiagnosticsConfig;
@@ -39,6 +40,10 @@ pub struct Config {
 
     #[returns(clone)]
     pub diagnostics: DiagnosticsConfig,
+
+    /// tix.toml's `[inference]` limits.
+    #[returns(copy)]
+    pub limits: InferenceLimits,
 }
 
 /// tix.toml contexts with their stubs preloaded, so resolving a file's

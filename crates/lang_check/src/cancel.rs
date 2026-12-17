@@ -162,6 +162,7 @@ mod tests {
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
             mode: crate::InferenceMode::Full,
+            limits: Default::default(),
         };
         let result = crate::run_inference(&inputs);
 

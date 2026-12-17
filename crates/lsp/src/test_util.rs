@@ -277,6 +277,7 @@ mod internal {
                 context,
                 project: None,
                 diagnostics: None,
+                inference: Default::default(),
             };
             let mut state = TestDb::with_project(TypeAliasRegistry::default(), &config, &temp_dir);
             state.update_file(nix_path.clone(), src.to_string());

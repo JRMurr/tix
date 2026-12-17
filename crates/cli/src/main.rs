@@ -1236,7 +1236,11 @@ fn run_check(
     // Demand-driven import resolution: use the coordinator to recursively
     // infer imported files so cross-file types are available.
     let registry = Arc::new(registry);
-    let coordinator = lang_check::coordinator::InferenceCoordinator::new();
+    let limits = toml_config
+        .as_ref()
+        .map(|cfg| cfg.inference.limits())
+        .unwrap_or_default();
+    let coordinator = lang_check::coordinator::InferenceCoordinator::new().with_limits(limits);
 
     // Build a syntax provider for transitive imports. Each import gets its
     // own tix.toml context (e.g. NixOS module vs home-manager file), not the
@@ -1301,6 +1305,7 @@ fn run_check(
         context_args,
     )
     .type_imports(type_imports)
+    .limits(limits)
     .run();
     timer.mark("inference+collect");
 
@@ -1348,7 +1353,7 @@ fn run_check(
     let site = DiagnosticSite {
         path: &canonical_path,
         source_map: &source_map,
-        nocheck: module.nocheck,
+        nocheck: module.nocheck || limits.skips(&module),
         ignore_lines: &module.ignore_lines,
     };
     finalize_diagnostics(

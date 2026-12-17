@@ -3554,6 +3554,7 @@ mod tests {
             context: context_map,
             project: None,
             diagnostics: None,
+            inference: Default::default(),
         };
         let state = TestDb::with_project(TypeAliasRegistry::default(), &config, &temp_dir);
 
@@ -3602,6 +3603,7 @@ mod tests {
             context: context_map,
             project: None,
             diagnostics: None,
+            inference: Default::default(),
         };
         let state = TestDb::with_project(registry, &config, &temp_dir);
 
@@ -4042,6 +4044,7 @@ mod tests {
             context: context_map,
             project: None,
             diagnostics: None,
+            inference: Default::default(),
         };
         let mut state = TestDb::with_project(registry, &config, &temp_dir);
 
@@ -4177,6 +4180,7 @@ mod tests {
             context: context_map,
             project: None,
             diagnostics: None,
+            inference: Default::default(),
         };
         let mut state = TestDb::with_project(registry, &config, &temp_dir);
 
@@ -4260,6 +4264,7 @@ mod tests {
             context: context_map,
             project: None,
             diagnostics: None,
+            inference: Default::default(),
         };
         let mut state = TestDb::with_project(registry, &config, &temp_dir);
 
@@ -4344,6 +4349,7 @@ mod tests {
             context: context_map,
             project: None,
             diagnostics: None,
+            inference: Default::default(),
         };
         let mut state = TestDb::with_project(registry, &config, &temp_dir);
 

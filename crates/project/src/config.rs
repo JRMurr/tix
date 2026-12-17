@@ -38,6 +38,28 @@ pub struct ProjectConfig {
     /// Diagnostic severity overrides.
     #[serde(default)]
     pub diagnostics: Option<DiagnosticsProjectConfig>,
+
+    /// Limits on inference work.
+    #[serde(default)]
+    pub inference: InferenceSection,
+}
+
+/// The `[inference]` section of `tix.toml`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct InferenceSection {
+    /// Infer files marked `@generated` too (default: skip them).
+    #[serde(default)]
+    pub check_generated: bool,
+}
+
+impl InferenceSection {
+    pub fn limits(&self) -> lang_check::InferenceLimits {
+        let generated = match self.check_generated {
+            true => lang_check::GeneratedFiles::Check,
+            false => lang_check::GeneratedFiles::Skip,
+        };
+        lang_check::InferenceLimits { generated }
+    }
 }
 
 // ==============================================================================
@@ -1177,6 +1199,23 @@ gitignore = false
         assert!(filter.excludes(Path::new("/proj/gen/a/b.nix")));
         assert!(!filter.excludes(Path::new("/proj/src/gen/b.nix")));
         assert!(!filter.excludes(Path::new("/proj/main.nix")));
+    }
+
+    #[test]
+    fn inference_section_parses() {
+        let config: ProjectConfig =
+            toml::from_str("[inference]\ncheck_generated = true").expect("parse error");
+        let limits = config.inference.limits();
+        assert_eq!(limits.generated, lang_check::GeneratedFiles::Check);
+    }
+
+    #[test]
+    fn inference_section_defaults() {
+        let config: ProjectConfig = toml::from_str("").expect("parse error");
+        assert_eq!(
+            config.inference.limits(),
+            lang_check::InferenceLimits::default()
+        );
     }
 
     #[test]

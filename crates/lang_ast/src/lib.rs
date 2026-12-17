@@ -24,7 +24,9 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use cancel::Poller;
 pub use cancel::{CancelCheck, Cancelled};
 pub use comment::line_of_offset;
-use comment::{gather_doc_comments, gather_ignore_lines, has_nocheck_directive};
+use comment::{
+    gather_doc_comments, gather_ignore_lines, has_generated_marker, has_nocheck_directive,
+};
 use comment_parser::ParsedTy;
 use derive_more::From;
 use la_arena::{Arena, ArenaMap, Idx as Id};
@@ -75,11 +77,13 @@ fn lower_polled(parse: &rnix::Parse<rnix::Root>, poller: &mut Poller) -> (Module
     let nocheck = has_nocheck_directive(&root, poller);
     let source_text = root.syntax().text().to_string();
     let ignore_lines = gather_ignore_lines(&root, &source_text, poller);
+    let generated = has_generated_marker(&source_text);
 
     let docs = gather_doc_comments(&root, poller);
 
     let (mut module, source_map) = lower(root, docs, poller);
     module.nocheck = nocheck;
+    module.generated = generated;
     module.ignore_lines = ignore_lines;
     module
         .lower_diagnostics
@@ -264,6 +268,9 @@ pub struct Module {
     pub lower_diagnostics: Vec<LowerDiagnostic>,
     /// `true` when the file contains a `# tix-nocheck` comment — all diagnostics suppressed.
     pub nocheck: bool,
+    /// `true` when a leading comment carries `@generated` (see
+    /// `has_generated_marker`).
+    pub generated: bool,
     /// 0-indexed line numbers where diagnostics should be suppressed (`# tix-ignore`).
     pub ignore_lines: HashSet<u32>,
 }

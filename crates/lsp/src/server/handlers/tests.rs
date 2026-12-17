@@ -104,6 +104,7 @@ impl Fixture {
             context,
             project: None,
             diagnostics: None,
+            inference: Default::default(),
         };
         let mut db = TestDb::with_project(registry, &config, &root);
 

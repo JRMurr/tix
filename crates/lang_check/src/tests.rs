@@ -10749,6 +10749,7 @@ fn partial_inputs(nix: &str) -> crate::InferenceInputs {
         imported_type_exports: HashMap::default(),
         typeof_import_types: HashMap::default(),
         mode: crate::InferenceMode::Full,
+        limits: Default::default(),
     }
 }
 

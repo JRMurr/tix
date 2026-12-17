@@ -12,7 +12,9 @@ pub mod diagnostic;
 pub mod file_graph;
 pub mod imports;
 mod infer;
+mod limits;
 pub use infer::rss_mb;
+pub use limits::{GeneratedFiles, InferenceLimits};
 pub(crate) mod infer_expr;
 mod key_ops;
 mod mapped;
@@ -701,6 +703,25 @@ pub struct CheckResult {
     pub outcome: InferOutcome,
 }
 
+impl CheckResult {
+    /// Result for a file left uninferred: no types, no diagnostics, and an
+    /// unconstrained variable (`any`, like an annotation's) for importers.
+    /// `⊤` would reject every use.
+    fn skipped() -> Self {
+        let mut arena = lang_ty::NodeArena::new();
+        let any = arena.intern(lang_ty::SNode::TyVar(0));
+        let inference = InferenceResult {
+            signature: Some(lang_ty::Owned::new(Arc::new(arena), any)),
+            ..InferenceResult::empty()
+        };
+        Self {
+            inference: Some(inference),
+            diagnostics: Vec::new(),
+            outcome: InferOutcome::Complete,
+        }
+    }
+}
+
 // ==============================================================================
 // Cross-file inference types
 // ==============================================================================
@@ -809,6 +830,7 @@ pub struct InferenceInputs {
     /// `typeof import("x")`.
     pub typeof_import_types: TypeofImportTypes,
     pub mode: InferenceMode,
+    pub limits: InferenceLimits,
 }
 
 /// Run type inference using precomputed syntax data. Does not need the
@@ -887,6 +909,7 @@ pub struct CheckBuilder {
     imported_type_exports: ImportedTypeExports,
     typeof_import_types: TypeofImportTypes,
     mode: InferenceMode,
+    limits: InferenceLimits,
 }
 
 impl CheckBuilder {
@@ -912,6 +935,7 @@ impl CheckBuilder {
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
             mode: InferenceMode::Full,
+            limits: InferenceLimits::default(),
         }
     }
 
@@ -938,6 +962,7 @@ impl CheckBuilder {
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
             mode: InferenceMode::Full,
+            limits: InferenceLimits::default(),
         }
     }
 
@@ -957,12 +982,18 @@ impl CheckBuilder {
             imported_type_exports: inputs.imported_type_exports.clone(),
             typeof_import_types: inputs.typeof_import_types.clone(),
             mode: inputs.mode,
+            limits: inputs.limits,
         }
     }
 
     /// Set an RSS limit in MB for memory-pressure early exit.
     pub fn rss_limit(mut self, limit_mb: Option<f64>) -> Self {
         self.rss_limit_mb = limit_mb;
+        self
+    }
+
+    pub fn limits(mut self, limits: InferenceLimits) -> Self {
+        self.limits = limits;
         self
     }
 
@@ -988,6 +1019,10 @@ impl CheckBuilder {
 
     /// Run type inference and return collected results + diagnostics.
     pub fn run(self) -> CheckResult {
+        if self.limits.skips(&self.module) {
+            return CheckResult::skipped();
+        }
+
         let aliases = load_inline_aliases(self.aliases, &self.module);
 
         let mut check = CheckCtx::new(

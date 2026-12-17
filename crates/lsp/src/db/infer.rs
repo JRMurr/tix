@@ -341,6 +341,7 @@ fn base_inputs(
         imported_type_exports: HashMap::default(),
         typeof_import_types: HashMap::default(),
         mode,
+        limits: Config::get(db).limits(db),
     }
 }
 

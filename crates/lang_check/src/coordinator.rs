@@ -88,6 +88,8 @@ pub struct InferenceCoordinator {
 
     /// RSS limit (MB) for demand-driven inference. `None` disables it.
     rss_limit_mb: Option<f64>,
+
+    limits: crate::InferenceLimits,
 }
 
 /// State of a file's type exports in the coordinator cache.
@@ -151,7 +153,17 @@ impl InferenceCoordinator {
             cache: DashMap::new(),
             type_export_cache: DashMap::new(),
             rss_limit_mb,
+            limits: crate::InferenceLimits::default(),
         }
+    }
+
+    pub fn with_limits(mut self, limits: crate::InferenceLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn limits(&self) -> crate::InferenceLimits {
+        self.limits
     }
 
     /// Build a cache-hit result: no inference was run, just returning the
@@ -393,6 +405,7 @@ impl InferenceCoordinator {
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
             mode: crate::InferenceMode::Full,
+            limits: self.limits,
         };
 
         let binding_types =
@@ -550,6 +563,7 @@ impl InferenceCoordinator {
             imported_type_exports,
             typeof_import_types,
             mode: crate::InferenceMode::SignatureOnly,
+            limits: self.limits,
         };
 
         let check_result = run_inference(&inputs);

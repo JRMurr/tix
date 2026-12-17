@@ -85,7 +85,8 @@ struct RenderableResult {
     source_text: String,
     source_map: ModuleSourceMap,
     diagnostics: Vec<lang_check::diagnostic::TixDiagnostic>,
-    /// `true` if the file has `# tix-nocheck` — all diagnostics suppressed.
+    /// `true` if the file has `# tix-nocheck` or is skipped as generated:
+    /// all diagnostics suppressed.
     nocheck: bool,
     /// 0-indexed lines where diagnostics are suppressed (`# tix-ignore`).
     ignore_lines: rustc_hash::FxHashSet<u32>,
@@ -135,6 +136,7 @@ fn infer_bundle(
         imported_type_exports: type_imports.imported_type_exports,
         typeof_import_types: type_imports.typeof_import_types,
         mode: lang_check::InferenceMode::SignatureOnly,
+        limits: coordinator.limits(),
     };
 
     let check_result = lang_check::run_inference(&inputs);
@@ -146,7 +148,7 @@ fn infer_bundle(
 
     InferBundleResult {
         diagnostics: check_result.diagnostics,
-        nocheck: inputs.module.nocheck,
+        nocheck: inputs.module.nocheck || inputs.limits.skips(&inputs.module),
         ignore_lines: inputs.module.ignore_lines.clone(),
         bailed_out: check_result.outcome == lang_check::InferOutcome::BailedOut,
     }
@@ -447,7 +449,7 @@ pub fn run_check_project(
     /// 2-3 rounds; 4 is a conservative cap.
     const MAX_FIXPOINT_ROUNDS: usize = 4;
 
-    let coordinator = InferenceCoordinator::new();
+    let coordinator = InferenceCoordinator::new().with_limits(toml_config.inference.limits());
     for (path, exports) in type_exports {
         coordinator.set_type_exports(&path, exports);
     }

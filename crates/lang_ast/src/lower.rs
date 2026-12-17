@@ -70,6 +70,7 @@ pub fn lower(
         imports,
         lower_diagnostics: diagnostics,
         nocheck: false,
+        generated: false,
         ignore_lines: Default::default(),
     };
     (module, ctx.source_map)
