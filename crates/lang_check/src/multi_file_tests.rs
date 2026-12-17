@@ -538,3 +538,22 @@ fn export_keeps_import_of_file_scheme() {
         .filter(|node| matches!(node, lang_ty::SNode::Import(..)));
     assert!(imports.count() > 0, "export: {scheme}");
 }
+
+/// A binding taken from a param (`strip = lib.removeSuffix "/"`) and
+/// applied in the same file: the export links the param's field to the
+/// application.
+#[test]
+fn export_links_param_field_through_local_binding() {
+    let lib = indoc::indoc! {r#"
+        { config, lib, ... }:
+        let
+          strip = lib.removeSuffix "/";
+        in
+        { home = strip config.home.dir; }
+    "#};
+    let project = Project::new(&[("lib.nix", lib)]);
+    assert_eq!(
+        project.signature("lib.nix"),
+        "{ config: { home: { dir: a, ... }, ... }, lib: { removeSuffix: string -> a -> b, ... }, ... } -> { home: b }"
+    );
+}

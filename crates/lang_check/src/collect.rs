@@ -1097,11 +1097,11 @@ impl<'a> Canonicalizer<'a> {
         }
         // Lower bounds reach every member through the links, so only a
         // narrowing splits them; merging costs. Upper bounds stay on the
-        // member they were added to: links are upper bounds only. A local
-        // scheme needs them all, as its uses see only the scheme; exports
-        // and displays skip the merge (it costs half again on
-        // all-packages.nix).
-        let split = (polarity == Negative && self.floor.is_some())
+        // member they were added to: links are upper bounds only. Local
+        // schemes and exports need them all, as their uses see only the
+        // scheme; displays skip the merge.
+        let split = (polarity == Negative
+            && (self.floor.is_some() || self.mode == CanonMode::Export))
             || seen.iter().any(|m| self.table.narrowed.contains(m));
         if !split {
             self.class_bounds.insert((rep, polarity), None);
