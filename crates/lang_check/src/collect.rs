@@ -2937,6 +2937,13 @@ impl<'db> Collector<'db> {
         let t_names = std::time::Instant::now();
         let mut late_canon_count = 0u32;
         for (name, ty) in name_tys {
+            // A binding the budget abandoned is `any`: its slot holds only
+            // part of its type.
+            if self.ctx.display.abandoned.contains(&name) {
+                name_ty_map.insert(name, canon.arena.intern(SNode::TyVar(0)));
+                continue;
+            }
+
             // Prefer the early-canonicalized type (captured before use-site
             // extrusion contaminated the bounds) over late canonicalization.
             let tyref =

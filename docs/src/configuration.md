@@ -163,7 +163,8 @@ excluded_files = ["generated/**", "vendor/**"]
 
 ```toml
 [inference]
-check_generated = false   # default
+check_generated = false     # default
+binding_budget = 1000000    # default
 ```
 
 #### Generated files
@@ -175,6 +176,12 @@ A file with `@generated` in a `#` comment among its first five lines, before any
 ```
 
 It gets no diagnostics, and files importing it see its type as `any`. Generated files (crate2nix's `Cargo.nix`, node2nix output) are large and their errors are not yours to fix. `check_generated = true` infers them like any other file. `tix check`, `tix inspect` and the LSP all apply this, open files included: hover in a skipped file shows no types.
+
+#### Binding budget
+
+`binding_budget` bounds the work inference spends on one binding (or one group of mutually recursive bindings): constraint steps plus the members of the unions and intersections it simplifies. A binding past it is abandoned: its type becomes `any` and [E027](./diagnostics/e027.md) names it. The count is deterministic, so the same file always gives the same result.
+
+The default is about 28 times the most any binding spends in the projects tix is tested on (nixpkgs, home-manager, nixvim and others); only huge generated expressions such as crate2nix's `Cargo.nix` pass it. Work outside any `let` or `rec` binding, such as a module's top-level `{ ... }` body, is not counted.
 
 ### Runtime stub generation
 

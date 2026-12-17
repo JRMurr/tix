@@ -81,12 +81,12 @@ impl CheckCtx<'_> {
         // hotpath. This catches cases where a single infer_expr call triggers
         // a huge constrain() cascade (e.g. structural subtyping on large
         // attrsets). `should_bail()` caches a positive result in `bailed_out`.
-        if self.budget.bailed_out() {
+        if self.budget.stopped() {
             return Ok(());
         }
-        if self.budget.tick() {
+        if self.budget.tick(self.types.work()) {
             log::warn!(
-                "inference aborted during constrain (after {} operations, {} cache entries, {} type slots)",
+                "inference stopped during constrain (after {} operations, {} cache entries, {} type slots)",
                 self.budget.ops(),
                 self.types.constrain_cache.len(),
                 self.types.storage.len(),

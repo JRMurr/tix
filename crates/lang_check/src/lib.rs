@@ -14,7 +14,7 @@ pub mod imports;
 mod infer;
 mod limits;
 pub use infer::rss_mb;
-pub use limits::{GeneratedFiles, InferenceLimits};
+pub use limits::{GeneratedFiles, InferenceLimits, DEFAULT_BINDING_BUDGET};
 pub(crate) mod infer_expr;
 mod key_ops;
 mod mapped;
@@ -408,6 +408,7 @@ pub fn run_partial_inference(
     if let Some(cancel) = inputs.cancel_check.clone() {
         check = check.with_cancel_check(cancel);
     }
+    check.budget.set_group_limit(inputs.limits.binding_budget);
 
     let (result, _diagnostics, outcome) =
         check.infer_prog_up_to_group((*inputs.grouped_defs).clone(), stop_after_group);
@@ -665,6 +666,10 @@ pub enum Warning {
         name: smol_str::SmolStr,
         error: smol_str::SmolStr,
     },
+    /// An SCC group passed the inference budget: its bindings are `any`.
+    BudgetExceeded {
+        names: Vec<smol_str::SmolStr>,
+    },
 }
 
 impl std::fmt::Display for Warning {
@@ -684,6 +689,9 @@ impl std::fmt::Display for Warning {
             }
             Warning::AnnotationParseError { name, error } => {
                 write!(f, "type annotation for `{name}` failed to parse: {error}")
+            }
+            Warning::BudgetExceeded { names } => {
+                write!(f, "inference budget exceeded for {}", names.join(", "))
             }
         }
     }
@@ -1039,6 +1047,7 @@ impl CheckBuilder {
         if let Some(cancel) = self.cancel_check {
             check = check.with_cancel_check(cancel);
         }
+        check.budget.set_group_limit(self.limits.binding_budget);
         if !self.imported_type_exports.is_empty() {
             check = check.with_imported_type_exports(self.imported_type_exports);
         }
@@ -1139,6 +1148,9 @@ struct DisplayRecord {
 
     /// Interned doc-comment annotations of names.
     declared: FxHashMap<NameId, TyId>,
+
+    /// Names of groups that passed the inference budget: shown as `any`.
+    abandoned: FxHashSet<NameId>,
 }
 
 /// Read-only view of the file being checked. Borrowed apart from the

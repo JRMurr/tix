@@ -50,6 +50,10 @@ pub struct InferenceSection {
     /// Infer files marked `@generated` too (default: skip them).
     #[serde(default)]
     pub check_generated: bool,
+
+    /// Work one binding group may spend before it is abandoned as `any`.
+    #[serde(default)]
+    pub binding_budget: Option<u64>,
 }
 
 impl InferenceSection {
@@ -58,7 +62,12 @@ impl InferenceSection {
             true => lang_check::GeneratedFiles::Check,
             false => lang_check::GeneratedFiles::Skip,
         };
-        lang_check::InferenceLimits { generated }
+        lang_check::InferenceLimits {
+            generated,
+            binding_budget: self
+                .binding_budget
+                .unwrap_or(lang_check::DEFAULT_BINDING_BUDGET),
+        }
     }
 }
 
@@ -1203,10 +1212,11 @@ gitignore = false
 
     #[test]
     fn inference_section_parses() {
-        let config: ProjectConfig =
-            toml::from_str("[inference]\ncheck_generated = true").expect("parse error");
+        let toml = "[inference]\ncheck_generated = true\nbinding_budget = 500";
+        let config: ProjectConfig = toml::from_str(toml).expect("parse error");
         let limits = config.inference.limits();
         assert_eq!(limits.generated, lang_check::GeneratedFiles::Check);
+        assert_eq!(limits.binding_budget, 500);
     }
 
     #[test]

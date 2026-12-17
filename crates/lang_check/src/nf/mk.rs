@@ -358,6 +358,7 @@ impl TypeTable {
         let mut out = Vec::new();
         let mut stack: Vec<TyId> = members.iter().rev().copied().collect();
         while let Some(id) = stack.pop() {
+            self.count_work();
             match (op, self.storage.get(self.peel(id))) {
                 (SetOp::Union, TypeEntry::Concrete(Ty::Union(a, b)))
                 | (SetOp::Inter, TypeEntry::Concrete(Ty::Inter(a, b))) => {

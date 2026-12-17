@@ -593,6 +593,7 @@ fn generated_file_checked_on_request() {
     let project = Project::new(&[("lib.nix", &generated_lib())]);
     let limits = InferenceLimits {
         generated: GeneratedFiles::Check,
+        ..Default::default()
     };
     let result = demand(&project, "lib.nix", limits);
 

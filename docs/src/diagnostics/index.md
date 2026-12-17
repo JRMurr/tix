@@ -30,5 +30,6 @@ Every tix diagnostic has a stable error code and kebab-case name. Codes never ch
 | [E024](./e024.md) | `url-literal` | Warning | Deprecated URL literal |
 | [E025](./e025.md) | `legacy-let` | Warning | Deprecated `let { body = ...; }` |
 | [E026](./e026.md) | `empty-inherit` | Warning | Empty `inherit` |
+| [E027](./e027.md) | `budget-exceeded` | Warning | Inference budget exceeded |
 
 E019–E026 are lints: they come from the syntax and name resolution alone, run in the LSP and `tix check`, and are skipped in a file with a [syntax error](./e018.md).

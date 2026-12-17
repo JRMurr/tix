@@ -37,6 +37,7 @@
   - [E024: URL Literal](./diagnostics/e024.md)
   - [E025: Legacy Let](./diagnostics/e025.md)
   - [E026: Empty Inherit](./diagnostics/e026.md)
+  - [E027: Inference Budget Exceeded](./diagnostics/e027.md)
 
 ---
 

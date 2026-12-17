@@ -174,6 +174,10 @@ pub enum TixDiagnosticKind {
         /// were skipped.
         missing_bindings: Vec<SmolStr>,
     },
+    /// Bindings whose inference passed the budget; their type is `any`.
+    BudgetExceeded {
+        names: Vec<SmolStr>,
+    },
     /// An angle bracket import (e.g. `import <nixpkgs>`) was encountered.
     /// These require NIX_PATH resolution which tix doesn't implement.
     AngleBracketImport {
@@ -204,7 +208,7 @@ pub enum TixDiagnosticKind {
 // Diagnostic Error Codes
 // ==============================================================================
 //
-// Every diagnostic has a stable error code (E001–E026) that appears in CLI
+// Every diagnostic has a stable error code (E001–E027) that appears in CLI
 // output (`error[E001]: ...`) and as a clickable link in the LSP.  Once
 // assigned, a code never changes meaning — new diagnostics get new codes.
 
@@ -239,6 +243,7 @@ pub const DIAGNOSTIC_NAMES: &[(&str, &str)] = &[
     ("E024", "url-literal"),
     ("E025", "legacy-let"),
     ("E026", "empty-inherit"),
+    ("E027", "budget-exceeded"),
 ];
 
 /// How serious a diagnostic is.
@@ -269,6 +274,7 @@ impl TixDiagnosticKind {
             TixDiagnosticKind::DuplicateKey { .. } => "E006",
             TixDiagnosticKind::ImportNotFound { .. } => "E007",
             TixDiagnosticKind::InferenceAborted { .. } => "E008",
+            TixDiagnosticKind::BudgetExceeded { .. } => "E027",
             TixDiagnosticKind::AnnotationArityMismatch { .. } => "E009",
             TixDiagnosticKind::AnnotationUnchecked { .. } => "E010",
             TixDiagnosticKind::AnnotationParseError { .. } => "E011",
@@ -340,6 +346,7 @@ impl TixDiagnosticKind {
             | TixDiagnosticKind::DuplicateKey { .. }
             | TixDiagnosticKind::ImportNotFound { .. }
             | TixDiagnosticKind::InferenceAborted { .. }
+            | TixDiagnosticKind::BudgetExceeded { .. }
             | TixDiagnosticKind::AngleBracketImport { .. }
             | TixDiagnosticKind::ImportUnresolved { .. }
             | TixDiagnosticKind::CyclicTypeImport { .. } => Severity::Warning,
@@ -523,6 +530,14 @@ impl fmt::Display for TixDiagnosticKind {
                         missing_bindings.len() - 5
                     )
                 }
+            }
+            TixDiagnosticKind::BudgetExceeded { names } => {
+                let names: Vec<_> = names.iter().map(|n| format!("`{n}`")).collect();
+                write!(
+                    f,
+                    "inference budget exceeded for {}; its type is `any`",
+                    names.join(", ")
+                )
             }
         }
     }
@@ -968,6 +983,9 @@ fn warning_to_diagnostic(warning: &LocatedWarning) -> TixDiagnostic {
             name: Some(name.clone()),
             error: error.clone(),
             range: None,
+        },
+        Warning::BudgetExceeded { names } => TixDiagnosticKind::BudgetExceeded {
+            names: names.clone(),
         },
     };
 

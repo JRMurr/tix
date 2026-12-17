@@ -7,6 +7,7 @@
 // constrain() and its recursive helpers stay on CheckCtx because they
 // interleave storage operations with current_expr tracking.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -39,6 +40,10 @@ pub(crate) use lang_ty::LitOrigin;
 #[derive(Debug, Clone)]
 pub(crate) struct TypeTable {
     pub(crate) storage: TypeStorage,
+
+    /// Members set operations flattened: their share of the inference
+    /// budget's work (see `Budget`). Most of the cost of huge unions.
+    set_op_work: Cell<u64>,
 
     /// Cache (sub, sup) pairs already processed by constrain() to avoid cycles.
     /// Intentionally never cleared between SCC groups: extrusion creates fresh
@@ -90,6 +95,7 @@ impl TypeTable {
     pub fn new() -> Self {
         Self {
             storage: TypeStorage::new(),
+            set_op_work: Cell::default(),
             constrain_cache: FxHashSet::default(),
             neg_cache: FxHashMap::default(),
             prim_cache: FxHashMap::default(),
@@ -112,6 +118,15 @@ impl TypeTable {
             variable_free: FxHashSet::with_capacity_and_hasher(cap / 2, Default::default()),
             ..Self::new()
         }
+    }
+
+    /// Work set operations did so far.
+    pub(crate) fn work(&self) -> u64 {
+        self.set_op_work.get()
+    }
+
+    pub(crate) fn count_work(&self) {
+        self.set_op_work.set(self.set_op_work.get() + 1);
     }
 
     /// Allocate a fresh type variable at the current level.

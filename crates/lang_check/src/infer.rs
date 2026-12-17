@@ -26,8 +26,8 @@ macro_rules! log_if_slow {
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    CheckCtx, InferOutcome, InferenceError, InferenceMode, InferenceResult, LocatedError, Polarity,
-    PolyTy, TyId,
+    CheckCtx, InferOutcome, InferenceError, InferenceMode, InferenceResult, Located, LocatedError,
+    Polarity, PolyTy, TyId, Warning,
 };
 use crate::collect::{canonicalize_standalone_shared, Collector};
 use crate::diagnostic;
@@ -772,7 +772,12 @@ impl CheckCtx<'_> {
             self.lift_expr_slots(def.expr());
         }
 
+        self.budget.begin_group(self.types.work());
         let (inferred, errors) = self.infer_scc_group_inner(&group);
+        if self.budget.end_group() {
+            self.abandon_group(&group, outer_level);
+            return errors;
+        }
 
         // --- Cleanup always runs, even on error ---
 
@@ -892,6 +897,42 @@ impl CheckCtx<'_> {
         errors
     }
 
+    /// Give up on a group whose work passed the budget: its names become
+    /// `any`, a fresh quantified variable, for every later reference. The
+    /// bounds recorded so far each hold, so nothing they imply is wrong;
+    /// they are only incomplete. Pending constraints are dropped, and the
+    /// group's errors so far kept.
+    fn abandon_group(&mut self, group: &DependentGroup, outer_level: u32) {
+        self.deferred.active.clear();
+
+        let group_level = self.types.storage.current_level;
+        let names: Vec<_> = group.iter().map(|d| d.name()).collect();
+        let anys: Vec<_> = names.iter().map(|_| self.new_var()).collect();
+        let end = self.types.storage.len();
+        for (&name, &ty) in names.iter().zip(&anys) {
+            let poly = PolyTy {
+                ty,
+                level: group_level,
+                end,
+            };
+            self.poly_type_env.insert(name, poly);
+            self.display.early_canonical.remove(name);
+            self.display.abandoned.insert(name);
+        }
+        self.types.storage.set_level(outer_level);
+
+        let texts: Vec<_> = names
+            .iter()
+            .map(|&n| self.syntax.module[n].text.clone())
+            .collect();
+        log::info!("inference budget exceeded for {}", texts.join(", "));
+        let at_expr = group.iter().next().map(|d| d.expr());
+        self.diags.warnings.push(Located {
+            payload: Warning::BudgetExceeded { names: texts },
+            at_expr: at_expr.unwrap_or(self.syntax.module.entry_expr),
+        });
+    }
+
     /// Snapshot each successfully-inferred name's canonical type NOW, before
     /// exit_level and before use-site extrusions add concrete bounds.
     ///
@@ -978,7 +1019,7 @@ impl CheckCtx<'_> {
         let infer_start = std::time::Instant::now();
 
         for def in group {
-            if self.budget.should_bail() {
+            if self.budget.halted() {
                 break;
             }
 
@@ -1158,10 +1199,11 @@ impl CheckCtx<'_> {
             return cached;
         }
 
-        // Bail out early if memory pressure was detected. Return the original
-        // type as-is — extrusion results will be incomplete but we avoid
-        // spending unbounded time in the bounds-copying loop.
-        if self.budget.bailed_out() {
+        // Bail out early if memory pressure was detected or the group is
+        // abandoned. Return the original type as-is — extrusion results will
+        // be incomplete but we avoid spending unbounded time in the
+        // bounds-copying loop.
+        if self.budget.stopped() {
             return ty_id;
         }
 
@@ -1434,7 +1476,7 @@ impl CheckCtx<'_> {
         // Fixed-point loop: keep trying until no more progress.
         let mut iterations = 0;
         loop {
-            if self.budget.should_bail() {
+            if self.budget.halted() {
                 break;
             }
 
