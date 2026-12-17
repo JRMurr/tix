@@ -634,7 +634,9 @@ fn canonical(ty: &Owned<SNode>) -> Owned<SNode> {
         SNode::Import(target, _) => target.through_imports().owned(),
         _ => ty.clone(),
     };
-    let mut current = canonical_round(&ty, SetOpOrder::Shape);
+    // Var colors don't depend on numbering or member order, so one
+    // refinement serves every round, renumbered along.
+    let (mut current, mut colors) = canonical_round(&ty, SetOpOrder::Shape, None);
 
     // Members tied on shape differ only in vars; now that vars are
     // numbered, order those ties too. Renumbering can reorder them again,
@@ -643,7 +645,8 @@ fn canonical(ty: &Owned<SNode>) -> Owned<SNode> {
     // interchangeable (rare, regular structures) can still settle
     // differently per input order; fixing that needs canonical labeling.
     for _ in 0..MAX_TIE_ROUNDS {
-        let next = canonical_round(&current, SetOpOrder::ShapeThenVars);
+        let next;
+        (next, colors) = canonical_round(&current, SetOpOrder::ShapeThenVars, colors);
         let settled = next.structurally_eq(&current);
         current = next;
         if settled {
@@ -795,13 +798,24 @@ enum SetOpOrder {
 }
 
 /// One [`canonical_pass`] into a fresh arena, then first-appearance var
-/// numbering.
-fn canonical_round(ty: &Owned<SNode>, order: SetOpOrder) -> Owned<SNode> {
+/// numbering. `colors` are `ty`'s var colors if known; the result's come
+/// back, if the pass needed them.
+fn canonical_round(
+    ty: &Owned<SNode>,
+    order: SetOpOrder,
+    colors: Option<VarColors>,
+) -> (Owned<SNode>, Option<VarColors>) {
     let mut arena = SArena::new();
-    let root = canonical_pass(&ty.arena, ty.root, &mut arena, order);
-    let root = renumber_vars(&mut arena, root);
+    let (root, colors) = canonical_pass(&ty.arena, ty.root, &mut arena, order, colors);
+    let (root, subs) = renumber_vars(&mut arena, root);
+    let colors = colors.map(|colors| {
+        colors
+            .into_iter()
+            .filter_map(|(var, color)| Some((*subs.get(&var)?, color)))
+            .collect()
+    });
     let root = renumber_slots(&mut arena, root);
-    Owned::new(Arc::new(arena), root)
+    (Owned::new(Arc::new(arena), root), colors)
 }
 
 /// Number `Import` slots by first appearance from 0.
@@ -860,11 +874,11 @@ fn renumber_slots_inner(
 /// Number vars by first appearance from 0. Unlike
 /// [`SArena::normalize_vars`], vars inside `Import`s are not counted:
 /// kept imports have their own.
-fn renumber_vars(arena: &mut SArena, root: SRef) -> SRef {
+fn renumber_vars(arena: &mut SArena, root: SRef) -> (SRef, Substitutions) {
     let mut vars = Vec::new();
     first_vars(arena, root, &mut vars, &mut FxHashSet::default());
     if vars.is_empty() {
-        return root;
+        return (root, Substitutions::default());
     }
 
     let subs: Substitutions = vars
@@ -872,25 +886,33 @@ fn renumber_vars(arena: &mut SArena, root: SRef) -> SRef {
         .enumerate()
         .map(|(i, &var)| (var, i as u32))
         .collect();
-    arena.normalize_inner_cached(root, &subs, &mut FxHashMap::default())
+    let root = arena.normalize_inner_cached(root, &subs, &mut FxHashMap::default());
+    (root, subs)
 }
 
 /// Copy `ty` into `target`, inlining non-signature `Import`s and sorting set-op members
 /// by `order`. Duplicate members are dropped (`a | a` is `a`). Children are
 /// rebuilt first, so nested set ops are already sorted when their parent's
 /// members are keyed.
-fn canonical_pass(source: &SArena, ty: SRef, target: &mut SArena, order: SetOpOrder) -> SRef {
+fn canonical_pass(
+    source: &SArena,
+    ty: SRef,
+    target: &mut SArena,
+    order: SetOpOrder,
+    colors: Option<VarColors>,
+) -> (SRef, Option<VarColors>) {
     let mut state = CanonState {
         target,
         order,
         root: (source, ty),
-        colors: None,
+        colors,
         copied: FxHashMap::default(),
         shape: FxHashMap::default(),
         var_orders: FxHashMap::default(),
         by_index: FxHashMap::default(),
     };
-    state.copy(source, ty)
+    let root = state.copy(source, ty);
+    (root, state.colors)
 }
 
 struct CanonState<'a> {
@@ -1123,7 +1145,14 @@ impl ColorGraph {
                     })
                     .collect();
                 if matches!(node, SNode::Union(_) | SNode::Intersection(_)) {
+                    // As `canonical_pass` builds them: members are a set,
+                    // and one member is the set op.
                     children.sort_unstable();
+                    children.dedup();
+                    if let [(_, single)] = children[..] {
+                        self.built.insert(key, single);
+                        return single;
+                    }
                 }
                 self.intern(node_label(node), children)
             }
