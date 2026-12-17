@@ -2480,5 +2480,5 @@ impl WithEnvKeys {
 /// canonical schemes lazily.
 fn local_schemes_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("TIX_LOCAL_SCHEMES").is_some())
+    *ON.get_or_init(|| std::env::var_os("TIX_LOCAL_SCHEMES").is_some_and(|v| v != "0"))
 }
