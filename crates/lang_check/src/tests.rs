@@ -8066,18 +8066,14 @@ fn tautology_isint_both_branches_return_x_produces_top() {
     );
 }
 
-/// Same tautology through a let-binding: narrowing survives generalization.
+/// Same tautology through a let-binding: the local scheme keeps the
+/// param, so both branches return it.
 #[test]
-fn tautology_let_generalized_produces_top() {
+fn tautology_let_generalized_returns_param() {
     let nix = indoc! {"
         let f = x: if builtins.isNull x then x else x; in f
     "};
-    let ty = get_inferred_root(nix);
-    let formatted = ty.to_string();
-    assert!(
-        formatted.contains("any"),
-        "null | ~null tautology through let should produce 'any', got: {formatted}"
-    );
+    assert_eq!(get_inferred_root(nix).to_string(), "a -> a");
 }
 
 /// When a tautology is mixed with other members, Top absorbs everything.
@@ -13268,7 +13264,6 @@ fn materialized_map_keeps_outer_var_shared() {
 /// A `with` env bound to an enclosing param through a let: its fields are
 /// the param's, looked up in nested `with`s too.
 #[test]
-#[ignore = "needs local schemes (TIX_LOCAL_SCHEMES=1)"]
 fn nested_with_of_let_bound_param_field() {
     let src = "{ lib }: let inherit (lib) types; in with types; [ nullOr (with types; attrsOf) ]";
     check_str(src)
@@ -13279,7 +13274,6 @@ fn nested_with_of_let_bound_param_field() {
 /// A local helper's arithmetic on its param resolves per use, not to the
 /// `number` its operands are bounded by.
 #[test]
-#[ignore = "needs local schemes (TIX_LOCAL_SCHEMES=1)"]
 fn local_recursive_arith_resolves_per_use() {
     let src = indoc! {"
         {

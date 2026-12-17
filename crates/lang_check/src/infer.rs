@@ -225,9 +225,7 @@ impl CheckCtx<'_> {
             errors.push(err);
         }
 
-        if local_schemes_enabled() {
-            self.record_param_levels(&groups);
-        }
+        self.record_param_levels(&groups);
 
         let n_groups = groups.len();
         for (i, group) in groups.into_iter().enumerate() {
@@ -362,9 +360,6 @@ impl CheckCtx<'_> {
     /// Keep the merges still unresolved as `Merge(a, b)` results, resolved
     /// at each use of their scheme (a local binding's, or the file's).
     fn keep_unresolved_merges(&mut self) {
-        if !local_schemes_enabled() {
-            return;
-        }
         for constraint in &self.deferred.active {
             if let super::PendingConstraint::Merge(mg) = constraint {
                 self.types
@@ -655,9 +650,6 @@ impl CheckCtx<'_> {
     /// lambdas' params have their final levels, and what escaped into them
     /// is no longer quantified (`lower_escapes_into`).
     fn local_scheme(&mut self, name: lang_ast::NameId, poly: PolyTy) -> Option<crate::LocalScheme> {
-        if !local_schemes_enabled() {
-            return None;
-        }
         if let Some(scheme) = self.local_schemes.get(&name) {
             return scheme.clone();
         }
@@ -2191,7 +2183,7 @@ impl CheckCtx<'_> {
     ///
     /// A lambda param's slot sits below its final level while the groups
     /// nested in its lambda run before its own: its final level counts
-    /// (`param_levels`, recorded with local schemes).
+    /// (`param_levels`).
     pub(crate) fn lower_escapes_into(&mut self, owner: TyId, bound: TyId) {
         let Some(v) = self.types.storage.get_var(owner) else {
             return;
@@ -2201,13 +2193,9 @@ impl CheckCtx<'_> {
         if level >= current {
             return;
         }
-        // Without local schemes, a module slot below the current level may
-        // belong to an enclosing lambda not inferred yet.
-        if !self.is_module_slot(owner) || local_schemes_enabled() {
-            let level = self.param_levels.get(&owner).copied().unwrap_or(level);
-            if level < current {
-                self.lower_escaped([bound], level);
-            }
+        let level = self.param_levels.get(&owner).copied().unwrap_or(level);
+        if level < current {
+            self.lower_escaped([bound], level);
         }
     }
 
@@ -2474,11 +2462,4 @@ impl WithEnvKeys {
         fields: Vec::new(),
         closed: true,
     };
-}
-
-/// Prototype switch: references to local generic bindings instantiate
-/// canonical schemes lazily.
-fn local_schemes_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("TIX_LOCAL_SCHEMES").is_some_and(|v| v != "0"))
 }

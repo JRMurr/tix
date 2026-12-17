@@ -154,7 +154,8 @@ For the full theory, see Parreaux's [The Simple Essence of Algebraic Subtyping](
 ### Key design decisions
 
 - **Bounds-based variables, not union-find**: type variables store upper/lower bounds; `constrain(sub, sup)` propagates bounds inline (no separate solve phase).
-- **Extrude replaces instantiate/generalize**: a reference copies the variables at or above the scheme's level to fresh variables at the current level, with both bound sets; the original is linked to each copy. Copies skip those links, so use sites don't feed each other.
+- **Local bindings are instantiated lazily**: a generalized let or rec binding is canonicalized into a scheme at its first use, and each reference is a fresh instance of it, materialized only as far as the use needs (as imported files are). Variables of the enclosing scope stay shared by every use.
+- **Extrude for the rest**: a reference without a scheme (a context arg) copies the variables at or above its level to fresh variables at the current level, with both bound sets; the original is linked to each copy. Copies skip those links, so use sites don't feed each other.
 - **Three type representations**: `Ty<R, VarType>` during inference (includes `Neg`, `Inter`, `Union` for narrowing); `SNode` after canonicalization (has Union/Intersection/Neg, and `Import` for imported types), the form of exported schemes; `OutputTy` for display, rendered from `SNode` with imports inlined.
 - **Polarity-aware canonicalization**: positive positions expand to union of lower bounds; negative positions expand to intersection of upper bounds.
 - **SCC grouping**: mutually recursive bindings are grouped into strongly connected components and inferred together. Each SCC is fully inferred before moving to the next.

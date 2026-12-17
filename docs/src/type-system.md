@@ -420,7 +420,14 @@ in {
 }
 ```
 
-Each use of `id` gets a fresh copy of the type, so `id` can be applied to both `int` and `string` without conflict.
+Each use of `id` gets a fresh instance of its type, so `id` can be applied to both `int` and `string` without conflict. Operators the binding leaves unresolved (`+`, `//`, `<`) resolve at each use, as they do for an imported function:
+
+```nix
+let
+  merge = a: b: a // b;
+in [ (merge { x = 1; } { y = "s"; }) (merge { z = true; } { }) ]
+# [{ x: int, y: string } | { z: bool }]
+```
 
 Hover and inlay hints show a function's own parameters at their generic type: in `let f = a: b: a + b; in f 1 2`, `a` shows as `a`, not as the `int` passed at the call.
 

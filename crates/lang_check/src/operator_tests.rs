@@ -146,7 +146,6 @@ fn compare_in_scheme_checks_uses() {
 
 /// An unresolved `//` in a generalized binding resolves at each use.
 #[test]
-#[ignore = "needs local schemes (TIX_LOCAL_SCHEMES=1)"]
 fn merge_in_scheme_resolves_per_use() {
     let src = r#"
         let f = a: b: a // b;

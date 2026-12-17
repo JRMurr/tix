@@ -1,6 +1,6 @@
 # Local schemes
 
-Status: behind `TIX_LOCAL_SCHEMES=1`, off by default.
+Status: on; the only path for local generic bindings.
 
 ## Problem
 
@@ -52,7 +52,8 @@ A generalized local binding gets the import treatment.
   compares are canonicalized together with its type (shared variables), and
   `instantiate_local` re-defers them per instance.
 - **Defaults.** A default whose definition-site check failed is left out of
-  the scheme, so it is not reported again at each use.
+  the scheme, so it is not reported again at each use. A call omitting the
+  field checks the default in its own instance, every call: see the gaps.
 
 ### Exports
 
@@ -64,7 +65,25 @@ arenas are not canonical.
 - Unmaterialized variables get fresh numbers per `InlineScope`, either the
   instance or a nested `Import` slot.
 
-### Export precision fixes this needed (apply with the flag off too)
+### Equality classes
+
+`constrain_equal` links its two variables both ways, but a var-var bound is
+recorded on the lower side only: an upper bound added to one member never
+reaches the others. Canonicalizing a local scheme or an export merges the
+negative bounds of the whole class (`class_bounds`), since an instance or an
+importer sees nothing else. Displays don't merge.
+
+The merged type of a name used n times is an n-way meet (python-packages.nix's
+`callPackage`). Var colour refinement (`var_colors`) is linear per round on it
+(neighbours hashed as a multiset) and runs once per canonicalization, its
+colours renumbered across the tie rounds.
+
+Recording both sides in `constrain` (as SimpleSub does) instead was tried:
+both directions make each class a clique (quadratic on `wide_param_selects`);
+one direction (`value` takes `slot`'s later bounds) loses precision in three
+narrowing displays. One bound set per class during inference would fix it.
+
+### Export precision fixes this needed
 
 - **Operator results through slots.** Var-var bounds are recorded on the
   lower side only, so an expression slot never sees the result that flows
@@ -76,20 +95,15 @@ arenas are not canonical.
 - **Primitive-bounded variables.** The positive "atom upper bound" display
   heuristic (`ret <: number` shown as `number`) no longer applies to exports.
 
-## Known gaps (flag on)
+## Known gaps
 
-- Display only:
-  - `add_partial_number` (`a -> number`)
-  - `tautology_let_generalized_produces_top`
-  - union member order in two tests
-  - `optional_field_missing_not_available` message
-  - `narrow_optional_string_isstring_guard`
-- `shipped_cartesian_product_field_types`: a `Map` over a concrete record
-  loses its mapper-local bounds in export. This already happens for imports;
-  local schemes expose it.
-- Repo-check additions still open (rc-ls7): 8 sites. Examples are
-  nixpkgs-lib `generators.nix:352` (a default checked against an operator
-  copied by `check_defaults`, which uses requirement-mode extrusion) and
-  `customisation.nix:486`.
+- `shipped_cartesian_product_field_types` fails: a `Map` over a concrete
+  record loses its mapper-local bounds in export. This already happens for
+  imports; local schemes expose it.
+- Omitted pattern defaults are re-checked per call, in each instance. With a
+  large default against a narrowed field (crate2nix's `{ crateConfigs ?
+  crates }`) devenv's `Cargo.nix` costs +34% instructions (+10% CPU, -63%
+  RSS) against extrusion. Caching the check works only for closed defaults;
+  this one holds lambdas.
 - Inlined variables are numbered past `storage.len()`. `should_drop_filler`
   treats such numbers as filler, so they must not reach it.

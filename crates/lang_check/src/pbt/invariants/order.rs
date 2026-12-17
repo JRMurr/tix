@@ -22,9 +22,7 @@ fn binding_name(i: usize) -> String {
 
 /// The body of binding `i` of `n`: a closed program, or a use of other
 /// bindings. Under a lambda any binding (so groups are mutually recursive);
-/// elsewhere only earlier ones. Known: a value cycle (`b0 = [ b1 ]; b1 = [ b0 b2 ];
-/// b2 = [ b0 b1 ];`) has an infinite type, truncated at an order-dependent point;
-/// see the ignored test below.
+/// elsewhere only earlier ones.
 fn binding_body(tc: &TestCase, i: usize, n: usize) -> String {
     let any = || binding_name(tc.draw(generators::integers::<usize>().max_value(n - 1)));
     let shape = tc.draw(generators::integers::<u8>().max_value(8));
@@ -91,9 +89,6 @@ fn let_binding_order(tc: TestCase) {
 
     let body = inherit_all(defs.len());
     let src = |defs: &[String]| format!("let {} in {body}", defs.join(" "));
-    // Known: after a type error the partial signature depends on order; see
-    // the ignored test below.
-    tc.assume(well_typed(&src(&defs)));
     assert_same_signature(&src(&defs), &src(&permuted));
 }
 
@@ -338,7 +333,6 @@ fn key_op_member_order() {
 }
 
 #[test]
-#[ignore = "after a type error in a recursive group, the partial signature depends on binding order"]
 fn ill_typed_binding_order() {
     let src = |defs: &str| format!("let {defs} in {{ inherit b1 b2; }}");
     assert_same_signature(
@@ -348,7 +342,6 @@ fn ill_typed_binding_order() {
 }
 
 #[test]
-#[ignore = "an infinite value type is truncated at a point that depends on binding order"]
 fn value_cycle_binding_order() {
     assert_same_signature(
         "rec { b0 = [ b1 ]; b1 = [ b0 b2 ]; b2 = [ b0 b1 ]; }",
