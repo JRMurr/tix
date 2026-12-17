@@ -7305,21 +7305,26 @@ fn narrow_optional_string_bare_reference() {
     );
 }
 
-/// `lib.optionalString (isString x) (x + " suffix")` — isString guard
-/// narrows x to string, so string concatenation succeeds.
+/// `optionalString (isString x) (x + " suffix")` — isString guard
+/// narrows x to string, so string concatenation succeeds. Declared, not
+/// local: a local function of that name is not trusted.
 #[test]
 fn narrow_optional_string_isstring_guard() {
-    let nix = indoc! {r#"
-        let lib = { optionalString = cond: str: if cond then str else ""; };
-        in x: lib.optionalString (builtins.isString x) (x + " suffix")
-    "#};
-    let ty = get_inferred_root(nix);
+    let registry = registry_from_tix("val optionalString :: bool -> string -> string;");
+    let nix = r#"x: optionalString (builtins.isString x) (x + " suffix")"#;
+    let ty = get_inferred_root_with_aliases(nix, &registry);
     let (_param, body) = unwrap_lambda(&ty);
     assert_eq!(
         body,
         expected_ty!(String),
         "optionalString with isString guard should return string"
     );
+
+    // An int never reaches the concatenation.
+    let call = r#"let g = x: optionalString (builtins.isString x) (x + " suffix"); in g 1"#;
+    check_str_with_aliases(call, &registry)
+        .1
+        .expect("the guard narrows `x` in the concatenation");
 }
 
 // ==============================================================================

@@ -314,6 +314,7 @@ pub struct Scheme {
     mapper_locals: Mutex<FxHashMap<SRef, Arc<[u32]>>>,
     /// [`Scheme::rec_binder`] by alias name.
     rec_binders: OnceLock<FxHashMap<SmolStr, Option<SRef>>>,
+    ops_by_var: OnceLock<FxHashMap<u32, Vec<SRef>>>,
 }
 
 /// The `Rec` names free under `ty`, memoized in `free`. Records each
@@ -391,6 +392,7 @@ impl Scheme {
             occurrences: Mutex::default(),
             mapper_locals: Mutex::default(),
             rec_binders: OnceLock::new(),
+            ops_by_var: OnceLock::new(),
         }
     }
 
@@ -429,6 +431,34 @@ impl Scheme {
             binders
         });
         binders.get(name).copied().flatten()
+    }
+
+    /// The operator nodes with var `var` in an operand, outside `Map`
+    /// mappers (whose vars are per field).
+    pub fn ops_over(&self, var: u32) -> &[SRef] {
+        let ops = self.ops_by_var.get_or_init(|| {
+            let arena = &*self.ty.arena;
+            let mut ops: FxHashMap<u32, Vec<SRef>> = FxHashMap::default();
+            let mut visited = FxHashSet::default();
+            let mut stack = vec![self.ty.root];
+            while let Some(ty) = stack.pop() {
+                if !visited.insert(ty) {
+                    continue;
+                }
+                match &arena[ty] {
+                    SNode::Map { src, .. } => stack.push(*src),
+                    SNode::Op(_) => {
+                        for &(var, _) in self.occurrences(ty).iter() {
+                            ops.entry(var).or_default().push(ty);
+                        }
+                        arena[ty].for_each_child(&mut |child| stack.push(child));
+                    }
+                    node => node.for_each_child(&mut |child| stack.push(child)),
+                }
+            }
+            ops
+        });
+        ops.get(&var).map_or(&[], Vec::as_slice)
     }
 
     /// `locals()`, the vars of `ty` local to a `Map` mapper, cached.
@@ -938,9 +968,6 @@ impl CanonState<'_> {
     }
 }
 
-/// Append `ty`'s vars not yet in `vars`, in first-appearance preorder,
-/// skipping `Import`s. Linear: a revisited node's vars are already in, and
-/// hash-consing gives each var one node.
 /// Number the vars under `roots` by first appearance from 0, as one type:
 /// the renumbered roots, and each old var's new number.
 pub fn renumber_roots(arena: &mut SArena, roots: &[SRef]) -> (Vec<SRef>, Substitutions) {
@@ -962,6 +989,9 @@ pub fn renumber_roots(arena: &mut SArena, roots: &[SRef]) -> (Vec<SRef>, Substit
     (roots, subs)
 }
 
+/// Append `ty`'s vars not yet in `vars`, in first-appearance preorder,
+/// skipping `Import`s. Linear: a revisited node's vars are already in, and
+/// hash-consing gives each var one node.
 fn first_vars(arena: &SArena, ty: SRef, vars: &mut Vec<u32>, visited: &mut FxHashSet<SRef>) {
     if !visited.insert(ty) {
         return;

@@ -135,6 +135,10 @@ impl CheckCtx<'_> {
         let slot = &mut self.types.storage.instance_mut(frozen.inst).vars;
         debug_assert!(slot.is_none(), "instance materialized re-entrantly");
         *slot = Some(iv);
+
+        while let Some(op) = self.ops_reached.pop() {
+            self.frozen_part(&op, op.ty.node);
+        }
         id
     }
 
@@ -195,10 +199,21 @@ impl CheckCtx<'_> {
         level: u32,
     ) -> TyId {
         let result = match &part.ty.arena()[ty] {
-            SNode::TyVar(n) => *iv
-                .vars
-                .entry(*n)
-                .or_insert_with(|| self.types.storage.new_var_at(level)),
+            SNode::TyVar(n) => match iv.vars.entry(*n) {
+                std::collections::hash_map::Entry::Occupied(var) => *var.get(),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    // An operator over it now has a known operand: it
+                    // constrains the var, used or not (`add 1`'s other
+                    // param is a number).
+                    let scheme = &part.ty.scheme;
+                    self.ops_reached
+                        .extend(scheme.ops_over(*n).iter().map(|&op| Frozen {
+                            ty: part.ty.at(op),
+                            inst: part.inst,
+                        }));
+                    *slot.insert(self.types.storage.new_var_at(level))
+                }
+            },
             SNode::Primitive(prim) => self.alloc_prim(*prim),
             SNode::StrLit(text, origin) => self.types.alloc_str_lit(text.clone(), *origin),
             SNode::List(inner) => {

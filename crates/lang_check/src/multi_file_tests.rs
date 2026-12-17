@@ -488,3 +488,35 @@ fn unreached_imported_add_shows_result() {
     let outcome = check_with_lib("r: { sum = r.bar + 1; }", "(import ./lib.nix) { bar = 2; }");
     assert_eq!(outcome.root, "{ sum: int }");
 }
+
+/// Applying an imported `a: b: a + b` to a number makes `b` a number, though
+/// nothing uses the result yet.
+#[test]
+fn imported_add_partial_constrains_other_param() {
+    let outcome = check_with_lib("a: b: a + b", "(import ./lib.nix) 1");
+    assert_eq!(outcome.root, "(a & number) -> number");
+}
+
+/// A missing optional field of an imported record is not listed as
+/// available.
+#[test]
+fn imported_optional_field_missing_not_available() {
+    let lib = "let /** type: r :: { a?: int, b: int } */ r = { b = 1; }; in r";
+    let main = "({ a, ... }: a) (import ./lib.nix)";
+    let result = InferenceCoordinator::new()
+        .demand_file(
+            &Project::new(&[("lib.nix", lib), (MAIN, main)]).path(MAIN),
+            &Provider,
+        )
+        .expect("file infers");
+    let messages: Vec<String> = result
+        .check_result
+        .diagnostics
+        .iter()
+        .map(|d| d.kind.to_string())
+        .collect();
+    assert_eq!(
+        messages,
+        ["missing field `a`, did you mean `b`? (available fields: `b`)"]
+    );
+}

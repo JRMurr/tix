@@ -1181,6 +1181,10 @@ pub struct CheckCtx<'db> {
     /// instances of these, like imports.
     local_schemes: FxHashMap<NameId, LocalScheme>,
 
+    /// Operator nodes of instances whose operand vars were just
+    /// materialized, to defer (`materialize`).
+    ops_reached: Vec<lang_ty::Frozen>,
+
     /// DSU shared by `local_schemes`' canonicalizations.
     scheme_equiv: collect::EquivDsu,
 
@@ -1276,6 +1280,7 @@ impl<'db> CheckCtx<'db> {
             poly_type_env: ArenaMap::new(),
             local_schemes: FxHashMap::default(),
             scheme_equiv: collect::EquivDsu::default(),
+            ops_reached: Vec::new(),
             param_levels: FxHashMap::default(),
             display: DisplayRecord::default(),
             deferred: DeferredConstraints::default(),

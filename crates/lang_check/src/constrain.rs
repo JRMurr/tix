@@ -869,13 +869,15 @@ enum Side {
     Sup,
 }
 
+/// `field` is missing; `available` are the record's fields, the field itself
+/// (present but optional) left out.
 fn missing_field<'a>(
     field: &SmolStr,
     available: impl Iterator<Item = &'a SmolStr>,
 ) -> InferenceError {
     InferenceError::MissingField {
         field: field.clone(),
-        available: available.cloned().collect(),
+        available: available.filter(|name| *name != field).cloned().collect(),
     }
 }
 
