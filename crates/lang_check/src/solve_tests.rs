@@ -220,6 +220,29 @@ mod frozen {
         });
     }
 
+    /// Between two imported records, only the fields the supertype names
+    /// are materialized: a context arg like `pkgs` passed to an imported
+    /// module stays frozen.
+    #[test]
+    fn frozen_record_into_frozen_record_stays_frozen() {
+        with_ctx(|ctx| {
+            let sub = frozen(ctx, "{ a: int, b: c -> c }");
+            let inst = instance(ctx, sub);
+            let sup = frozen(ctx, "{ a: int, ... }");
+            assert!(ctx.constrain(sub, sup).is_ok());
+            let iv = ctx.types.storage.instance(inst).vars.as_ref();
+            assert!(iv.is_none_or(|iv| iv.vars.is_empty()));
+
+            let sub = frozen(ctx, "{ a: string, b: int }");
+            let sup = frozen(ctx, "{ a: int, ... }");
+            assert!(ctx.constrain(sub, sup).is_err());
+
+            let sub = frozen(ctx, "{ b: int }");
+            let sup = frozen(ctx, "{ a: int, ... }");
+            assert!(ctx.constrain(sub, sup).is_err());
+        });
+    }
+
     /// A frozen import inside a set operation is materialized.
     #[test]
     fn frozen_member_is_materialized() {

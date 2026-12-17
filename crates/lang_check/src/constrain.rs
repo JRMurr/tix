@@ -299,6 +299,12 @@ impl CheckCtx<'_> {
                 let (frozen, param, body) = (frozen.clone(), *param, *body);
                 self.constrain_frozen_lambda(&frozen, Side::Sup, param, body)
             }
+            // Between imports, `sup`'s fields stay frozen too.
+            (Ty::Frozen(frozen), Ty::Frozen(sup)) if frozen_is_attrset(sup) => {
+                let (frozen, sup) = (frozen.clone(), sup.clone());
+                let sup_attr = self.frozen_attrset(&sup);
+                self.constrain_frozen_attrset(&frozen, &sup_attr)
+            }
             (Ty::Frozen(frozen), _) => {
                 let frozen = frozen.clone();
                 let materialized = self.materialize(&frozen);
@@ -755,6 +761,15 @@ impl CheckCtx<'_> {
             .collect()
     }
 
+    /// `frozen`'s record, its fields frozen parts of the same instance.
+    fn frozen_attrset(&mut self, frozen: &Frozen) -> AttrSetTy<TyId> {
+        let arena = frozen.ty.arena().clone();
+        let SNode::AttrSet(attr) = &arena[arena.unwrap_named(frozen.ty.node)] else {
+            unreachable!("checked by `frozen_is_attrset`");
+        };
+        attr.map(|field| self.frozen_part(frozen, field))
+    }
+
     /// `AttrSet <: Frozen`: same rules as `constrain_attrsets`, materializing
     /// only the fields `sub` has.
     fn constrain_attrset_frozen(
@@ -860,6 +875,12 @@ fn frozen_is_intersection(frozen: &Frozen) -> bool {
         arena[arena.unwrap_named(frozen.ty.node)],
         SNode::Intersection(_)
     )
+}
+
+/// Whether `frozen` is, under aliases, a record.
+fn frozen_is_attrset(frozen: &Frozen) -> bool {
+    let arena = &frozen.ty.arena();
+    matches!(arena[arena.unwrap_named(frozen.ty.node)], SNode::AttrSet(_))
 }
 
 /// Which side of `<:` a frozen import is on.
