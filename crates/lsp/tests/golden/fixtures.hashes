@@ -6,7 +6,7 @@ cbc6ee1607ad0315  ignore.nix.json
 246d1ad98c775ccd  import/barrel.nix.json
 4ef6e90cde099326  import/default.nix.json
 64ab20a7798dd76e  import/lib.nix.json
-61e0dad82eb15a47  import/main.nix.json
+a96ab7b0875f1bf1  import/main.nix.json
 a1edd07a0c098ff8  import/other.nix.json
 d73f153f86c4ca28  inherit_from.nix.json
 6e216f8462faf005  jump.nix.json

@@ -1171,7 +1171,6 @@ impl ColorGraph {
 
         let mut colors = self.labels.clone();
         let mut classes = count_classes(&colors);
-        let mut seen: Vec<(u64, u64)> = Vec::new();
         for _ in 0..self.labels.len() {
             if self.vars_apart(&colors) {
                 break;
@@ -1182,10 +1181,8 @@ impl ColorGraph {
                 let mut hasher = rustc_hash::FxHasher::default();
                 colors[node].hash(&mut hasher);
                 for links in [&self.children[node], &parents[node]] {
-                    seen.clear();
-                    seen.extend(links.iter().map(|&(edge, n)| (edge, colors[n])));
-                    seen.sort_unstable();
-                    seen.hash(&mut hasher);
+                    let links = links.iter().map(|&(edge, n)| (edge, colors[n]));
+                    multiset_hash(links).hash(&mut hasher);
                 }
                 refined.push(hasher.finish());
             }
@@ -1204,6 +1201,23 @@ impl ColorGraph {
         let distinct: FxHashSet<u64> = self.vars.values().map(|&node| colors[node]).collect();
         distinct.len() == self.vars.len()
     }
+}
+
+/// A hash of the multiset `items`, independent of their order. Sorting
+/// instead costs a node of high degree (a set op of thousands of members)
+/// a log factor in every round.
+fn multiset_hash(items: impl Iterator<Item = (u64, u64)>) -> u64 {
+    items.fold(0u64, |sum, (edge, color)| {
+        sum.wrapping_add(mix(edge ^ mix(color)))
+    })
+}
+
+/// The SplitMix64 finalizer: every input bit affects every output bit, so
+/// sums of mixed values rarely collide.
+fn mix(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 fn graph_node_hash(label: u64, children: &[(u64, usize)]) -> u64 {
