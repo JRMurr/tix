@@ -18,6 +18,22 @@ use smol_str::SmolStr;
 const BUILTIN_STUBS: &str = include_str!("../../../stubs/lib.tix");
 const NIXOS_CONTEXT_STUBS: &str = include_str!("../../../stubs/contexts/nixos.tix");
 const HM_CONTEXT_STUBS: &str = include_str!("../../../stubs/contexts/home-manager.tix");
+/// The stubs above parsed by `build.rs`: decoding the NixOS one takes tens of
+/// milliseconds, parsing it hundreds.
+const BUILTIN_STUBS_TIXB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lib.tixb"));
+const NIXOS_CONTEXT_TIXB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nixos.tixb"));
+const HM_CONTEXT_TIXB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/home-manager.tixb"));
+
+/// A compiled-in stub, through its build-time encoding.
+fn parse_compiled_in(
+    source: &str,
+    tixb: &[u8],
+) -> Result<comment_parser::TixDeclFile, comment_parser::TixError> {
+    match comment_parser::compiled::decode(tixb, source) {
+        Some(file) => Ok(file),
+        None => comment_parser::parse_tix_file(source),
+    }
+}
 
 // =============================================================================
 // DocIndex — documentation storage for .tix declarations and fields
@@ -196,7 +212,7 @@ impl TypeAliasRegistry {
     /// Create a registry pre-loaded with the shipped nixpkgs stubs.
     pub fn with_builtins() -> Self {
         let mut registry = Self::new();
-        match comment_parser::parse_tix_file(BUILTIN_STUBS) {
+        match parse_compiled_in(BUILTIN_STUBS, BUILTIN_STUBS_TIXB) {
             Ok(file) => registry.load_tix_file(&file),
             Err(e) => log::warn!("Failed to parse builtin stubs: {e}"),
         }
@@ -688,9 +704,14 @@ impl TypeAliasRegistry {
     /// Note: `"callpackage"` (and other module-derived contexts) are handled
     /// by `load_context_by_name` via alias lookup, not by this function.
     pub fn builtin_context_source(name: &str) -> Option<&'static str> {
+        Self::builtin_context(name).map(|(source, _)| source)
+    }
+
+    /// A compiled-in context stub and its build-time encoding.
+    fn builtin_context(name: &str) -> Option<(&'static str, &'static [u8])> {
         match name {
-            "nixos" => Some(NIXOS_CONTEXT_STUBS),
-            "home-manager" => Some(HM_CONTEXT_STUBS),
+            "nixos" => Some((NIXOS_CONTEXT_STUBS, NIXOS_CONTEXT_TIXB)),
+            "home-manager" => Some((HM_CONTEXT_STUBS, HM_CONTEXT_TIXB)),
             _ => None,
         }
     }
@@ -805,8 +826,10 @@ impl TypeAliasRegistry {
         }
 
         // Fall back to compiled-in stubs.
-        if let Some(source) = Self::builtin_context_source(name) {
-            let result = self.load_context_stubs(source);
+        if let Some((source, tixb)) = Self::builtin_context(name) {
+            let result = parse_compiled_in(source, tixb)
+                .map(|file| self.load_context_decls(&file))
+                .map_err(Into::into);
             return Some(match result {
                 Ok(args) => {
                     self.preload_module_stubs_for_context_args(&args);
@@ -1519,6 +1542,22 @@ fn parsed_ty_to_snode_inner(
 
 #[cfg(test)]
 mod tests {
+    // -- compiled-in stubs ----------------------------------------------------
+
+    /// Each compiled-in stub decodes from its build-time encoding; a key
+    /// mismatch would fall back to parsing, hundreds of ms per run.
+    #[test]
+    fn compiled_in_stubs_decode() {
+        let stubs = [
+            (BUILTIN_STUBS, BUILTIN_STUBS_TIXB),
+            (NIXOS_CONTEXT_STUBS, NIXOS_CONTEXT_TIXB),
+            (HM_CONTEXT_STUBS, HM_CONTEXT_TIXB),
+        ];
+        for (source, tixb) in stubs {
+            assert!(comment_parser::compiled::decode(tixb, source).is_some());
+        }
+    }
+
     // -- frozen context cache -------------------------------------------------
 
     /// Files checked in parallel share one build of a context type: building
