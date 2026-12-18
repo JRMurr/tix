@@ -118,6 +118,9 @@ pub const SOURCE_ROOTS_FILE: &str = "source-roots.txt";
 // TypeAliasRegistry
 // =============================================================================
 
+/// One context type's canonical form, built by the first file needing it.
+type FrozenContext = Arc<std::sync::OnceLock<lang_ty::SchemeRef>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct TypeAliasRegistry {
     /// Type alias name -> body (e.g. `Derivation` -> `{ name: string, ... }`).
@@ -151,7 +154,7 @@ pub struct TypeAliasRegistry {
     cached_context_args: HashMap<SmolStr, Arc<HashMap<SmolStr, ParsedTy>>>,
 
     /// Context arg types canonicalized for freezing; see `frozen_context`.
-    frozen_contexts: Arc<Mutex<HashMap<ParsedTy, lang_ty::SchemeRef>>>,
+    frozen_contexts: Arc<Mutex<HashMap<ParsedTy, FrozenContext>>>,
 
     /// Source locations for declarations (type aliases, modules, vals) loaded
     /// from disk-based `.tix` files. Multiple locations per name when it
@@ -608,19 +611,20 @@ impl TypeAliasRegistry {
         }
 
         let cached = self.frozen_contexts.lock().unwrap().get(ty).cloned();
-        if let Some(owned) = cached {
-            return owned;
-        }
+        let cell = match cached {
+            Some(cell) => cell,
+            None if !self.is_file_independent(ty) => return build(),
+            None => Arc::clone(
+                self.frozen_contexts
+                    .lock()
+                    .unwrap()
+                    .entry(ty.clone())
+                    .or_default(),
+            ),
+        };
 
-        // Built unlocked: a concurrent miss builds an equal copy.
-        let owned = build();
-        if self.is_file_independent(ty) {
-            self.frozen_contexts
-                .lock()
-                .unwrap()
-                .insert(ty.clone(), owned.clone());
-        }
-        owned
+        // Built outside the map's lock; concurrent misses wait for one build.
+        cell.get_or_init(build).clone()
     }
 
     /// Whether `ty` means the same in every file: through its aliases it
@@ -1515,6 +1519,40 @@ fn parsed_ty_to_snode_inner(
 
 #[cfg(test)]
 mod tests {
+    // -- frozen context cache -------------------------------------------------
+
+    /// Files checked in parallel share one build of a context type: building
+    /// a big one (the NixOS `config`) per thread multiplied `tix check`'s CPU.
+    #[test]
+    fn frozen_context_built_once_across_threads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = 8;
+        let reg = TypeAliasRegistry::default();
+        let ty = ParsedTy::Primitive(lang_ty::PrimitiveTy::Int);
+        let builds = AtomicUsize::new(0);
+        let barrier = Barrier::new(THREADS);
+
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    barrier.wait();
+                    reg.frozen_context(&ty, || {
+                        builds.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        let mut arena = lang_ty::scheme::SArena::new();
+                        let root = arena
+                            .intern(lang_ty::scheme::SNode::Primitive(lang_ty::PrimitiveTy::Int));
+                        lang_ty::Owned::new(Arc::new(arena), root).into()
+                    });
+                });
+            }
+        });
+
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+    }
+
     // -- source-roots.txt loading ---------------------------------------------
 
     /// A pre-baked stubs dir (TIX_BUILTIN_STUBS) must carry its own
