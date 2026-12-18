@@ -62,9 +62,12 @@ in
       };
       pkgs = command "gen-stubs-pkgs" { } (genStubs "pkgs");
 
-      # The compiled-in @home-manager stubs (stubs/contexts), from the locked
-      # inputs.
+      # The compiled-in @nixos and @home-manager stubs (stubs/contexts), from
+      # the locked inputs.
       context = command "gen-stubs-context" { } ''
+        cargo run --bin tix -- stubs generate nixos \
+          --nixpkgs ${inputs.nixpkgs} \
+          -o stubs/contexts/nixos.tix
         cargo run --bin tix -- stubs generate home-manager \
           --nixpkgs ${inputs.nixpkgs} --home-manager ${inputs.home-manager} \
           -o stubs/contexts/home-manager.tix
