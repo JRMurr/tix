@@ -243,6 +243,44 @@ mod frozen {
         });
     }
 
+    /// `x.a or d` demands `x <: { a?: β, ... } ∨ ¬{ ... }`. An imported
+    /// record (a context arg like NixOS `config`) stays frozen.
+    #[test]
+    fn frozen_record_into_selectable_union_stays_frozen() {
+        with_ctx(|ctx| {
+            let int = ctx.alloc_prim(lang_ty::PrimitiveTy::Int);
+
+            let sub = frozen(ctx, "{ a: int, b: c -> c }");
+            let inst = instance(ctx, sub);
+            let sup = selectable(ctx, int);
+            assert!(ctx.constrain(sub, sup).is_ok());
+            let iv = ctx.types.storage.instance(inst).vars.as_ref();
+            assert!(iv.is_none_or(|iv| iv.vars.is_empty()));
+
+            let sub = frozen(ctx, "{ a: string, b: int }");
+            let sup = selectable(ctx, int);
+            assert!(ctx.constrain(sub, sup).is_err());
+
+            let sub = frozen(ctx, "{ b: int }");
+            let sup = selectable(ctx, int);
+            assert!(ctx.constrain(sub, sup).is_ok());
+        });
+    }
+
+    /// `{ a?: field, ... } ∨ ¬{ ... }`
+    fn selectable(ctx: &mut CheckCtx<'_>, field: TyId) -> TyId {
+        let optional = [smol_str::SmolStr::from("a")].into_iter().collect();
+        let attr = ctx.alloc_concrete(Ty::AttrSet(lang_ty::AttrSetTy {
+            fields: [("a".into(), field)].into_iter().collect(),
+            dyn_ty: None,
+            open: true,
+            extras: lang_ty::Extras::new(optional, Default::default()),
+        }));
+        let any_attr = ctx.alloc_empty_open_attrset();
+        let non_attr = ctx.alloc_concrete(Ty::Neg(any_attr));
+        ctx.alloc_concrete(Ty::Union(attr, non_attr))
+    }
+
     /// A frozen import inside a set operation is materialized.
     #[test]
     fn frozen_member_is_materialized() {

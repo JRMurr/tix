@@ -305,6 +305,13 @@ impl CheckCtx<'_> {
                 let sup_attr = self.frozen_attrset(&sup);
                 self.constrain_frozen_attrset(&frozen, &sup_attr)
             }
+            // One level unfolded, e.g. into `x.a or d`'s `{ a?: β, ... } ∨ ¬{ ... }`.
+            (Ty::Frozen(frozen), _) if frozen_is_attrset(frozen) => {
+                let frozen = frozen.clone();
+                let attr = self.frozen_attrset(&frozen);
+                let record = self.alloc_concrete(Ty::AttrSet(attr));
+                self.constrain(record, sup_id)
+            }
             (Ty::Frozen(frozen), _) => {
                 let frozen = frozen.clone();
                 let materialized = self.materialize(&frozen);
