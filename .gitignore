@@ -36,3 +36,4 @@ repo-check-results/
 
 # nargs tix stubs, linked by the dev shell
 .nargs/
+__pycache__/
