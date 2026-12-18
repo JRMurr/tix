@@ -278,7 +278,7 @@ module lib {
     ## Collect each attribute named attr from a list of attribute sets. Sets
     ## that don't contain the named attribute are ignored.
     @source nixpkgs:lib/attrsets.nix:624:3
-    val catAttrs :: string -> [{ _: a, ... }] -> [a];
+    val catAttrs :: string -> [{ ... }] -> [a];
     ## Pick the outputs of packages to place in buildInputs
     @source nixpkgs:lib/attrsets.nix:2167:3
     val chooseDevOutputs :: [Derivation] -> [Derivation];
@@ -1686,7 +1686,7 @@ module lib {
   val callPackageWith :: { ... } -> (({ ... } -> a) | path) -> { ... } -> a;
   val callPackagesWith :: { ... } -> (({ ... } -> { ... }) | path) -> { ... } -> { ... };
   val cartesianProduct :: (r & { _: [a], ... }) -> [Map(r, k -> [e] -> e)];
-  val catAttrs :: string -> [{ _: a, ... }] -> [a];
+  val catAttrs :: string -> [{ ... }] -> [a];
   val checkListOfEnum :: string -> [a] -> [a] -> ((b -> b) | never);
   val chooseDevOutputs :: [Derivation] -> [Derivation];
   val cmakeBool :: string -> bool -> string;

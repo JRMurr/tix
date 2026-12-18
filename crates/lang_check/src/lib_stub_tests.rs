@@ -195,3 +195,15 @@ fn noogle_named_types_are_defined() {
         "(lib.makeScope lib.callPackageWith (self: { })) + 1",
     ));
 }
+
+/// `catAttrs` gives the selected field, not every field of the records.
+#[test]
+fn cat_attrs_selects_one_field() {
+    no_error(indoc! {r#"
+        let
+          /** type: lib :: Lib */
+          lib = import ./lib.nix;
+          names = lib.catAttrs "name" [ { name = "a"; enable = true; } ];
+        in lib.concatStringsSep ", " names
+    "#});
+}

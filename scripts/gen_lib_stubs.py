@@ -95,6 +95,9 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     ("attrsets", "filterAttrs"): "(string -> a -> bool) -> (r & { _: a, ... }) -> Partial(r)",
     (None, "mapAttrs"): "(string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b)",
     (None, "filterAttrs"): "(string -> a -> bool) -> (r & { _: a, ... }) -> Partial(r)",
+    # The selected field isn't tracked: a union of every field is too wide.
+    ("attrsets", "catAttrs"): "string -> [{ ... }] -> [a]",
+    (None, "catAttrs"): "string -> [{ ... }] -> [a]",
     # strings builtins
     ("strings", "replaceStrings"): "[string] -> [string] -> string -> string",
     # Top-level re-exports of the above
