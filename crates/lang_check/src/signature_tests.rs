@@ -134,3 +134,43 @@ fn different_exports_differ() {
         assert_ne!(signature_of(a), signature_of(b), "{a} vs {b}");
     }
 }
+
+/// Whether an `Intersection` under `ty` has an `Intersection` member.
+fn has_nested_intersection(arena: &lang_ty::SArena, ty: lang_ty::SRef) -> bool {
+    use lang_ty::{SNode, TyNode};
+
+    let mut stack = vec![ty];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(ty) = stack.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        if let SNode::Intersection(members) = &arena[ty] {
+            if members
+                .iter()
+                .any(|&m| matches!(arena[m], SNode::Intersection(_)))
+            {
+                return true;
+            }
+        }
+        arena[ty].for_each_child(&mut |child| stack.push(child));
+    }
+    false
+}
+
+/// A field required by many records is one intersection: a chain of
+/// pairwise ones makes var colour refinement take a round per link.
+#[test]
+fn merged_field_intersection_is_flat() {
+    let src = r#"self: { a = self.f 1; b = self.f "x"; c = self.f true; d = self.f null; }"#;
+    let result = CheckBuilder::from_source(
+        src,
+        Arc::new(TypeAliasRegistry::default()),
+        HashMap::default(),
+        Arc::default(),
+    )
+    .run();
+    let sig = extract_file_signature(&result).expect("signature");
+    let ty = sig.scheme.ty();
+    assert!(!has_nested_intersection(&ty.arena, ty.root), "{ty}");
+}

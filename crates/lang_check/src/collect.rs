@@ -2784,42 +2784,54 @@ fn merge_attrset_intersection(
     }
 
     // Merge all attrsets. For overlapping fields, if both have concrete types
-    // that differ, produce an Intersection for that field.
-    let mut merged_fields: lang_ty::FieldMap<SRef> = lang_ty::FieldMap::new();
+    // that differ, produce an Intersection for that field: one of all the
+    // types, as a chain of pairwise ones is as deep as there are records.
+    let mut field_parts: lang_ty::FieldMap<SmallVec<[SRef; 2]>> = lang_ty::FieldMap::new();
     // Intersection of attrsets is open only if ALL inputs are open: a closed
     // attrset asserts "exactly these fields", so intersecting with it closes
     // the result.
     let mut all_open = true;
-    let mut merged_dyn: Option<SRef> = None;
+    let mut dyn_parts: SmallVec<[SRef; 2]> = SmallVec::new();
 
     for attr in &attrsets {
         all_open = all_open && attr.open;
         // Intersect dyn_ty values: if multiple attrsets have a dyn_ty, the
         // result's dyn_ty is the intersection of all of them.
-        match (&merged_dyn, &attr.dyn_ty) {
-            (None, Some(_)) => merged_dyn.clone_from(&attr.dyn_ty),
-            (Some(existing), Some(new)) if existing != new => {
-                merged_dyn = Some(arena.intern(SNode::Intersection(vec![*existing, *new])));
+        if let Some(new) = attr.dyn_ty {
+            if dyn_parts[..] != [new] {
+                dyn_parts.push(new);
             }
-            _ => {}
         }
         for (k, v) in &attr.fields {
-            let Some(existing) = merged_fields.get_mut(k) else {
-                merged_fields.insert(k.clone(), *v);
+            let Some(parts) = field_parts.get_mut(k) else {
+                field_parts.insert(k.clone(), smallvec::smallvec![*v]);
                 continue;
             };
-            let replaced = match (&arena[*existing], vars) {
-                (SNode::TyVar(_), FieldVars::Replace) => true,
-                (&SNode::TyVar(var), FieldVars::Keep(kept)) => !kept.contains(&TyId(var)),
+            // Only a lone part can be a bare var.
+            let replaced = match (&parts[..], vars) {
+                (&[only], FieldVars::Replace) => matches!(arena[only], SNode::TyVar(_)),
+                (&[only], FieldVars::Keep(kept)) => {
+                    matches!(arena[only], SNode::TyVar(var) if !kept.contains(&TyId(var)))
+                }
                 _ => false,
             };
             if replaced {
-                *existing = *v;
-            } else if *existing != *v {
-                *existing = arena.intern(SNode::Intersection(vec![*existing, *v]));
+                parts[0] = *v;
+            } else if parts[..] != [*v] {
+                parts.push(*v);
             }
         }
     }
+
+    let mut intersect = |parts: SmallVec<[SRef; 2]>| match parts[..] {
+        [only] => only,
+        _ => arena.intern(SNode::Intersection(parts.into_vec())),
+    };
+    let merged_fields: lang_ty::FieldMap<SRef> = field_parts
+        .into_iter()
+        .map(|(name, parts)| (name, intersect(parts)))
+        .collect();
+    let merged_dyn = (!dyn_parts.is_empty()).then(|| intersect(dyn_parts));
 
     // A field is optional in the intersection only if it's optional in ALL
     // attrsets that contain it — intersection is the most restrictive.
