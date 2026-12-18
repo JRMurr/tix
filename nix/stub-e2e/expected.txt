@@ -84,6 +84,19 @@ Bindings:
 Root type:
   { config: HomeManagerConfig, lib: Lib, ... } -> { home: { sessionVariables: { CERTS: string, REL: string, UNDER: string } } }
 
+== ./home/submodules.nix
+Bindings:
+  PRIMARY :: string
+  config :: HomeManagerConfig
+  home :: { sessionVariables: { PRIMARY: string } }
+  lib :: Lib
+  primary :: bool
+  sessionVariables :: { PRIMARY: string }
+  work :: HomeManagerAccountsCalendarAccounts
+
+Root type:
+  { config: HomeManagerConfig, lib: Lib, ... } -> { home: { sessionVariables: { PRIMARY: string } } }
+
 == ./nixos/module.nix
 Bindings:
   allowedTCPPorts :: [int]

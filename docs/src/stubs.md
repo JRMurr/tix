@@ -154,7 +154,9 @@ An option's type is the type of its config value:
 
 - `types.path` is `path | string`: it accepts absolute strings too. Derivations, which it also accepts, are left out.
 - An option with `apply` has the type of `apply`'s result. `apply = toString` gives `string`; an option renamed with `mkRenamedOptionModule` keeps the new option's type. Any other `apply` gives `any`.
-- Past `--max-depth`, option types are `any`, submodules `{ ... }`. Wrappers (`nullOr`, `uniq`, `coercedTo`) don't count toward the depth.
+- Each submodule is a named record alias, named after the option path of its first use: `accounts.calendar.accounts` is `{ _: HomeManagerAccountsCalendarAccounts }`. Equal submodules share one alias; a recursive one refers to itself, and one holding the whole option set (`specialisation.<name>.configuration`) to the config type. Records stay open (`...`). Submodules without options are `{ ... }`.
+- `pkgs.formats` value types (JSON, YAML, TOML settings) are `any`.
+- `--max-depth` bounds namespace nesting under each record and type nesting in each option; past it, types are `any`. Wrappers (`nullOr`, `uniq`, `coercedTo`) don't count toward the depth.
 
 ### Generating pkgs stubs
 

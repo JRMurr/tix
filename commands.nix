@@ -63,9 +63,9 @@ in
       pkgs = command "gen-stubs-pkgs" { } (genStubs "pkgs");
 
       # The compiled-in @home-manager stubs (stubs/contexts), from the locked
-      # inputs. Shallow to keep them small.
+      # inputs.
       context = command "gen-stubs-context" { } ''
-        cargo run --bin tix -- stubs generate home-manager --max-depth 4 \
+        cargo run --bin tix -- stubs generate home-manager \
           --nixpkgs ${inputs.nixpkgs} --home-manager ${inputs.home-manager} \
           -o stubs/contexts/home-manager.tix
       '';

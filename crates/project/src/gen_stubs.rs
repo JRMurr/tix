@@ -92,14 +92,14 @@ pub struct NixPosition {
     pub column: u32,
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Debug, Deserialize, PartialEq, Clone)]
 #[serde(untagged)]
 pub enum OptionNode {
     Option(OptionLeaf),
     Namespace(NamespaceNode),
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Debug, Deserialize, PartialEq, Clone)]
 pub struct OptionLeaf {
     #[serde(rename = "_isOption")]
     pub _is_option: bool, // always true
@@ -119,7 +119,53 @@ pub struct OptionLeaf {
     pub pos: Option<NixPosition>,
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
+/// The extractor's output: the option tree plus one record per distinct
+/// submodule, which `submoduleRef` types refer to by key. Older extractor
+/// output (a bare option tree) has no submodules.
+#[derive(Debug, Deserialize, PartialEq, Default, Clone)]
+pub struct OptionTree {
+    #[serde(rename = "_tixOptions")]
+    pub options: Options,
+    #[serde(default, rename = "_tixSubmodules")]
+    pub submodules: std::collections::BTreeMap<String, SubmoduleRecord>,
+    /// Key of the option set itself, for submodules holding all of it.
+    #[serde(default, rename = "_tixRootKey")]
+    pub root_key: Option<String>,
+}
+
+pub type Options = std::collections::BTreeMap<String, OptionNode>;
+
+#[derive(Debug, Deserialize, PartialEq, Clone)]
+pub struct SubmoduleRecord {
+    /// Option path of the first use (`<name>` / `*` for attrsOf / listOf
+    /// elements); names the record's alias.
+    pub path: Vec<String>,
+    pub options: Options,
+}
+
+impl OptionTree {
+    pub fn plain(options: Options) -> Self {
+        OptionTree {
+            options,
+            ..Default::default()
+        }
+    }
+
+    fn parse(data: &[u8]) -> Result<Self, serde_json::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Either {
+            Tree(OptionTree),
+            Plain(Options),
+        }
+        Ok(match serde_json::from_slice(data)? {
+            Either::Tree(tree) => tree,
+            Either::Plain(options) => OptionTree::plain(options),
+        })
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Clone)]
 pub struct NamespaceNode {
     #[serde(rename = "_isOption")]
     pub _is_option: bool, // always false
@@ -130,7 +176,7 @@ pub struct NamespaceNode {
 
 /// Type representation extracted from NixOS option declarations.
 /// Each variant maps to a NixOS `types.*` constructor.
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Debug, Deserialize, PartialEq, Clone)]
 #[serde(tag = "type")]
 pub enum NixosTypeInfo {
     #[serde(rename = "primitive")]
@@ -151,6 +197,9 @@ pub enum NixosTypeInfo {
     Submodule {
         options: std::collections::BTreeMap<String, OptionNode>,
     },
+    /// A submodule's record, by key into [`OptionTree::submodules`].
+    #[serde(rename = "submoduleRef")]
+    SubmoduleRef { key: String },
     #[serde(rename = "function")]
     Function { result: Box<NixosTypeInfo> },
     #[serde(rename = "anything")]
@@ -197,7 +246,8 @@ fn flatten_union(members: &[NixosTypeInfo]) -> Vec<&NixosTypeInfo> {
 /// possible Nix value kind: bool, int, float, string, path, attrsOf, listOf,
 /// null. Expanding them into a tix union causes false type errors on field
 /// access (e.g. `config.services.blocky.settings.ports` fails because `path`
-/// can't have fields). Collapse them to `{ ... }` (open attrset) instead.
+/// can't have fields). Collapse them to `any` instead: their values can be
+/// any of those kinds.
 ///
 /// Heuristic: a union is freeform if its flattened leaves (>= 4) include
 /// at least one `path` primitive, one `List`, and one `AttrsOf`/`Anything`.
@@ -236,7 +286,9 @@ fn is_freeform_value_union(members: &[NixosTypeInfo]) -> bool {
 /// for genuinely complex types.
 fn is_set_like(ty: &NixosTypeInfo) -> bool {
     match ty {
-        NixosTypeInfo::Submodule { .. } | NixosTypeInfo::AttrsOf { .. } => true,
+        NixosTypeInfo::Submodule { .. }
+        | NixosTypeInfo::SubmoduleRef { .. }
+        | NixosTypeInfo::AttrsOf { .. } => true,
         NixosTypeInfo::Union { members } => {
             is_freeform_value_union(members)
                 || (!members.is_empty()
@@ -246,12 +298,19 @@ fn is_set_like(ty: &NixosTypeInfo) -> bool {
     }
 }
 
+/// Alias names of submodule records, by key.
+type AliasNames = std::collections::BTreeMap<String, String>;
+
 /// Convert a NixOS type to a .tix type expression string.
 pub fn type_to_tix(ty: &NixosTypeInfo) -> String {
-    type_to_tix_prec(ty, Prec::Arrow)
+    type_to_tix_in(ty, &AliasNames::new())
 }
 
-fn type_to_tix_prec(ty: &NixosTypeInfo, ctx: Prec) -> String {
+fn type_to_tix_in(ty: &NixosTypeInfo, names: &AliasNames) -> String {
+    type_to_tix_prec(ty, Prec::Arrow, names)
+}
+
+fn type_to_tix_prec(ty: &NixosTypeInfo, ctx: Prec, names: &AliasNames) -> String {
     match ty {
         // `types.path` holds strings too (its check accepts any absolute
         // string-like value); derivations are left out.
@@ -271,15 +330,15 @@ fn type_to_tix_prec(ty: &NixosTypeInfo, ctx: Prec) -> String {
         NixosTypeInfo::Package => "Derivation".to_string(),
 
         NixosTypeInfo::List { elem } => {
-            format!("[{}]", type_to_tix_prec(elem, Prec::Arrow))
+            format!("[{}]", type_to_tix_prec(elem, Prec::Arrow, names))
         }
 
         NixosTypeInfo::AttrsOf { elem } => {
-            format!("{{ _: {} }}", type_to_tix_prec(elem, Prec::Arrow))
+            format!("{{ _: {} }}", type_to_tix_prec(elem, Prec::Arrow, names))
         }
 
         NixosTypeInfo::NullOr { elem } => {
-            let inner = type_to_tix_prec(elem, Prec::Union);
+            let inner = type_to_tix_prec(elem, Prec::Union, names);
             let result = format!("{} | null", inner);
             if ctx > Prec::Union {
                 format!("({})", result)
@@ -290,12 +349,25 @@ fn type_to_tix_prec(ty: &NixosTypeInfo, ctx: Prec) -> String {
 
         NixosTypeInfo::Union { members } => {
             if members.is_empty() || is_freeform_value_union(members) {
-                "{ ... }".to_string()
+                "any".to_string()
             } else {
-                let parts: Vec<String> = members
-                    .iter()
-                    .map(|m| type_to_tix_prec(m, Prec::Union))
-                    .collect();
+                // `path` renders as `path | string`: split it so a `str`
+                // member doesn't repeat `string`.
+                let mut parts: Vec<String> = Vec::new();
+                for m in members {
+                    let part = type_to_tix_prec(m, Prec::Union, names);
+                    let split = match m {
+                        NixosTypeInfo::Primitive { value } if value == "path" => {
+                            part.split(" | ").map(str::to_string).collect()
+                        }
+                        _ => vec![part],
+                    };
+                    for part in split {
+                        if !parts.contains(&part) {
+                            parts.push(part);
+                        }
+                    }
+                }
                 let result = parts.join(" | ");
                 if ctx > Prec::Union {
                     format!("({})", result)
@@ -308,10 +380,18 @@ fn type_to_tix_prec(ty: &NixosTypeInfo, ctx: Prec) -> String {
         // TODO: use literal types when supported (e.g. `"enabled" | "disabled"`)
         NixosTypeInfo::Enum => "string".to_string(),
 
-        NixosTypeInfo::Submodule { options } => options_to_attrset_ty(options, 0),
+        NixosTypeInfo::Submodule { options } => {
+            options_to_attrset_ty_inner(options, 0, false, &[], names)
+        }
+
+        // An unknown key (no record) is still an attrset.
+        NixosTypeInfo::SubmoduleRef { key } => names
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| "{ ... }".to_string()),
 
         NixosTypeInfo::Function { result } => {
-            let res = type_to_tix_prec(result, Prec::Arrow);
+            let res = type_to_tix_prec(result, Prec::Arrow, names);
             let result_str = format!("{{ ... }} -> {}", res);
             if ctx > Prec::Arrow {
                 format!("({})", result_str)
@@ -338,7 +418,7 @@ pub fn options_to_attrset_ty(
     options: &std::collections::BTreeMap<String, OptionNode>,
     indent: usize,
 ) -> String {
-    options_to_attrset_ty_inner(options, indent, false, &[])
+    options_to_attrset_ty_inner(options, indent, false, &[], &AliasNames::new())
 }
 
 /// Like `options_to_attrset_ty` but with doc comment emission control and
@@ -349,7 +429,13 @@ pub fn options_to_attrset_ty_with_docs(
     full_descriptions: bool,
     source_roots: &[(String, PathBuf)],
 ) -> String {
-    options_to_attrset_ty_inner(options, indent, full_descriptions, source_roots)
+    options_to_attrset_ty_inner(
+        options,
+        indent,
+        full_descriptions,
+        source_roots,
+        &AliasNames::new(),
+    )
 }
 
 fn options_to_attrset_ty_inner(
@@ -357,6 +443,7 @@ fn options_to_attrset_ty_inner(
     indent: usize,
     emit_docs: bool,
     source_roots: &[(String, PathBuf)],
+    names: &AliasNames,
 ) -> String {
     if options.is_empty() {
         return "{ ... }".to_string();
@@ -378,11 +465,13 @@ fn options_to_attrset_ty_inner(
                 // to null, so we keep `| null` for those.
                 let ty_str = if leaf.has_default {
                     match &leaf.type_info {
-                        NixosTypeInfo::NullOr { elem } if is_set_like(elem) => type_to_tix(elem),
-                        other => type_to_tix(other),
+                        NixosTypeInfo::NullOr { elem } if is_set_like(elem) => {
+                            type_to_tix_in(elem, names)
+                        }
+                        other => type_to_tix_in(other, names),
                     }
                 } else {
-                    type_to_tix(&leaf.type_info)
+                    type_to_tix_in(&leaf.type_info, names)
                 };
                 let mut line_parts: Vec<String> = Vec::new();
 
@@ -410,8 +499,13 @@ fn options_to_attrset_ty_inner(
                 fields.push(line_parts.join("\n"));
             }
             OptionNode::Namespace(ns) => {
-                let nested =
-                    options_to_attrset_ty_inner(&ns.children, indent + 1, emit_docs, source_roots);
+                let nested = options_to_attrset_ty_inner(
+                    &ns.children,
+                    indent + 1,
+                    emit_docs,
+                    source_roots,
+                    names,
+                );
                 let mut line_parts: Vec<String> = Vec::new();
                 maybe_emit_source(ns.pos.as_ref(), source_roots, &pad, &mut line_parts);
                 line_parts.push(format!("{}{}: {}", pad, field_name, nested));
@@ -573,6 +667,61 @@ fn pascal_case(s: &str) -> String {
     out
 }
 
+/// Name each submodule record's alias after the option path of its first use,
+/// prefixed by the system (`HomeManagerAccountsCalendarAccounts`). The root
+/// key names the config type itself. Collisions get a numeric suffix, in key
+/// order.
+fn alias_names(tree: &OptionTree, kind: &StubKind) -> AliasNames {
+    let type_name = kind.type_name();
+    let prefix = type_name.strip_suffix("Config").unwrap_or(&type_name);
+    let mut taken = std::collections::BTreeSet::from([type_name.clone()]);
+    let mut names = AliasNames::new();
+
+    for (key, record) in &tree.submodules {
+        if Some(key) == tree.root_key.as_ref() {
+            names.insert(key.clone(), type_name.clone());
+            continue;
+        }
+        // Optionless submodules (freeform or empty) are all `{ ... }`.
+        if record.options.is_empty() {
+            names.insert(key.clone(), "{ ... }".to_string());
+            continue;
+        }
+        let base = format!("{prefix}{}", path_pascal_case(&record.path));
+        let name = (1..)
+            .map(|n| {
+                if n == 1 {
+                    base.clone()
+                } else {
+                    format!("{base}{n}")
+                }
+            })
+            .find(|name| !taken.contains(name))
+            .unwrap();
+        taken.insert(name.clone());
+        names.insert(key.clone(), name);
+    }
+    if let Some(root) = &tree.root_key {
+        names.insert(root.clone(), type_name);
+    }
+    names
+}
+
+/// `["accounts", "calendar", "<name>", "remote"]` → `AccountsCalendarRemote`:
+/// placeholders dropped, non-alphanumerics split words.
+fn path_pascal_case(path: &[String]) -> String {
+    path.iter()
+        .filter(|seg| *seg != "<name>" && *seg != "*")
+        .flat_map(|seg| seg.split(|c: char| !c.is_ascii_alphanumeric()))
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            let first = chars.next().unwrap().to_ascii_uppercase();
+            std::iter::once(first).chain(chars).collect::<String>()
+        })
+        .collect()
+}
+
 /// Generate a complete .tix file string from an option tree.
 ///
 /// The output includes:
@@ -588,18 +737,34 @@ pub fn generate_tix_file(
     options: &std::collections::BTreeMap<String, OptionNode>,
     kind: &StubKind,
 ) -> String {
-    generate_tix_file_with_docs(options, kind, false, &[])
+    generate_tix_file_with_docs(&OptionTree::plain(options.clone()), kind, false, &[])
 }
 
 /// Like `generate_tix_file` but with explicit doc comment control.
 pub fn generate_tix_file_with_docs(
-    options: &std::collections::BTreeMap<String, OptionNode>,
+    tree: &OptionTree,
     kind: &StubKind,
     full_descriptions: bool,
     source_roots: &[(String, PathBuf)],
 ) -> String {
-    let attrset_ty = options_to_attrset_ty_with_docs(options, 0, full_descriptions, source_roots);
     let type_name = kind.type_name();
+    let names = alias_names(tree, kind);
+    let render = |options: &Options| {
+        options_to_attrset_ty_inner(options, 0, full_descriptions, source_roots, &names)
+    };
+
+    let attrset_ty = render(&tree.options);
+    let mut records: Vec<_> = tree
+        .submodules
+        .iter()
+        .filter(|(key, record)| Some(*key) != tree.root_key.as_ref() && !record.options.is_empty())
+        .map(|(key, record)| (&names[key], record))
+        .collect();
+    records.sort_by_key(|(name, _)| *name);
+    let records: String = records
+        .into_iter()
+        .map(|(name, record)| format!("type {name} = {};\n\n", render(&record.options)))
+        .collect();
     let command = kind.command();
     let label = kind.label();
     let ctx = kind.context_key();
@@ -620,6 +785,7 @@ pub fn generate_tix_file_with_docs(
          \n\
          type {type_name} = {attrset_ty};\n\
          \n\
+         {records}\
          {context_vals}",
     )
 }
@@ -792,7 +958,7 @@ in extract {{ options = eval.options; maxDepth = {max_depth}; }}"#,
 fn invoke_nix_eval_common(
     expr: &str,
     label: &str,
-) -> Result<std::collections::BTreeMap<String, OptionNode>, Box<dyn std::error::Error>> {
+) -> Result<OptionTree, Box<dyn std::error::Error>> {
     let mut cmd = Command::new("nix");
     cmd.args(["eval", "--json", "--expr", expr]);
     cmd.arg("--impure");
@@ -805,22 +971,18 @@ fn invoke_nix_eval_common(
         return Err(format!("nix eval failed:\n{}", stderr).into());
     }
 
-    let tree: std::collections::BTreeMap<String, OptionNode> =
-        serde_json::from_slice(&output.stdout)?;
-    Ok(tree)
+    Ok(OptionTree::parse(&output.stdout)?)
 }
 
 /// Invoke `nix eval --json` for Home Manager and parse the result.
 pub fn invoke_hm_nix_eval(
     opts: &HomeManagerOptions,
-) -> Result<std::collections::BTreeMap<String, OptionNode>, Box<dyn std::error::Error>> {
+) -> Result<OptionTree, Box<dyn std::error::Error>> {
     invoke_nix_eval_common(&build_hm_nix_expr(opts), "Home Manager")
 }
 
 /// Invoke `nix eval --json` for NixOS and parse the result.
-pub fn invoke_nix_eval(
-    opts: &NixosOptions,
-) -> Result<std::collections::BTreeMap<String, OptionNode>, Box<dyn std::error::Error>> {
+pub fn invoke_nix_eval(opts: &NixosOptions) -> Result<OptionTree, Box<dyn std::error::Error>> {
     invoke_nix_eval_common(&build_nix_expr(opts), "NixOS")
 }
 
@@ -829,12 +991,10 @@ pub fn invoke_nix_eval(
 // =============================================================================
 
 /// Read a pre-computed option tree JSON file.
-fn read_json_file(
-    path: &std::path::Path,
-) -> Result<std::collections::BTreeMap<String, OptionNode>, Box<dyn std::error::Error>> {
+fn read_json_file(path: &std::path::Path) -> Result<OptionTree, Box<dyn std::error::Error>> {
     let data =
         std::fs::read(path).map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
-    let tree = serde_json::from_slice(&data)
+    let tree = OptionTree::parse(&data)
         .map_err(|e| format!("failed to parse JSON from {}: {}", path.display(), e))?;
     Ok(tree)
 }
@@ -907,9 +1067,7 @@ pub struct ModuleOptions {
 
 /// Wrap the user's options expression in the generic `extract-options.nix`
 /// helper, then run `nix eval --json` and return the parsed tree.
-fn invoke_module_nix_eval(
-    opts: &ModuleOptions,
-) -> Result<std::collections::BTreeMap<String, OptionNode>, Box<dyn std::error::Error>> {
+fn invoke_module_nix_eval(opts: &ModuleOptions) -> Result<OptionTree, Box<dyn std::error::Error>> {
     let options_expr = opts
         .options_expr
         .as_deref()
@@ -1571,7 +1729,7 @@ mod tests {
     fn custom_stub_kind_generates_valid_tix_file() {
         let tree = simple_options_tree();
         let kind = StubKind::custom("flake-parts", vec!["config".into(), "inputs".into()]);
-        let content = generate_tix_file_with_docs(&tree, &kind, false, &[]);
+        let content = generate_tix_file_with_docs(&OptionTree::plain(tree), &kind, false, &[]);
         // Must parse as a valid .tix file.
         comment_parser::parse_tix_file(&content)
             .unwrap_or_else(|e| panic!("generated .tix failed to parse:\n{content}\n\nError: {e}"));
@@ -1751,6 +1909,21 @@ mod tests {
     }
 
     #[test]
+    fn tix_union_with_path_and_string_dedups() {
+        let ty = NixosTypeInfo::Union {
+            members: vec![
+                NixosTypeInfo::Primitive {
+                    value: "string".into(),
+                },
+                NixosTypeInfo::Primitive {
+                    value: "path".into(),
+                },
+            ],
+        };
+        assert_eq!(type_to_tix(&ty), "string | path");
+    }
+
+    #[test]
     fn tix_path_parenthesized_in_nullor() {
         let path = || {
             Box::new(NixosTypeInfo::Primitive {
@@ -1925,7 +2098,7 @@ mod tests {
                 },
             ],
         };
-        assert_eq!(type_to_tix(&ty), "{ ... }");
+        assert_eq!(type_to_tix(&ty), "any");
     }
 
     /// A normal union like `string | int` should NOT be collapsed.
@@ -2555,16 +2728,16 @@ mod tests {
             hostname: None,
         };
         let tree = invoke_nix_eval(&opts).expect("nix eval should succeed");
-        assert!(!tree.is_empty(), "option tree should not be empty");
+        assert!(!tree.options.is_empty(), "option tree should not be empty");
 
         // The tree should contain common top-level namespaces.
         assert!(
-            tree.contains_key("services") || tree.contains_key("networking"),
+            tree.options.contains_key("services") || tree.options.contains_key("networking"),
             "expected common NixOS option namespaces"
         );
 
         // Generate .tix and verify it parses.
-        let tix_content = generate_tix_file(&tree, &StubKind::Nixos);
+        let tix_content = generate_tix_file_with_docs(&tree, &StubKind::Nixos, false, &[]);
         comment_parser::parse_tix_file(&tix_content).unwrap_or_else(|e| {
             // Write to a temp file for debugging.
             let tmp = std::env::temp_dir().join("tix-nixos-stubs-debug.tix");
@@ -2575,6 +2748,43 @@ mod tests {
                 e
             );
         });
+    }
+
+    /// A submodule holding the whole option set (`specialisation.<name>
+    /// .configuration`) refers to the config type; others get aliases.
+    #[test]
+    fn submodule_refs_render_as_aliases() {
+        let json = r#"{
+          "_tixRootKey": "root",
+          "_tixOptions": {
+            "specialisation": { "_isOption": true, "typeInfo": { "type": "attrsOf",
+              "elem": { "type": "submoduleRef", "key": "spec" } } }
+          },
+          "_tixSubmodules": {
+            "spec": { "path": ["specialisation", "<name>"], "options": {
+              "configuration": { "_isOption": true, "typeInfo": { "type": "submoduleRef", "key": "root" } }
+            } },
+            "root": { "path": ["specialisation", "<name>", "configuration"], "options": {} }
+          }
+        }"#;
+        let tree = OptionTree::parse(json.as_bytes()).unwrap();
+        let content = generate_tix_file_with_docs(&tree, &StubKind::HomeManager, false, &[]);
+
+        assert!(
+            content.contains("specialisation: { _: HomeManagerSpecialisation },"),
+            "{content}"
+        );
+        assert!(
+            content.contains(
+                "type HomeManagerSpecialisation = {\n  configuration: HomeManagerConfig,"
+            ),
+            "{content}"
+        );
+        assert!(
+            !content.contains("type HomeManagerSpecialisationConfiguration"),
+            "{content}"
+        );
+        comment_parser::parse_tix_file(&content).unwrap();
     }
 
     #[test]
@@ -2674,16 +2884,16 @@ mod tests {
             username: None,
         };
         let tree = invoke_hm_nix_eval(&opts).expect("nix eval should succeed");
-        assert!(!tree.is_empty(), "option tree should not be empty");
+        assert!(!tree.options.is_empty(), "option tree should not be empty");
 
         // HM option tree should contain common top-level namespaces.
         assert!(
-            tree.contains_key("home") || tree.contains_key("programs"),
+            tree.options.contains_key("home") || tree.options.contains_key("programs"),
             "expected common Home Manager option namespaces, got: {:?}",
-            tree.keys().collect::<Vec<_>>()
+            tree.options.keys().collect::<Vec<_>>()
         );
 
-        let tix_content = generate_tix_file(&tree, &StubKind::HomeManager);
+        let tix_content = generate_tix_file_with_docs(&tree, &StubKind::HomeManager, false, &[]);
         comment_parser::parse_tix_file(&tix_content).unwrap_or_else(|e| {
             let tmp = std::env::temp_dir().join("tix-hm-stubs-debug.tix");
             let _ = std::fs::write(&tmp, &tix_content);
@@ -2790,7 +3000,8 @@ mod tests {
             }),
         );
 
-        let tix_content = generate_tix_file_with_docs(&tree, &StubKind::Nixos, true, &[]);
+        let tix_content =
+            generate_tix_file_with_docs(&OptionTree::plain(tree), &StubKind::Nixos, true, &[]);
 
         // The doc comment should appear before the `enable` field.
         assert!(
@@ -2837,7 +3048,8 @@ mod tests {
             }),
         );
 
-        let tix_content = generate_tix_file_with_docs(&tree, &StubKind::Nixos, true, &[]);
+        let tix_content =
+            generate_tix_file_with_docs(&OptionTree::plain(tree), &StubKind::Nixos, true, &[]);
 
         // Parse the generated file.
         let file = comment_parser::parse_tix_file(&tix_content).unwrap_or_else(|e| {

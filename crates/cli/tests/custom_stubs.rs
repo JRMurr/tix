@@ -229,7 +229,7 @@ fn generate_stub(options_body: &str, max_depth: u32) -> String {
     .unwrap();
 
     let options_expr = format!(
-        "let lib = (import {nixpkgs} {{}}).lib; in (lib.evalModules {{ modules = [ {module} ]; }}).options",
+        "let lib = (import {nixpkgs} {{}}).lib; in (lib.evalModules {{ modules = [ {module} {{ _module.check = false; }} ]; }}).options",
         nixpkgs = nixpkgs_src().display(),
         module = module.display(),
     );
@@ -263,7 +263,10 @@ fn generated_option_types_follow_config_values() {
             options.home2 = mkOption { type = types.nullOr types.path; apply = p: toString p; };
             options.flags = mkOption { type = types.listOf types.str; apply = lib.concatStringsSep " "; };
             options.port = mkOption { type = types.int; };
-            imports = [ (lib.mkRenamedOptionModule [ "oldPort" ] [ "port" ]) ];
+            imports = [
+              (lib.mkRenamedOptionModule [ "oldPort" ] [ "port" ])
+              (lib.mkRenamedOptionModule [ "gone" ] [ "nowhere" ])
+            ];
         "#},
         8,
     );
@@ -274,30 +277,59 @@ fn generated_option_types_follow_config_values() {
         "home2: string,",
         "flags: any,",
         "oldPort: int,",
+        "gone: any,",
     ] {
         assert!(stub.contains(field), "stub missing `{field}`:\n{stub}");
     }
 }
 
 /// Wrappers such as `nullOr` add no depth: at the depth limit they keep
-/// their inner type. A submodule there is still an attrset.
+/// their inner type.
 #[test]
 fn generated_option_types_unwrap_at_depth_limit() {
     let stub = generate_stub(
         indoc! {r#"
             options.pkg = mkOption { type = types.nullOr types.package; };
             options.name = mkOption { type = types.uniq (types.nullOr types.str); };
+        "#},
+        1,
+    );
+
+    for field in ["pkg: Derivation | null,", "name: string | null,"] {
+        assert!(stub.contains(field), "stub missing `{field}`:\n{stub}");
+    }
+}
+
+/// Each submodule is a named record (named after its first use), whatever
+/// the depth limit; equal submodules share it and a recursive one refers to
+/// itself.
+#[test]
+fn generated_submodules_are_aliases() {
+    let stub = generate_stub(
+        indoc! {r#"
             options.users = mkOption {
               type = types.attrsOf (types.submodule { options.uid = mkOption { type = types.int; }; });
             };
+            options.admins = mkOption {
+              type = types.listOf (types.submodule { options.uid = mkOption { type = types.int; }; });
+            };
+            options.free = mkOption { type = types.submodule { freeformType = types.attrs; }; };
+            options.tree = mkOption {
+              type = let node = types.submodule {
+                options.children = mkOption { type = types.listOf node; };
+              }; in types.nullOr node;
+            };
         "#},
-        2,
+        1,
     );
 
     for field in [
-        "pkg: Derivation | null,",
-        "name: string | null,",
-        "users: { _: { ... } },",
+        "users: { _: DummyAdmins },",
+        "admins: [DummyAdmins],",
+        "tree: DummyTree | null,",
+        "free: { ... },",
+        "type DummyAdmins = {\n  uid: int,\n  ...\n};",
+        "type DummyTree = {\n  children: [DummyTree],\n  ...\n};",
     ] {
         assert!(stub.contains(field), "stub missing `{field}`:\n{stub}");
     }

@@ -22,18 +22,24 @@ let
   # Some types wrap inner types (listOf, attrsOf, nullOr, etc.) that we recurse
   # into. Unknown types fall through to `{ type = "anything"; }`.
   #
-  # `functor.name` is tried first: it survives renames such as
-  # `strMatching "..." // { name = "kernelParam"; }` and names the base of
-  # `addCheck`-derived types (`ints.u16` is an `int`).
+  # When `name` isn't recognized, `functor.name` is tried: it survives renames
+  # such as `strMatching "..." // { name = "kernelParam"; }` and names the base
+  # of `addCheck`-derived types (`ints.u16` is an `int`). Reading a functor
+  # can fail uncatchably, so types known to have a broken one skip it.
 
-  extractType = depth: optType:
+  brokenFunctors = [
+    "matrixOf" # nixos/modules/services/misc/autorandr.nix: lib.types.elemTypeFunctor doesn't exist
+  ];
+
+  extractType = depth: path: optType:
     let
-      byFunctor = extractNamed depth (optType.functor.name or "") optType;
+      name = optType.name or "";
+      byName = extractNamed depth path name optType;
     in
-    if byFunctor.type != "anything" then byFunctor
-    else extractNamed depth (optType.name or "") optType;
+    if byName.type != "anything" || builtins.elem name brokenFunctors then byName
+    else extractNamed depth path (optType.functor.name or "") optType;
 
-  extractNamed = depth: name: optType:
+  extractNamed = depth: path: name: optType:
     # --- Primitive types (extracted regardless of depth) ---
     if name == "str" || name == "separatedString" || name == "lines"
             || name == "commas" || name == "envVar" || name == "nonEmptyStr"
@@ -71,53 +77,47 @@ let
     # nullOr: the inner type decides whether to strip `| null` (e.g.
     # `nullOr path` vs `nullOr (attrsOf ...)`).
     else if name == "nullOr" then
-      let inner = builtins.tryEval (extractType depth optType.nestedTypes.elemType);
+      let inner = builtins.tryEval (extractType depth path optType.nestedTypes.elemType);
       in { type = "nullOr"; elem = if inner.success then inner.value else { type = "anything"; }; }
 
     else if name == "uniq" || name == "unique" then
-      let inner = builtins.tryEval (extractType depth optType.nestedTypes.elemType);
+      let inner = builtins.tryEval (extractType depth path optType.nestedTypes.elemType);
       in if inner.success then inner.value else { type = "anything"; }
 
     else if name == "coercedTo" then
       # coercedTo wraps a final type — extract it
-      let inner = builtins.tryEval (extractType depth optType.nestedTypes.finalType);
+      let inner = builtins.tryEval (extractType depth path optType.nestedTypes.finalType);
       in if inner.success then inner.value else { type = "anything"; }
 
+    # A submodule becomes a reference to its own record (see Submodules
+    # below), so it needs no depth.
+    else if name == "submodule" then
+      let subOpts = builtins.tryEval (optType.getSubOptions [ ]);
+      in if subOpts.success then submoduleRef path subOpts.value else { type = "anything"; }
+
     # --- Depth limit for compound types ---
-    # A submodule's value is an attrset even when its options aren't walked.
-    else if depth <= 0 && name == "submodule" then { type = "submodule"; options = { }; }
     else if depth <= 0 then { type = "anything"; }
 
     # --- Compound types ---
     else if name == "listOf" then
-      let inner = builtins.tryEval (extractType (depth - 1) optType.nestedTypes.elemType);
+      let inner = builtins.tryEval (extractType (depth - 1) (path ++ [ "*" ]) optType.nestedTypes.elemType);
       in { type = "list"; elem = if inner.success then inner.value else { type = "anything"; }; }
 
     else if name == "attrsOf" || name == "lazyAttrsOf" then
-      let inner = builtins.tryEval (extractType (depth - 1) optType.nestedTypes.elemType);
+      let inner = builtins.tryEval (extractType (depth - 1) (path ++ [ "<name>" ]) optType.nestedTypes.elemType);
       in { type = "attrsOf"; elem = if inner.success then inner.value else { type = "anything"; }; }
 
     else if name == "either" || name == "oneOf" then
       let
-        left = builtins.tryEval (extractType (depth - 1) optType.nestedTypes.left);
-        right = builtins.tryEval (extractType (depth - 1) optType.nestedTypes.right);
+        left = builtins.tryEval (extractType (depth - 1) path optType.nestedTypes.left);
+        right = builtins.tryEval (extractType (depth - 1) path optType.nestedTypes.right);
       in { type = "union"; members = builtins.filter (x: x != null) [
         (if left.success then left.value else null)
         (if right.success then right.value else null)
       ]; }
 
-    else if name == "submodule" then
-      let
-        # Submodule options are accessible via the `getSubOptions []` call.
-        subOpts = builtins.tryEval (optType.getSubOptions []);
-      in
-      if subOpts.success then
-        { type = "submodule"; options = walkOptions (depth - 1) subOpts.value; }
-      else
-        { type = "anything"; }
-
     else if name == "functionTo" then
-      let inner = builtins.tryEval (extractType (depth - 1) optType.nestedTypes.elemType);
+      let inner = builtins.tryEval (extractType (depth - 1) path optType.nestedTypes.elemType);
       in { type = "function"; result = if inner.success then inner.value else { type = "anything"; }; }
 
     # --- Fallback ---
@@ -157,12 +157,17 @@ let
     in builtins.match toStringApply src != null
       || (lambda != null && builtins.elemAt lambda 0 == builtins.elemAt lambda 2);
 
-  appliedType = depth: v:
+  appliedType = depth: path: v:
     let src = applySource v;
     in
     if isToStringApply src then { type = "primitive"; value = "string"; }
-    else if builtins.match renameApply src != null then extractType depth v.type
+    # A rename whose target is missing declares `submodule { }`.
+    else if builtins.match renameApply src != null && !isEmptySubmodule v.type then extractType depth path v.type
     else { type = "anything"; };
+
+  isEmptySubmodule = t:
+    (t.name or "") == "submodule"
+    && (builtins.tryEval (ownNames (t.getSubOptions [ ]) == [ ])).value or false;
 
   hasApply = v: (builtins.tryEval (v ? apply && v.apply != null)).value or false;
 
@@ -178,7 +183,7 @@ let
     let tried = builtins.tryEval (v._type or "");
     in tried.success && tried.value == "option";
 
-  walkOptions = depth: opts:
+  walkOptions = depth: path: opts:
     if depth <= 0 then {}
     else
       let
@@ -202,7 +207,8 @@ let
           if isOption v then
             let
               typeInfo = builtins.tryEval (
-                if hasApply v then appliedType (depth - 1) v else extractType (depth - 1) v.type
+                if hasApply v then appliedType maxDepth (path ++ [ name ]) v
+                else extractType maxDepth (path ++ [ name ]) v.type
               );
               # Extract the option description. Handles three cases:
               #   1. Plain string: `description = "some text";`
@@ -252,11 +258,72 @@ let
               inherit name;
               value = {
                 _isOption = false;
-                children = walkOptions (depth - 1) v;
+                children = walkOptions (depth - 1) (path ++ [ name ]) v;
               } // (if attrPos != null then { pos = attrPos; } else {});
             }]
           else []
       ) safeNames);
 
+  # ============================================================================
+  # Submodules
+  # ============================================================================
+  #
+  # Each distinct submodule is walked once, as its own record; options of a
+  # submodule type hold a `submoduleRef` to it. Submodules are identified by
+  # their options' names, declaring files and type descriptions, so a
+  # recursive submodule (or one holding the whole option set, like
+  # `specialisation.<name>.configuration`) refers back instead of repeating.
+
+  ownNames = opts: builtins.filter (n: n != "_module" && n != "_freeformOptions") (builtins.attrNames opts);
+
+  keyEntry = opts: name:
+    let
+      v = opts.${name};
+      info = builtins.tryEval (
+        if isOption v
+        then builtins.concatStringsSep ";" (map toString (v.declarations or [ ])) + ":" + (v.type.description or "")
+        else "ns"
+      );
+    in
+    name + "@" + (if info.success then info.value else "?");
+
+  keyOf = opts: builtins.hashString "sha256" (builtins.concatStringsSep "," (map (keyEntry opts) (ownNames opts)));
+
+  # `_sub` carries what the closure walks; `strip` drops it from the JSON.
+  submoduleRef = path: opts: {
+    type = "submoduleRef";
+    key = keyOf opts;
+    _sub = { inherit path opts; };
+  };
+
+  refsIn = node:
+    if builtins.isList node then builtins.concatMap refsIn node
+    else if !builtins.isAttrs node then [ ]
+    else if node ? _sub then [ node ]
+    else builtins.concatMap refsIn (builtins.attrValues node);
+
+  strip = node:
+    if builtins.isList node then map strip node
+    else if !builtins.isAttrs node then node
+    else builtins.mapAttrs (_: strip) (builtins.removeAttrs node [ "_sub" ]);
+
+  rootKey = keyOf options;
+
+  records = builtins.genericClosure {
+    startSet = [ { key = rootKey; path = [ ]; tree = walkOptions maxDepth [ ] options; } ];
+    operator = item: map (ref: {
+      inherit (ref) key;
+      inherit (ref._sub) path;
+      tree = walkOptions maxDepth ref._sub.path ref._sub.opts;
+    }) (refsIn item.tree);
+  };
+
 in
-  walkOptions maxDepth options
+{
+  _tixRootKey = rootKey;
+  _tixOptions = strip (builtins.head records).tree;
+  _tixSubmodules = builtins.listToAttrs (map (item: {
+    name = item.key;
+    value = { inherit (item) path; options = strip item.tree; };
+  }) (builtins.tail records));
+}
