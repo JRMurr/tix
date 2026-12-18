@@ -148,6 +148,14 @@ tix stubs generate nixos --nixpkgs /path/to/nixpkgs -o nixos.tix
 | `--max-depth N` | Maximum recursion depth for option tree walking (default: 8) |
 | `--descriptions` | Include option descriptions as doc comments |
 
+### How option types map
+
+An option's type is the type of its config value:
+
+- `types.path` is `path | string`: it accepts absolute strings too. Derivations, which it also accepts, are left out.
+- An option with `apply` has the type of `apply`'s result. `apply = toString` gives `string`; an option renamed with `mkRenamedOptionModule` keeps the new option's type. Any other `apply` gives `any`.
+- Past `--max-depth`, option types are `any`, submodules `{ ... }`. Wrappers (`nullOr`, `uniq`, `coercedTo`) don't count toward the depth.
+
 ### Generating pkgs stubs
 
 For `callPackage`-style files, you can auto-generate `val` declarations for all of nixpkgs:

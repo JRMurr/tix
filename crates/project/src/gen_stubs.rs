@@ -253,6 +253,17 @@ pub fn type_to_tix(ty: &NixosTypeInfo) -> String {
 
 fn type_to_tix_prec(ty: &NixosTypeInfo, ctx: Prec) -> String {
     match ty {
+        // `types.path` holds strings too (its check accepts any absolute
+        // string-like value); derivations are left out.
+        NixosTypeInfo::Primitive { value } if value == "path" => {
+            let result = "path | string".to_string();
+            if ctx > Prec::Union {
+                format!("({})", result)
+            } else {
+                result
+            }
+        }
+
         NixosTypeInfo::Primitive { value } => value.clone(),
 
         // Packages are derivations — the Derivation type alias is always
@@ -748,15 +759,14 @@ fn build_hm_nix_expr(opts: &HomeManagerOptions) -> String {
     };
 
     // Home Manager extends lib with `lib.hm.*` helpers that many modules
-    // reference. We import HM's lib overlay and apply it before loading
-    // the module list.
+    // reference; its own extension makes HM's lib see the extended lib.
+    // Same evaluation as nix/generate-stubs-runtime.nix.
     format!(
         r#"let
   extract = {extractor};
   pkgs = {nixpkgs};
   hmSrc = {hm_source};
-  hmLib = import (hmSrc + "/modules/lib") {{ lib = pkgs.lib; }};
-  extendedLib = pkgs.lib.extend (self: super: {{ hm = hmLib; }});
+  extendedLib = import (hmSrc + "/modules/lib/stdlib-extended.nix") pkgs.lib;
   hmModuleList = import (hmSrc + "/modules/modules.nix") {{
     inherit pkgs;
     lib = extendedLib;
@@ -766,7 +776,8 @@ fn build_hm_nix_expr(opts: &HomeManagerOptions) -> String {
     modules = hmModuleList ++ [{{
       _module.check = false;
       _module.args = {{
-        inherit pkgs;
+        # Override HM's own `pkgs` (misc/nixpkgs.nix), which forces `home.stateVersion`.
+        pkgs = extendedLib.mkForce pkgs;
         osConfig = {{}};
       }};
     }}];
@@ -1735,7 +1746,24 @@ mod tests {
             type_to_tix(&NixosTypeInfo::Primitive {
                 value: "path".into()
             }),
-            "path"
+            "path | string"
+        );
+    }
+
+    #[test]
+    fn tix_path_parenthesized_in_nullor() {
+        let path = || {
+            Box::new(NixosTypeInfo::Primitive {
+                value: "path".into(),
+            })
+        };
+        assert_eq!(
+            type_to_tix(&NixosTypeInfo::NullOr { elem: path() }),
+            "path | string | null"
+        );
+        assert_eq!(
+            type_to_tix(&NixosTypeInfo::List { elem: path() }),
+            "[path | string]"
         );
     }
 
@@ -1932,7 +1960,7 @@ mod tests {
                 },
             ],
         };
-        assert_eq!(type_to_tix(&ty), "path | { _: string }");
+        assert_eq!(type_to_tix(&ty), "path | string | { _: string }");
     }
 
     #[test]

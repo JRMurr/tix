@@ -67,7 +67,25 @@ let
     else if name == "anything" || name == "raw" || name == "unspecified" then
       { type = "anything"; }
 
+    # --- Wrapper types (same depth: they add no nesting) ---
+    # nullOr: the inner type decides whether to strip `| null` (e.g.
+    # `nullOr path` vs `nullOr (attrsOf ...)`).
+    else if name == "nullOr" then
+      let inner = builtins.tryEval (extractType depth optType.nestedTypes.elemType);
+      in { type = "nullOr"; elem = if inner.success then inner.value else { type = "anything"; }; }
+
+    else if name == "uniq" || name == "unique" then
+      let inner = builtins.tryEval (extractType depth optType.nestedTypes.elemType);
+      in if inner.success then inner.value else { type = "anything"; }
+
+    else if name == "coercedTo" then
+      # coercedTo wraps a final type — extract it
+      let inner = builtins.tryEval (extractType depth optType.nestedTypes.finalType);
+      in if inner.success then inner.value else { type = "anything"; }
+
     # --- Depth limit for compound types ---
+    # A submodule's value is an attrset even when its options aren't walked.
+    else if depth <= 0 && name == "submodule" then { type = "submodule"; options = { }; }
     else if depth <= 0 then { type = "anything"; }
 
     # --- Compound types ---
@@ -78,13 +96,6 @@ let
     else if name == "attrsOf" || name == "lazyAttrsOf" then
       let inner = builtins.tryEval (extractType (depth - 1) optType.nestedTypes.elemType);
       in { type = "attrsOf"; elem = if inner.success then inner.value else { type = "anything"; }; }
-
-    # nullOr is a thin wrapper — don't decrease depth so the inner type
-    # gets accurate extraction. This matters for deciding whether to
-    # strip `| null` (e.g. `nullOr path` vs `nullOr (attrsOf ...)`).
-    else if name == "nullOr" then
-      let inner = builtins.tryEval (extractType depth optType.nestedTypes.elemType);
-      in { type = "nullOr"; elem = if inner.success then inner.value else { type = "anything"; }; }
 
     else if name == "either" || name == "oneOf" then
       let
@@ -109,20 +120,51 @@ let
       let inner = builtins.tryEval (extractType (depth - 1) optType.nestedTypes.elemType);
       in { type = "function"; result = if inner.success then inner.value else { type = "anything"; }; }
 
-    # --- Wrapper types (unwrap to inner type) ---
-    else if name == "uniq" || name == "unique" then
-      let inner = builtins.tryEval (extractType depth optType.nestedTypes.elemType);
-      in if inner.success then inner.value else { type = "anything"; }
-
-    else if name == "coercedTo" then
-      # coercedTo wraps a final type — extract it
-      let inner = builtins.tryEval (extractType depth optType.nestedTypes.finalType);
-      in if inner.success then inner.value else { type = "anything"; }
-
     # --- Fallback ---
     else
       { type = "anything"; };
 
+
+  # ============================================================================
+  # `apply`
+  # ============================================================================
+  #
+  # `apply` maps the merged value to the config value, so the declared type
+  # no longer describes it. Functions can't be compared (or safely called), so
+  # known applies are recognized from the source text at the binding:
+  #   - `toString` (`apply = toString;`, `apply = x: toString x;`): string;
+  #   - lib.mkRenamedOptionModule's `apply = x: use (toOf config);`: the
+  #     renamed option's value, whose type the alias declares.
+  # Any other `apply` gives anything.
+
+  ident = "([A-Za-z_][A-Za-z0-9_'-]*)";
+  toStringApply = "apply = (builtins[.])?toString;.*";
+  toStringLambda = "apply = ${ident}: (builtins[.])?toString [(]?${ident}[)]?;.*";
+  renameApply = "apply = x: use [(]toOf config[)];.*";
+
+  # The source text from the `apply` binding to the end of its line; "" when
+  # it isn't in a file (e.g. `--expr`).
+  applySource = v:
+    let
+      pos = builtins.unsafeGetAttrPos "apply" v;
+      inFile = pos != null && builtins.substring 0 1 pos.file == "/" && builtins.pathExists pos.file;
+      lines = builtins.filter builtins.isString (builtins.split "\n" (builtins.readFile pos.file));
+    in
+    if inFile then builtins.substring (pos.column - 1) (-1) (builtins.elemAt lines (pos.line - 1)) else "";
+
+  isToStringApply = src:
+    let lambda = builtins.match toStringLambda src;
+    in builtins.match toStringApply src != null
+      || (lambda != null && builtins.elemAt lambda 0 == builtins.elemAt lambda 2);
+
+  appliedType = depth: v:
+    let src = applySource v;
+    in
+    if isToStringApply src then { type = "primitive"; value = "string"; }
+    else if builtins.match renameApply src != null then extractType depth v.type
+    else { type = "anything"; };
+
+  hasApply = v: (builtins.tryEval (v ? apply && v.apply != null)).value or false;
 
   # ============================================================================
   # Option Tree Walking
@@ -159,7 +201,9 @@ let
           in
           if isOption v then
             let
-              typeInfo = builtins.tryEval (extractType (depth - 1) v.type);
+              typeInfo = builtins.tryEval (
+                if hasApply v then appliedType (depth - 1) v else extractType (depth - 1) v.type
+              );
               # Extract the option description. Handles three cases:
               #   1. Plain string: `description = "some text";`
               #   2. mdDoc attrset: `description = lib.mdDoc "some text";` → `{ _type = "mdDoc"; text = "..."; }`

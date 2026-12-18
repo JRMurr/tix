@@ -68,6 +68,22 @@ Bindings:
 Root type:
   { config: HomeManagerConfig, lib: Lib, ... } -> { home: { sessionVariables: { GIT: string } } }
 
+== ./home/path-options.nix
+Bindings:
+  CERTS :: string
+  REL :: string
+  UNDER :: string
+  certs :: null | string | path
+  config :: HomeManagerConfig
+  home :: { sessionVariables: { CERTS: string, REL: string, UNDER: string } }
+  lib :: Lib
+  relConfig :: string
+  sessionVariables :: { CERTS: string, REL: string, UNDER: string }
+  underHome :: bool
+
+Root type:
+  { config: HomeManagerConfig, lib: Lib, ... } -> { home: { sessionVariables: { CERTS: string, REL: string, UNDER: string } } }
+
 == ./nixos/module.nix
 Bindings:
   allowedTCPPorts :: [int]
