@@ -444,7 +444,7 @@ in fib 10
 
 ## Builtins
 
-Tix knows the types of ~75 Nix builtins, declared in [`builtins.tix`](https://github.com/JRMurr/tix/blob/main/crates/lang_check/src/builtins.tix). Every use, including through `with builtins;`, gets its own instance. Some examples:
+Tix knows the types of ~70 Nix builtins, declared in [`builtins.tix`](https://github.com/JRMurr/tix/blob/main/crates/lang_check/src/builtins.tix). Every use, including through `with builtins;`, gets its own instance. Some examples:
 
 ```
 builtins.map       :: (a -> b) -> [a] -> [b]

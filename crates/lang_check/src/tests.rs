@@ -12903,6 +12903,42 @@ fn builtin_map_attrs_keeps_fields() {
 }
 
 #[test]
+fn builtin_attr_values_unions_fields() {
+    let ty = get_inferred_root(r#"builtins.attrValues { a = 1; b = "s"; }"#);
+    assert_eq!(ty.normalize_vars().to_string(), "[int | string]");
+}
+
+#[test]
+fn builtin_attr_values_keeps_element_type() {
+    let ty = get_inferred_root("accts: map (a: a.name) (builtins.attrValues accts)");
+    assert_eq!(
+        ty.normalize_vars().to_string(),
+        "{ _: { name: a, ... }, ... } -> [a]"
+    );
+}
+
+#[test]
+fn builtin_path_names() {
+    let ty = get_inferred_root(r#"{ b = baseNameOf "/a/b"; d = dirOf ./a/b; }"#);
+    assert_eq!(ty.normalize_vars().to_string(), "{ b: string, d: path }");
+}
+
+#[test]
+fn builtin_cat_and_zip_attrs() {
+    let ty = get_inferred_root(
+        r#"{
+          c = builtins.catAttrs "a" [ { a = 1; b = "s"; } ];
+          z = builtins.zipAttrsWith (name: vs: builtins.length vs) [ { a = 1; } ];
+          h = builtins.hashString "sha256" "x";
+        }"#,
+    );
+    assert_eq!(
+        ty.normalize_vars().to_string(),
+        "{ c: [a], h: string, z: { _: int, ... } }"
+    );
+}
+
+#[test]
 fn builtin_map_attrs_rejects_unknown_field() {
     let (_, result) = check_str("(builtins.mapAttrs (n: v: v) { a = 1; }).b");
     result.expect_err("mapAttrs keeps exactly the input's fields");

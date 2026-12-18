@@ -44,12 +44,17 @@ val match :: string -> string -> a;
 val replaceStrings :: [string] -> [string] -> string -> string;
 val concatStringsSep :: string -> [string] -> string;
 val compareVersions :: string -> string -> int;
+val hashString :: string -> string -> string;
 val parseDrvName :: string -> { name: string, version: string };
 val unsafeDiscardStringContext :: string -> string;
 val appendContext :: string -> { ... } -> string;
 
 # Attribute sets
 val attrNames :: (r & { ... }) -> [Keys(r)];
+val attrValues :: { _: a, ... } -> [a];
+# The selected field isn't tracked (a union of all fields would be too wide).
+val catAttrs :: string -> [{ ... }] -> [a];
+val zipAttrsWith :: (string -> [a] -> b) -> [{ _: a, ... }] -> { _: b, ... };
 val hasAttr :: string -> { ... } -> bool;
 val getAttr :: string -> { _: a, ... } -> a;
 val removeAttrs :: { ... } -> [string] -> { ... };
@@ -62,6 +67,8 @@ val toJSON :: a -> string;
 val fromJSON :: string -> a;
 val fromTOML :: string -> a;
 val readFile :: a -> string;
+val baseNameOf :: (path | string) -> string;
+val dirOf :: (a & (path | string)) -> a;
 val pathExists :: a -> bool;
 val getEnv :: string -> string;
 val import :: a -> b;
