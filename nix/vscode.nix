@@ -4,18 +4,20 @@
   # nix store path (release) or a dev wrapper script (debug build).
   serverPath,
   # Extra arguments inserted before $@ (e.g. ["lsp"] for the unified tix binary).
-  serverArgs ? [],
+  serverArgs ? [ ],
   name ? "tix-code",
 }:
 
 let
-  # VSCodium bundled with the Nix IDE extension. User settings are injected
-  # separately via a wrapper script (vscode-with-extensions only handles
-  # extensions, not settings).
+  # VSCodium bundled with the tix extension, and Nix IDE for its grammar
+  # (its own language client off). User settings are injected separately
+  # via a wrapper script (vscode-with-extensions only handles extensions,
+  # not settings).
   codiumWithExt = pkgs.vscode-with-extensions.override {
     vscode = pkgs.vscodium;
     vscodeExtensions = [
       pkgs.vscode-extensions.jnoortheen.nix-ide
+      (import ./vscode-extension.nix { inherit pkgs; })
     ];
   };
 in
@@ -45,8 +47,9 @@ pkgs.writeShellScriptBin name ''
 
   cat > "$settings_dir/settings.json" <<SETTINGS
   ${builtins.toJSON {
-    "nix.enableLanguageServer" = true;
-    "nix.serverPath" = "$data_dir/tix-lsp-wrapper";
+    "nix.enableLanguageServer" = false;
+    "tix.server.path" = "$data_dir/tix-lsp-wrapper";
+    "tix.server.args" = [ ];
   }}
   SETTINGS
 

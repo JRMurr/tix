@@ -1,0 +1,99 @@
+{
+  "name": "tix",
+  "displayName": "Tix",
+  "description": "Nix type checking and language features from tix, with highlighting of code embedded in strings",
+  "publisher": "tix",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JRMurr/tix"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:nix"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "nix",
+        "aliases": [
+          "Nix"
+        ],
+        "extensions": [
+          ".nix"
+        ]
+      }
+    ],
+    "configuration": {
+      "title": "Tix",
+      "properties": {
+        "tix.server.path": {
+          "type": "string",
+          "default": "tix",
+          "description": "The tix binary."
+        },
+        "tix.server.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "lsp"
+          ],
+          "description": "Arguments that start the language server."
+        },
+        "tix.embeddedHighlight": {
+          "type": "string",
+          "enum": [
+            "tokens",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Highlight code embedded in strings (bash in build phases, python in writers) with tix's semantic tokens.",
+            "Show embedded code as plain strings."
+          ],
+          "default": "tokens",
+          "description": "How code embedded in Nix strings is highlighted. Takes effect when the server restarts."
+        },
+        "tix.initializationOptions": {
+          "type": "object",
+          "default": {},
+          "description": "Further tix initializationOptions (stubs, inlayHints, diagnostics)."
+        }
+      }
+    },
+    "semanticTokenTypes": [
+      {
+        "id": "embedded",
+        "description": "Code embedded in a string, outside any other token"
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "nix",
+        "scopes": {
+          "embedded": [
+            "meta.embedded.block.nix"
+          ]
+        }
+      }
+    ],
+    "commands": [
+      {
+        "command": "tix.restartServer",
+        "title": "Tix: Restart Server"
+      }
+    ]
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

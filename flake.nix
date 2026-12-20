@@ -91,6 +91,12 @@
           # instead of the minimal compiled-in ones.
           stub-e2e = import ./nix/stub-e2e { inherit pkgs tix-with-stubs; };
 
+          # Editors against tix lsp in a NixOS VM (needs kvm).
+          editor-e2e = import ./nix/editor-e2e {
+            inherit pkgs;
+            tix = rustAttrs.binary;
+          };
+
           tix-with-stubs = pkgs.symlinkJoin {
             name = "tix-with-stubs";
             paths = [ rustAttrs.binary ];
@@ -143,6 +149,7 @@
             stubs = tix-stubs;
             with-stubs = tix-with-stubs;
             stub-e2e-report = stub-e2e.report;
+            vscode-extension = import ./nix/vscode-extension.nix { inherit pkgs; };
             inherit
               tix-code
               tix-code-dev
@@ -168,6 +175,7 @@
 
           checks = rustAttrs.checks // {
             stub-e2e = stub-e2e.check;
+            editor-vscode = editor-e2e.vscode;
 
             # Verify the with-stubs wrapper (TIX_BUILTIN_STUBS baked in via
             # makeWrapper) can type-check files that use @nixos and
