@@ -72,19 +72,26 @@ fn operands_of_a_concatenation() {
 
 #[test]
 fn argument_of_a_string_function() {
-    let src = r#"mkDerivation { name = "x"; buildPhase = ''make'' + optionalString true ''check''; }"#;
+    let src =
+        r#"mkDerivation { name = "x"; buildPhase = ''make'' + optionalString true ''check''; }"#;
     assert_eq!(found(src), [bash("''make''"), bash("''check''")]);
 }
 
 #[test]
 fn string_function_outside_code_is_not_code() {
-    assert_eq!(found(r#"writeShellScript (optionalString true "n") "ls""#), [bash(r#""ls""#)]);
+    assert_eq!(
+        found(r#"writeShellScript (optionalString true "n") "ls""#),
+        [bash(r#""ls""#)]
+    );
 }
 
 #[test]
 fn argument_of_a_non_string_function_is_not_code() {
     // `strlen`'s result isn't a string, so its argument isn't the code.
-    assert_eq!(found(r#"runNullable (if strlen "a" == 1 then "ls" else null)"#), [bash(r#""ls""#)]);
+    assert_eq!(
+        found(r#"runNullable (if strlen "a" == 1 then "ls" else null)"#),
+        [bash(r#""ls""#)]
+    );
 }
 
 #[test]
@@ -184,4 +191,113 @@ fn embedded_alias_names() {
     );
     assert_eq!(embedded_lang("Embedded(a)"), None);
     assert_eq!(embedded_lang("Bash"), None);
+}
+
+/// Each region's literal source and language, with the built-in stubs.
+fn found_builtin(src: &str) -> Vec<(String, String)> {
+    let t = TestAnalysis::with_registry(src, TypeAliasRegistry::with_builtins());
+    regions(&t.snapshot(), &t.root)
+        .into_iter()
+        .map(|r| (src[r.range].to_owned(), r.lang.to_string()))
+        .collect()
+}
+
+fn lang(literal: &str, lang: &str) -> (String, String) {
+    (literal.to_owned(), lang.to_owned())
+}
+
+#[test]
+fn builtin_stub_languages() {
+    let src = indoc! {r#"
+        {
+          # type: pkgs :: Pkgs
+          pkgs,
+        }:
+        [
+          (pkgs.testers.runNixOSTest { name = "t"; testScript = ''start_all()''; })
+          (pkgs.testers.runNixOSTest { name = "t"; testScript = { nodes, ... }: ''machine.wait()''; })
+          (pkgs.writers.writeLua "l" { } ''print(1)'')
+          (pkgs.writers.writeFish "f" ''echo hi'')
+        ]
+    "#};
+    assert_eq!(
+        found_builtin(src),
+        [
+            lang("''start_all()''", "python"),
+            lang("''machine.wait()''", "python"),
+            lang("''print(1)''", "lua"),
+            lang("''echo hi''", "fish"),
+        ]
+    );
+}
+
+const MODULE_STUBS: &str = indoc! {r#"
+    type Embedded(lang) = string;
+    type Bash = Embedded("bash");
+    type Fish = Embedded("fish");
+    val config :: {
+      systemd: { services: { _: { script: Bash, description: string, ... } }, ... },
+      programs: { fish: { interactiveShellInit: Fish, ... }, ... },
+      ...
+    };
+    val lib :: {
+      mkIf: bool -> a -> a,
+      mkMerge: [a] -> a,
+      mkAfter: a -> a,
+      mkDefault: a -> a,
+      ...
+    };
+"#};
+
+/// Each region's literal source and language, in a module context.
+fn found_in_module(src: &str) -> Vec<(String, String)> {
+    let ctx = crate::test_util::ContextTestSetup::new(src, MODULE_STUBS);
+    let root = ctx.root();
+    regions(&ctx.snapshot(), &root)
+        .into_iter()
+        .map(|r| (src[r.range].to_owned(), r.lang.to_string()))
+        .collect()
+}
+
+#[test]
+fn module_option_definitions() {
+    let src = indoc! {r#"
+        { lib, ... }:
+        {
+          systemd.services.hello.script = ''echo top'';
+          systemd.services.hello.description = "not code";
+          programs.fish.interactiveShellInit = lib.mkAfter ''set -x A 1'';
+        }
+    "#};
+    assert_eq!(
+        found_in_module(src),
+        [lang("''echo top''", "bash"), lang("''set -x A 1''", "fish")]
+    );
+}
+
+#[test]
+fn module_config_through_wrappers() {
+    let src = indoc! {r#"
+        { lib, ... }:
+        {
+          options = { };
+          config = lib.mkIf true (lib.mkMerge [
+            { systemd.services.a.script = ''echo a''; }
+            (lib.mkDefault { systemd.services.b.script = ''echo b''; })
+          ]);
+        }
+    "#};
+    assert_eq!(
+        found_in_module(src),
+        [lang("''echo a''", "bash"), lang("''echo b''", "bash")]
+    );
+}
+
+#[test]
+fn non_module_files_have_no_option_regions() {
+    // Without a context, a top-level attrset is not a module.
+    assert_eq!(
+        found(r#"{ systemd.services.hello.script = ''echo''; }"#),
+        []
+    );
 }

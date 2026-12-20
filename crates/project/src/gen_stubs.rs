@@ -302,15 +302,120 @@ fn is_set_like(ty: &NixosTypeInfo) -> bool {
 type AliasNames = std::collections::BTreeMap<String, String>;
 
 /// Convert a NixOS type to a .tix type expression string.
+const STRING: &str = "string";
+
+/// Options holding code, by path (`*` is any one segment), and the
+/// `Embedded` alias from the built-in stubs they're typed as. A path
+/// matches at its end: a shared submodule record has the path of its first
+/// use (`boot.initrd.systemd.services.<name>`, also `systemd.services`'s).
+/// Zsh options are `Bash`: close enough to highlight.
+const CODE_OPTIONS: &[(&[&str], &str)] = &[
+    // NixOS
+    (&["systemd", "services", "*", "script"], "Bash"),
+    (&["systemd", "services", "*", "preStart"], "Bash"),
+    (&["systemd", "services", "*", "postStart"], "Bash"),
+    (&["systemd", "services", "*", "preStop"], "Bash"),
+    (&["systemd", "services", "*", "postStop"], "Bash"),
+    (&["systemd", "services", "*", "reload"], "Bash"),
+    (&["systemd", "user", "services", "*", "script"], "Bash"),
+    (&["systemd", "user", "services", "*", "preStart"], "Bash"),
+    (&["systemd", "user", "services", "*", "postStart"], "Bash"),
+    (&["systemd", "user", "services", "*", "preStop"], "Bash"),
+    (&["systemd", "user", "services", "*", "postStop"], "Bash"),
+    (&["systemd", "user", "services", "*", "reload"], "Bash"),
+    (&["environment", "shellInit"], "Bash"),
+    (&["environment", "loginShellInit"], "Bash"),
+    (&["environment", "interactiveShellInit"], "Bash"),
+    (&["programs", "bash", "shellInit"], "Bash"),
+    (&["programs", "bash", "loginShellInit"], "Bash"),
+    (&["programs", "bash", "interactiveShellInit"], "Bash"),
+    (&["programs", "bash", "promptInit"], "Bash"),
+    (&["programs", "zsh", "shellInit"], "Bash"),
+    (&["programs", "zsh", "loginShellInit"], "Bash"),
+    (&["programs", "zsh", "interactiveShellInit"], "Bash"),
+    (&["programs", "zsh", "promptInit"], "Bash"),
+    (&["programs", "fish", "shellInit"], "Fish"),
+    (&["programs", "fish", "loginShellInit"], "Fish"),
+    (&["programs", "fish", "interactiveShellInit"], "Fish"),
+    (&["programs", "fish", "promptInit"], "Fish"),
+    (&["boot", "initrd", "preDeviceCommands"], "Bash"),
+    (&["boot", "initrd", "postDeviceCommands"], "Bash"),
+    (&["boot", "initrd", "preLVMCommands"], "Bash"),
+    (&["boot", "initrd", "postMountCommands"], "Bash"),
+    (&["boot", "initrd", "preFailCommands"], "Bash"),
+    (&["boot", "initrd", "postResumeCommands"], "Bash"),
+    (&["boot", "initrd", "extraUtilsCommands"], "Bash"),
+    (&["boot", "initrd", "extraUtilsCommandsTest"], "Bash"),
+    (&["networking", "firewall", "extraCommands"], "Bash"),
+    (&["networking", "firewall", "extraStopCommands"], "Bash"),
+    (&["powerManagement", "powerUpCommands"], "Bash"),
+    (&["powerManagement", "powerDownCommands"], "Bash"),
+    (&["powerManagement", "resumeCommands"], "Bash"),
+    (
+        &["services", "xserver", "displayManager", "sessionCommands"],
+        "Bash",
+    ),
+    (
+        &["services", "xserver", "displayManager", "setupCommands"],
+        "Bash",
+    ),
+    (&["system", "activationScripts", "*"], "Bash"),
+    (&["system", "activationScripts", "*", "text"], "Bash"),
+    (&["system", "userActivationScripts", "*"], "Bash"),
+    (&["system", "userActivationScripts", "*", "text"], "Bash"),
+    // Home Manager
+    (&["programs", "bash", "initExtra"], "Bash"),
+    (&["programs", "bash", "profileExtra"], "Bash"),
+    (&["programs", "bash", "bashrcExtra"], "Bash"),
+    (&["programs", "bash", "logoutExtra"], "Bash"),
+    (&["programs", "zsh", "initContent"], "Bash"),
+    (&["programs", "zsh", "initExtra"], "Bash"),
+    (&["programs", "zsh", "initExtraFirst"], "Bash"),
+    (&["programs", "zsh", "initExtraBeforeCompInit"], "Bash"),
+    (&["programs", "zsh", "envExtra"], "Bash"),
+    (&["programs", "zsh", "profileExtra"], "Bash"),
+    (&["programs", "zsh", "loginExtra"], "Bash"),
+    (&["programs", "zsh", "logoutExtra"], "Bash"),
+    (&["programs", "fish", "shellInitLast"], "Fish"),
+    (&["programs", "fish", "functions", "*"], "Fish"),
+    (&["programs", "fish", "functions", "*", "body"], "Fish"),
+    (&["programs", "neovim", "extraLuaConfig"], "Lua"),
+    (&["programs", "neovim", "initLua"], "Lua"),
+    (&["programs", "wezterm", "extraConfig"], "Lua"),
+];
+
+/// The `Embedded` alias for the string option at `path`, if it holds code.
+fn code_option_lang(path: &[String]) -> Option<&'static str> {
+    CODE_OPTIONS.iter().find_map(|(pattern, alias)| {
+        let tail = path
+            .len()
+            .checked_sub(pattern.len())
+            .map(|start| &path[start..]);
+        let matches = tail.is_some_and(|tail| {
+            pattern
+                .iter()
+                .zip(tail)
+                .all(|(p, seg)| *p == "*" || p == seg)
+        });
+        matches.then_some(*alias)
+    })
+}
+
 pub fn type_to_tix(ty: &NixosTypeInfo) -> String {
-    type_to_tix_in(ty, &AliasNames::new())
+    type_to_tix_in(ty, &AliasNames::new(), &[])
 }
 
-fn type_to_tix_in(ty: &NixosTypeInfo, names: &AliasNames) -> String {
-    type_to_tix_prec(ty, Prec::Arrow, names)
+/// `ty`, the type of the option at `path`.
+fn type_to_tix_in(ty: &NixosTypeInfo, names: &AliasNames, path: &[String]) -> String {
+    type_to_tix_prec(ty, Prec::Arrow, names, path)
 }
 
-fn type_to_tix_prec(ty: &NixosTypeInfo, ctx: Prec, names: &AliasNames) -> String {
+fn type_to_tix_prec(ty: &NixosTypeInfo, ctx: Prec, names: &AliasNames, path: &[String]) -> String {
+    let elem_path = |seg: &str| {
+        let mut p = path.to_vec();
+        p.push(seg.to_string());
+        p
+    };
     match ty {
         // `types.path` holds strings too (its check accepts any absolute
         // string-like value); derivations are left out.
@@ -323,6 +428,10 @@ fn type_to_tix_prec(ty: &NixosTypeInfo, ctx: Prec, names: &AliasNames) -> String
             }
         }
 
+        NixosTypeInfo::Primitive { value } if value == STRING => {
+            code_option_lang(path).unwrap_or(STRING).to_string()
+        }
+
         NixosTypeInfo::Primitive { value } => value.clone(),
 
         // Packages are derivations — the Derivation type alias is always
@@ -330,15 +439,21 @@ fn type_to_tix_prec(ty: &NixosTypeInfo, ctx: Prec, names: &AliasNames) -> String
         NixosTypeInfo::Package => "Derivation".to_string(),
 
         NixosTypeInfo::List { elem } => {
-            format!("[{}]", type_to_tix_prec(elem, Prec::Arrow, names))
+            format!(
+                "[{}]",
+                type_to_tix_prec(elem, Prec::Arrow, names, &elem_path("*"))
+            )
         }
 
         NixosTypeInfo::AttrsOf { elem } => {
-            format!("{{ _: {} }}", type_to_tix_prec(elem, Prec::Arrow, names))
+            format!(
+                "{{ _: {} }}",
+                type_to_tix_prec(elem, Prec::Arrow, names, &elem_path("<name>"))
+            )
         }
 
         NixosTypeInfo::NullOr { elem } => {
-            let inner = type_to_tix_prec(elem, Prec::Union, names);
+            let inner = type_to_tix_prec(elem, Prec::Union, names, path);
             let result = format!("{} | null", inner);
             if ctx > Prec::Union {
                 format!("({})", result)
@@ -355,7 +470,7 @@ fn type_to_tix_prec(ty: &NixosTypeInfo, ctx: Prec, names: &AliasNames) -> String
                 // member doesn't repeat `string`.
                 let mut parts: Vec<String> = Vec::new();
                 for m in members {
-                    let part = type_to_tix_prec(m, Prec::Union, names);
+                    let part = type_to_tix_prec(m, Prec::Union, names, path);
                     let split = match m {
                         NixosTypeInfo::Primitive { value } if value == "path" => {
                             part.split(" | ").map(str::to_string).collect()
@@ -381,7 +496,7 @@ fn type_to_tix_prec(ty: &NixosTypeInfo, ctx: Prec, names: &AliasNames) -> String
         NixosTypeInfo::Enum => "string".to_string(),
 
         NixosTypeInfo::Submodule { options } => {
-            options_to_attrset_ty_inner(options, 0, false, &[], names)
+            options_to_attrset_ty_inner(options, 0, false, &[], names, path)
         }
 
         // An unknown key (no record) is still an attrset.
@@ -391,7 +506,7 @@ fn type_to_tix_prec(ty: &NixosTypeInfo, ctx: Prec, names: &AliasNames) -> String
             .unwrap_or_else(|| "{ ... }".to_string()),
 
         NixosTypeInfo::Function { result } => {
-            let res = type_to_tix_prec(result, Prec::Arrow, names);
+            let res = type_to_tix_prec(result, Prec::Arrow, names, path);
             let result_str = format!("{{ ... }} -> {}", res);
             if ctx > Prec::Arrow {
                 format!("({})", result_str)
@@ -418,7 +533,7 @@ pub fn options_to_attrset_ty(
     options: &std::collections::BTreeMap<String, OptionNode>,
     indent: usize,
 ) -> String {
-    options_to_attrset_ty_inner(options, indent, false, &[], &AliasNames::new())
+    options_to_attrset_ty_inner(options, indent, false, &[], &AliasNames::new(), &[])
 }
 
 /// Like `options_to_attrset_ty` but with doc comment emission control and
@@ -435,6 +550,7 @@ pub fn options_to_attrset_ty_with_docs(
         full_descriptions,
         source_roots,
         &AliasNames::new(),
+        &[],
     )
 }
 
@@ -444,6 +560,7 @@ fn options_to_attrset_ty_inner(
     emit_docs: bool,
     source_roots: &[(String, PathBuf)],
     names: &AliasNames,
+    path: &[String],
 ) -> String {
     if options.is_empty() {
         return "{ ... }".to_string();
@@ -455,6 +572,8 @@ fn options_to_attrset_ty_inner(
 
     for (name, node) in options {
         let field_name = lang_ty::field_name(name);
+        let mut path = path.to_vec();
+        path.push(name.clone());
         match node {
             OptionNode::Option(leaf) => {
                 // Heuristic: for `nullOr` wrapping a set-like inner type
@@ -466,12 +585,12 @@ fn options_to_attrset_ty_inner(
                 let ty_str = if leaf.has_default {
                     match &leaf.type_info {
                         NixosTypeInfo::NullOr { elem } if is_set_like(elem) => {
-                            type_to_tix_in(elem, names)
+                            type_to_tix_in(elem, names, &path)
                         }
-                        other => type_to_tix_in(other, names),
+                        other => type_to_tix_in(other, names, &path),
                     }
                 } else {
-                    type_to_tix_in(&leaf.type_info, names)
+                    type_to_tix_in(&leaf.type_info, names, &path)
                 };
                 let mut line_parts: Vec<String> = Vec::new();
 
@@ -505,6 +624,7 @@ fn options_to_attrset_ty_inner(
                     emit_docs,
                     source_roots,
                     names,
+                    &path,
                 );
                 let mut line_parts: Vec<String> = Vec::new();
                 maybe_emit_source(ns.pos.as_ref(), source_roots, &pad, &mut line_parts);
@@ -749,11 +869,11 @@ pub fn generate_tix_file_with_docs(
 ) -> String {
     let type_name = kind.type_name();
     let names = alias_names(tree, kind);
-    let render = |options: &Options| {
-        options_to_attrset_ty_inner(options, 0, full_descriptions, source_roots, &names)
+    let render = |options: &Options, path: &[String]| {
+        options_to_attrset_ty_inner(options, 0, full_descriptions, source_roots, &names, path)
     };
 
-    let attrset_ty = render(&tree.options);
+    let attrset_ty = render(&tree.options, &[]);
     let mut records: Vec<_> = tree
         .submodules
         .iter()
@@ -763,7 +883,12 @@ pub fn generate_tix_file_with_docs(
     records.sort_by_key(|(name, _)| *name);
     let records: String = records
         .into_iter()
-        .map(|(name, record)| format!("type {name} = {};\n\n", render(&record.options)))
+        .map(|(name, record)| {
+            format!(
+                "type {name} = {};\n\n",
+                render(&record.options, &record.path)
+            )
+        })
         .collect();
     let command = kind.command();
     let label = kind.label();
@@ -1364,6 +1489,7 @@ const CURATED_TOP_LEVEL: &[&str] = &[
     "writeShellScript",
     "writeShellScriptBin",
     "writers",
+    "testers",
     "writeText",
     "writeShellApplication",
     "symlinkJoin",
@@ -2786,6 +2912,57 @@ mod tests {
             !content.contains("type HomeManagerSpecialisationConfiguration"),
             "{content}"
         );
+        comment_parser::parse_tix_file(&content).unwrap();
+    }
+
+    /// Options holding code are typed as its language, by path: in the
+    /// tree, in submodule records and through `nullOr`.
+    #[test]
+    fn code_options_are_embedded_languages() {
+        let s = r#"{ "type": "primitive", "value": "string" }"#;
+        let json = format!(
+            r#"{{
+          "_tixRootKey": "root",
+          "_tixOptions": {{
+            "systemd": {{ "_isOption": false, "children": {{
+              "services": {{ "_isOption": true, "typeInfo": {{ "type": "attrsOf",
+                "elem": {{ "type": "submoduleRef", "key": "unit" }} }} }}
+            }} }},
+            "environment": {{ "_isOption": false, "children": {{
+              "interactiveShellInit": {{ "_isOption": true, "typeInfo": {s} }},
+              "variables": {{ "_isOption": true, "typeInfo": {s} }}
+            }} }},
+            "programs": {{ "_isOption": false, "children": {{
+              "fish": {{ "_isOption": false, "children": {{
+                "interactiveShellInit": {{ "_isOption": true, "typeInfo": {s} }}
+              }} }},
+              "neovim": {{ "_isOption": false, "children": {{
+                "extraLuaConfig": {{ "_isOption": true, "typeInfo": {{ "type": "nullOr", "elem": {s} }} }}
+              }} }}
+            }} }}
+          }},
+          "_tixSubmodules": {{
+            "unit": {{ "path": ["boot", "initrd", "systemd", "services", "<name>"], "options": {{
+              "script": {{ "_isOption": true, "typeInfo": {s} }},
+              "description": {{ "_isOption": true, "typeInfo": {s} }}
+            }} }},
+            "root": {{ "path": [], "options": {{}} }}
+          }}
+        }}"#
+        );
+        let tree = OptionTree::parse(json.as_bytes()).unwrap();
+        let content = generate_tix_file_with_docs(&tree, &StubKind::Nixos, false, &[]);
+
+        for expected in [
+            "script: Bash,",
+            "description: string,",
+            "interactiveShellInit: Bash,",
+            "variables: string,",
+            "interactiveShellInit: Fish,",
+            "extraLuaConfig: Lua | null,",
+        ] {
+            assert!(content.contains(expected), "{expected}:\n{content}");
+        }
         comment_parser::parse_tix_file(&content).unwrap();
     }
 

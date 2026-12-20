@@ -10,6 +10,9 @@
 // `string -> string` function (`optionalString c ''…''`), is in the
 // language expected of the result. A `let`-bound string is in a language
 // when its declared type names one, or when every use expects the same one.
+// In a module (a file in a NixOS or Home Manager context), the top level
+// sets options: its expected type is the config type, through `config = …`
+// and the `lib.mkIf`/`mkMerge`/`mkDefault`/… wrappers.
 
 pub mod decode;
 pub mod highlight;
@@ -26,7 +29,7 @@ use rustc_hash::FxHashMap as HashMap;
 use smol_str::SmolStr;
 
 use crate::state::FileSnapshot;
-use crate::ty_nav::{extract_lambda_param, structural, ty_at};
+use crate::ty_nav::{extract_lambda_param, get_module_config_type, structural, ty_at};
 use decode::{decode, Decoded};
 
 /// The alias whose argument names a string's language.
@@ -34,6 +37,23 @@ const EMBEDDED_ALIAS: &str = "Embedded";
 
 /// How many `let` bindings a literal's uses are followed through.
 const MAX_BINDING_DEPTH: u8 = 8;
+
+/// Module functions whose result is their last argument, by arity: a value
+/// in one is the option's. `mkMerge` takes a list of them.
+const MODULE_WRAPPERS: &[(&str, usize)] = &[
+    ("mkIf", 2),
+    ("mkOverride", 2),
+    ("mkOrder", 2),
+    ("mkDefault", 1),
+    ("mkForce", 1),
+    ("mkBefore", 1),
+    ("mkAfter", 1),
+    ("mkMerge", 1),
+];
+const MERGE_WRAPPER: &str = "mkMerge";
+
+/// The option set of a module, under its top level.
+const MODULE_CONFIG: &str = "config";
 
 /// A string literal holding code in `lang`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +120,19 @@ impl Finder<'_> {
             let parent = cur.parent()?;
             match parent.kind() {
                 SyntaxKind::NODE_PAREN => {}
+                SyntaxKind::NODE_ROOT => return self.module_option_lang(steps),
+                SyntaxKind::NODE_LET_IN => {
+                    let let_in = ast::LetIn::cast(parent.clone())?;
+                    if let_in.body()?.syntax() != &cur {
+                        return None;
+                    }
+                }
+                SyntaxKind::NODE_WITH => {
+                    let with = ast::With::cast(parent.clone())?;
+                    if with.body()?.syntax() != &cur {
+                        return None;
+                    }
+                }
                 SyntaxKind::NODE_IF_ELSE => {
                     let branch = ast::IfElse::cast(parent.clone())?;
                     if branch.condition()?.syntax() == &cur {
@@ -143,6 +176,15 @@ impl Finder<'_> {
                     let apply = ast::Apply::cast(parent.clone())?;
                     if apply.argument()?.syntax() != &cur {
                         return None;
+                    }
+                    if let Some(wrapper) = module_wrapper(&apply) {
+                        if wrapper == MERGE_WRAPPER {
+                            let Some(Step::Element) = steps.pop() else {
+                                return None;
+                            };
+                        }
+                        cur = parent;
+                        continue;
                     }
                     let fun = self.fun_ty(&apply.lambda()?)?;
                     let param = extract_lambda_param(&fun)?;
@@ -198,6 +240,28 @@ impl Finder<'_> {
             agreed = Some(lang);
         }
         agreed
+    }
+
+    /// The language of the option `steps` lead to from a module's top
+    /// level. None outside a module.
+    fn module_option_lang(&self, mut steps: Vec<Step>) -> Option<SmolStr> {
+        // The module function (`{ config, ... }: { … }`).
+        if let Some(Step::Body) = steps.last() {
+            steps.pop();
+        }
+        if matches!(steps.last(), Some(Step::Field(name)) if name == MODULE_CONFIG) {
+            steps.pop();
+        }
+        let Some(Step::Field(first)) = steps.last() else {
+            return None;
+        };
+        let config = get_module_config_type(
+            self.snap,
+            self.inference,
+            first,
+            &self.snap.syntax.context_arg_types,
+        )?;
+        lang_at(&config, &steps)
     }
 
     fn fun_ty(&mut self, fun: &ast::Expr) -> Option<OwnedTy> {
@@ -263,6 +327,29 @@ fn descend(ty: &OwnedTy, step: &Step) -> Vec<OwnedTy> {
     }
 }
 
+/// The name of the module wrapper `apply` completes (`lib.mkIf c x`).
+fn module_wrapper(apply: &ast::Apply) -> Option<&'static str> {
+    let mut args = 1;
+    let mut head = apply.lambda()?;
+    while let ast::Expr::Apply(inner) = &head {
+        args += 1;
+        head = inner.lambda()?;
+    }
+
+    let name = match &head {
+        ast::Expr::Ident(ident) => SmolStr::from(ident.ident_token()?.text()),
+        ast::Expr::Select(select) => match select.attrpath()?.attrs().last()? {
+            ast::Attr::Ident(ident) => SmolStr::from(ident.ident_token()?.text()),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    MODULE_WRAPPERS
+        .iter()
+        .find(|(wrapper, arity)| *wrapper == name && *arity == args)
+        .map(|(wrapper, _)| *wrapper)
+}
+
 /// `string -> string`: its result is (mostly) its argument.
 fn is_string_fn(fun: &OwnedTy) -> bool {
     let fun = structural(fun);
@@ -273,7 +360,10 @@ fn is_string_fn(fun: &OwnedTy) -> bool {
 }
 
 fn is_string(ty: &OwnedTy) -> bool {
-    matches!(structural(ty).get(), OutputTy::Primitive(PrimitiveTy::String))
+    matches!(
+        structural(ty).get(),
+        OutputTy::Primitive(PrimitiveTy::String)
+    )
 }
 
 /// Languages named by `Embedded` aliases at the top of `ty` (through other

@@ -92,6 +92,12 @@ type OptionType = { ... };
 type Embedded(lang) = string;
 type Bash = Embedded("bash");
 type Python = Embedded("python");
+type Lua = Embedded("lua");
+type Fish = Embedded("fish");
+
+# A NixOS VM test (testers.runNixOSTest): its test script is Python.
+type NixosTestArgs = { testScript?: Python | ({ ... } -> Python), ... };
+type NixosTest = NixosTestArgs | ({ ... } -> NixosTestArgs) | path;
 
 # stdenv.mkDerivation's arguments: a name, and its shell phases and hooks.
 type DrvArgs = { name: string, unpackPhase?: Bash, patchPhase?: Bash, configurePhase?: Bash, buildPhase?: Bash, checkPhase?: Bash, installPhase?: Bash, fixupPhase?: Bash, installCheckPhase?: Bash, distPhase?: Bash, preUnpack?: Bash, postUnpack?: Bash, prePatch?: Bash, postPatch?: Bash, preConfigure?: Bash, postConfigure?: Bash, preBuild?: Bash, postBuild?: Bash, preCheck?: Bash, postCheck?: Bash, preInstall?: Bash, postInstall?: Bash, preFixup?: Bash, postFixup?: Bash, preInstallCheck?: Bash, postInstallCheck?: Bash, preDist?: Bash, postDist?: Bash, shellHook?: Bash, ... };
@@ -144,6 +150,16 @@ module pkgs {
     writePython3Bin: string -> { ... } -> Python -> Derivation,
     writePyPy3: string -> { ... } -> Python -> Derivation,
     writePyPy3Bin: string -> { ... } -> Python -> Derivation,
+    writeFish: string -> Fish -> Derivation,
+    writeFishBin: string -> Fish -> Derivation,
+    writeLua: string -> { ... } -> Lua -> Derivation,
+    writeLuaBin: string -> { ... } -> Lua -> Derivation,
+    ...
+  };
+  # Only the NixOS test runners; the rest stay untyped.
+  val testers :: {
+    runNixOSTest: NixosTest -> Derivation,
+    nixosTest: NixosTest -> Derivation,
     ...
   };
   # name defaults to "${pname}-${version}"
