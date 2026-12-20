@@ -6,8 +6,10 @@
 // (stubs: `type Bash = Embedded("bash")`). The expected type comes from
 // where the literal flows, walking up the syntax: the parameter of the
 // function it's an argument of, through attrset fields, list elements and
-// `finalAttrs:` lambdas. A `let`-bound string is in a language when its
-// declared type names one, or when every use expects the same one.
+// `finalAttrs:` lambdas. A string concatenated with `+`, or given to a
+// `string -> string` function (`optionalString c ''…''`), is in the
+// language expected of the result. A `let`-bound string is in a language
+// when its declared type names one, or when every use expects the same one.
 
 pub mod decode;
 pub mod highlight;
@@ -15,7 +17,7 @@ pub mod protocol;
 
 use lang_ast::AstPtr;
 use lang_check::InferenceResult;
-use lang_ty::{OutputTy, OwnedTy};
+use lang_ty::{OutputTy, OwnedTy, PrimitiveTy};
 use rnix::ast::{self, Str};
 use rnix::{SyntaxKind, SyntaxNode};
 use rowan::ast::AstNode;
@@ -24,7 +26,7 @@ use rustc_hash::FxHashMap as HashMap;
 use smol_str::SmolStr;
 
 use crate::state::FileSnapshot;
-use crate::ty_nav::{extract_lambda_param, ty_at};
+use crate::ty_nav::{extract_lambda_param, structural, ty_at};
 use decode::{decode, Decoded};
 
 /// The alias whose argument names a string's language.
@@ -130,6 +132,13 @@ impl Finder<'_> {
                     cur = container;
                     continue;
                 }
+                // Only strings concatenate with `+`, so no steps lead into one.
+                SyntaxKind::NODE_BIN_OP if steps.is_empty() => {
+                    let op = ast::BinOp::cast(parent.clone())?;
+                    if op.operator()? != ast::BinOpKind::Add {
+                        return None;
+                    }
+                }
                 SyntaxKind::NODE_APPLY => {
                     let apply = ast::Apply::cast(parent.clone())?;
                     if apply.argument()?.syntax() != &cur {
@@ -137,7 +146,12 @@ impl Finder<'_> {
                     }
                     let fun = self.fun_ty(&apply.lambda()?)?;
                     let param = extract_lambda_param(&fun)?;
-                    return lang_at(&param, &steps);
+                    if let Some(lang) = lang_at(&param, &steps) {
+                        return Some(lang);
+                    }
+                    if !(steps.is_empty() && is_string_fn(&fun)) {
+                        return None;
+                    }
                 }
                 _ => return None,
             }
@@ -247,6 +261,19 @@ fn descend(ty: &OwnedTy, step: &Step) -> Vec<OwnedTy> {
         (OutputTy::Lambda { body, .. }, Step::Body) => vec![ty.at(*body)],
         _ => Vec::new(),
     }
+}
+
+/// `string -> string`: its result is (mostly) its argument.
+fn is_string_fn(fun: &OwnedTy) -> bool {
+    let fun = structural(fun);
+    let OutputTy::Lambda { param, body } = fun.get() else {
+        return false;
+    };
+    is_string(&fun.at(*param)) && is_string(&fun.at(*body))
+}
+
+fn is_string(ty: &OwnedTy) -> bool {
+    matches!(structural(ty).get(), OutputTy::Primitive(PrimitiveTy::String))
 }
 
 /// Languages named by `Embedded` aliases at the top of `ty` (through other

@@ -40,7 +40,17 @@ let
 in [ (writeShellScript "a" script) (mkShell { shellHook = script; }) ]
 ```
 
-A `let` binding is code only when all its uses agree. A string built with `+` or a function (`lib.optionalString c ''…''`) isn't: its pieces flow into `string` parameters.
+A `let` binding is code only when all its uses agree. Strings joined with `+`, and a string given to a `string -> string` function, are code when the result is:
+
+```nix
+postInstall = ''
+  make install
+'' + lib.optionalString withDocs ''
+  make install-doc
+'';
+```
+
+`lib.concatStrings` and `lib.concatMapStrings` pieces aren't.
 
 Your own functions can take code too, by annotation:
 

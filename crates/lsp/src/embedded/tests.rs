@@ -16,6 +16,8 @@ const STUBS: &str = indoc! {r#"
     val mkShell :: { packages?: [int], shellHook?: Bash, ... } -> int;
     val scripts :: [Bash] -> int;
     val runNullable :: (Bash | null) -> int;
+    val optionalString :: bool -> string -> string;
+    val strlen :: string -> int;
 "#};
 
 fn registry() -> TypeAliasRegistry {
@@ -60,6 +62,29 @@ fn field_of_a_final_attrs_lambda() {
 fn list_element() {
     let src = r#"scripts [ "ls" ''pwd'' ]"#;
     assert_eq!(found(src), [bash(r#""ls""#), bash("''pwd''")]);
+}
+
+#[test]
+fn operands_of_a_concatenation() {
+    let src = r#"writeShellScript "n" (''make'' + ''install'')"#;
+    assert_eq!(found(src), [bash("''make''"), bash("''install''")]);
+}
+
+#[test]
+fn argument_of_a_string_function() {
+    let src = r#"mkDerivation { name = "x"; buildPhase = ''make'' + optionalString true ''check''; }"#;
+    assert_eq!(found(src), [bash("''make''"), bash("''check''")]);
+}
+
+#[test]
+fn string_function_outside_code_is_not_code() {
+    assert_eq!(found(r#"writeShellScript (optionalString true "n") "ls""#), [bash(r#""ls""#)]);
+}
+
+#[test]
+fn argument_of_a_non_string_function_is_not_code() {
+    // `strlen`'s result isn't a string, so its argument isn't the code.
+    assert_eq!(found(r#"runNullable (if strlen "a" == 1 then "ls" else null)"#), [bash(r#""ls""#)]);
 }
 
 #[test]
