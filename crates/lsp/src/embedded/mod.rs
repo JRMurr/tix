@@ -76,6 +76,7 @@ pub fn regions(snap: &FileSnapshot, root: &rnix::Root) -> Vec<Region> {
         inference,
         root,
         fun_tys: HashMap::default(),
+        sums: HashMap::default(),
     };
 
     let mut out = Vec::new();
@@ -108,12 +109,31 @@ struct Finder<'a> {
     root: &'a rnix::Root,
     /// Types of applied functions: one per call, shared by its arguments.
     fun_tys: HashMap<lang_ast::ExprId, Option<OwnedTy>>,
+    /// Languages of `+` nodes walked through, by node and depth left: the
+    /// operands of a long sum share one walk up instead of one each.
+    sums: HashMap<(TextRange, u8), Option<SmolStr>>,
 }
 
 impl Finder<'_> {
     /// The language `node`'s value is expected in. `steps` lead from
     /// `node` down to the literal, innermost first.
-    fn lang_of(&mut self, node: &SyntaxNode, mut steps: Vec<Step>, depth: u8) -> Option<SmolStr> {
+    fn lang_of(&mut self, node: &SyntaxNode, steps: Vec<Step>, depth: u8) -> Option<SmolStr> {
+        let mut sums = Vec::new();
+        let lang = self.walk_up(node, steps, depth, &mut sums);
+        for sum in sums {
+            self.sums.insert((sum, depth), lang.clone());
+        }
+        lang
+    }
+
+    /// [`Self::lang_of`], noting the `+` nodes passed in `sums`.
+    fn walk_up(
+        &mut self,
+        node: &SyntaxNode,
+        mut steps: Vec<Step>,
+        depth: u8,
+        sums: &mut Vec<TextRange>,
+    ) -> Option<SmolStr> {
         let mut cur = node.clone();
 
         loop {
@@ -167,10 +187,14 @@ impl Finder<'_> {
                 }
                 // Only strings concatenate with `+`, so no steps lead into one.
                 SyntaxKind::NODE_BIN_OP if steps.is_empty() => {
+                    if let Some(lang) = self.sums.get(&(parent.text_range(), depth)) {
+                        return lang.clone();
+                    }
                     let op = ast::BinOp::cast(parent.clone())?;
                     if op.operator()? != ast::BinOpKind::Add {
                         return None;
                     }
+                    sums.push(parent.text_range());
                 }
                 SyntaxKind::NODE_APPLY => {
                     let apply = ast::Apply::cast(parent.clone())?;
@@ -393,5 +417,7 @@ fn embedded_lang(name: &str) -> Option<SmolStr> {
     (!lang.is_empty()).then(|| SmolStr::from(lang))
 }
 
+#[cfg(test)]
+mod scaling_tests;
 #[cfg(test)]
 mod tests;

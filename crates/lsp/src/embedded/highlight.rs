@@ -103,7 +103,15 @@ impl Virtual {
     /// The source ranges under `virt`. A verbatim part maps byte for byte;
     /// an escape maps as a whole.
     fn source(&self, virt: Range<usize>) -> impl Iterator<Item = TextRange> + '_ {
-        self.segments.iter().filter_map(move |seg| {
+        // Segments are in order: skip those ending before `virt`, stop at
+        // the first starting after it.
+        let first = self
+            .segments
+            .partition_point(|seg| seg.virt.end <= virt.start);
+        let overlapping = self.segments[first..]
+            .iter()
+            .take_while(move |seg| seg.virt.start < virt.end);
+        overlapping.filter_map(move |seg| {
             let source = seg.source?;
             let start = virt.start.max(seg.virt.start);
             let end = virt.end.min(seg.virt.end);
