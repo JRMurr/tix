@@ -177,6 +177,7 @@
           checks = rustAttrs.checks // {
             stub-e2e = stub-e2e.check;
             editor-vscode = editor-e2e.vscode;
+            editor-vscode-nix-ide = editor-e2e.vscode-nix-ide;
             editor-nvim-client = editor-e2e.nvim-client;
             editor-nvim-tokens = editor-e2e.nvim-tokens;
 
