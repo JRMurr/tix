@@ -196,6 +196,8 @@ pub enum ConditionalFn {
     OptionalAttrs,
     /// lib.optional, lib.lists.optional
     Optional,
+    /// lib.optionals, lib.lists.optionals
+    Optionals,
     /// lib.mkIf
     MkIf,
 }
@@ -205,6 +207,7 @@ const CONDITIONAL_FN_NAMES: &[(&str, ConditionalFn)] = &[
     ("optionalString", ConditionalFn::OptionalString),
     ("optionalAttrs", ConditionalFn::OptionalAttrs),
     ("optional", ConditionalFn::Optional),
+    ("optionals", ConditionalFn::Optionals),
     ("mkIf", ConditionalFn::MkIf),
 ];
 
@@ -2175,6 +2178,14 @@ mod tests {
             &r.module_indices.binding_expr,
             expr_id,
         )
+    }
+
+    #[test]
+    fn detect_optionals() {
+        assert_eq!(
+            detect_fn("lib: lib.lists.optionals"),
+            Some(ConditionalFn::Optionals)
+        );
     }
 
     #[test]
