@@ -1,5 +1,5 @@
 # Test project configuration for tix.toml context support.
 
 [context.nixos]
-includes = ["nixos_module.nix"]
+includes = ["nixos_module.nix", "context_lib.nix"]
 stubs = ["@nixos"]
