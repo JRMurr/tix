@@ -16,6 +16,8 @@ use super::Region;
 
 /// What a span of embedded code is, as a semantic token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Only grammars make spans.
+#[cfg_attr(not(feature = "highlight"), allow(dead_code))]
 pub enum Kind {
     Keyword,
     String,
