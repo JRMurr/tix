@@ -150,6 +150,7 @@
             with-stubs = tix-with-stubs;
             stub-e2e-report = stub-e2e.report;
             vscode-extension = import ./nix/vscode-extension.nix { inherit pkgs; };
+            nvim-plugin = import ./nix/nvim-plugin.nix { inherit pkgs; };
             inherit
               tix-code
               tix-code-dev
@@ -176,6 +177,8 @@
           checks = rustAttrs.checks // {
             stub-e2e = stub-e2e.check;
             editor-vscode = editor-e2e.vscode;
+            editor-nvim-client = editor-e2e.nvim-client;
+            editor-nvim-tokens = editor-e2e.nvim-tokens;
 
             # Verify the with-stubs wrapper (TIX_BUILTIN_STUBS baked in via
             # makeWrapper) can type-check files that use @nixos and
