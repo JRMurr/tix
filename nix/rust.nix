@@ -53,30 +53,61 @@ let
   };
   checkArtifacts = craneLib.buildDepsOnly checkArgs;
 
-  # Phase 2: Build workspace crates, reusing pre-built deps.
-  rustBin = craneLib.buildPackage (
-    commonArgs
-    // {
-      inherit cargoArtifacts;
-      # Only the final binary carries the rev, so dependency builds stay cached
-      # across commits. Read by `tix_lsp::VERSION`.
-      version = fullVersion;
-      TIX_VERSION = fullVersion;
-      # Tests are run separately via rustTests (checks.tests) which has the
-      # needed extra dependencies like nixfmt. Skip them here to avoid
-      # duplicating test deps in the binary build.
-      doCheck = false;
+  # Languages `tix lsp` can highlight embedded code in (cargo features
+  # `embedded-<lang>`). Without a grammar a language's regions are still
+  # reported, for editor plugins to highlight.
+  allGrammars = [
+    "bash"
+    "python"
+  ];
 
-      # Ship support files for runtime stub generation. When tix runs outside
-      # a dev shell, it finds these via its own store path.
-      postInstall = ''
-        mkdir -p $out/share/tix
-        cp ${../stubs/lib.tix} $out/share/tix/lib.tix
-        cp ${../nix/generate-stubs-runtime.nix} $out/share/tix/generate-stubs-runtime.nix
-        cp ${../tools/extract-options.nix} $out/share/tix/extract-options.nix
-      '';
-    }
-  );
+  # Default grammars build the workspace as is; others build the cli with
+  # only those features.
+  grammarArgs =
+    grammars:
+    let
+      unknown = lib.subtractLists allGrammars grammars;
+      features = [ "lsp" ] ++ map (g: "embedded-${g}") grammars;
+    in
+    assert lib.assertMsg (
+      unknown == [ ]
+    ) "tix: unknown embeddedGrammars ${toString unknown}; known: ${toString allGrammars}";
+    lib.optionalAttrs (lib.sort lib.lessThan grammars != allGrammars) {
+      cargoExtraArgs = "--locked -p cli --no-default-features --features ${lib.concatStringsSep "," features}";
+    };
+
+  # Phase 2: Build workspace crates, reusing pre-built deps.
+  # Override with `tix.override { embeddedGrammars = [ "bash" ]; }`.
+  mkBinary =
+    {
+      embeddedGrammars ? allGrammars,
+    }:
+    craneLib.buildPackage (
+      commonArgs
+      // grammarArgs embeddedGrammars
+      // {
+        inherit cargoArtifacts;
+        # Only the final binary carries the rev, so dependency builds stay cached
+        # across commits. Read by `tix_lsp::VERSION`.
+        version = fullVersion;
+        TIX_VERSION = fullVersion;
+        # Tests are run separately via rustTests (checks.tests) which has the
+        # needed extra dependencies like nixfmt. Skip them here to avoid
+        # duplicating test deps in the binary build.
+        doCheck = false;
+
+        # Ship support files for runtime stub generation. When tix runs outside
+        # a dev shell, it finds these via its own store path.
+        postInstall = ''
+          mkdir -p $out/share/tix
+          cp ${../stubs/lib.tix} $out/share/tix/lib.tix
+          cp ${../nix/generate-stubs-runtime.nix} $out/share/tix/generate-stubs-runtime.nix
+          cp ${../tools/extract-options.nix} $out/share/tix/extract-options.nix
+        '';
+      }
+    );
+
+  rustBin = lib.makeOverridable mkBinary { };
 
   # ==============================================================================
   # CI Checks — all reuse checkArtifacts so deps are compiled once
