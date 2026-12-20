@@ -850,22 +850,20 @@ impl CheckCtx<'_> {
                             Expr::With { env, .. } => *env,
                             _ => unreachable!("WithExprs should reference With nodes"),
                         };
-                        // `with lib;`: copy just the looked-up field.
-                        let field = self.poly_reference(env_id).and_then(|name| {
-                            self.instantiate_field(name, std::slice::from_ref(var_name))
+                        let value_ty = self.infer_with_field(env_id, var_name)?;
+                        // Facts about the field it reads (`env.name`).
+                        let path = match self.narrow_paths.is_empty() {
+                            true => None,
+                            false => lang_ast::narrow::path_of(
+                                self.syntax.module,
+                                self.syntax.name_res,
+                                e,
+                            ),
+                        };
+                        return Ok(match path {
+                            Some((name, path)) => self.narrow_path(value_ty, name, &path),
+                            None => value_ty,
                         });
-                        if let Some((field, _)) = field {
-                            return Ok(field);
-                        }
-                        if self.is_builtins_ref(env_id) {
-                            return Ok(self.synthesize_builtin(var_name));
-                        }
-                        let env_ty = self.with_env_ty(env_id, var_name);
-                        let value_ty = self.new_var();
-                        let field_attr =
-                            self.alloc_single_field_open_attrset(var_name.clone(), value_ty);
-                        self.constrain_at(env_ty, field_attr)?;
-                        return Ok(value_ty);
                     }
 
                     // Multi-`with`: constrain each env with the field as
@@ -1261,6 +1259,25 @@ impl CheckCtx<'_> {
 
     /// `ty`, the value at `name.path`, intersected with the facts known
     /// about that path.
+    /// `name` read from the env of a single `with`.
+    fn infer_with_field(&mut self, env_id: ExprId, name: &SmolStr) -> Result<TyId, LocatedError> {
+        // `with lib;`: copy just the looked-up field.
+        let field = self
+            .poly_reference(env_id)
+            .and_then(|env| self.instantiate_field(env, std::slice::from_ref(name)));
+        if let Some((field, _)) = field {
+            return Ok(field);
+        }
+        if self.is_builtins_ref(env_id) {
+            return Ok(self.synthesize_builtin(name));
+        }
+        let env_ty = self.with_env_ty(env_id, name);
+        let value_ty = self.new_var();
+        let field_attr = self.alloc_single_field_open_attrset(name.clone(), value_ty);
+        self.constrain_at(env_ty, field_attr)?;
+        Ok(value_ty)
+    }
+
     fn narrow_path(&mut self, ty: TyId, name: NameId, path: &[SmolStr]) -> TyId {
         let facts: Vec<TyId> = self
             .narrow_paths

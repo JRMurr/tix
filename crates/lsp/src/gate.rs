@@ -16,6 +16,14 @@ use parking_lot::{Condvar, Mutex};
 /// Inference of a file containing this text is held by an installed gate.
 pub const HOLD_MARKER: &str = "# tix:hold";
 
+/// A file containing this text is held at `phase`'s first cancel poll.
+pub const fn poll_marker(phase: crate::db::CancelPhase) -> &'static str {
+    match phase {
+        crate::db::CancelPhase::Lowering => "# tix:gate-lowering",
+        crate::db::CancelPhase::Inference => "# tix:gate-inference",
+    }
+}
+
 /// Interval at which a held thread polls for cancellation.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 

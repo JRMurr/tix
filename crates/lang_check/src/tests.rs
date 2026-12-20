@@ -7200,6 +7200,18 @@ fn narrow_optional_null_guard() {
     );
 }
 
+/// A name from `with` is narrowed like the field it reads.
+#[test]
+fn narrow_with_name_null_guard() {
+    let nix = indoc! {r#"
+        let
+            /** type: cfg :: { ui: { tab: string | null } } */
+            cfg = { ui.tab = null; };
+        in with cfg.ui; if tab != null then tab + "x" else ""
+    "#};
+    assert_eq!(get_inferred_root(nix).to_string(), "string");
+}
+
 /// `lib.optionals (x != null) x.list` — the list argument is narrowed.
 #[test]
 fn narrow_optionals_null_guard() {

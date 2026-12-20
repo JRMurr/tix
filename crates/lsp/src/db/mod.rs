@@ -86,6 +86,39 @@ pub trait Db: salsa::Database {
     /// Blocks inference of `file` while an installed gate holds it.
     #[cfg(feature = "test_support")]
     fn hold_if_gated(&self, file: SourceFile);
+
+    /// The installed gate, if `file` is marked to hold at `phase`'s first
+    /// cancel poll.
+    #[cfg(feature = "test_support")]
+    fn poll_gate(&self, file: SourceFile, phase: CancelPhase) -> Option<Arc<crate::gate::Gate>>;
+}
+
+/// Work on a file that polls cancellation partway through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelPhase {
+    Lowering,
+    Inference,
+}
+
+/// The cancel hook for `phase` of `file`.
+pub(crate) fn file_cancel_check(
+    db: &dyn Db,
+    file: SourceFile,
+    #[cfg_attr(not(feature = "test_support"), allow(unused_variables))] phase: CancelPhase,
+) -> CancelCheck {
+    let check = db.cancel_check();
+    #[cfg(feature = "test_support")]
+    if let Some(gate) = db.poll_gate(file, phase) {
+        return CancelCheck::new(move || {
+            gate.hold(|| {
+                check.is_cancelled();
+            });
+            check.is_cancelled()
+        });
+    }
+    #[cfg(not(feature = "test_support"))]
+    let _ = file;
+    check
 }
 
 /// Open files whose last complete check is kept. Matches `check_file`'s
@@ -195,6 +228,13 @@ impl Db for TixDatabase {
             gate.hold(|| salsa::Database::unwind_if_revision_cancelled(self));
         }
     }
+
+    #[cfg(feature = "test_support")]
+    fn poll_gate(&self, file: SourceFile, phase: CancelPhase) -> Option<Arc<crate::gate::Gate>> {
+        let gate = self.gate.as_ref()?;
+        let marked = file.text(self)?.contains(crate::gate::poll_marker(phase));
+        marked.then(|| Arc::clone(gate))
+    }
 }
 
 /// Queries executed so far (salsa `WillExecute` events).
@@ -206,10 +246,6 @@ pub(crate) struct EventLog(Arc<Mutex<Vec<salsa::DatabaseKeyIndex>>>);
 impl EventLog {
     pub(crate) fn take(&self) -> Vec<salsa::DatabaseKeyIndex> {
         std::mem::take(&mut *self.0.lock())
-    }
-
-    pub(crate) fn snapshot(&self) -> Vec<salsa::DatabaseKeyIndex> {
-        self.0.lock().clone()
     }
 }
 
