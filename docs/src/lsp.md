@@ -138,6 +138,8 @@ Install the [Nix IDE](https://marketplace.visualstudio.com/items?itemName=jnoort
 }
 ```
 
+Embedded code is highlighted with semantic tokens, which VS Code shows only if the color theme turns them on. The default theme doesn't: add `"editor.semanticHighlighting.enabled": true`.
+
 [Initialization options](#initialization-options) go under `nix.serverSettings.tix`, and apply when changed:
 
 ```json
