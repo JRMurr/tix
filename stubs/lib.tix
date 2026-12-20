@@ -60,6 +60,29 @@ type GVariant = {
   ...
 };
 
+# A `newScope`: callPackage over a set of extra arguments.
+type NewScope = { ... } -> (({ ... } -> a) | path) -> { ... } -> a;
+
+# A package set from lib.makeScope (lib/customisation.nix): `f self`
+# under the scope functions. Not recursive: a scheme cuts a cycle through
+# `Merge`, so an overridden scope's own functions are loose.
+type ScopeFns(r) = {
+  callPackage: (({ ... } -> a) | path) -> { ... } -> a,
+  newScope: NewScope,
+  overrideScope: (Merge(r, AnyScopeFns) -> Merge(r, AnyScopeFns) -> s) -> Merge(Merge(r, s), AnyScopeFns),
+  packages: Merge(r, AnyScopeFns) -> r,
+};
+type AnyScopeFns = {
+  callPackage: (({ ... } -> a) | path) -> { ... } -> a,
+  newScope: NewScope,
+  overrideScope: ({ ... } -> { ... } -> { ... }) -> { ... },
+  packages: { ... } -> { ... },
+};
+type ScopeOf(r) = Merge(r, ScopeFns(r));
+
+# Any scope, as nixdoc names it.
+type Scope = Merge({ ... }, AnyScopeFns);
+
 # Opaque type representing a NixOS option type descriptor (e.g. types.str).
 type OptionType = { ... };
 
@@ -128,6 +151,10 @@ module lib {
     ## Converts a boolean to a string.
     @source nixpkgs:lib/trivial.nix:308:17
     val boolToYesNo :: bool -> string;
+    ## Rounds and converts number to the next higher NixInt value if possible,
+    ## i.e. ceil number >= number and ceil number - number < 1.
+    @source nixpkgs:lib/trivial.nix:41:5
+    val ceil :: number -> int;
     ## Check if the elements in a list are valid values from a enum, returning
     ## the identity function, or throwing an error message otherwise.
     @source nixpkgs:lib/trivial.nix:1042:5
@@ -141,15 +168,28 @@ module lib {
     ## The constant function
     @source nixpkgs:lib/trivial.nix:98:11
     val const :: a -> b -> a;
+    ## This is like seq e1 e2, except that e1 is evaluated deeply: if it’s a
+    ## list or set, its elements or attributes are also evaluated recursively.
+    @source nixpkgs:lib/trivial.nix:36:5
+    val deepSeq :: a -> b -> b;
     ## Returns maybeValue if not null, otherwise return default.
     @source nixpkgs:lib/trivial.nix:414:15
     val defaultTo :: a -> (b | null) -> (b | a);
     ## Flip the order of the arguments of a binary function.
     @source nixpkgs:lib/trivial.nix:377:5
     val flip :: (a -> b -> c) -> (b -> a -> c);
+    ## Rounds and converts number to the next lower NixInt value if possible,
+    ## i.e. floor number <= number and number - floor number < 1.
+    @source nixpkgs:lib/trivial.nix:42:5
+    val floor :: number -> int;
     ## Convert a hexadecimal string to it's integer representation.
     @source nixpkgs:lib/trivial.nix:1260:5
     val fromHexString :: string -> int;
+    ## Extract the expected function arguments from a function. This works
+    ## both with nix-native { a, b ? foo, ... }: style functions and functions
+    ## with args set with setFunctionArgs. It has the same retur...
+    @source nixpkgs:lib/trivial.nix:1109:5
+    val functionArgs :: (a -> b) -> { _: bool, ... };
     ## The identity function For when you need a function that does “nothing”.
     @source nixpkgs:lib/trivial.nix:63:8
     val id :: a -> a;
@@ -180,7 +220,7 @@ module lib {
     val max :: int | float -> int | float -> int | float;
     ## Merge two attribute sets shallowly, right side trumps left
     @source nixpkgs:lib/trivial.nix:340:16
-    val mergeAttrs :: { ... } -> { ... } -> { ... };
+    val mergeAttrs :: a -> b -> Merge(a, b);
     ## Returns minimum of two numbers.
     @source nixpkgs:lib/trivial.nix:595:9
     val min :: int | float -> int | float -> int | float;
@@ -195,13 +235,24 @@ module lib {
     ## boolean “or”
     @source nixpkgs:lib/trivial.nix:212:10
     val or :: bool -> bool -> bool;
+    ## Return true if the path path exists at evaluation time, and false
+    ## otherwise.
+    @source nixpkgs:lib/trivial.nix:25:5
+    val pathExists :: a -> bool;
     ## Pipes a value through a list of functions, left to right.
     @source nixpkgs:lib/trivial.nix:152:3
     val pipe :: a -> [any] -> b;
+    ## Return the contents of the file path as a string.
+    @source nixpkgs:lib/trivial.nix:26:5
+    val readFile :: a -> string;
     ## Attempts to return the the current revision of nixpkgs and returns the
     ## supplied default value otherwise.
     @source nixpkgs:lib/trivial.nix:535:5
     val revisionWithDefault :: a -> (string | a);
+    ## Evaluate e1, then evaluate and return e2. This ensures that a
+    ## computation is strict in the value of e1.
+    @source nixpkgs:lib/trivial.nix:35:5
+    val seq :: a -> b -> b;
     ## Split type into two subtypes by predicate p, take all elements of the
     ## first subtype to be less than all the elements of the second subtype,
     ## compare elements of a single subtype with yes and no resp...
@@ -292,7 +343,7 @@ module lib {
     val concatMapAttrs :: (string -> Any -> { ... }) -> { ... } -> { ... };
     ## Undo the effect of recurseIntoAttrs.
     @source nixpkgs:lib/attrsets.nix:2232:5
-    val dontRecurseIntoAttrs :: { ... } -> { ... };
+    val dontRecurseIntoAttrs :: a -> Merge(a, { recurseForDerivations: bool });
     ## Filter an attribute set by removing all attributes for which the given
     ## predicate return false.
     @source nixpkgs:lib/attrsets.nix:667:17
@@ -313,6 +364,11 @@ module lib {
     ## attribute names.
     @source nixpkgs:lib/attrsets.nix:1339:5
     val genAttrs :: [k] -> (k -> a) -> Record(k, a);
+    ## Like genAttrs, but allows the name of each attribute to be specified in
+    ## addition to the value. The applied function should return both the new
+    ## name and value as a nameValuePair. ::: {.warning} In c...
+    @source nixpkgs:lib/attrsets.nix:1382:15
+    val genAttrs' :: [a] -> (a -> { name: string, value: b }) -> { _: b, ... };
     ## getAttr returns the attribute named s from set. Evaluation aborts if
     ## the attribute doesn’t exist. This is a dynamic version of the .
     ## operator, since s is an expression rather than an identifier.
@@ -383,6 +439,11 @@ module lib {
     ## attribute set.
     @source nixpkgs:lib/attrsets.nix:1010:3
     val mapAttrs :: (string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b);
+    ## Like mapAttrs, but allows the name of each attribute to be changed in
+    ## addition to the value. The applied function should return both the new
+    ## name and value as a nameValuePair.
+    @source nixpkgs:lib/attrsets.nix:1045:15
+    val mapAttrs' :: (string -> a -> { name: string, value: b }) -> { _: a, ... } -> { _: b, ... };
     ## Like mapAttrs, except that it recursively applies itself to the leaf
     ## attributes of a potentially-nested attribute set: the second argument
     ## of the function will never be an attrset. Also, the first ...
@@ -422,10 +483,14 @@ module lib {
     ## precedence over earlier ones. The result is the same as foldl me...
     @source nixpkgs:lib/attrsets.nix:1605:5
     val mergeAttrsList :: [{ ... }] -> { ... };
+    ## Utility function that creates a {name, value} pair as expected by
+    ## builtins.listToAttrs.
+    @source nixpkgs:lib/attrsets.nix:977:19
+    val nameValuePair :: string -> a -> { name: string, value: a };
     ## If cond is true, return the attribute set as, otherwise an empty
     ## attribute set.
     @source nixpkgs:lib/attrsets.nix:1479:19
-    val optionalAttrs :: bool -> { ... } -> { ... };
+    val optionalAttrs :: bool -> (r & { ... }) -> (r | {});
     ## Override only the attributes that are already present in the old set
     ## useful for deep-overriding.
     @source nixpkgs:lib/attrsets.nix:1858:22
@@ -433,7 +498,7 @@ module lib {
     ## Make various Nix tools consider the contents of the resulting attribute
     ## set when looking for what to build, find, etc.
     @source nixpkgs:lib/attrsets.nix:2209:5
-    val recurseIntoAttrs :: { ... } -> { ... };
+    val recurseIntoAttrs :: a -> Merge(a, { recurseForDerivations: bool });
     ## A recursive variant of the update operator //. The recursion stops when
     ## one of the attribute values is not an attribute set, in which case the
     ## right hand side value takes precedence over the left h...
@@ -443,6 +508,10 @@ module lib {
     ## both.
     @source nixpkgs:lib/attrsets.nix:1701:5
     val recursiveUpdateUntil :: ([string] -> { ... } -> { ... } -> bool) -> { ... } -> { ... } -> { ... };
+    ## Remove the attributes listed in list from set. The attributes don’t
+    ## have to exist in set. For instance,
+    @source nixpkgs:lib/attrsets.nix:37:5
+    val removeAttrs :: { ... } -> [string] -> { ... };
     ## Create a new attribute set with value set at the nested attribute
     ## location specified in attrPath.
     @source nixpkgs:lib/attrsets.nix:286:5
@@ -459,7 +528,10 @@ module lib {
     ## present in both x and y will throw an error. This operator is
     ## commutative, unlike //.
     @source nixpkgs:lib/attrsets.nix:2255:5
-    val unionOfDisjoint :: { ... } -> { ... } -> { ... };
+    val unionOfDisjoint :: a -> b -> Merge(a, b);
+    ## Update or set specific paths of an attribute set.
+    @source nixpkgs:lib/attrsets.nix:503:5
+    val updateManyAttrsByPath :: [{ path: [string], update: (Any -> Any) }] -> { ... } -> { ... };
     ## Merge sets of attributes and combine each attribute value in to a list.
     @source nixpkgs:lib/attrsets.nix:1571:3
     val zipAttrs :: [{ _: a, ... }] -> { _: [a], ... };
@@ -521,6 +593,10 @@ module lib {
     ## otherwise.
     @source nixpkgs:lib/lists.nix:26:5
     val elem :: a -> [a] -> bool;
+    ## Return element n from the list xs. Elements are counted starting from
+    ## 0. A fatal error occurs if the index is out of bounds.
+    @source nixpkgs:lib/lists.nix:23:5
+    val elemAt :: [a] -> int -> a;
     ## Return a list consisting of the elements of list for which the function
     ## f returns true.
     @source nixpkgs:lib/lists.nix:25:5
@@ -556,6 +632,10 @@ module lib {
     ## arguments flipped.
     @source nixpkgs:lib/lists.nix:94:13
     val forEach :: [a] -> (a -> b) -> [b];
+    ## Generate list of size length, with each element i equal to the value
+    ## returned by generator i. For example,
+    @source nixpkgs:lib/lists.nix:27:5
+    val genList :: (int -> a) -> int -> [a];
     ## Groups elements of list together by the string returned from the
     ## function f called on each element. It returns an attribute set where
     ## each attribute value contains the elements of list that are map...
@@ -600,6 +680,9 @@ module lib {
     ## Return the length of the list e.
     @source nixpkgs:lib/lists.nix:21:5
     val length :: [a] -> int;
+    ## Depth-First Search (DFS) for lists list != [].
+    @source nixpkgs:lib/lists.nix:1193:5
+    val listDfs :: bool -> (a -> a -> bool) -> [a] -> ({ minimal: a, visited: [a], rest: [a] } | { cycle: a, loops: [a], visited: [a], rest: [a] });
     ## Apply the function f to each element in the list list. For example,
     @source nixpkgs:lib/lists.nix:28:5
     val map :: (a -> b) -> [a] -> [b];
@@ -619,6 +702,10 @@ module lib {
     ## Returns a list or an empty list, depending on a boolean value.
     @source nixpkgs:lib/lists.nix:835:15
     val optionals :: bool -> [a] -> [a];
+    ## Splits the elements of a list in two lists, right and wrong, depending
+    ## on the evaluation of a predicate.
+    @source nixpkgs:lib/lists.nix:968:3
+    val partition :: (a -> bool) -> [a] -> { right: [a], wrong: [a] };
     ## Returns a list of integers from first up to and including last.
     @source nixpkgs:lib/lists.nix:901:11
     val range :: int -> int -> [int];
@@ -670,12 +757,20 @@ module lib {
     ## isn't a more "well-typed" approach.
     @source nixpkgs:lib/lists.nix:867:12
     val toList :: (a | [a]) -> [a];
+    ## Sort a list based on a partial ordering using DFS. This implementation
+    ## is O(N^2), if your ordering is linear, use sort instead.
+    @source nixpkgs:lib/lists.nix:1264:5
+    val toposort :: (a -> a -> bool) -> [a] -> ({ result: [a] } | { cycle: [a], loops: [a] });
     ## Remove duplicate elements from the list. O(n^2) complexity.
     @source nixpkgs:lib/lists.nix:1981:3
     val unique :: [a] -> [a];
     ## Removes duplicate strings from the list. O(n log n) complexity.
     @source nixpkgs:lib/lists.nix:2018:19
     val uniqueStrings :: [string] -> [string];
+    ## Merges two lists of the same size together. If the sizes aren't the
+    ## same the merging stops at the shortest.
+    @source nixpkgs:lib/lists.nix:1076:8
+    val zipLists :: [a] -> [b] -> [{ fst: a, snd: b }];
     ## Merges two lists of the same size together. If the sizes aren't the
     ## same the merging stops at the shortest. How both lists are merged is
     ## defined by the first argument.
@@ -687,6 +782,8 @@ module lib {
     ## Appends string context from string like object src to target.
     @source nixpkgs:lib/strings.nix:1759:5
     val addContextFrom :: string -> string -> string;
+    @source nixpkgs:lib/strings.nix:63:5
+    val appendContext :: string -> { ... } -> string;
     ## Convert char to ascii value, must be in printable range
     @source nixpkgs:lib/strings.nix:1053:15
     val charToInt :: string -> int;
@@ -709,6 +806,11 @@ module lib {
     ## Returns the length of the suffix common to both strings a and b.
     @source nixpkgs:lib/strings.nix:3094:5
     val commonSuffixLength :: string -> string -> int;
+    ## Compare two strings representing versions and return -1 if version s1
+    ## is older than version s2, 0 if they are the same, and 1 if s1 is newer
+    ## than s2. The version comparison algorithm is the same as...
+    @source nixpkgs:lib/strings.nix:38:5
+    val compareVersions :: string -> string -> int;
     ## Like concatMapStrings except that the function f also gets the position
     ## as a parameter.
     @source nixpkgs:lib/strings.nix:177:23
@@ -739,6 +841,14 @@ module lib {
     ## Concatenate a list of strings with a separator between each element
     @source nixpkgs:lib/strings.nix:247:3
     val concatStringsSep :: string -> [string] -> string;
+    ## Return true if a value equal to x occurs in the list xs, and false
+    ## otherwise.
+    @source nixpkgs:lib/strings.nix:40:5
+    val elem :: a -> [a] -> bool;
+    ## Return element n from the list xs. Elements are counted starting from
+    ## 0. A fatal error occurs if the index is out of bounds.
+    @source nixpkgs:lib/strings.nix:41:5
+    val elemAt :: [a] -> int -> a;
     ## Create an "--{enable,disable}-<feature>" string that can be passed to
     ## standard GNU Autoconf scripts.
     @source nixpkgs:lib/strings.nix:2427:5
@@ -784,6 +894,10 @@ module lib {
     ## Read the contents of a file removing the trailing \n
     @source nixpkgs:lib/strings.nix:2931:5
     val fileContents :: (path | string) -> string;
+    ## Return a list consisting of the elements of list for which the function
+    ## f returns true.
+    @source nixpkgs:lib/strings.nix:42:5
+    val filter :: (a -> a is t) -> [a] -> [a & t];
     ## Format a number adding leading zeroes up to fixed width.
     @source nixpkgs:lib/strings.nix:2618:22
     val fixedWidthNumber :: int -> int -> string;
@@ -795,6 +909,13 @@ module lib {
     ## during the conversion
     @source nixpkgs:lib/strings.nix:2650:5
     val floatToString :: float -> string;
+    ## Convert a JSON string to a Nix value. For example,
+    @source nixpkgs:lib/strings.nix:43:5
+    val fromJSON :: string -> a;
+    ## Generate list of size length, with each element i equal to the value
+    ## returned by generator i. For example,
+    @source nixpkgs:lib/strings.nix:44:5
+    val genList :: (int -> a) -> int -> [a];
     ## This function takes an argument x that's either a derivation or a
     ## derivation's "name" attribute and extracts the name part from that
     ## argument.
@@ -814,6 +935,11 @@ module lib {
     ## Determine whether a string has given suffix.
     @source nixpkgs:lib/strings.nix:886:5
     val hasSuffix :: string -> string -> bool;
+    ## Return the first element of a list; abort evaluation if the argument
+    ## isn’t a list or is an empty list. You can test whether a list is empty
+    ## by comparing it with [].
+    @source nixpkgs:lib/strings.nix:45:5
+    val head :: [a] -> a;
     ## Place an element between each element of a list
     @source nixpkgs:lib/strings.nix:208:5
     val intersperse :: a -> [a] -> [a];
@@ -875,6 +1001,11 @@ module lib {
     ## specified output of each of the packages.
     @source nixpkgs:lib/strings.nix:641:5
     val makeSearchPathOutput :: string -> string -> [Derivation] -> string;
+    ## Returns a list if the extended POSIX regular expression regex matches
+    ## str precisely, otherwise returns null. Each item in the list is a regex
+    ## group.
+    @source nixpkgs:lib/strings.nix:51:5
+    val match :: string -> string -> a;
     ## Create a "-D<condition>={true,false}" string that can be passed to
     ## typical Meson invocations.
     @source nixpkgs:lib/strings.nix:2355:5
@@ -897,6 +1028,14 @@ module lib {
     ## empty string. Useful to concatenate against a bigger string.
     @source nixpkgs:lib/strings.nix:809:20
     val optionalString :: bool -> string -> string;
+    ## Split the string s into a package name and version. The package name is
+    ## everything up to but not including the first dash not followed by a
+    ## letter, and the version is everything following that dash...
+    @source nixpkgs:lib/strings.nix:52:5
+    val parseDrvName :: string -> { name: string, version: string };
+    ## Return the contents of the file path as a string.
+    @source nixpkgs:lib/strings.nix:53:5
+    val readFile :: a -> string;
     ## Returns a string without the specified prefix, if the prefix matches.
     @source nixpkgs:lib/strings.nix:1920:5
     val removePrefix :: string -> string -> string;
@@ -917,6 +1056,11 @@ module lib {
     ## Creates a valid derivation name from a potentially invalid one.
     @source nixpkgs:lib/strings.nix:2966:5
     val sanitizeDerivationName :: string -> string;
+    ## Returns a list composed of non matched strings interleaved with the
+    ## lists of the extended POSIX regular expression regex matches of str.
+    ## Each item in the lists of matched sequences is a regex group.
+    @source nixpkgs:lib/strings.nix:55:5
+    val split :: string -> string -> [a];
     ## Cut a string with a separator and produces a list of strings which were
     ## separated by this separator.
     @source nixpkgs:lib/strings.nix:1796:5
@@ -929,11 +1073,24 @@ module lib {
     ## before concatenating the results.
     @source nixpkgs:lib/strings.nix:1021:5
     val stringAsChars :: (string -> string) -> string -> string;
+    ## Return the number of bytes of the string e. If e is not a string,
+    ## evaluation is aborted.
+    @source nixpkgs:lib/strings.nix:57:5
+    val stringLength :: string -> int;
     ## Convert a string s to a list of characters (i.e. singleton strings).
     ## This allows you to, e.g., map a function over each character. However,
     ## note that this will likely be horribly inefficient; Nix i...
     @source nixpkgs:lib/strings.nix:988:24
     val stringToCharacters :: string -> [string];
+    ## Return the substring of s from byte position start (zero-based) up to
+    ## but not including start + len. If start is greater than the length of
+    ## the string, an empty string is returned. If start + len l...
+    @source nixpkgs:lib/strings.nix:58:5
+    val substring :: int -> int -> string -> string;
+    ## Return the list without its first item; abort evaluation if the
+    ## argument isn’t a list or is an empty list.
+    @source nixpkgs:lib/strings.nix:59:5
+    val tail :: [a] -> [a];
     ## Converts a string to camelCase. Handles snake_case, PascalCase, kebab-
     ## case strings as well as strings delimited by spaces.
     @source nixpkgs:lib/strings.nix:1680:5
@@ -947,6 +1104,11 @@ module lib {
     ## integers.
     @source nixpkgs:lib/strings.nix:2871:5
     val toIntBase10 :: string -> int;
+    ## Return a string containing a JSON representation of e. Strings,
+    ## integers, floats, booleans, nulls and lists are mapped to their JSON
+    ## equivalents. Sets (except derivations) are represented as object...
+    @source nixpkgs:lib/strings.nix:60:5
+    val toJSON :: a -> string;
     ## Converts an ASCII string s to lower-case.
     @source nixpkgs:lib/strings.nix:1581:3
     val toLower :: string -> string;
@@ -964,6 +1126,17 @@ module lib {
     ## Remove leading and trailing whitespace from a string s.
     @source nixpkgs:lib/strings.nix:553:5
     val trim :: string -> string;
+    ## Remove leading and/or trailing whitespace from a string s.
+    @source nixpkgs:lib/strings.nix:531:5
+    val trimWith :: { start?: bool, end?: bool } -> string -> string;
+    ## Return a string representing the type of the value e, namely "int",
+    ## "bool", "string", "path", "null", "set", "list", "lambda" or "float".
+    @source nixpkgs:lib/strings.nix:61:5
+    val typeOf :: a -> string;
+    ## Discard the string context from a value that can be coerced to a
+    ## string.
+    @source nixpkgs:lib/strings.nix:62:5
+    val unsafeDiscardStringContext :: string -> string;
     ## Returns true if string v1 denotes a version equal to or newer than v2.
     @source nixpkgs:lib/strings.nix:2052:20
     val versionAtLeast :: string -> string -> bool;
@@ -981,6 +1154,10 @@ module lib {
   }
 
   module debug {
+    ## Evaluate e1 and print its abstract syntax representation on standard
+    ## error. Then return e2. This function is useful for debugging.
+    @source nixpkgs:lib/debug.nix:36:5
+    val trace :: a -> b -> b;
     ## Trace the input and output of a function f named name, both down to
     ## depth.
     @source nixpkgs:lib/debug.nix:426:5
@@ -1068,6 +1245,9 @@ module lib {
     ## readable version.
     @source nixpkgs:lib/options.nix:819:5
     val showOption :: [string] -> string;
+    ## Pretty prints all option definition locations
+    @source nixpkgs:lib/options.nix:906:27
+    val showOptionWithDefLocs :: { files: [string], loc: [string], ... } -> string;
   }
 
   module modules {
@@ -1079,6 +1259,14 @@ module lib {
     ## Module
     @source nixpkgs:lib/modules.nix:2446:5
     val importApply :: path -> a -> { ... };
+    ## Consume the options metadata of the submodules typed by attrsOf
+    ## submodule.
+    @source nixpkgs:lib/modules.nix:1924:5
+    val mapAttrsOfSubmodule :: (string -> { cfg: { ... }, opt: { ... } } -> a) -> { ... } -> { _: a };
+    ## Merge an option's definitions in a way that preserves the priority of
+    ## the individual attributes in the option value.
+    @source nixpkgs:lib/modules.nix:1705:5
+    val mergeAttrDefinitionsWithPrio :: { ... } -> { _: { highestPrio: int, value: Any, ... } };
     @source nixpkgs:lib/modules.nix:1838:23
     val mkAfter :: a -> { _type: "order", priority: int, content: a };
     ## Like ‘mkRenamedOptionModule’, but doesn't show a warning.
@@ -1163,7 +1351,7 @@ module lib {
     ## Make an attribute set (a "scope") from functions that take arguments
     ## from that same attribute set. See [](#ex-makeScope) for how to use it.
     @source nixpkgs:lib/customisation.nix:629:5
-    val makeScope :: ({ ... } -> (({ ... } -> a) | path) -> { ... } -> a) -> ({ ... } -> { ... }) -> { ... };
+    val makeScope :: NewScope -> (ScopeOf(r) -> r) -> ScopeOf(r);
     ## overrideDerivation drv f takes a derivation (i.e., the result of a call
     ## to the builtin function derivation) and returns a new derivation in
     ## which the attributes of the original are overridden accor...
@@ -1191,6 +1379,10 @@ module lib {
     ## list xs. Useful for checking enums.
     @source nixpkgs:lib/asserts.nix:95:5
     val assertOneOf :: string -> a -> [a] -> bool;
+    ## Wrap a value with logic that throws an error when assertions fail and
+    ## emits any warnings.
+    @source nixpkgs:lib/asserts.nix:196:5
+    val checkAssertWarn :: [{ assertion: bool, message: string }] -> [string] -> a -> a;
   }
 
   module fileset {
@@ -1206,6 +1398,11 @@ module lib {
     ## Create a file set containing all Git-tracked files in a repository.
     @source nixpkgs:lib/fileset/default.nix:939:16
     val gitTracked :: path -> FileSet;
+    ## Create a file set containing all Git-tracked files in a repository. The
+    ## first argument allows configuration with an attribute set, while the
+    ## second argument is the path to the Git working tree.
+    @source nixpkgs:lib/fileset/default.nix:995:5
+    val gitTrackedWith :: { recurseSubmodules?: bool } -> path -> FileSet;
     ## The file set containing all files that are in both of two given file
     ## sets. See also Intersection (set theory)).
     @source nixpkgs:lib/fileset/default.nix:669:5
@@ -1245,6 +1442,15 @@ module lib {
   }
 
   module filesystem {
+    ## Return the base name of either a path value x or a string x, depending
+    ## on which type is passed, and according to the following rules.
+    @source nixpkgs:lib/filesystem.nix:27:5
+    val baseNameOf :: (path | string) -> string;
+    ## Return the directory part of the string s, that is, everything before
+    ## the final slash in the string. This is similar to the GNU dirname
+    ## command.
+    @source nixpkgs:lib/filesystem.nix:28:5
+    val dirOf :: (a & (path | string)) -> a;
     ## A map of all haskell packages defined in the given path, identified by
     ## having a cabal file with the same name as the directory itself.
     @source nixpkgs:lib/filesystem.nix:157:5
@@ -1256,6 +1462,11 @@ module lib {
     ## recursively.
     @source nixpkgs:lib/filesystem.nix:242:5
     val listFilesRecursive :: path -> [path];
+    ## Find the first directory containing a file matching pattern upward from
+    ## a given file. Returns null if no directories contain a file matching
+    ## pattern.
+    @source nixpkgs:lib/filesystem.nix:194:5
+    val locateDominatingFile :: string -> path -> ({ path: path, matches: [string | null] } | null);
     ## Whether a path exists and is a directory.
     @source nixpkgs:lib/filesystem.nix:103:21
     val pathIsDirectory :: path -> bool;
@@ -1307,6 +1518,11 @@ module lib {
     ## The result is a normalised subpath string.
     @source nixpkgs:lib/path/default.nix:349:5
     val removePrefix :: path -> path -> string;
+    ## Split the filesystem root from a path. The result is an attribute set
+    ## with these attributes: - root: The filesystem root of the path, meaning
+    ## that this directory has no parent directory. - subpath:...
+    @source nixpkgs:lib/path/default.nix:431:5
+    val splitRoot :: path -> { root: path, subpath: string };
   }
 
   module sources {
@@ -1321,6 +1537,11 @@ module lib {
   }
 
   module versions {
+    ## Compare two strings representing versions and return -1 if version s1
+    ## is older than version s2, 0 if they are the same, and 1 if s1 is newer
+    ## than s2. The version comparison algorithm is the same as...
+    @source nixpkgs:lib/versions.nix:6:22
+    val compareVersions :: string -> string -> int;
     ## Get the major version string from a string.
     @source nixpkgs:lib/versions.nix:56:11
     val major :: string -> string;
@@ -1350,6 +1571,10 @@ module lib {
     ## Append a suffix to the name of a package (before the version part).
     @source nixpkgs:lib/meta.nix:155:5
     val appendToName :: string -> Derivation -> Derivation;
+    ## Generate CPE parts from inputs. Copies vendor and version to the
+    ## output, and sets update to *.
+    @source nixpkgs:lib/meta.nix:710:30
+    val cpeFullVersionWithVendor :: string -> string -> { update: string, vendor: string, version: string };
     ## Disable Hydra builds of given derivation.
     @source nixpkgs:lib/meta.nix:80:20
     val dontDistribute :: Derivation -> Derivation;
@@ -1394,6 +1619,13 @@ module lib {
     ## Like setName, but takes the previous name as an argument.
     @source nixpkgs:lib/meta.nix:136:16
     val updateName :: (string -> string) -> Derivation -> Derivation;
+  }
+
+  module generators {
+    ## Translate a simple Nix expression to Lua representation with occasional
+    ## Lua-inlines that can be constructed by mkLuaInline function.
+    @source nixpkgs:lib/generators.nix:840:5
+    val toLua :: { multiline?: bool, indent?: string, asBindings?: bool } -> a -> string;
   }
 
   module gvariant {
@@ -1473,6 +1705,17 @@ module lib {
     ## Wrap a derivation such that instantiating it produces a warning.
     @source nixpkgs:lib/derivations.nix:255:5
     val warnOnInstantiate :: string -> Derivation -> Derivation;
+  }
+
+  module fetchers {
+    ## Converts an attrset containing one of hash, sha256 or sha512, into one
+    ## containing outputHash{,Algo} as accepted by mkDerivation.
+    @source nixpkgs:lib/fetchers.nix:113:5
+    val normalizeHash :: { hashTypes?: [string], required?: bool } -> { ... } -> { ... };
+    ## Wraps a function which accepts outputHash{,Algo} into one which accepts
+    ## hash or sha{256,512}
+    @source nixpkgs:lib/fetchers.nix:207:5
+    val withNormalizedHash :: { hashTypes?: [string] } -> ({ ... } -> a) -> ({ ... } -> a);
   }
 
   module network {
@@ -1559,6 +1802,14 @@ module lib {
     ## Concatenate two lists
     @source nixpkgs:lib/trivial.nix:191:12
     val propagatedBuildInputs :: [a] -> [a] -> [a];
+  }
+
+  module stringsWithDeps {
+    ## Topologically sort a collection of dependent strings. Only the values
+    ## to keys listed in arg and their dependencies will be included in the
+    ## result.
+    @source nixpkgs:lib/strings-with-deps.nix:130:5
+    val textClosureList :: { _: { deps: [string], text: string, ... } | string } -> [string] -> [string];
   }
 
   module types {
@@ -1665,6 +1916,24 @@ module lib {
     }
   }
 
+  # Top-level lib functions
+  ## Convert a TOML string to a Nix value. For example,
+  @source nixpkgs:lib/default.nix:127:9
+  val fromTOML :: string -> a;
+  ## Return a base-16 representation of the cryptographic hash of string s.
+  ## The hash algorithm specified by type must be one of "md5", "sha1",
+  ## "sha256" or "sha512".
+  @source nixpkgs:lib/default.nix:123:9
+  val hashString :: string -> string -> string;
+  ## Convert the expression e to a string. e can be:
+  @source nixpkgs:lib/default.nix:130:9
+  val toString :: a -> string;
+  ## Try to shallowly evaluate e. Return a set containing the attributes
+  ## success (true if e evaluated successfully, false if an error was thrown)
+  ## and value, equalling e if successful and false otherwise...
+  @source nixpkgs:lib/default.nix:132:9
+  val tryEval :: a -> { success: bool, value: a };
+
   # Re-exports — nixpkgs lib re-exports submodule functions at the top level
   val addContextFrom :: string -> string -> string;
   val addMetaAttrs :: { ... } -> Derivation -> Derivation;
@@ -1672,6 +1941,7 @@ module lib {
   val allUnique :: [a] -> bool;
   val and :: bool -> bool -> bool;
   val any :: (a -> bool) -> [a] -> bool;
+  val appendContext :: string -> { ... } -> string;
   val appendToName :: string -> Derivation -> Derivation;
   val assertMsg :: bool -> string -> bool;
   val assertOneOf :: string -> a -> [a] -> bool;
@@ -1680,6 +1950,7 @@ module lib {
   val attrVals :: [string] -> { _: a, ... } -> [a];
   val attrValues :: { _: a, ... } -> [a];
   val attrsToList :: { _: a, ... } -> [{ name: string, value: a }];
+  val baseNameOf :: (path | string) -> string;
   val bitNot :: int | float -> int | float;
   val boolToString :: bool -> string;
   val boolToYesNo :: bool -> string;
@@ -1687,6 +1958,7 @@ module lib {
   val callPackagesWith :: { ... } -> (({ ... } -> { ... }) | path) -> { ... } -> { ... };
   val cartesianProduct :: (r & { _: [a], ... }) -> [Map(r, k -> [e] -> e)];
   val catAttrs :: string -> [{ ... }] -> [a];
+  val ceil :: number -> int;
   val checkListOfEnum :: string -> [a] -> [a] -> ((b -> b) | never);
   val chooseDevOutputs :: [Derivation] -> [Derivation];
   val cmakeBool :: string -> bool -> string;
@@ -1695,6 +1967,7 @@ module lib {
   val collect :: ({ ... } -> bool) -> { ... } -> [Any];
   val compare :: a -> a -> int;
   val compareLists :: (a -> a -> int) -> [a] -> [a] -> int;
+  val compareVersions :: string -> string -> int;
   val concat :: [a] -> [a] -> [a];
   val concatAttrValues :: { _: [a], ... } -> [a];
   val concatImapStrings :: (int -> a -> string) -> [a] -> string;
@@ -1711,12 +1984,15 @@ module lib {
   val const :: a -> b -> a;
   val converge :: (a -> a) -> a -> a;
   val count :: (a -> bool) -> [a] -> int;
+  val deepSeq :: a -> b -> b;
   val defaultTo :: a -> (b | null) -> (b | a);
+  val dirOf :: (a & (path | string)) -> a;
   val dontDistribute :: Derivation -> Derivation;
-  val dontRecurseIntoAttrs :: { ... } -> { ... };
+  val dontRecurseIntoAttrs :: a -> Merge(a, { recurseForDerivations: bool });
   val drop :: int -> [a] -> [a];
   val dropEnd :: int -> [a] -> [a];
   val elem :: a -> [a] -> bool;
+  val elemAt :: [a] -> int -> a;
   val enableFeature :: bool -> string -> string;
   val enableFeatureAs :: bool -> string -> string -> string;
   val escape :: [string] -> string -> string;
@@ -1739,6 +2015,7 @@ module lib {
   val fixedWidthString :: int -> string -> string -> string;
   val flatten :: a -> [b];
   val flip :: (a -> b -> c) -> (b -> a -> c);
+  val floor :: number -> int;
   val foldAttrs :: (a -> b -> b) -> b -> [{ _: a, ... }] -> { _: b, ... };
   val foldl :: (b -> a -> b) -> b -> [a] -> b;
   val foldl' :: (a -> b -> a) -> a -> [b] -> a;
@@ -1746,7 +2023,11 @@ module lib {
   val foldr :: (a -> b -> b) -> b -> [a] -> b;
   val forEach :: [a] -> (a -> b) -> [b];
   val fromHexString :: string -> int;
+  val fromJSON :: string -> a;
+  val functionArgs :: (a -> b) -> { _: bool, ... };
   val genAttrs :: [k] -> (k -> a) -> Record(k, a);
+  val genAttrs' :: [a] -> (a -> { name: string, value: b }) -> { _: b, ... };
+  val genList :: (int -> a) -> int -> [a];
   val getAttr :: string -> { _: a, ... } -> a;
   val getAttrFromPath :: [string] -> { ... } -> Any;
   val getAttrs :: [string] -> { _: a, ... } -> { _: a, ... };
@@ -1756,12 +2037,14 @@ module lib {
   val getDev :: Derivation -> Derivation;
   val getExe :: Derivation -> string;
   val getExe' :: Derivation -> string -> string;
+  val getFiles :: [{ file: a, ... }] -> [a];
   val getFirstOutput :: [string] -> Derivation -> Derivation;
   val getInclude :: Derivation -> Derivation;
   val getLib :: Derivation -> Derivation;
   val getMan :: Derivation -> Derivation;
   val getName :: string | Derivation -> string;
   val getStatic :: Derivation -> Derivation;
+  val getValues :: [{ value: a, ... }] -> [a];
   val getVersion :: string | Derivation -> string;
   val groupBy :: (a -> string) -> [a] -> { _: [a], ... };
   val groupBy' :: (a -> b -> a) -> a -> (b -> string) -> [b] -> { _: a, ... };
@@ -1800,6 +2083,7 @@ module lib {
   val join :: string -> [string] -> string;
   val last :: [a] -> a;
   val length :: [a] -> int;
+  val listDfs :: bool -> (a -> a -> bool) -> [a] -> ({ minimal: a, visited: [a], rest: [a] } | { cycle: a, loops: [a], visited: [a], rest: [a] });
   val listToAttrs :: [{ name: k, value: a }] -> Record(k, a);
   val literalExpression :: string -> { ... };
   val literalMD :: string -> { ... };
@@ -1809,11 +2093,12 @@ module lib {
   val makeIncludePath :: [Derivation] -> string;
   val makeLibraryPath :: [Derivation] -> string;
   val makeOverridable :: ({ ... } -> a) -> { ... } -> a;
-  val makeScope :: ({ ... } -> (({ ... } -> a) | path) -> { ... } -> a) -> ({ ... } -> { ... }) -> { ... };
+  val makeScope :: NewScope -> (ScopeOf(r) -> r) -> ScopeOf(r);
   val makeSearchPath :: string -> [a] -> string;
   val makeSearchPathOutput :: string -> string -> [Derivation] -> string;
   val map :: (a -> b) -> [a] -> [b];
   val mapAttrs :: (string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b);
+  val mapAttrs' :: (string -> a -> { name: string, value: b }) -> { _: a, ... } -> { _: b, ... };
   val mapAttrsRecursive :: ([string] -> a -> b) -> { ... } -> { ... };
   val mapAttrsRecursiveCond :: ({ ... } -> bool) -> ([string] -> a -> b) -> { ... } -> { ... };
   val mapAttrsToList :: (string -> a -> b) -> { _: a, ... } -> [b];
@@ -1822,9 +2107,10 @@ module lib {
   val mapCartesianProduct :: ({ _: a, ... } -> b) -> { _: a, ... } -> [b];
   val mapDerivationAttrset :: (Derivation -> a) -> { ... } -> { ... };
   val mapNullable :: (a -> b) -> (a | null) -> (b | null);
+  val match :: string -> string -> a;
   val matchAttrs :: { ... } -> { ... } -> bool;
   val max :: int | float -> int | float -> int | float;
-  val mergeAttrs :: { ... } -> { ... } -> { ... };
+  val mergeAttrs :: a -> b -> Merge(a, b);
   val mergeAttrsList :: [{ ... }] -> { ... };
   val mesonBool :: string -> bool -> string;
   val mesonEnable :: string -> bool -> string;
@@ -1852,25 +2138,31 @@ module lib {
   val mod :: int -> int -> int;
   val mutuallyExclusive :: [a] -> [a] -> bool;
   val nameFromURL :: string -> string;
+  val nameValuePair :: string -> a -> { name: string, value: a };
   val naturalSort :: [string] -> [string];
   val optional :: bool -> a -> [a];
-  val optionalAttrs :: bool -> { ... } -> { ... };
+  val optionalAttrs :: bool -> (r & { ... }) -> (r | {});
   val optionalDrvAttr :: bool -> a -> (a | null);
   val optionalString :: bool -> string -> string;
   val optionals :: bool -> [a] -> [a];
   val or :: bool -> bool -> bool;
   val overrideDerivation :: Derivation -> ( Derivation -> { ... } ) -> Derivation;
   val overrideExisting :: { ... } -> { ... } -> { ... };
+  val parseDrvName :: string -> { name: string, version: string };
+  val partition :: (a -> bool) -> [a] -> { right: [a], wrong: [a] };
+  val pathExists :: a -> bool;
   val pathIsDirectory :: path -> bool;
   val pathIsRegularFile :: path -> bool;
   val pathType :: path -> string;
   val pipe :: a -> [any] -> b;
   val range :: int -> int -> [int];
+  val readFile :: a -> string;
   val readFileType :: path -> string;
-  val recurseIntoAttrs :: { ... } -> { ... };
+  val recurseIntoAttrs :: a -> Merge(a, { recurseForDerivations: bool });
   val recursiveUpdate :: { ... } -> { ... } -> { ... };
   val recursiveUpdateUntil :: ([string] -> { ... } -> { ... } -> bool) -> { ... } -> { ... } -> { ... };
   val remove :: a -> [a] -> [a];
+  val removeAttrs :: { ... } -> [string] -> { ... };
   val removePrefix :: string -> string -> string;
   val removeSuffix :: string -> string -> string;
   val renameCrossIndexFrom :: string -> { ... } -> { ... };
@@ -1880,25 +2172,31 @@ module lib {
   val replaceStrings :: [string] -> [string] -> string -> string;
   val replicate :: int -> a -> [a];
   val reverseList :: [a] -> [a];
+  val seq :: a -> b -> b;
   val setAttrByPath :: [string] -> Any -> { ... };
   val setName :: string -> Derivation -> Derivation;
   val setPrio :: int -> Derivation -> Derivation;
   val showAttrPath :: [string] -> string;
   val showOption :: [string] -> string;
+  val showOptionWithDefLocs :: { files: [string], loc: [string], ... } -> string;
   val singleton :: a -> [a];
   val sort :: (a -> a -> bool) -> [a] -> [a];
   val sourceFilesBySuffices :: a -> [string] -> a;
+  val split :: string -> string -> [a];
   val splitByAndCompare :: (a -> bool) -> (a -> a -> int) -> (a -> a -> int) -> (a -> a -> int);
   val splitString :: string -> string -> [string];
   val splitStringBy :: (string -> string -> bool) -> bool -> string -> [string];
   val splitVersion :: string -> [string];
   val stringAsChars :: (string -> string) -> string -> string;
+  val stringLength :: string -> int;
   val stringToCharacters :: string -> [string];
   val sublist :: int -> int -> [a] -> [a];
+  val substring :: int -> int -> string -> string;
   val subtractLists :: [a] -> [a] -> [a];
   val tail :: [a] -> [a];
   val take :: int -> [a] -> [a];
   val takeEnd :: int -> [a] -> [a];
+  val textClosureList :: { _: { deps: [string], text: string, ... } | string } -> [string] -> [string];
   val throwIf :: bool -> string -> a -> (a | never);
   val throwIfNot :: bool -> string -> a -> (a | never);
   val toBaseDigits :: int -> int -> [int];
@@ -1907,11 +2205,14 @@ module lib {
   val toHexString :: int -> string;
   val toInt :: string -> int;
   val toIntBase10 :: string -> int;
+  val toJSON :: a -> string;
   val toList :: (a | [a]) -> [a];
   val toLower :: string -> string;
   val toSentenceCase :: string -> string;
   val toShellVar :: string -> (string | [string] | { _: string, ... }) -> string;
   val toUpper :: string -> string;
+  val toposort :: (a -> a -> bool) -> [a] -> ({ result: [a] } | { cycle: [a], loops: [a] });
+  val trace :: a -> b -> b;
   val traceFnSeqN :: int -> string -> (a -> b) -> a -> b;
   val traceIf :: bool -> string -> a -> a;
   val traceSeq :: a -> b -> b;
@@ -1923,8 +2224,12 @@ module lib {
   val traceValSeqN :: int -> a -> a;
   val traceValSeqNFn :: (a -> b) -> int -> a -> a;
   val trim :: string -> string;
+  val trimWith :: { start?: bool, end?: bool } -> string -> string;
+  val typeOf :: a -> string;
   val unique :: [a] -> [a];
   val uniqueStrings :: [string] -> [string];
+  val unsafeDiscardStringContext :: string -> string;
+  val updateManyAttrsByPath :: [{ path: [string], update: (Any -> Any) }] -> { ... } -> { ... };
   val updateName :: (string -> string) -> Derivation -> Derivation;
   val versionAtLeast :: string -> string -> bool;
   val versionOlder :: string -> string -> bool;
@@ -1938,5 +2243,6 @@ module lib {
   val zipAttrs :: [{ _: a, ... }] -> { _: [a], ... };
   val zipAttrsWith :: (string -> [a] -> b) -> [{ _: a, ... }] -> { _: b, ... };
   val zipAttrsWithNames :: [string] -> (string -> [a] -> b) -> [{ _: a, ... }] -> { _: b, ... };
+  val zipLists :: [a] -> [b] -> [{ fst: a, snd: b }];
   val zipListsWith :: (a -> b -> c) -> [a] -> [b] -> [c];
 }
