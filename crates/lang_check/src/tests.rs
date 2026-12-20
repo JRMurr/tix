@@ -11810,6 +11810,20 @@ fn context_lib_filter_narrows_by_predicate() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+/// A filtered element displays as the union members its narrowing keeps.
+#[test]
+fn filter_narrowed_element_display() {
+    let nix = indoc! {r#"
+        let
+            deps = [ { name = "zlib"; } { name = "openssl"; rename = "libssl"; } ];
+        in map (d: d.rename) (builtins.filter (d: d ? rename) deps)
+    "#};
+    assert_eq!(
+        get_name_type(nix, "d").to_string(),
+        "{ name: string, rename: string }"
+    );
+}
+
 /// Each `pipe` stage may change the type.
 #[test]
 fn shipped_pipe_stages_change_type() {
