@@ -129,44 +129,27 @@ The limit is process-wide, not per file. Inferences run concurrently, so a large
 
 ### VS Code
 
-The tix extension (`editors/vscode`) starts `tix lsp` and shows [embedded code](./embedded-languages.md) as code. It needs a Nix grammar for the rest: [Nix IDE](https://marketplace.visualstudio.com/items?itemName=jnoortheen.nix-ide) with its own language server off (`"nix.enableLanguageServer": false`).
-
-It isn't on the marketplace. Build it with Nix and link it into VS Code's extensions:
-
-```bash
-ln -s "$(nix build --no-link --print-out-paths github:JRMurr/tix#vscode-extension)/share/vscode/extensions/tix.tix" \
-  ~/.vscode/extensions/tix.tix
-```
-
-or, with Home Manager, `programs.vscode.extensions = [ tix.packages.${system}.vscode-extension ];`.
-
-Settings:
-
-```json
-{
-  "tix.server.path": "tix",
-  "tix.server.args": ["lsp"],
-  "tix.embeddedHighlight": "tokens",
-  "tix.initializationOptions": {
-    "stubs": ["./my-stubs"],
-    "inlayHints": { "enable": true }
-  }
-}
-```
-
-**Without the extension**, Nix IDE can run tix as its language server, with the same highlighting of embedded code:
+Install the [Nix IDE](https://marketplace.visualstudio.com/items?itemName=jnoortheen.nix-ide) extension and have it run `tix lsp`. Add to your `.vscode/settings.json` (workspace) or user settings:
 
 ```json
 {
   "nix.enableLanguageServer": true,
-  "nix.serverPath": ["tix", "lsp"],
-  "nix.serverSettings": {
-    "tix": { "inlayHints": { "enable": false } }
-  }
+  "nix.serverPath": ["tix", "lsp"]
 }
 ```
 
-`nix.serverSettings.tix` takes the [initialization options](#initialization-options) and applies when changed.
+[Initialization options](#initialization-options) go under `nix.serverSettings.tix`, and apply when changed:
+
+```json
+{
+  "nix.serverSettings": {
+    "tix": {
+      "stubs": ["./my-stubs"],
+      "embeddedHighlight": "off"
+    }
+  }
+}
+```
 
 ### Neovim
 
@@ -196,7 +179,7 @@ vim.api.nvim_create_autocmd("FileType", {
 
 ### Initialization options
 
-The LSP accepts configuration via `initializationOptions`. How you pass these depends on your editor — in VS Code they go under `tix.initializationOptions` (Nix IDE: `nix.serverSettings.tix`), in Neovim in `init_options` of `require("tix").setup()` or `vim.lsp.start()`.
+The LSP accepts configuration via `initializationOptions`. How you pass these depends on your editor — in VS Code under Nix IDE's `nix.serverSettings.tix`, in Neovim in `init_options` of `require("tix").setup()` or `vim.lsp.start()`.
 
 A client that answers `workspace/configuration` can also give them as its `tix` section, which replaces the `initializationOptions`. The server reads it after start-up and again on each `workspace/didChangeConfiguration`.
 

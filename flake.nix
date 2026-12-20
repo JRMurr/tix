@@ -149,7 +149,6 @@
             stubs = tix-stubs;
             with-stubs = tix-with-stubs;
             stub-e2e-report = stub-e2e.report;
-            vscode-extension = import ./nix/vscode-extension.nix { inherit pkgs; };
             nvim-plugin = import ./nix/nvim-plugin.nix { inherit pkgs; };
             inherit
               tix-code
@@ -177,7 +176,6 @@
           checks = rustAttrs.checks // {
             stub-e2e = stub-e2e.check;
             editor-vscode = editor-e2e.vscode;
-            editor-vscode-nix-ide = editor-e2e.vscode-nix-ide;
             editor-nvim-client = editor-e2e.nvim-client;
             editor-nvim-tokens = editor-e2e.nvim-tokens;
 

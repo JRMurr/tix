@@ -121,7 +121,7 @@ Semantic tokens of a file with code in it wait for its inference. With `"off"` t
 
 ### VS Code
 
-The [tix extension](./lsp.md#vs-code) maps tix's `embedded` token type (code no other token covers) to `meta.embedded`, so themes show it as code, not as the string around it.
+[Nix IDE running tix](./lsp.md#vs-code) shows tix's semantic tokens. Code no other token covers gets tix's `embedded` token type, so it loses the string's color.
 
 ### Neovim
 

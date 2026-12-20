@@ -1,11 +1,10 @@
-# Editors driven against `tix lsp` in a NixOS VM: VSCodium with the tix
-# extension or with Nix IDE, Neovim with the tix plugin. Each opens
+# Editors driven against `tix lsp` in a NixOS VM: VSCodium with Nix IDE,
+# Neovim with the tix plugin. Each opens
 # `project/package.nix` and checks the highlighting of its embedded code.
-# The VSCodium tests leave screenshots in the result's `shots/`.
+# The VSCodium test leaves a screenshot in the result's `shots/`.
 { pkgs, tix }:
 
 let
-  vscodeExtension = import ../vscode-extension.nix { inherit pkgs; };
   nvimPlugin = import ../nvim-plugin.nix { inherit pkgs; };
 
   # The plugin, with parsers and highlights queries for the embedded
@@ -37,61 +36,40 @@ let
       test "$(cat "$TIX_RESULT")" = ok
     '';
 
-  # VSCodium runs `test` (in ./vscode) under a display, with `extension`
-  # under development and `settings`. Screenshots go to /tmp/shots.
-  vscodeTest =
-    {
-      name,
-      extension,
-      settings,
-      test,
-    }:
-    pkgs.writeShellScript "tix-vscode-e2e-${name}" ''
-      set -eu
-      work=$(mktemp -d)
-      cp -r ${./project} "$work/project"
-      chmod -R u+w "$work"
-      mkdir -p "$work/data/User"
-      cp ${pkgs.writeText "settings.json" (builtins.toJSON settings)} "$work/data/User/settings.json"
-
-      export HOME="$work/home"
-      export TIX_FIXTURE="$work/project/package.nix"
-      export TIX_RESULT="$work/result"
-      export TIX_SHOTS=/tmp/shots
-      export TIX_IMPORT=${pkgs.imagemagick}/bin/import
-      ${pkgs.xvfb-run}/bin/xvfb-run -a -s "-screen 0 1280x800x24" ${pkgs.vscodium}/lib/vscode/codium \
-        --no-sandbox --disable-gpu --disable-workspace-trust \
-        --user-data-dir="$work/data" --extensions-dir="$work/extensions" \
-        --extensionDevelopmentPath=${extension} \
-        --extensionTestsPath=${./vscode}/${test} \
-        "$work/project"
-      test "$(cat "$TIX_RESULT")" = ok
-    '';
-
-  tixExtension = vscodeTest {
-    name = "tix";
-    extension = "${vscodeExtension}/share/vscode/extensions/tix.tix";
-    settings = {
-      "tix.server.path" = "${tix}/bin/tix";
-      "tix.initializationOptions".inlayHints.enable = false;
-    };
-    test = "index.js";
-  };
-
-  # Nix IDE, not the tix extension, running tix as its language server.
-  nixIde = vscodeTest {
-    name = "nix-ide";
-    extension = "${pkgs.vscode-extensions.jnoortheen.nix-ide}/share/vscode/extensions/jnoortheen.nix-ide";
-    settings = {
+  # VSCodium runs the test in `vscode/index.js` with Nix IDE, which runs
+  # tix as its language server. The screenshot goes to /tmp/shots.
+  nixIde = "${pkgs.vscode-extensions.jnoortheen.nix-ide}/share/vscode/extensions/jnoortheen.nix-ide";
+  vscodeSettings = pkgs.writeText "settings.json" (
+    builtins.toJSON {
       "nix.enableLanguageServer" = true;
       "nix.serverPath" = [
         "${tix}/bin/tix"
         "lsp"
       ];
       "nix.serverSettings".tix.inlayHints.enable = false;
-    };
-    test = "nix-ide.js";
-  };
+    }
+  );
+  vscodeTest = pkgs.writeShellScript "tix-vscode-e2e" ''
+    set -eu
+    work=$(mktemp -d)
+    cp -r ${./project} "$work/project"
+    chmod -R u+w "$work"
+    mkdir -p "$work/data/User"
+    cp ${vscodeSettings} "$work/data/User/settings.json"
+
+    export HOME="$work/home"
+    export TIX_FIXTURE="$work/project/package.nix"
+    export TIX_RESULT="$work/result"
+    export TIX_SHOTS=/tmp/shots
+    export TIX_IMPORT=${pkgs.imagemagick}/bin/import
+    ${pkgs.xvfb-run}/bin/xvfb-run -a -s "-screen 0 1280x800x24" ${pkgs.vscodium}/lib/vscode/codium \
+      --no-sandbox --disable-gpu --disable-workspace-trust \
+      --user-data-dir="$work/data" --extensions-dir="$work/extensions" \
+      --extensionDevelopmentPath=${nixIde} \
+      --extensionTestsPath=${./vscode} \
+      "$work/project"
+    test "$(cat "$TIX_RESULT")" = ok
+  '';
 
   vmTest =
     name: script:
@@ -111,8 +89,7 @@ let
     };
 in
 {
-  vscode = vmTest "vscode" tixExtension;
-  vscode-nix-ide = vmTest "vscode-nix-ide" nixIde;
+  vscode = vmTest "vscode" vscodeTest;
   # Neovim highlights with its own parsers, from tix's regions.
   nvim-client = vmTest "nvim-client" (nvimTest "client");
   # Neovim shows tix's semantic tokens.
