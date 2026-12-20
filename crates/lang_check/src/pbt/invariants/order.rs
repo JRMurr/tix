@@ -329,6 +329,15 @@ fn absorbed_never_member_order() {
 }
 
 #[test]
+fn emptied_union_member_order() {
+    let src = |ty: &str| format!("let /** type: x :: {ty} */ x = throw \"x\"; in {{ inherit x; }}");
+    assert_same_signature(
+        &src("{ } & (null | bool) & Partial(b)"),
+        &src("(bool | null) & Partial(b) & { }"),
+    );
+}
+
+#[test]
 fn var_union_member_order() {
     let src = |ty: &str| format!("let /** type: x :: {ty} */ x = throw \"x\"; in x");
     assert_same_signature(&src("(b | c) -> b -> null"), &src("(c | b) -> b -> null"));

@@ -2528,7 +2528,8 @@ fn distribute_records_into_unions(arena: &mut SArena, members: Vec<SNode>) -> Ve
         }
 
         match kept.len() {
-            0 => result.push(SNode::Bottom),
+            // An empty member empties the whole intersection.
+            0 => return vec![SNode::Bottom],
             1 => result.push(kept.into_iter().next().unwrap()),
             _ => result.push(SNode::Union(
                 kept.into_iter().map(|alt| arena.intern(alt)).collect(),
@@ -3660,6 +3661,16 @@ mod tests {
         ];
         let result = distribute_records_into_unions(&mut a, members);
         assert_eq!(result, vec![port_int, port_any]);
+    }
+
+    #[test]
+    fn distribute_record_empties_intersection() {
+        // {} & (null | bool) & a → never: no member of the union is a record.
+        let mut a = SArena::new();
+        let empty = record(&mut a, vec![], false);
+        let members = vec![empty, union(&mut a, vec![null(), bool_()]), SNode::TyVar(0)];
+        let result = distribute_records_into_unions(&mut a, members);
+        assert_eq!(result, vec![SNode::Bottom]);
     }
 
     #[test]
