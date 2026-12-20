@@ -56,6 +56,18 @@ PREDICATES = {
 }
 PREDICATE_MODULES = [None, "attrsets", "filesystem", "lists", "strings", "trivial"]
 
+# stdenv's shell phases and hooks (pkgs/stdenv/generic/setup.sh): Bash in
+# mkDerivation's arguments.
+PHASES = [
+    "unpackPhase", "patchPhase", "configurePhase", "buildPhase", "checkPhase",
+    "installPhase", "fixupPhase", "installCheckPhase", "distPhase",
+    "preUnpack", "postUnpack", "prePatch", "postPatch", "preConfigure",
+    "postConfigure", "preBuild", "postBuild", "preCheck", "postCheck",
+    "preInstall", "postInstall", "preFixup", "postFixup", "preInstallCheck",
+    "postInstallCheck", "preDist", "postDist", "shellHook",
+]
+PHASE_FIELDS = ", ".join(f"{p}?: Bash" for p in PHASES)
+
 # Manual type overrides for functions that noogle doesn't have signatures for.
 # These are mostly builtins that noogle can't extract types from.
 # Key: (module_or_None, func_name), Value: .tix type signature.
@@ -1036,7 +1048,7 @@ type FileSet = {
 
 # A function made overridable by callPackage (lib.makeOverridable).
 type MkShell = {
-  __functor: a -> { ... } -> Derivation,
+  __functor: a -> { shellHook?: Bash, ... } -> Derivation,
   override: { ... } -> MkShell,
   ...
 };
@@ -1073,7 +1085,18 @@ type ScopeOf(r) = Merge(r, ScopeFns(r));
 type Scope = Merge({ ... }, AnyScopeFns);
 
 # Opaque type representing a NixOS option type descriptor (e.g. types.str).
-type OptionType = { ... };"""
+type OptionType = { ... };
+
+# Code in another language, held in a string. tix reports a string whose
+# expected type is one of these as an embedded region (`tix/embeddedRegions`),
+# for editors to highlight.
+type Embedded(lang) = string;
+type Bash = Embedded("bash");
+type Python = Embedded("python");
+
+# stdenv.mkDerivation's arguments: a name, and its shell phases and hooks.
+type DrvArgs = { name: string, """ + PHASE_FIELDS + """, ... };
+type PkgArgs = { pname: string, version: string, """ + PHASE_FIELDS + """, ... };"""
     )
 
     # pkgs module (kept from original — not in noogle data).
@@ -1086,13 +1109,13 @@ type OptionType = { ... };"""
 module pkgs {
 
   # mkDerivation accepts either an attrset or a function (finalAttrs: { ... })
-  val mkDerivation :: ({ name: string, ... } | { pname: string, version: string, ... } | ({ ... } -> ({ name: string, ... } | { pname: string, version: string, ... }))) -> Derivation;
+  val mkDerivation :: (DrvArgs | PkgArgs | ({ ... } -> (DrvArgs | PkgArgs))) -> Derivation;
 
   val lib :: Lib;
 
   module stdenv {
     # mkDerivation accepts either an attrset or a function (finalAttrs: { ... })
-    val mkDerivation :: ({ name: string, ... } | { pname: string, version: string, ... } | ({ ... } -> ({ name: string, ... } | { pname: string, version: string, ... }))) -> Derivation;
+    val mkDerivation :: (DrvArgs | PkgArgs | ({ ... } -> (DrvArgs | PkgArgs))) -> Derivation;
     val cc :: Derivation;
     val shell :: path;
     val isLinux :: bool;
@@ -1111,11 +1134,23 @@ module pkgs {
   val fetchpatch :: { url: string, ... } -> Derivation;
 
   # Common build tools available in scope
-  val runCommand :: string -> { ... } -> string -> Derivation;
+  val runCommand :: string -> { ... } -> Bash -> Derivation;
+  val runCommandLocal :: string -> { ... } -> Bash -> Derivation;
+  val runCommandCC :: string -> { ... } -> Bash -> Derivation;
   val writeText :: string -> string -> Derivation;
-  val writeShellScript :: string -> string -> Derivation;
-  val writeShellScriptBin :: string -> string -> Derivation;
-  val writeShellApplication :: { name: string, text: string, ... } -> Derivation;
+  val writeShellScript :: string -> Bash -> Derivation;
+  val writeShellScriptBin :: string -> Bash -> Derivation;
+  val writeShellApplication :: { name: string, text: Bash, ... } -> Derivation;
+  # Only the writers of embedded languages; the rest stay untyped.
+  val writers :: {
+    writeBash: string -> Bash -> Derivation,
+    writeBashBin: string -> Bash -> Derivation,
+    writePython3: string -> { ... } -> Python -> Derivation,
+    writePython3Bin: string -> { ... } -> Python -> Derivation,
+    writePyPy3: string -> { ... } -> Python -> Derivation,
+    writePyPy3Bin: string -> { ... } -> Python -> Derivation,
+    ...
+  };
   # name defaults to "${pname}-${version}"
   val symlinkJoin :: ({ name: string, paths: [Derivation | string], ... } | { pname: string, version: string, paths: [Derivation | string], ... }) -> Derivation;
   val mkShell :: MkShell;
