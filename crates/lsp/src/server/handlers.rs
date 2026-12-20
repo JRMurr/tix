@@ -23,7 +23,9 @@ use lsp_types::*;
 use rowan::ast::AstNode;
 
 use super::scheduler::Background;
+use crate::config::EmbeddedHighlight;
 use crate::db::{Config, TixDatabase};
+use crate::embedded::protocol::{region_info, EmbeddedRegionsParams, RegionInfo};
 use crate::snapshot::{completion_snapshot, file_snapshot, DbSources, Need};
 use crate::state::FileSnapshot;
 
@@ -39,6 +41,7 @@ fn ready<T: Send + 'static>(value: T) -> Deferred<T> {
 /// Server state a handler may read, copied from the main loop at dispatch.
 pub struct Ctx {
     pub inlay_hints: bool,
+    pub embedded_highlight: EmbeddedHighlight,
     pub background: Background,
 }
 
@@ -48,6 +51,7 @@ impl Ctx {
     pub fn for_tests() -> Self {
         Ctx {
             inlay_hints: true,
+            embedded_highlight: EmbeddedHighlight::default(),
             background: Background::inline(),
         }
     }
@@ -351,16 +355,35 @@ pub fn rename(db: &TixDatabase, _: &Ctx, params: RenameParams) -> Deferred<Optio
 
 pub fn semantic_tokens(
     db: &TixDatabase,
-    _: &Ctx,
+    ctx: &Ctx,
     params: SemanticTokensParams,
 ) -> Deferred<Option<SemanticTokensResult>> {
-    let snap = snapshot(db, &params.text_document.uri, Need::Syntax);
-    defer(snap, |snap, root| {
-        let data = crate::semantic_tokens::semantic_tokens(snap, root);
+    // Embedded regions come from inference.
+    let embedded = ctx.embedded_highlight;
+    let need = match embedded {
+        EmbeddedHighlight::Off => Need::Syntax,
+        EmbeddedHighlight::Tokens | EmbeddedHighlight::Client => Need::Inference,
+    };
+    let snap = snapshot(db, &params.text_document.uri, need);
+    defer(snap, move |snap, root| {
+        let data = crate::semantic_tokens::semantic_tokens(snap, root, embedded);
         Some(SemanticTokensResult::Tokens(SemanticTokens {
             result_id: None,
             data,
         }))
+    })
+}
+
+pub fn embedded_regions(
+    db: &TixDatabase,
+    _: &Ctx,
+    params: EmbeddedRegionsParams,
+) -> Deferred<Option<Vec<RegionInfo>>> {
+    let snap = snapshot(db, &params.text_document.uri, Need::Inference);
+    defer(snap, |snap, root| {
+        let regions = crate::embedded::regions(snap, root);
+        let lines = &snap.syntax.line_index;
+        Some(regions.iter().map(|r| region_info(r, lines)).collect())
     })
 }
 

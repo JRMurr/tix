@@ -9,6 +9,7 @@
 - [Stubs](./stubs.md)
 - [Configuration](./configuration.md)
 - [LSP](./lsp.md)
+  - [Embedded Languages](./embedded-languages.md)
 - [Limitations](./limitations.md)
 - [Diagnostics](./diagnostics/index.md)
   - [E001: Type Mismatch](./diagnostics/e001.md)

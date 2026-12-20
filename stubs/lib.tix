@@ -47,7 +47,7 @@ type FileSet = {
 
 # A function made overridable by callPackage (lib.makeOverridable).
 type MkShell = {
-  __functor: a -> { ... } -> Derivation,
+  __functor: a -> { shellHook?: Bash, ... } -> Derivation,
   override: { ... } -> MkShell,
   ...
 };
@@ -86,6 +86,23 @@ type Scope = Merge({ ... }, AnyScopeFns);
 # Opaque type representing a NixOS option type descriptor (e.g. types.str).
 type OptionType = { ... };
 
+# Code in another language, held in a string. tix reports a string whose
+# expected type is one of these as an embedded region (`tix/embeddedRegions`),
+# for editors to highlight.
+type Embedded(lang) = string;
+type Bash = Embedded("bash");
+type Python = Embedded("python");
+type Lua = Embedded("lua");
+type Fish = Embedded("fish");
+
+# A NixOS VM test (testers.runNixOSTest): its test script is Python.
+type NixosTestArgs = { testScript?: Python | ({ ... } -> Python), ... };
+type NixosTest = NixosTestArgs | ({ ... } -> NixosTestArgs) | path;
+
+# stdenv.mkDerivation's arguments: a name, and its shell phases and hooks.
+type DrvArgs = { name: string, unpackPhase?: Bash, patchPhase?: Bash, configurePhase?: Bash, buildPhase?: Bash, checkPhase?: Bash, installPhase?: Bash, fixupPhase?: Bash, installCheckPhase?: Bash, distPhase?: Bash, preUnpack?: Bash, postUnpack?: Bash, prePatch?: Bash, postPatch?: Bash, preConfigure?: Bash, postConfigure?: Bash, preBuild?: Bash, postBuild?: Bash, preCheck?: Bash, postCheck?: Bash, preInstall?: Bash, postInstall?: Bash, preFixup?: Bash, postFixup?: Bash, preInstallCheck?: Bash, postInstallCheck?: Bash, preDist?: Bash, postDist?: Bash, shellHook?: Bash, ... };
+type PkgArgs = { pname: string, version: string, unpackPhase?: Bash, patchPhase?: Bash, configurePhase?: Bash, buildPhase?: Bash, checkPhase?: Bash, installPhase?: Bash, fixupPhase?: Bash, installCheckPhase?: Bash, distPhase?: Bash, preUnpack?: Bash, postUnpack?: Bash, prePatch?: Bash, postPatch?: Bash, preConfigure?: Bash, postConfigure?: Bash, preBuild?: Bash, postBuild?: Bash, preCheck?: Bash, postCheck?: Bash, preInstall?: Bash, postInstall?: Bash, preFixup?: Bash, postFixup?: Bash, preInstallCheck?: Bash, postInstallCheck?: Bash, preDist?: Bash, postDist?: Bash, shellHook?: Bash, ... };
+
 # ---------------------------------------------------------------------------
 # pkgs module — creates the "Pkgs" type alias
 # ---------------------------------------------------------------------------
@@ -93,13 +110,13 @@ type OptionType = { ... };
 module pkgs {
 
   # mkDerivation accepts either an attrset or a function (finalAttrs: { ... })
-  val mkDerivation :: ({ name: string, ... } | { pname: string, version: string, ... } | ({ ... } -> ({ name: string, ... } | { pname: string, version: string, ... }))) -> Derivation;
+  val mkDerivation :: (DrvArgs | PkgArgs | ({ ... } -> (DrvArgs | PkgArgs))) -> Derivation;
 
   val lib :: Lib;
 
   module stdenv {
     # mkDerivation accepts either an attrset or a function (finalAttrs: { ... })
-    val mkDerivation :: ({ name: string, ... } | { pname: string, version: string, ... } | ({ ... } -> ({ name: string, ... } | { pname: string, version: string, ... }))) -> Derivation;
+    val mkDerivation :: (DrvArgs | PkgArgs | ({ ... } -> (DrvArgs | PkgArgs))) -> Derivation;
     val cc :: Derivation;
     val shell :: path;
     val isLinux :: bool;
@@ -118,11 +135,33 @@ module pkgs {
   val fetchpatch :: { url: string, ... } -> Derivation;
 
   # Common build tools available in scope
-  val runCommand :: string -> { ... } -> string -> Derivation;
+  val runCommand :: string -> { ... } -> Bash -> Derivation;
+  val runCommandLocal :: string -> { ... } -> Bash -> Derivation;
+  val runCommandCC :: string -> { ... } -> Bash -> Derivation;
   val writeText :: string -> string -> Derivation;
-  val writeShellScript :: string -> string -> Derivation;
-  val writeShellScriptBin :: string -> string -> Derivation;
-  val writeShellApplication :: { name: string, text: string, ... } -> Derivation;
+  val writeShellScript :: string -> Bash -> Derivation;
+  val writeShellScriptBin :: string -> Bash -> Derivation;
+  val writeShellApplication :: { name: string, text: Bash, ... } -> Derivation;
+  # Only the writers of embedded languages; the rest stay untyped.
+  val writers :: {
+    writeBash: string -> Bash -> Derivation,
+    writeBashBin: string -> Bash -> Derivation,
+    writePython3: string -> { ... } -> Python -> Derivation,
+    writePython3Bin: string -> { ... } -> Python -> Derivation,
+    writePyPy3: string -> { ... } -> Python -> Derivation,
+    writePyPy3Bin: string -> { ... } -> Python -> Derivation,
+    writeFish: string -> Fish -> Derivation,
+    writeFishBin: string -> Fish -> Derivation,
+    writeLua: string -> { ... } -> Lua -> Derivation,
+    writeLuaBin: string -> { ... } -> Lua -> Derivation,
+    ...
+  };
+  # Only the NixOS test runners; the rest stay untyped.
+  val testers :: {
+    runNixOSTest: NixosTest -> Derivation,
+    nixosTest: NixosTest -> Derivation,
+    ...
+  };
   # name defaults to "${pname}-${version}"
   val symlinkJoin :: ({ name: string, paths: [Derivation | string], ... } | { pname: string, version: string, paths: [Derivation | string], ... }) -> Derivation;
   val mkShell :: MkShell;

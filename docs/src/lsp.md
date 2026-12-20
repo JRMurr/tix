@@ -25,7 +25,7 @@ Communicates over stdin/stdout. Stubs are loaded from `tix.toml` (auto-discovere
 | **Document Symbols** | Outline of let bindings and lambda params |
 | **Workspace Symbols** | Search for symbols across project files and open files |
 | **Document Links** | Clickable `import` and `callPackage` paths |
-| **Semantic Tokens** | Syntax highlighting based on name kind |
+| **Semantic Tokens** | Syntax highlighting based on name kind, and of code in strings: bash in build phases and systemd scripts, python in NixOS tests, lua, fish ([Embedded Languages](./embedded-languages.md)) |
 | **Selection Range** | Smart expand/shrink selection |
 | **Folding Range** | Fold multi-line attrsets, lists, `let` blocks, lambdas, strings and block comments |
 | **Document Highlight** | Highlight all uses of the name under cursor |
@@ -129,9 +129,7 @@ The limit is process-wide, not per file. Inferences run concurrently, so a large
 
 ### VS Code
 
-Install the [Nix IDE](https://marketplace.visualstudio.com/items?itemName=jnoortheen.nix-ide) extension, then configure it to use `tix lsp`.
-
-**Minimal setup** — add to your `.vscode/settings.json` (workspace) or user settings:
+Install the [Nix IDE](https://marketplace.visualstudio.com/items?itemName=jnoortheen.nix-ide) extension and have it run `tix lsp`. Add to your `.vscode/settings.json` (workspace) or user settings:
 
 ```json
 {
@@ -140,21 +138,34 @@ Install the [Nix IDE](https://marketplace.visualstudio.com/items?itemName=jnoort
 }
 ```
 
-**With extra stubs and initialization options:**
+Embedded code is highlighted with semantic tokens, which VS Code shows only if the color theme turns them on. The default theme doesn't: add `"editor.semanticHighlighting.enabled": true`.
+
+[Initialization options](#initialization-options) go under `nix.serverSettings.tix`, and apply when changed:
 
 ```json
 {
-  "nix.enableLanguageServer": true,
-  "nix.serverPath": ["tix", "lsp"],
   "nix.serverSettings": {
-    "stubs": ["./my-stubs"],
-    "inlayHints": { "enable": true },
-    "diagnostics": { "enable": true, "unknownType": "hint" }
+    "tix": {
+      "stubs": ["./my-stubs"],
+      "embeddedHighlight": "off"
+    }
   }
 }
 ```
 
-### Neovim (nvim-lspconfig)
+### Neovim
+
+The tix plugin (`editors/nvim`, `nvim-plugin` in the flake) starts `tix lsp` for Nix buffers and highlights embedded code with Neovim's tree-sitter parsers:
+
+```lua
+require("tix").setup({
+  cmd = { "tix", "lsp" },
+  embedded_highlight = "client", -- or "tokens", "off"
+  init_options = {},             -- further initialization options
+})
+```
+
+Without the plugin:
 
 ```lua
 vim.api.nvim_create_autocmd("FileType", {
@@ -170,12 +181,17 @@ vim.api.nvim_create_autocmd("FileType", {
 
 ### Initialization options
 
-The LSP accepts configuration via `initializationOptions`. How you pass these depends on your editor — in VS Code they go under `nix.serverSettings`, in Neovim they go in the `init_options` field of `vim.lsp.start()`:
+The LSP accepts configuration via `initializationOptions`. How you pass these depends on your editor — in VS Code under Nix IDE's `nix.serverSettings.tix`, in Neovim in `init_options` of `require("tix").setup()` or `vim.lsp.start()`.
+
+A client that answers `workspace/configuration` can also give them as its `tix` section, which replaces the `initializationOptions`. The server reads it after start-up and again on each `workspace/didChangeConfiguration`.
+
+All options:
 
 ```json
 {
   "stubs": ["/path/to/extra/stubs"],
   "inlayHints": { "enable": true },
+  "embeddedHighlight": "tokens",
   "diagnostics": {
     "enable": true,
     "unknownType": "hint",
@@ -185,6 +201,7 @@ The LSP accepts configuration via `initializationOptions`. How you pass these de
 }
 ```
 
+- `embeddedHighlight` — who highlights [code in strings](./embedded-languages.md#highlighting): `"tokens"` (the server, default), `"client"` (the editor; no tokens inside them), `"off"`.
 - `diagnostics.suppress` — diagnostic names or codes to drop ([reference](./diagnostics/index.md)).
 - `diagnostics.excludedFiles` — globs, relative to the workspace root, of files that get no diagnostics (and no inference for diagnostics).
 

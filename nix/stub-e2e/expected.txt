@@ -1,3 +1,18 @@
+== ./callpackage/nixos-test.nix
+Bindings:
+  fish :: Derivation
+  lua :: Derivation
+  machine :: {  }
+  name :: string
+  nodes :: { machine: {  } }
+  test :: Derivation
+  testScript :: string
+  testers :: { nixosTest: NixosTest -> Derivation, runNixOSTest: NixosTest -> Derivation, ... }
+  writers :: { writeBash: string -> Bash -> Derivation, writeBashBin: string -> Bash -> Derivation, writeFish: string -> Fish -> Derivation, writeFishBin: string -> Fish -> Derivation, writeLua: string -> { ... } -> Lua -> Derivation, writeLuaBin: string -> { ... } -> Lua -> Derivation, writePyPy3: string -> { ... } -> Python -> Derivation, writePyPy3Bin: string -> { ... } -> Python -> Derivation, writePython3: string -> { ... } -> Python -> Derivation, writePython3Bin: string -> { ... } -> Python -> Derivation, ... }
+
+Root type:
+  { testers: { nixosTest: NixosTest -> Derivation, runNixOSTest: NixosTest -> Derivation, ... }, writers: { writeBash: string -> Bash -> Derivation, writeBashBin: string -> Bash -> Derivation, writeFish: string -> Fish -> Derivation, writeFishBin: string -> Fish -> Derivation, writeLua: string -> { ... 1 fields ... } -> ... -> ..., writeLuaBin: string -> { ... 1 fields ... } -> ... -> ..., writePyPy3: string -> { ... 1 fields ... } -> ... -> ..., writePyPy3Bin: string -> { ... 1 fields ... } -> ... -> ..., writePython3: string -> { ... 1 fields ... } -> ... -> ..., writePython3Bin: string -> { ... 1 fields ... } -> ... -> ..., ... } } -> { fish: Derivation, lua: Derivation, test: Derivation }
+
 == ./callpackage/package.nix
 Bindings:
   config :: Derivation
@@ -11,13 +26,29 @@ Bindings:
   pname :: string
   python3Packages :: Python313Packages
   src :: Derivation
-  stdenv :: { buildPlatform: { isDarwin: bool, isLinux: bool, system: string, ... }, cc: Derivation, hostPlatform: { isAarch64: bool, isDarwin: bool, isLinux: bool, isx86_64: bool, system: string, ... }, isDarwin: bool, isLinux: bool, mkDerivation: ({ name: string, ... } | { pname: string, version: string, ... } | ({ ... } -> { ... 2 fields ... } | { ... 3 fields ... })) -> Derivation, shell: path, targetPlatform: { isDarwin: bool, isLinux: bool, system: string, ... }, ... }
+  stdenv :: { buildPlatform: { isDarwin: bool, isLinux: bool, system: string, ... }, cc: Derivation, hostPlatform: { isAarch64: bool, isDarwin: bool, isLinux: bool, isx86_64: bool, system: string, ... }, isDarwin: bool, isLinux: bool, mkDerivation: (DrvArgs | PkgArgs | ({ ... } -> DrvArgs | PkgArgs)) -> Derivation, shell: path, targetPlatform: { isDarwin: bool, isLinux: bool, system: string, ... }, ... }
   url :: string
   version :: string
   writeText :: string -> string -> Derivation
 
 Root type:
-  { fetchurl: { url: string, ... } -> Derivation, lib: Lib, python3Packages: Python313Packages, stdenv: { buildPlatform: { isDarwin: bool, isLinux: bool, system: string, ... }, cc: Derivation, hostPlatform: { isAarch64: bool, isDarwin: bool, isLinux: bool, isx86_64: bool, system: string, ... }, isDarwin: bool, isLinux: bool, mkDerivation: ({ ... 2 fields ... } | { ... 3 fields ... } | (... -> ...)) -> Derivation, shell: path, targetPlatform: { isDarwin: bool, isLinux: bool, system: string, ... }, ... }, writeText: string -> string -> Derivation } -> Derivation
+  { fetchurl: { url: string, ... } -> Derivation, lib: Lib, python3Packages: Python313Packages, stdenv: { buildPlatform: { isDarwin: bool, isLinux: bool, system: string, ... }, cc: Derivation, hostPlatform: { isAarch64: bool, isDarwin: bool, isLinux: bool, isx86_64: bool, system: string, ... }, isDarwin: bool, isLinux: bool, mkDerivation: (DrvArgs | PkgArgs | (... -> ...)) -> Derivation, shell: path, targetPlatform: { isDarwin: bool, isLinux: bool, system: string, ... }, ... }, writeText: string -> string -> Derivation } -> Derivation
+
+== ./callpackage/scripts.nix
+Bindings:
+  buildPhase :: string
+  drv :: Derivation
+  name :: string
+  python :: Derivation
+  report :: Derivation
+  runCommand :: string -> { ... } -> Bash -> Derivation
+  script :: Derivation
+  stdenv :: { buildPlatform: { isDarwin: bool, isLinux: bool, system: string, ... }, cc: Derivation, hostPlatform: { isAarch64: bool, isDarwin: bool, isLinux: bool, isx86_64: bool, system: string, ... }, isDarwin: bool, isLinux: bool, mkDerivation: (DrvArgs | PkgArgs | ({ ... } -> DrvArgs | PkgArgs)) -> Derivation, shell: path, targetPlatform: { isDarwin: bool, isLinux: bool, system: string, ... }, ... }
+  writeShellScript :: string -> Bash -> Derivation
+  writers :: { writeBash: string -> Bash -> Derivation, writeBashBin: string -> Bash -> Derivation, writeFish: string -> Fish -> Derivation, writeFishBin: string -> Fish -> Derivation, writeLua: string -> { ... } -> Lua -> Derivation, writeLuaBin: string -> { ... } -> Lua -> Derivation, writePyPy3: string -> { ... } -> Python -> Derivation, writePyPy3Bin: string -> { ... } -> Python -> Derivation, writePython3: string -> { ... } -> Python -> Derivation, writePython3Bin: string -> { ... } -> Python -> Derivation, ... }
+
+Root type:
+  { runCommand: string -> { ... } -> Bash -> Derivation, stdenv: { buildPlatform: { isDarwin: bool, isLinux: bool, system: string, ... }, cc: Derivation, hostPlatform: { isAarch64: bool, isDarwin: bool, isLinux: bool, isx86_64: bool, system: string, ... }, isDarwin: bool, isLinux: bool, mkDerivation: (DrvArgs | PkgArgs | (... -> ...)) -> Derivation, shell: path, targetPlatform: { isDarwin: bool, isLinux: bool, system: string, ... }, ... }, writeShellScript: string -> Bash -> Derivation, writers: { writeBash: string -> Bash -> Derivation, writeBashBin: string -> Bash -> Derivation, writeFish: string -> Fish -> Derivation, writeFishBin: string -> Fish -> Derivation, writeLua: string -> { ... 1 fields ... } -> ... -> ..., writeLuaBin: string -> { ... 1 fields ... } -> ... -> ..., writePyPy3: string -> { ... 1 fields ... } -> ... -> ..., writePyPy3Bin: string -> { ... 1 fields ... } -> ... -> ..., writePython3: string -> { ... 1 fields ... } -> ... -> ..., writePython3Bin: string -> { ... 1 fields ... } -> ... -> ..., ... } } -> { drv: Derivation, python: Derivation, report: Derivation, script: Derivation }
 
 == ./callpackage/self-reference.nix
 Bindings:
@@ -38,6 +69,23 @@ Bindings:
 
 Root type:
   { lib: Lib, writeText: string -> string -> Derivation, ... } -> string
+
+== ./home/code-options.nix
+Bindings:
+  bashInit :: Bash
+  config :: HomeManagerConfig
+  extraLuaConfig :: string
+  fish :: { interactiveShellInit: { _type: "order", content: string, priority: int } }
+  fishInit :: Fish
+  interactiveShellInit :: { _type: "order", content: string, priority: int }
+  lib :: Lib
+  luaConfig :: Lua
+  neovim :: { extraLuaConfig: string }
+  programs :: { fish: { interactiveShellInit: { _type: "order", content: string, priority: int } }, neovim: { extraLuaConfig: string } }
+  zshInit :: Bash
+
+Root type:
+  { config: HomeManagerConfig, lib: Lib, ... } -> { bashInit: Bash, fishInit: Fish, luaConfig: Lua, programs: { fish: { interactiveShellInit: { _type: "order", content: string, priority: int } }, neovim: { extraLuaConfig: string } }, zshInit: Bash }
 
 == ./home/home.nix
 Bindings:
@@ -96,6 +144,21 @@ Bindings:
 
 Root type:
   { config: HomeManagerConfig, lib: Lib, ... } -> { home: { sessionVariables: { PRIMARY: string } } }
+
+== ./nixos/code-options.nix
+Bindings:
+  config :: NixosConfig
+  firewall :: Bash
+  fishInit :: Fish
+  hello :: { script: string }
+  script :: string
+  serviceScript :: Bash
+  services :: { hello: { script: string } }
+  shellInit :: Bash
+  systemd :: { services: { hello: { script: string } } }
+
+Root type:
+  { config: NixosConfig, ... } -> { firewall: Bash, fishInit: Fish, serviceScript: Bash, shellInit: Bash, systemd: { services: { hello: { script: string } } } }
 
 == ./nixos/module.nix
 Bindings:

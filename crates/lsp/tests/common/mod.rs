@@ -12,6 +12,7 @@
 // - reader: routes responses to their waiting request by id, buffers
 //   notifications (and server→client requests) for `wait_for_*`, and answers
 //   server→client requests with defaults so the server never blocks on us.
+//   `workspace/configuration` is answered from the client's settings.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -52,6 +53,10 @@ pub enum ClientDiagnostics {
     /// Pull diagnostics plus `workspace/diagnostic/refresh` support.
     Pull,
 }
+
+/// Settings the client answers `workspace/configuration` from, by section.
+/// `None`: the client doesn't declare the capability.
+type ClientSettings = Arc<Mutex<Option<Value>>>;
 
 /// Response of [`DEBUG_STATS_COMMAND`].
 #[allow(dead_code)]
@@ -179,11 +184,12 @@ async fn reader_loop(
     pending: Pending,
     outbox: mpsc::UnboundedSender<Value>,
     notifs: mpsc::UnboundedSender<Value>,
+    settings: ClientSettings,
     closed: oneshot::Sender<()>,
 ) {
     let mut reader = BufReader::new(read);
     while let Ok(Some(msg)) = read_message(&mut reader).await {
-        route(msg, &pending, &outbox, &notifs);
+        route(msg, &pending, &outbox, &notifs, &settings);
     }
 
     // Server gone: fail outstanding requests instead of hanging them.
@@ -196,12 +202,14 @@ fn route(
     pending: &Pending,
     outbox: &mpsc::UnboundedSender<Value>,
     notifs: &mpsc::UnboundedSender<Value>,
+    settings: &ClientSettings,
 ) {
     let method = msg.get("method").and_then(Value::as_str);
 
     match (method, msg.get("id")) {
         (Some(method), Some(id)) => {
-            let result = client_reply(method, &msg["params"]);
+            let settings = settings.lock().unwrap().clone().unwrap_or(Value::Null);
+            let result = client_reply(method, &msg["params"], &settings);
             let _ = outbox.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
             // Buffered too, so tests can observe e.g. diagnostic refreshes.
             let _ = notifs.send(msg);
@@ -223,12 +231,16 @@ fn route(
 }
 
 /// Default answer to a server→client request.
-fn client_reply(method: &str, params: &Value) -> Value {
+fn client_reply(method: &str, params: &Value, settings: &Value) -> Value {
     match method {
-        // One `null` ("no client setting") per requested section.
+        // Each requested section's settings; `null` for one the client lacks.
         "workspace/configuration" => {
-            let sections = params["items"].as_array().map_or(0, Vec::len);
-            Value::Array(vec![Value::Null; sections])
+            let items = params["items"].as_array().map_or(&[][..], Vec::as_slice);
+            let section = |item: &Value| {
+                let name = item["section"].as_str().unwrap_or_default();
+                settings.get(name).cloned().unwrap_or(Value::Null)
+            };
+            Value::Array(items.iter().map(section).collect())
         }
         // client/registerCapability, window/workDoneProgress/create, ...
         _ => Value::Null,
@@ -290,6 +302,9 @@ pub struct LspTestHarness {
     pub workspace: TempProject,
     /// Holds inference of files containing `HOLD_MARKER`.
     gate: Arc<Gate>,
+    /// The server's `initialize` response.
+    pub init_result: Value,
+    settings: ClientSettings,
 }
 
 #[allow(dead_code)]
@@ -378,6 +393,61 @@ impl LspTestHarness {
         rss_limit_mb: Option<f64>,
         diagnostics: ClientDiagnostics,
     ) -> Self {
+        Self::start_with(
+            workspace,
+            registry,
+            rss_limit_mb,
+            diagnostics,
+            Value::Null,
+            None,
+        )
+        .await
+    }
+
+    /// Create a harness whose client sends `init_options` as
+    /// `initializationOptions`, with `registry`.
+    pub async fn with_init_options(
+        files: &[(&str, &str)],
+        registry: TypeAliasRegistry,
+        init_options: Value,
+    ) -> Self {
+        Self::start_with(
+            TempProject::new(files),
+            registry,
+            None,
+            ClientDiagnostics::Push,
+            init_options,
+            None,
+        )
+        .await
+    }
+
+    /// Create a harness whose client sends `init_options` and answers
+    /// `workspace/configuration` from `settings` (section name → value).
+    pub async fn with_client_settings(
+        files: &[(&str, &str)],
+        init_options: Value,
+        settings: Value,
+    ) -> Self {
+        Self::start_with(
+            TempProject::new(files),
+            TypeAliasRegistry::new(),
+            None,
+            ClientDiagnostics::Push,
+            init_options,
+            Some(settings),
+        )
+        .await
+    }
+
+    async fn start_with(
+        workspace: TempProject,
+        registry: TypeAliasRegistry,
+        rss_limit_mb: Option<f64>,
+        diagnostics: ClientDiagnostics,
+        init_options: Value,
+        settings: Option<Value>,
+    ) -> Self {
         let (client_end, server_end) = StdUnixStream::pair().expect("socket pair");
         let gate = Arc::new(Gate::default());
         spawn_server(server_end, registry, rss_limit_mb, Arc::clone(&gate));
@@ -393,6 +463,8 @@ impl LspTestHarness {
         let (notif_tx, notif_rx) = mpsc::unbounded_channel();
         let (closed_tx, closed_rx) = oneshot::channel();
         let pending = Pending::default();
+        let pulls_configuration = settings.is_some();
+        let settings: ClientSettings = Arc::new(Mutex::new(settings));
 
         tokio::spawn(writer_loop(write, outbox_rx));
         tokio::spawn(reader_loop(
@@ -400,6 +472,7 @@ impl LspTestHarness {
             pending.clone(),
             outbox.clone(),
             notif_tx,
+            Arc::clone(&settings),
             closed_tx,
         ));
 
@@ -412,18 +485,27 @@ impl LspTestHarness {
             versions: HashMap::new(),
             workspace,
             gate,
+            init_result: Value::Null,
+            settings,
         };
 
         let root_uri = file_uri(&harness.workspace.root_dir());
-        let capabilities = match diagnostics {
+        let mut capabilities = match diagnostics {
             ClientDiagnostics::Push => json!({}),
             ClientDiagnostics::Pull => json!({
                 "textDocument": { "diagnostic": { "dynamicRegistration": false } },
                 "workspace": { "diagnostics": { "refreshSupport": true } },
             }),
         };
-        let init = json!({ "capabilities": capabilities, "rootUri": root_uri.as_str() });
-        harness
+        if pulls_configuration {
+            capabilities["workspace"]["configuration"] = true.into();
+        }
+        let init = json!({
+            "capabilities": capabilities,
+            "rootUri": root_uri.as_str(),
+            "initializationOptions": init_options,
+        });
+        harness.init_result = harness
             .request("initialize", init)
             .await
             .expect("initialize failed");
@@ -458,6 +540,11 @@ impl LspTestHarness {
         self.pending.lock().unwrap().insert(id, tx);
         self.send(message(Some(id), method, params));
         (id, rx)
+    }
+
+    /// Replace the settings `workspace/configuration` is answered from.
+    pub fn set_client_settings(&self, settings: Value) {
+        *self.settings.lock().unwrap() = Some(settings);
     }
 
     /// Send `$/cancelRequest` for a request started with `start_request`.
@@ -719,6 +806,14 @@ impl LspTestHarness {
     pub async fn semantic_tokens(&mut self, name: &str) -> Option<SemanticTokensResult> {
         let params = json!({ "textDocument": { "uri": self.uri(name).as_str() } });
         self.query("textDocument/semanticTokens/full", params).await
+    }
+
+    /// `tix/embeddedRegions` for a file, as JSON.
+    pub async fn embedded_regions(&mut self, name: &str) -> Value {
+        let params = json!({ "textDocument": { "uri": self.uri(name).as_str() } });
+        self.request("tix/embeddedRegions", params)
+            .await
+            .expect("tix/embeddedRegions")
     }
 
     /// Document links for a file.
