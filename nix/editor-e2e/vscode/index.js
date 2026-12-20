@@ -3,7 +3,7 @@
 
 const assert = require("assert");
 const vscode = require("vscode");
-const { eventually, tokenAt, openFixture, tokensWith, screenshot, pass } = require("./common");
+const { eventually, tokenAt, openFixture, tokensWith, inlayHints, screenshot, pass } = require("./common");
 
 const EXTENSION = "tix.tix";
 
@@ -31,6 +31,9 @@ exports.run = async () => {
   assert.strictEqual(tokenAt(tokens, doc, "upper").type, "function");
   assert.strictEqual(tokenAt(tokens, doc, "echo").type, "function");
   assert.strictEqual(tokenAt(tokens, doc, '"hello")').type, "string");
+
+  // The settings reach tix, and its settings pull doesn't undo them.
+  assert.deepStrictEqual(await inlayHints(uri, doc), []);
 
   await screenshot("tix-extension");
   pass();

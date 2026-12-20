@@ -66,6 +66,15 @@ async function tokensWith(uri, doc, word) {
   return { legend, tokens };
 }
 
+/** The fixture's inlay hints. Both tests turn them off in settings. */
+async function inlayHints(uri, doc) {
+  return vscode.commands.executeCommand(
+    "vscode.executeInlayHintProvider",
+    uri,
+    new vscode.Range(0, 0, doc.lineCount, 0),
+  );
+}
+
 /** A screenshot of the display, once the tokens are drawn. */
 async function screenshot(name) {
   await sleep(SETTLE_MS);
@@ -77,4 +86,14 @@ function pass() {
   fs.writeFileSync(process.env.TIX_RESULT, "ok\n");
 }
 
-module.exports = { eventually, decode, tokenAt, openFixture, tokensWith, screenshot, pass, sleep };
+module.exports = {
+  eventually,
+  decode,
+  tokenAt,
+  openFixture,
+  tokensWith,
+  inlayHints,
+  screenshot,
+  pass,
+  sleep,
+};

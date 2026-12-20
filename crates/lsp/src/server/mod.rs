@@ -56,6 +56,9 @@ use scheduler::{guarded, Failure, Lane, Pool};
 use tix_project::config::{rooted, ProjectConfig, StubGeneration};
 use tix_project::store_stubs::GeneratedStubs;
 
+/// The client settings section tix reads (`workspace/configuration`).
+const SETTINGS_SECTION: &str = "tix";
+
 /// `workspace/executeCommand`: canonical paths of files whose full check
 /// result is in memory.
 pub const DEBUG_STATS_COMMAND: &str = "tix.debug.stats";
@@ -191,6 +194,10 @@ struct Server {
     stub_generation: StubGeneration,
     /// The client supports dynamic `didChangeWatchedFiles` registration.
     watch_files: bool,
+    /// The client answers `workspace/configuration`.
+    pull_settings: bool,
+    /// The settings pull awaiting its answer.
+    settings_request: Option<RequestId>,
     /// `Some` when the client pulls diagnostics; `None` means push.
     pull: Option<PullState>,
 
@@ -232,6 +239,8 @@ impl Server {
             generated: None,
             stub_generation: StubGeneration::Settled,
             watch_files: false,
+            pull_settings: false,
+            settings_request: None,
             pull: None,
             open: HashMap::default(),
             published: HashMap::default(),
@@ -280,6 +289,7 @@ impl Server {
 
         self.apply_config();
         self.watch_files = supports_watching(&params.capabilities);
+        self.pull_settings = supports_settings_pull(&params.capabilities);
 
         let mut capabilities = capabilities();
         capabilities.diagnostic_provider = self.pull.as_ref().map(|_| pull_diags::provider());
@@ -295,6 +305,9 @@ impl Server {
     fn initialized(&mut self) {
         if self.watch_files {
             self.register_watchers();
+        }
+        if self.pull_settings {
+            self.request_settings();
         }
 
         let registry = crate::db::Config::get(&self.db).registry(&self.db);
@@ -340,8 +353,7 @@ impl Server {
                             }
                             self.on_notification(not);
                         }
-                        // Replies to our registerCapability requests.
-                        Message::Response(_) => {}
+                        Message::Response(resp) => self.on_response(resp),
                     }
                 }
                 recv(task_rx) -> task => {
@@ -585,15 +597,63 @@ impl Server {
         }
     }
 
+    /// A client that answers `workspace/configuration` may send anything
+    /// here (Nix IDE: its whole `nix` section): pull the `tix` section again.
     fn did_change_configuration(&mut self, params: DidChangeConfigurationParams) {
-        let config = match serde_json::from_value::<TixConfig>(params.settings) {
-            Ok(config) => config,
+        if self.pull_settings {
+            self.request_settings();
+            return;
+        }
+        match serde_json::from_value::<TixConfig>(params.settings) {
+            Ok(config) => self.set_editor_config(config),
+            Err(e) => log::warn!("Failed to parse configuration: {e}"),
+        }
+    }
+
+    fn request_settings(&mut self) {
+        let params = ConfigurationParams {
+            items: vec![ConfigurationItem {
+                scope_uri: None,
+                section: Some(SETTINGS_SECTION.into()),
+            }],
+        };
+        self.settings_request = Some(self.send_request::<req::WorkspaceConfiguration>(params));
+    }
+
+    /// Answers to our requests. Only the settings pull's matters; an
+    /// older pull's answer is superseded by the newest.
+    fn on_response(&mut self, resp: Response) {
+        if self.settings_request.as_ref() != Some(&resp.id) {
+            return;
+        }
+        self.settings_request = None;
+
+        let result = match resp.response_result {
+            Ok(result) => result,
             Err(e) => {
-                log::warn!("Failed to parse configuration: {e}");
+                log::warn!("workspace/configuration failed: {}", e.message);
                 return;
             }
         };
+        let settings = match serde_json::from_value::<Vec<serde_json::Value>>(result) {
+            Ok(mut items) if !items.is_empty() => items.swap_remove(0),
+            Ok(_) => return,
+            Err(e) => {
+                log::warn!("invalid workspace/configuration answer: {e}");
+                return;
+            }
+        };
+        // No `tix` section: keep the initializationOptions.
+        if settings.is_null() {
+            return;
+        }
+        match serde_json::from_value::<TixConfig>(settings) {
+            Ok(config) => self.set_editor_config(config),
+            Err(e) => log::warn!("Failed to parse {SETTINGS_SECTION} settings: {e}"),
+        }
+    }
 
+    fn set_editor_config(&mut self, config: TixConfig) {
         let stubs_changed = config.stubs != self.editor.stubs;
         self.editor = config;
 
@@ -1057,11 +1117,12 @@ impl Server {
         let _ = self.client.send(not.into());
     }
 
-    fn send_request<R: LspRequest>(&mut self, params: R::Params) {
+    fn send_request<R: LspRequest>(&mut self, params: R::Params) -> RequestId {
         self.next_request_id += 1;
         let id = RequestId::from(format!("tix-{}", self.next_request_id));
-        let req = Request::new(id, R::METHOD.into(), params);
+        let req = Request::new(id.clone(), R::METHOD.into(), params);
         let _ = self.client.send(req.into());
+        id
     }
 }
 
@@ -1075,6 +1136,13 @@ fn supports_watching(caps: &ClientCapabilities) -> bool {
         .as_ref()
         .and_then(|w| w.did_change_watched_files)
         .and_then(|w| w.dynamic_registration)
+        .unwrap_or(false)
+}
+
+fn supports_settings_pull(caps: &ClientCapabilities) -> bool {
+    caps.workspace
+        .as_ref()
+        .and_then(|w| w.configuration)
         .unwrap_or(false)
 }
 

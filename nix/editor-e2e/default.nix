@@ -71,7 +71,10 @@ let
   tixExtension = vscodeTest {
     name = "tix";
     extension = "${vscodeExtension}/share/vscode/extensions/tix.tix";
-    settings."tix.server.path" = "${tix}/bin/tix";
+    settings = {
+      "tix.server.path" = "${tix}/bin/tix";
+      "tix.initializationOptions".inlayHints.enable = false;
+    };
     test = "index.js";
   };
 
@@ -85,6 +88,7 @@ let
         "${tix}/bin/tix"
         "lsp"
       ];
+      "nix.serverSettings".tix.inlayHints.enable = false;
     };
     test = "nix-ide.js";
   };

@@ -16,6 +16,17 @@ function initializationOptions(config) {
   };
 }
 
+// tix pulls its section (`workspace/configuration`): answer with the
+// initializationOptions, not the raw `tix.*` settings.
+async function answerSettingsPull(params, token, next) {
+  const answers = await next(params, token);
+  if (!Array.isArray(answers)) return answers;
+  const config = vscode.workspace.getConfiguration(SECTION);
+  return params.items.map((item, i) =>
+    item.section === SECTION ? initializationOptions(config) : answers[i],
+  );
+}
+
 function createClient() {
   const config = vscode.workspace.getConfiguration(SECTION);
   const server = {
@@ -29,6 +40,7 @@ function createClient() {
     {
       documentSelector: [{ scheme: "file", language: "nix" }],
       initializationOptions: initializationOptions(config),
+      middleware: { workspace: { configuration: answerSettingsPull } },
     },
   );
 }

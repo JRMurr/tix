@@ -464,3 +464,99 @@ async fn suppress_and_exclude_diagnostics() {
 
     h.shutdown().await;
 }
+
+// ==============================================================================
+// Settings pulled with workspace/configuration
+// ==============================================================================
+
+/// A file whose let-binding gets a type inlay hint.
+const HINTED: &str = "let x = 1 + 2; in x\n";
+
+const HINTS_OFF: &str = r#"{ "inlayHints": { "enable": false } }"#;
+
+fn hints_off() -> serde_json::Value {
+    serde_json::from_str(HINTS_OFF).unwrap()
+}
+
+/// Whether `test.nix` has inlay hints once they settle to `expected`, or
+/// still differs from it at the timeout.
+async fn hints_settle(h: &mut LspTestHarness, expected: bool) -> bool {
+    let range = Range::new(Position::new(0, 0), Position::new(u32::MAX, 0));
+    let deadline = tokio::time::Instant::now() + common::TIMEOUT;
+    loop {
+        let hinted = h
+            .inlay_hints("test.nix", range)
+            .await
+            .is_some_and(|hints| !hints.is_empty());
+        if hinted == expected || tokio::time::Instant::now() > deadline {
+            return hinted;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// The client's `tix` section applies, as from a client that sends no
+/// initializationOptions (Nix IDE).
+#[tokio::test]
+async fn pulled_settings_apply() {
+    let settings = serde_json::json!({ "tix": hints_off() });
+    let mut h = LspTestHarness::with_client_settings(
+        &[("test.nix", HINTED)],
+        serde_json::Value::Null,
+        settings,
+    )
+    .await;
+    h.open_and_wait("test.nix").await;
+
+    assert!(
+        !hints_settle(&mut h, false).await,
+        "the tix section disables hints"
+    );
+
+    h.shutdown().await;
+}
+
+/// A client without a `tix` section keeps the initializationOptions.
+#[tokio::test]
+async fn missing_section_keeps_init_options() {
+    let settings = serde_json::json!({ "nix": { "enableLanguageServer": true } });
+    let mut h =
+        LspTestHarness::with_client_settings(&[("test.nix", HINTED)], hints_off(), settings).await;
+    h.open_and_wait("test.nix").await;
+
+    // Let the pull's answer arrive before asserting nothing changed.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !hints_settle(&mut h, false).await,
+        "init options still disable hints"
+    );
+
+    h.shutdown().await;
+}
+
+/// A change notification makes the server pull again, whatever it carries
+/// (Nix IDE sends its whole `nix` section).
+#[tokio::test]
+async fn change_notification_pulls_again() {
+    let nix_section = serde_json::json!({ "nix": { "enableLanguageServer": true } });
+    let mut h = LspTestHarness::with_client_settings(
+        &[("test.nix", HINTED)],
+        serde_json::Value::Null,
+        nix_section.clone(),
+    )
+    .await;
+    h.open_and_wait("test.nix").await;
+    assert!(hints_settle(&mut h, true).await, "hints are on by default");
+
+    let mut settings = nix_section.clone();
+    settings["tix"] = hints_off();
+    h.set_client_settings(settings);
+    h.change_configuration(nix_section);
+
+    assert!(
+        !hints_settle(&mut h, false).await,
+        "the new tix section disables hints"
+    );
+
+    h.shutdown().await;
+}

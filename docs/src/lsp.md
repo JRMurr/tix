@@ -159,11 +159,14 @@ Settings:
 ```json
 {
   "nix.enableLanguageServer": true,
-  "nix.serverPath": ["tix", "lsp"]
+  "nix.serverPath": ["tix", "lsp"],
+  "nix.serverSettings": {
+    "tix": { "inlayHints": { "enable": false } }
+  }
 }
 ```
 
-Nix IDE doesn't pass `nix.serverSettings` to the server, so tix runs with its default [initialization options](#initialization-options). To change them, use the extension.
+`nix.serverSettings.tix` takes the [initialization options](#initialization-options) and applies when changed.
 
 ### Neovim
 
@@ -193,7 +196,11 @@ vim.api.nvim_create_autocmd("FileType", {
 
 ### Initialization options
 
-The LSP accepts configuration via `initializationOptions`. How you pass these depends on your editor — in VS Code they go under `tix.initializationOptions`, in Neovim in `init_options` of `require("tix").setup()` or `vim.lsp.start()`:
+The LSP accepts configuration via `initializationOptions`. How you pass these depends on your editor — in VS Code they go under `tix.initializationOptions` (Nix IDE: `nix.serverSettings.tix`), in Neovim in `init_options` of `require("tix").setup()` or `vim.lsp.start()`.
+
+A client that answers `workspace/configuration` can also give them as its `tix` section, which replaces the `initializationOptions`. The server reads it after start-up and again on each `workspace/didChangeConfiguration`.
+
+All options:
 
 ```json
 {
