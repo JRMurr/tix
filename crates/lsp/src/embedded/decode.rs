@@ -35,6 +35,7 @@ pub struct Part {
     pub text: String,
 }
 
+#[cfg(test)]
 impl Decoded {
     pub fn parts(&self) -> impl Iterator<Item = &Part> {
         self.pieces.iter().filter_map(|p| match p {

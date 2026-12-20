@@ -10,7 +10,11 @@ use lang_ast::nameres::ResolveResult;
 use lang_ast::{AstPtr, Expr, NameKind};
 use lsp_types::*;
 use rowan::ast::AstNode;
+use rowan::TextRange;
+use rustc_hash::FxHashSet as HashSet;
 
+use crate::config::EmbeddedHighlight;
+use crate::embedded::highlight::{highlight, Kind};
 use crate::state::FileSnapshot;
 
 // ==============================================================================
@@ -27,6 +31,9 @@ const TOKEN_TYPES: &[SemanticTokenType] = &[
     SemanticTokenType::NUMBER,    // 6
     SemanticTokenType::COMMENT,   // 7
     SemanticTokenType::OPERATOR,  // 8
+    SemanticTokenType::TYPE,      // 9
+    // Embedded code no other type covers: code, not the enclosing string.
+    SemanticTokenType::new("embedded"), // 10
 ];
 
 const TOKEN_MODIFIERS: &[SemanticTokenModifier] = &[
@@ -44,8 +51,13 @@ pub fn legend() -> SemanticTokensLegend {
     }
 }
 
-pub fn semantic_tokens(analysis: &FileSnapshot, root: &rnix::Root) -> Vec<SemanticToken> {
+pub fn semantic_tokens(
+    analysis: &FileSnapshot,
+    root: &rnix::Root,
+    embedded: EmbeddedHighlight,
+) -> Vec<SemanticToken> {
     let mut raw_tokens = Vec::new();
+    let regions = embedded_tokens(analysis, root, embedded, &mut raw_tokens);
 
     // Walk all tokens in the syntax tree in source order.
     for token in root.syntax().descendants_with_tokens() {
@@ -53,6 +65,15 @@ pub fn semantic_tokens(analysis: &FileSnapshot, root: &rnix::Root) -> Vec<Semant
             Some(t) => t,
             None => continue,
         };
+
+        // Content of a string whose code is highlighted elsewhere.
+        if token.kind() == rnix::SyntaxKind::TOKEN_STRING_CONTENT
+            && token
+                .parent()
+                .is_some_and(|s| regions.contains(&s.text_range()))
+        {
+            continue;
+        }
 
         let (token_type, token_modifiers) = match classify_token(analysis, root, &token) {
             Some(classification) => classification,
@@ -83,6 +104,9 @@ pub fn semantic_tokens(analysis: &FileSnapshot, root: &rnix::Root) -> Vec<Semant
         });
     }
 
+    // Embedded tokens came first; order them in.
+    raw_tokens.sort_by_key(|t| (t.line, t.start));
+
     // Delta-encode: each token's position is relative to the previous one.
     let mut result = Vec::with_capacity(raw_tokens.len());
     let mut prev_line = 0u32;
@@ -109,6 +133,81 @@ pub fn semantic_tokens(analysis: &FileSnapshot, root: &rnix::Root) -> Vec<Semant
     }
 
     result
+}
+
+/// Tokens of embedded code, pushed to `out`. Returns the literals whose
+/// string tokens they replace: every region for the client to highlight,
+/// those with a grammar for the server to.
+fn embedded_tokens(
+    analysis: &FileSnapshot,
+    root: &rnix::Root,
+    mode: EmbeddedHighlight,
+    out: &mut Vec<RawToken>,
+) -> HashSet<TextRange> {
+    if mode == EmbeddedHighlight::Off {
+        return HashSet::default();
+    }
+    let regions = crate::embedded::regions(analysis, root);
+    if mode == EmbeddedHighlight::Client {
+        return regions.iter().map(|r| r.range).collect();
+    }
+
+    let text = root.syntax().to_string();
+    let mut replaced = HashSet::default();
+    for region in &regions {
+        let Some(spans) = highlight(region) else {
+            continue;
+        };
+        replaced.insert(region.range);
+        for (range, kind) in spans {
+            push_lines(analysis, &text, range, kind_token_type(kind), out);
+        }
+    }
+    replaced
+}
+
+/// `range` as one token per line it spans (clients needn't support
+/// multiline tokens).
+fn push_lines(
+    analysis: &FileSnapshot,
+    text: &str,
+    range: TextRange,
+    token_type: u32,
+    out: &mut Vec<RawToken>,
+) {
+    let mut start = range.start();
+    for line in text[range].split_inclusive('\n') {
+        let content = line.trim_end_matches('\n');
+        let span = TextRange::at(start, rowan::TextSize::of(content));
+        start += rowan::TextSize::of(line);
+        if span.is_empty() {
+            continue;
+        }
+
+        let lsp = analysis.syntax.line_index.range(span);
+        out.push(RawToken {
+            line: lsp.start.line,
+            start: lsp.start.character,
+            length: lsp.end.character - lsp.start.character,
+            token_type,
+            token_modifiers: 0,
+        });
+    }
+}
+
+fn kind_token_type(kind: Kind) -> u32 {
+    match kind {
+        Kind::Variable => 0,
+        Kind::Property => 2,
+        Kind::Function => 3,
+        Kind::Keyword => 4,
+        Kind::String => 5,
+        Kind::Number => 6,
+        Kind::Comment => 7,
+        Kind::Operator => 8,
+        Kind::Type => 9,
+        Kind::Plain => 10,
+    }
 }
 
 struct RawToken {
@@ -244,10 +343,13 @@ mod tests {
     /// Get semantic tokens for a source string. Returns the raw tokens with
     /// absolute positions (not delta-encoded) for easier assertions.
     fn get_tokens(src: &str) -> Vec<(u32, u32, u32, u32, u32)> {
-        let t = TestAnalysis::new(src);
+        tokens_in(TestAnalysis::new(src), EmbeddedHighlight::Off)
+    }
+
+    fn tokens_in(t: TestAnalysis, mode: EmbeddedHighlight) -> Vec<(u32, u32, u32, u32, u32)> {
         let analysis = t.snapshot();
 
-        let tokens = semantic_tokens(&analysis, &t.root);
+        let tokens = semantic_tokens(&analysis, &t.root, mode);
 
         // Convert delta-encoded tokens back to absolute positions.
         let mut result = Vec::new();
@@ -269,6 +371,89 @@ mod tests {
             ));
         }
         result
+    }
+
+    const EMBEDDED_STUBS: &str = r#"
+        type Embedded(lang) = string;
+        type Bash = Embedded("bash");
+        type Cobol = Embedded("cobol");
+        val run :: Bash -> int;
+        val runCobol :: Cobol -> int;
+    "#;
+
+    /// Tokens of `src` (one line) in `mode`, as (column, text, type).
+    fn embedded_tokens_of(src: &str, mode: EmbeddedHighlight) -> Vec<(u32, String, u32)> {
+        let mut registry = lang_check::aliases::TypeAliasRegistry::default();
+        let file = comment_parser::parse_tix_file(EMBEDDED_STUBS).expect("parse stubs");
+        registry.load_tix_file(&file);
+        let t = TestAnalysis::with_registry(src, registry);
+        tokens_in(t, mode)
+            .into_iter()
+            .map(|(_, col, len, ty, _)| {
+                let text = src[col as usize..(col + len) as usize].to_owned();
+                (col, text, ty)
+            })
+            .collect()
+    }
+
+    const STRING: u32 = 5;
+    const FUNCTION: u32 = 3;
+    const EMBEDDED: u32 = 10;
+
+    #[cfg(feature = "embedded-bash")]
+    #[test]
+    fn embedded_code_highlighted_in_tokens_mode() {
+        let tokens = embedded_tokens_of("run ''echo hi''", EmbeddedHighlight::Tokens);
+        assert!(
+            tokens.contains(&(6, "echo".to_owned(), FUNCTION)),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens.contains(&(10, " hi".to_owned(), EMBEDDED)),
+            "{tokens:?}"
+        );
+        // The delimiters stay a string.
+        assert!(tokens.contains(&(4, "''".to_owned(), STRING)), "{tokens:?}");
+        assert!(
+            tokens.contains(&(13, "''".to_owned(), STRING)),
+            "{tokens:?}"
+        );
+    }
+
+    #[test]
+    fn client_mode_leaves_embedded_code_untokenized() {
+        let tokens = embedded_tokens_of("run ''echo hi''", EmbeddedHighlight::Client);
+        assert!(
+            tokens.iter().all(|(col, _, _)| !(6..13).contains(col)),
+            "{tokens:?}"
+        );
+        assert!(tokens.contains(&(4, "''".to_owned(), STRING)), "{tokens:?}");
+    }
+
+    #[test]
+    fn off_mode_and_unknown_languages_are_strings() {
+        let content = (6, "echo hi".to_owned(), STRING);
+        let off = embedded_tokens_of("run ''echo hi''", EmbeddedHighlight::Off);
+        assert!(off.contains(&content), "{off:?}");
+
+        let cobol = embedded_tokens_of("runCobol ''MOVE A''", EmbeddedHighlight::Tokens);
+        assert!(
+            cobol.contains(&(11, "MOVE A".to_owned(), STRING)),
+            "{cobol:?}"
+        );
+    }
+
+    #[cfg(feature = "embedded-bash")]
+    #[test]
+    fn interpolations_in_embedded_code_stay_nix() {
+        let src = r#"x: run "echo ${x} ${run "ls"}""#;
+        let tokens = embedded_tokens_of(src, EmbeddedHighlight::Tokens);
+        // `x` is a parameter; the inner string is highlighted as its own region.
+        assert!(tokens.contains(&(15, "x".to_owned(), 1)), "{tokens:?}");
+        assert!(
+            tokens.contains(&(25, "ls".to_owned(), FUNCTION)),
+            "{tokens:?}"
+        );
     }
 
     #[test]

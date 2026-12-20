@@ -134,11 +134,14 @@ fn annotated_function_parameter() {
 }
 
 #[test]
-fn string_in_a_region_hole_is_part_of_it() {
+fn region_in_a_region_hole() {
     let src = r#"x: writeShellScript "n" ''echo ${writeShellScript "m" "ls"}''"#;
     assert_eq!(
         found(src),
-        [bash(r#"''echo ${writeShellScript "m" "ls"}''"#)]
+        [
+            bash(r#"''echo ${writeShellScript "m" "ls"}''"#),
+            bash(r#""ls""#)
+        ]
     );
 }
 

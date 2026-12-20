@@ -10,6 +10,7 @@
 // declared type names one, or when every use expects the same one.
 
 pub mod decode;
+pub mod highlight;
 pub mod protocol;
 
 use lang_ast::AstPtr;
@@ -42,7 +43,8 @@ pub struct Region {
 }
 
 /// The file's embedded regions, in source order. None without inference.
-/// A string inside another region's interpolation belongs to that region.
+/// A region in another's interpolation is in that region's hole, so the two
+/// never share source.
 pub fn regions(snap: &FileSnapshot, root: &rnix::Root) -> Vec<Region> {
     let Some(inference) = snap.inference_result() else {
         return Vec::new();
@@ -54,12 +56,9 @@ pub fn regions(snap: &FileSnapshot, root: &rnix::Root) -> Vec<Region> {
         fun_tys: HashMap::default(),
     };
 
-    let mut out: Vec<Region> = Vec::new();
+    let mut out = Vec::new();
     for s in root.syntax().descendants().filter_map(Str::cast) {
         let range = s.syntax().text_range();
-        if out.last().is_some_and(|r| r.range.contains_range(range)) {
-            continue;
-        }
         let Some(lang) = finder.lang_of(s.syntax(), Vec::new(), MAX_BINDING_DEPTH) else {
             continue;
         };

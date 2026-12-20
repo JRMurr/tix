@@ -348,7 +348,7 @@ fn pbt_semantic_tokens_no_crash(tc: TestCase) {
     let src = tc.draw(nix_source());
     let t = TestAnalysis::new(&src);
     let snapshot = t.snapshot();
-    let _ = semantic_tokens(&snapshot, &t.root);
+    let _ = semantic_tokens(&snapshot, &t.root, crate::config::EmbeddedHighlight::Tokens);
 }
 
 #[hegel::test(test_cases = CASES)]

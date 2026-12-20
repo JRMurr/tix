@@ -9,7 +9,8 @@ use super::decode::Piece;
 use super::Region;
 use crate::convert::LineIndex;
 
-/// `experimental` server capability announcing the request.
+/// `experimental` server capability announcing the request. Its
+/// `highlightLanguages` are those the server highlights in semantic tokens.
 pub const CAPABILITY: &str = "tixEmbeddedRegions";
 
 pub enum EmbeddedRegions {}

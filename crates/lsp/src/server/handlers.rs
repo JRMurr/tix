@@ -355,12 +355,18 @@ pub fn rename(db: &TixDatabase, _: &Ctx, params: RenameParams) -> Deferred<Optio
 
 pub fn semantic_tokens(
     db: &TixDatabase,
-    _: &Ctx,
+    ctx: &Ctx,
     params: SemanticTokensParams,
 ) -> Deferred<Option<SemanticTokensResult>> {
-    let snap = snapshot(db, &params.text_document.uri, Need::Syntax);
-    defer(snap, |snap, root| {
-        let data = crate::semantic_tokens::semantic_tokens(snap, root);
+    // Embedded regions come from inference.
+    let embedded = ctx.embedded_highlight;
+    let need = match embedded {
+        EmbeddedHighlight::Off => Need::Syntax,
+        EmbeddedHighlight::Tokens | EmbeddedHighlight::Client => Need::Inference,
+    };
+    let snap = snapshot(db, &params.text_document.uri, need);
+    defer(snap, move |snap, root| {
+        let data = crate::semantic_tokens::semantic_tokens(snap, root, embedded);
         Some(SemanticTokensResult::Tokens(SemanticTokens {
             result_id: None,
             data,

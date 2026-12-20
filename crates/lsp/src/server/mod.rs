@@ -1144,7 +1144,11 @@ fn capabilities() -> ServerCapabilities {
             commands,
             work_done_progress_options: Default::default(),
         }),
-        experimental: Some(serde_json::json!({ embedded::CAPABILITY: true })),
+        experimental: Some(serde_json::json!({
+            embedded::CAPABILITY: {
+                "highlightLanguages": crate::embedded::highlight::languages(),
+            },
+        })),
         ..Default::default()
     }
 }
