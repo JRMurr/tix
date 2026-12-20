@@ -121,6 +121,8 @@ show = cfg:
 # show :: { port: null | { number: a, ... }, ... } -> string
 ```
 
+A name from a single `with` is the field it reads: under `with cfg.ui;`, `tab != null` narrows `cfg.ui.tab`. Under nested `with`s, which one supplies a name isn't known statically, so it isn't narrowed.
+
 ### Tags
 
 Comparing a field with a string literal also narrows the record holding it, so the members of a union with another tag drop out:

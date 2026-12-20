@@ -1033,7 +1033,17 @@ fn expr_as_local_name(module: &Mod, name_res: &NameRes, expr: ExprId) -> Option<
 /// `x.a or d` may not be `x.a`.
 fn subject(module: &Mod, name_res: &NameRes, expr: ExprId) -> Option<Subject> {
     match &module[expr] {
-        Expr::Reference(_) => expr_as_local_name(module, name_res, expr).map(Subject::name),
+        // A name from a single `with env;` reads `env.name`. Under nested
+        // `with`s the env supplying it is known only once types are.
+        Expr::Reference(name) => match name_res.get(expr) {
+            Some(ResolveResult::WithExprs(with, outer)) if outer.is_empty() => {
+                let Expr::With { env, .. } = &module[*with] else {
+                    return None;
+                };
+                Some(subject(module, name_res, *env)?.field_chain(std::slice::from_ref(name)))
+            }
+            _ => expr_as_local_name(module, name_res, expr).map(Subject::name),
+        },
         Expr::Select {
             set,
             attrpath,
@@ -2146,6 +2156,28 @@ mod tests {
             "{:?}",
             info.then_branch
         );
+    }
+
+    /// A name from `with cfg.ui;` is the field path `cfg.ui.name`.
+    #[test]
+    fn with_name_is_env_field() {
+        let (info, module) = analyze("cfg: with cfg.ui; if tab != null then tab else 1");
+        assert_eq!(info.then_branch.len(), 1);
+        let binding = &info.then_branch[0];
+        assert_eq!(binding.path, ["ui", "tab"]);
+        assert_binding(
+            binding,
+            &module,
+            "cfg",
+            &NarrowPredicate::IsNotType(PrimitiveTy::Null),
+        );
+    }
+
+    /// Under nested `with`s the env supplying a name isn't known statically.
+    #[test]
+    fn nested_with_name_ignored() {
+        let (info, _) = analyze("a: b: with a; with b; if tab != null then tab else 1");
+        assert!(info.then_branch.is_empty(), "{:?}", info.then_branch);
     }
 
     // ==================================================================
