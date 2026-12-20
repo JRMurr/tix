@@ -1,6 +1,6 @@
 -- nvim --headless --clean -u test.lua: opens the fixture with the tix
--- plugin in TIX_MODE ("client" or "tokens") and checks that `make` and
--- `print` are highlighted as functions.
+-- plugin in TIX_MODE ("client" or "tokens") and checks that a call in each
+-- embedded language is highlighted as a function.
 
 local env = vim.env
 for _, dir in ipairs(vim.split(env.TIX_RTP, ":", { trimempty = true })) do
@@ -63,14 +63,18 @@ local function has_function(word)
   return false
 end
 
+-- A command or call in each language: bash, python, lua, fish.
+local FUNCTIONS = { "make", "print", "upper", "echo" }
+
 local ready = vim.wait(TIMEOUT_MS, function()
-  return has_function("make") and has_function("print")
+  return vim.iter(FUNCTIONS):all(has_function)
 end, 200)
 if not ready then
-  fail(("not highlighted: make %s, print %s"):format(
-    vim.inspect(groups_at("make")),
-    vim.inspect(groups_at("print"))
-  ))
+  local found = {}
+  for _, word in ipairs(FUNCTIONS) do
+    found[word] = groups_at(word)
+  end
+  fail("not highlighted: " .. vim.inspect(found))
 end
 
 -- The Nix around the code is not embedded: `name` gets no embedded group.

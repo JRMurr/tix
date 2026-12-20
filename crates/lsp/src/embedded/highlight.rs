@@ -43,6 +43,10 @@ pub fn languages() -> &'static [&'static str] {
         "bash",
         #[cfg(feature = "embedded-python")]
         "python",
+        #[cfg(feature = "embedded-lua")]
+        "lua",
+        #[cfg(feature = "embedded-fish")]
+        "fish",
     ]
 }
 
@@ -131,6 +135,13 @@ mod grammar {
     /// a prefix, and the kind each stands for.
     const CAPTURES: &[(&str, Kind)] = &[
         ("keyword", Kind::Keyword),
+        // Older capture names (Lua's query).
+        ("conditional", Kind::Keyword),
+        ("repeat", Kind::Keyword),
+        ("boolean", Kind::Keyword),
+        ("field", Kind::Property),
+        ("parameter", Kind::Variable),
+        ("method", Kind::Function),
         ("string", Kind::String),
         ("comment", Kind::Comment),
         ("number", Kind::Number),
@@ -169,6 +180,28 @@ mod grammar {
                         tree_sitter_python::LANGUAGE.into(),
                         "python",
                         tree_sitter_python::HIGHLIGHTS_QUERY,
+                    )
+                }))
+            }
+            #[cfg(feature = "embedded-lua")]
+            "lua" => {
+                static LUA: OnceLock<HighlightConfiguration> = OnceLock::new();
+                Some(LUA.get_or_init(|| {
+                    configure(
+                        tree_sitter_lua::LANGUAGE.into(),
+                        "lua",
+                        tree_sitter_lua::HIGHLIGHTS_QUERY,
+                    )
+                }))
+            }
+            #[cfg(feature = "embedded-fish")]
+            "fish" => {
+                static FISH: OnceLock<HighlightConfiguration> = OnceLock::new();
+                Some(FISH.get_or_init(|| {
+                    configure(
+                        tree_sitter_fish::language(),
+                        "fish",
+                        tree_sitter_fish::HIGHLIGHTS_QUERY,
                     )
                 }))
             }
@@ -246,7 +279,7 @@ mod tests {
     }
 
     /// The source text of each span not shown plainly, with its kind.
-    #[cfg(feature = "embedded-bash")]
+    #[cfg(feature = "highlight")]
     fn shown(src: &str, lang: &str) -> Vec<(String, Kind)> {
         highlight(&region(src, lang))
             .unwrap()
@@ -286,6 +319,36 @@ mod tests {
         let covered: usize = spans.iter().map(|(s, _)| usize::from(s.len())).sum();
         let parts: usize = r.decoded.parts().map(|p| usize::from(p.range.len())).sum();
         assert_eq!(covered, parts);
+    }
+
+    #[cfg(feature = "embedded-lua")]
+    #[test]
+    fn lua_spans() {
+        let src = "''\n  -- set\n  vim.o.number = true\n''";
+        let shown = shown(src, "lua");
+        assert!(
+            shown.contains(&("-- set".to_owned(), Kind::Comment)),
+            "{shown:?}"
+        );
+        assert!(
+            shown.contains(&("true".to_owned(), Kind::Keyword)),
+            "{shown:?}"
+        );
+    }
+
+    #[cfg(feature = "embedded-fish")]
+    #[test]
+    fn fish_spans() {
+        let src = "''\n  # editor\n  set -gx EDITOR nvim\n''";
+        let shown = shown(src, "fish");
+        assert!(
+            shown.contains(&("# editor".to_owned(), Kind::Comment)),
+            "{shown:?}"
+        );
+        assert!(
+            shown.contains(&("set".to_owned(), Kind::Function)),
+            "{shown:?}"
+        );
     }
 
     #[test]

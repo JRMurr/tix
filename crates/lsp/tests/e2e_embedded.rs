@@ -38,7 +38,7 @@ async fn capability_is_advertised() {
     let mut h = harness("1", Value::Null).await;
     assert_eq!(
         h.init_result["capabilities"]["experimental"]["tixEmbeddedRegions"],
-        json!({ "highlightLanguages": ["bash", "python"] })
+        json!({ "highlightLanguages": ["bash", "python", "lua", "fish"] })
     );
     h.shutdown().await;
 }

@@ -7,12 +7,14 @@ let
   vscodeExtension = import ../vscode-extension.nix { inherit pkgs; };
   nvimPlugin = import ../nvim-plugin.nix { inherit pkgs; };
 
-  # The plugin, with bash and python parsers and their highlights queries.
+  # The plugin, with parsers and highlights queries for the embedded
+  # languages (Neovim bundles lua's).
   nvimRuntime = pkgs.lib.concatStringsSep ":" [
     nvimPlugin
     "${pkgs.vimPlugins.nvim-treesitter}/runtime"
     pkgs.vimPlugins.nvim-treesitter-parsers.bash
     pkgs.vimPlugins.nvim-treesitter-parsers.python
+    pkgs.vimPlugins.nvim-treesitter-parsers.fish
   ];
 
   # Headless Neovim runs `nvim/test.lua` with the plugin in `mode`.

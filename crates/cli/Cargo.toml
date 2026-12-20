@@ -45,9 +45,11 @@ default = ["lsp", "embedded-grammars"]
 # `tix lsp`. Off for a batch-only binary without salsa/lsp-server.
 lsp = ["dep:tix-lsp"]
 # Grammars `tix lsp` highlights embedded code with (see tix-lsp).
-embedded-grammars = ["embedded-bash", "embedded-python"]
+embedded-grammars = ["embedded-bash", "embedded-python", "embedded-lua", "embedded-fish"]
 embedded-bash = ["lsp", "tix-lsp/embedded-bash"]
 embedded-python = ["lsp", "tix-lsp/embedded-python"]
+embedded-lua = ["lsp", "tix-lsp/embedded-lua"]
+embedded-fish = ["lsp", "tix-lsp/embedded-fish"]
 dhat-heap = ["dep:dhat"]
 
 [[bin]]

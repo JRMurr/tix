@@ -25,7 +25,7 @@ Communicates over stdin/stdout. Stubs are loaded from `tix.toml` (auto-discovere
 | **Document Symbols** | Outline of let bindings and lambda params |
 | **Workspace Symbols** | Search for symbols across project files and open files |
 | **Document Links** | Clickable `import` and `callPackage` paths |
-| **Semantic Tokens** | Syntax highlighting based on name kind, and of code in strings: bash in build phases, python in writers ([Embedded Languages](./embedded-languages.md)) |
+| **Semantic Tokens** | Syntax highlighting based on name kind, and of code in strings: bash in build phases and systemd scripts, python in NixOS tests, lua, fish ([Embedded Languages](./embedded-languages.md)) |
 | **Selection Range** | Smart expand/shrink selection |
 | **Folding Range** | Fold multi-line attrsets, lists, `let` blocks, lambdas, strings and block comments |
 | **Document Highlight** | Highlight all uses of the name under cursor |

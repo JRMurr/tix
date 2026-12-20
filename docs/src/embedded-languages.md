@@ -1,6 +1,6 @@
 # Embedded Languages
 
-**TLDR:** Strings typed `Bash` or `Python` hold code. Editors highlight them in that language: a `buildPhase` reads as bash, a `writers.writePython3` script as python.
+**TLDR:** Strings typed `Bash`, `Python`, `Lua` or `Fish` hold code. Editors highlight them in that language: a `buildPhase` or a systemd `script` reads as bash, a NixOS test's `testScript` as python.
 
 ## Which strings
 
@@ -10,6 +10,8 @@ A string is code when its expected type is `Embedded(lang)`. The built-in stubs 
 type Embedded(lang) = string;
 type Bash = Embedded("bash");
 type Python = Embedded("python");
+type Lua = Embedded("lua");
+type Fish = Embedded("fish");
 ```
 
 and use them for:
@@ -22,6 +24,22 @@ and use them for:
 | `runCommand`, `runCommandLocal`, `runCommandCC`'s script | `Bash` |
 | `writers.writeBash`, `writers.writeBashBin` | `Bash` |
 | `writers.writePython3`, `writePython3Bin`, `writePyPy3`, `writePyPy3Bin` | `Python` |
+| `testers.runNixOSTest`, `testers.nixosTest`'s `testScript` (a string or `{ nodes, ... }: ''…''`) | `Python` |
+| `writers.writeLua`, `writeLuaBin` | `Lua` |
+| `writers.writeFish`, `writeFishBin` | `Fish` |
+
+[Generated](./stubs.md#generating-stubs-from-nixoshome-manager) NixOS and Home Manager stubs type options holding code:
+
+| Options | Type |
+|---------|------|
+| `systemd.services.<name>` and `systemd.user.services.<name>`: `script`, `preStart`, `postStart`, `preStop`, `postStop`, `reload` | `Bash` |
+| `environment`, `programs.bash`, `programs.zsh`: `shellInit`, `loginShellInit`, `interactiveShellInit`, `promptInit` | `Bash` |
+| `boot.initrd.*Commands`, `networking.firewall.extraCommands`/`extraStopCommands`, `powerManagement.*Commands`, `system.activationScripts` | `Bash` |
+| Home Manager `programs.bash.*Extra`, `programs.zsh.initContent` and `*Extra` | `Bash` |
+| `programs.fish`: `shellInit`, `loginShellInit`, `interactiveShellInit`, `promptInit`, `shellInitLast`, `functions` | `Fish` |
+| Home Manager `programs.neovim.extraLuaConfig`/`initLua`, `programs.wezterm.extraConfig` | `Lua` |
+
+Zsh options are `Bash`: the bash grammar is close enough to highlight them. The list is `CODE_OPTIONS` in `crates/project/src/gen_stubs.rs`.
 
 tix finds the expected type from where the literal goes:
 
@@ -38,6 +56,22 @@ writeShellScript "hello" ''echo hello''          # argument
 let
   script = ''echo hi'';                          # every use expects Bash
 in [ (writeShellScript "a" script) (mkShell { shellHook = script; }) ]
+```
+
+In a module (a file in a `@nixos` or `@home-manager` [context](./configuration.md#contexts)), setting an option is a use too, through `config = …` and `lib.mkIf`, `mkMerge`, `mkDefault`, `mkForce`, `mkBefore`, `mkAfter`, `mkOrder`, `mkOverride`:
+
+```nix
+{ lib, config, ... }:
+{
+  config = lib.mkIf config.services.hello.enable {
+    systemd.services.hello.script = ''
+      echo hello
+    '';
+    programs.fish.interactiveShellInit = lib.mkAfter ''
+      set -gx EDITOR nvim
+    '';
+  };
+}
 ```
 
 A `let` binding is code only when all its uses agree. Strings joined with `+`, and a string given to a `string -> string` function, are code when the result is:
@@ -61,7 +95,7 @@ let
 in runInVm ''systemctl status''
 ```
 
-Another language is a new alias: `type Lua = Embedded("lua");`. Clients highlight it if they have its parser; the server highlights `bash` and `python`.
+Another language is a new alias: `type Ruby = Embedded("ruby");`. Clients highlight it if they have its parser; the server highlights `bash`, `python`, `lua` and `fish`.
 
 Interpolations (`${...}`) stay Nix. They are holes in the embedded code.
 
@@ -75,7 +109,7 @@ The [`embeddedHighlight`](./lsp.md#initialization-options) option picks who high
 | `"client"` | The editor, with its own parsers (the Neovim plugin). The server sends no tokens inside embedded code. |
 | `"off"` | Nobody. Embedded code is a string. |
 
-The server's highlighting covers the languages it was built with. Grammars are cargo features (`embedded-bash`, `embedded-python`, on by default). With Nix:
+The server's highlighting covers the languages it was built with. Grammars are cargo features (`embedded-bash`, `embedded-python`, `embedded-lua`, `embedded-fish`, on by default). With Nix:
 
 ```nix
 tix.override { embeddedGrammars = [ "bash" ]; }  # [ ] for none
@@ -91,7 +125,7 @@ The [tix extension](./lsp.md#vs-code) maps tix's `embedded` token type (code no 
 
 ### Neovim
 
-[`require("tix").setup()`](./lsp.md#neovim) defaults to `"client"`: each string is parsed with Neovim's tree-sitter parser for its language (`bash`, `python`; install them with nvim-treesitter) and highlighted with its `highlights` query. Languages without a parser stay strings. With `embedded_highlight = "tokens"`, Neovim shows tix's semantic tokens instead; no parser needed.
+[`require("tix").setup()`](./lsp.md#neovim) defaults to `"client"`: each string is parsed with Neovim's tree-sitter parser for its language (`bash`, `python`, `fish` from nvim-treesitter; `lua` comes with Neovim) and highlighted with its `highlights` query. Languages without a parser stay strings. With `embedded_highlight = "tokens"`, Neovim shows tix's semantic tokens instead; no parser needed.
 
 ## `tix/embeddedRegions`
 

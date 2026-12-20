@@ -13,4 +13,10 @@
   py = pkgs.writers.writePython3 "hello" { } ''
     print("hello")
   '';
+  lua = pkgs.writers.writeLua "hello" { } ''
+    io.write(string.upper("hi"))
+  '';
+  fish = pkgs.writers.writeFish "hello" ''
+    echo (math 1 + 2)
+  '';
 }

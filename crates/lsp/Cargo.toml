@@ -34,6 +34,8 @@ tree-sitter = { version = "0.27", optional = true }
 tree-sitter-highlight = { version = "0.27", optional = true }
 tree-sitter-bash = { version = "0.25", optional = true }
 tree-sitter-python = { version = "0.25", optional = true }
+tree-sitter-lua = { version = "0.5", optional = true }
+tree-sitter-fish = { version = "3.6", optional = true }
 
 [dev-dependencies]
 tix-lsp = { path = ".", features = ["test_support"] }
@@ -54,7 +56,9 @@ default = ["embedded-grammars"]
 test_support = []
 # Grammars for highlighting code embedded in strings, one per language.
 # Without one, tix still reports the language's regions; clients highlight.
-embedded-grammars = ["embedded-bash", "embedded-python"]
+embedded-grammars = ["embedded-bash", "embedded-python", "embedded-lua", "embedded-fish"]
 embedded-bash = ["dep:tree-sitter-bash", "highlight"]
 embedded-python = ["dep:tree-sitter-python", "highlight"]
+embedded-lua = ["dep:tree-sitter-lua", "highlight"]
+embedded-fish = ["dep:tree-sitter-fish", "highlight"]
 highlight = ["dep:tree-sitter", "dep:tree-sitter-highlight"]

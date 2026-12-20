@@ -53,11 +53,11 @@ exports.run = async () => {
       api.client.sendRequest("tix/embeddedRegions", {
         textDocument: { uri: uri.toString() },
       }),
-    (r) => Array.isArray(r) && r.length === 2,
+    (r) => Array.isArray(r) && r.length === 4,
   );
   assert.deepStrictEqual(
     regions.map((r) => r.lang),
-    ["bash", "python"],
+    ["bash", "python", "lua", "fish"],
   );
 
   const legend = await vscode.commands.executeCommand(
@@ -76,6 +76,8 @@ exports.run = async () => {
   );
   assert.strictEqual(tokenAt(tokens, doc, "make").type, "function");
   assert.strictEqual(tokenAt(tokens, doc, "print").type, "function");
+  assert.strictEqual(tokenAt(tokens, doc, "upper").type, "function");
+  assert.strictEqual(tokenAt(tokens, doc, "echo").type, "function");
   assert.strictEqual(tokenAt(tokens, doc, '"hello")').type, "string");
 
   fs.writeFileSync(process.env.TIX_RESULT, "ok\n");

@@ -59,6 +59,8 @@ let
   allGrammars = [
     "bash"
     "python"
+    "lua"
+    "fish"
   ];
 
   # Default grammars build the workspace as is; others build the cli with
