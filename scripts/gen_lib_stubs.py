@@ -17,6 +17,7 @@ import sys
 import textwrap
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 # =============================================================================
@@ -204,6 +205,32 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     (None, "mkAliasOptionModule"): "[string] -> [string] -> { ... }",
     (None, "showOption"): "[string] -> string",
 }
+
+# noogle omits the defaults of these options records.
+DEFAULTED_OPTIONS = {
+    ("generators", "toLua"): "{ multiline?: bool, indent?: string, asBindings?: bool } -> a -> string",
+    ("strings", "trimWith"): "{ start?: bool, end?: bool } -> string -> string",
+    ("fetchers", "normalizeHash"): "{ hashTypes?: [string], required?: bool } -> { ... } -> { ... }",
+    ("fetchers", "withNormalizedHash"): "{ hashTypes?: [string] } -> ({ ... } -> a) -> ({ ... } -> a)",
+}
+MANUAL_OVERRIDES.update(DEFAULTED_OPTIONS)
+MANUAL_OVERRIDES.update({(None, name): sig for (_, name), sig in DEFAULTED_OPTIONS.items()})
+
+# Results that keep their inputs' fields.
+RECORD_RESULTS = {
+    ("trivial", "mergeAttrs"): "a -> b -> Merge(a, b)",
+    ("attrsets", "unionOfDisjoint"): "a -> b -> Merge(a, b)",
+    ("attrsets", "optionalAttrs"): "bool -> (r & { ... }) -> (r | {})",
+    ("attrsets", "recurseIntoAttrs"): "a -> Merge(a, { recurseForDerivations: bool })",
+    ("attrsets", "dontRecurseIntoAttrs"): "a -> Merge(a, { recurseForDerivations: bool })",
+}
+MANUAL_OVERRIDES.update(RECORD_RESULTS)
+MANUAL_OVERRIDES.update({(None, name): sig for (_, name), sig in RECORD_RESULTS.items()})
+
+# `self` is the scope `f` builds, so `f`'s attributes keep their types.
+MAKE_SCOPE = "NewScope -> (ScopeOf(r) -> r) -> ScopeOf(r)"
+MANUAL_OVERRIDES[("customisation", "makeScope")] = MAKE_SCOPE
+MANUAL_OVERRIDES[(None, "makeScope")] = MAKE_SCOPE
 MANUAL_OVERRIDES.update(
     {(module, name): sig for module in PREDICATE_MODULES for name, sig in PREDICATES.items()}
 )
@@ -331,7 +358,11 @@ NAMED_TYPE_MAP = {
     "Never": "never",
     "GVariantType": "string",
     "IPv6Address": "{ address: string, prefixLength: int }",
-    "Scope": "{ ... }",
+    "RegExp": "string",
+    # An element of `builtins.match`'s result.
+    "MatchResults": "string | null",
+    "AttrsSet": "{ ... }",
+    "Option": "{ ... }",
 }
 
 # Types that map to type variables (not expressible in the type system).
@@ -347,7 +378,7 @@ TYVAR_REPLACEMENTS = {
 ATTRSET_ALIASES = {"attrs", "Attrs", "AttrSets"}
 
 # Types that stay as alias references.
-KEEP_AS_ALIAS = {"Derivation", "FileSet", "GVariant", "Any"}
+KEEP_AS_ALIAS = {"Derivation", "FileSet", "GVariant", "Any", "Pkgs"}
 
 # Tokens that indicate a signature is too complex to auto-translate.
 COMPLEX_MARKERS = [
@@ -450,6 +481,9 @@ def translate_type_expr(expr: str) -> str:
     # `package` → `Derivation` (common noogle-ism)
     expr = re.sub(r"\bpackage\b", "Derivation", expr)
 
+    # "AttrSetOf a" → { _: a }
+    expr = re.sub(r"\bAttrSetOf\s+(\w+)\b", lambda m: f"{{ _: {m.group(1)} }}", expr)
+
     # "List string" or "List a" → [string] or [a]  (Haskell-style application)
     # But NOT "List" alone (which is just AttrSet-like).
     # Also handle "ListOf X"
@@ -521,13 +555,11 @@ def fixup_tix_record(expr: str) -> str:
 
     - Remove trailing commas before `}`
     - Ensure open records have `...` before closing brace
-    - Handle `?` optional field markers → remove them (tix doesn't support optional fields in sigs)
+    - `name? :` and `name : T ? default` → optional field `name?: T`
     """
-    # Remove `?` from field names (e.g., `newScope?` → `newScope`)
-    expr = re.sub(r"(\w)\?(\s*:)", r"\1\2", expr)
-
-    # Remove default values after `?` in record fields (e.g., `bool ? false` → `bool`)
-    expr = re.sub(r"(\w+)\s*\?\s*\w+", r"\1", expr)
+    expr = re.sub(r"(\w)\?\s*:", r"\1?:", expr)
+    expr = re.sub(r"(\w+)\s*:\s*([^,{}?]+?)\s*\?\s*\w+", r"\1?: \2", expr)
+    expr = re.sub(r"(\w) :", r"\1:", expr)
 
     # Clean up trailing commas: ", }" → " }"
     expr = re.sub(r",\s*}", " }", expr)
@@ -601,7 +633,9 @@ def translate_signature(sig: str) -> TranslationResult:
     # (like `sourceLike`, `gvariant`, `scope`) indicate untranslated noogle
     # types that would cause parse errors.
     VALID_LOWERCASE = {"string", "bool", "int", "float", "path", "null"}
-    words = re.findall(r"\b([a-z][a-zA-Z0-9]+)\b", translated)
+    # Field names are not types.
+    types_only = re.sub(r"([{,]\s*)\w+\??\s*:", r"\1", translated)
+    words = re.findall(r"\b([a-z][a-zA-Z0-9]+)\b", types_only)
     for word in words:
         if word not in VALID_LOWERCASE:
             return TranslationResult(None, True, f"contains unknown type '{word}'")
@@ -764,6 +798,29 @@ def extract_source_loc(entry: dict, store_prefix: str | None) -> str | None:
     return f"nixpkgs:{relative}:{line}:{column}"
 
 
+BUILTINS_TIX = Path(__file__).parent.parent / "crates/lang_check/src/builtins.tix"
+
+# Same-named lib functions that aren't the builtin.
+NOT_BUILTIN = {("generators", "toJSON")}
+
+
+def load_builtin_sigs() -> dict[str, str]:
+    """`val name :: T;` lines of builtins.tix: lib re-exports builtins
+    without a noogle signature."""
+    decl = re.compile(r"^val (\S+) :: (.*);$")
+    return {
+        m.group(1): m.group(2)
+        for line in BUILTINS_TIX.read_text().splitlines()
+        if (m := decl.match(line))
+    }
+
+
+def builtin_fallback(func: "FuncEntry", builtins: dict[str, str]) -> None:
+    if func.tix_sig or (func.module, func.name) in NOT_BUILTIN:
+        return
+    func.tix_sig = builtins.get(func.name)
+
+
 def process_entries(data: list[dict]) -> tuple[dict[str, list[FuncEntry]], list[FuncEntry]]:
     """Process noogle data into module-grouped entries and top-level re-exports.
 
@@ -772,6 +829,7 @@ def process_entries(data: list[dict]) -> tuple[dict[str, list[FuncEntry]], list[
         and top_level is [entries] for lib.X re-exports.
     """
     lib_entries = [e for e in data if e["meta"]["path"][0] == "lib"]
+    builtins = load_builtin_sigs()
     store_prefix = detect_store_prefix(data)
 
     # Separate into module entries (lib.module.func) and top-level (lib.func).
@@ -815,6 +873,7 @@ def process_entries(data: list[dict]) -> tuple[dict[str, list[FuncEntry]], list[
             func.needs_review = result.needs_review
             func.review_reason = result.reason
 
+        builtin_fallback(func, builtins)
         module_entries[module_name].append(func)
         module_funcs[func_name] = module_name
 
@@ -846,6 +905,7 @@ def process_entries(data: list[dict]) -> tuple[dict[str, list[FuncEntry]], list[
             func.needs_review = result.needs_review
             func.review_reason = result.reason
 
+        builtin_fallback(func, builtins)
         top_level_entries.append(func)
 
     return module_entries, top_level_entries
@@ -988,6 +1048,29 @@ type GVariant = {
   __toString: a -> string,
   ...
 };
+
+# A `newScope`: callPackage over a set of extra arguments.
+type NewScope = { ... } -> (({ ... } -> a) | path) -> { ... } -> a;
+
+# A package set from lib.makeScope (lib/customisation.nix): `f self`
+# under the scope functions. Not recursive: a scheme cuts a cycle through
+# `Merge`, so an overridden scope's own functions are loose.
+type ScopeFns(r) = {
+  callPackage: (({ ... } -> a) | path) -> { ... } -> a,
+  newScope: NewScope,
+  overrideScope: (Merge(r, AnyScopeFns) -> Merge(r, AnyScopeFns) -> s) -> Merge(Merge(r, s), AnyScopeFns),
+  packages: Merge(r, AnyScopeFns) -> r,
+};
+type AnyScopeFns = {
+  callPackage: (({ ... } -> a) | path) -> { ... } -> a,
+  newScope: NewScope,
+  overrideScope: ({ ... } -> { ... } -> { ... }) -> { ... },
+  packages: { ... } -> { ... },
+};
+type ScopeOf(r) = Merge(r, ScopeFns(r));
+
+# Any scope, as nixdoc names it.
+type Scope = Merge({ ... }, AnyScopeFns);
 
 # Opaque type representing a NixOS option type descriptor (e.g. types.str).
 type OptionType = { ... };"""

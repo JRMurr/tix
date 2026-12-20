@@ -207,3 +207,131 @@ fn cat_attrs_selects_one_field() {
         in lib.concatStringsSep ", " names
     "#});
 }
+
+/// `makeScope` returns `f`'s attributes plus the scope functions.
+#[test]
+fn make_scope_keeps_attributes() {
+    let scope = |expr: &str| {
+        format!(
+            "let
+               /** type: lib :: Lib */
+               lib = import <nixpkgs/lib>;
+               scope = lib.makeScope lib.callPackageWith (self: {{ a = 1; b = self.a + 1; }});
+             in {expr}"
+        )
+    };
+    no_error(&scope(
+        "[
+           (scope.a + scope.b)
+           (scope.callPackage ({ a, b }: a + b) { } + 1)
+           ((scope.overrideScope (final: prev: { })).a + 1)
+           (scope.newScope { x = 1; } ./pkg.nix { })
+           (scope.packages scope).a
+         ]",
+    ));
+    has_error(&scope(r#"scope.a + "s""#));
+    has_error(&scope(
+        r#"(scope.overrideScope (final: prev: { })).a + "s""#,
+    ));
+    has_error(&scope("scope.missing"));
+}
+
+/// A scope through a let binding, and attributes `overrideScope` adds.
+#[test]
+fn make_scope_override_adds_attributes() {
+    let scope = |expr: &str| {
+        format!(
+            "let
+               /** type: lib :: Lib */
+               lib = import <nixpkgs/lib>;
+               scope = lib.makeScope lib.callPackageWith (self: {{ a = 1; }});
+               extended = scope.overrideScope (final: prev: {{ n = prev.a + 1; }});
+             in {expr}"
+        )
+    };
+    no_error(&scope(
+        "[ (extended.n + extended.a) (extended.callPackage ./pkg.nix { }) ]",
+    ));
+    has_error(&scope(r#"extended.n + "s""#));
+}
+
+/// nixdoc's `Scope` (lib.makeScope's `# Type`) names a stub type.
+#[test]
+fn nixdoc_scope_is_a_type() {
+    let src = indoc! {r#"
+        let
+          /**
+            # Type
+
+            ```
+            mkScope :: AttrSet -> Scope
+            ```
+          */
+          mkScope = attrs: attrs // {
+            callPackage = f: args: f args;
+            newScope = extra: f: args: f args;
+            overrideScope = g: { };
+            packages = self: { };
+          };
+        in (mkScope { a = 1; }).callPackage
+    "#};
+    let registry = std::sync::Arc::new(TypeAliasRegistry::with_builtins());
+    let diags =
+        crate::CheckBuilder::from_source(src, registry, Default::default(), Default::default())
+            .run()
+            .diagnostics;
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+/// Builtins lib re-exports, record signatures and defaulted options.
+#[test]
+fn lib_functions_without_noogle_records() {
+    let lib_call = |expr: &str| {
+        format!(
+            "let
+               /** type: lib :: Lib */
+               lib = import <nixpkgs/lib>;
+             in {expr}"
+        )
+    };
+    no_error(&lib_call(
+        r#"[
+          (lib.elemAt [ 1 ] 0 + 1)
+          (lib.strings.stringLength "a" + 1)
+          (lib.nameValuePair "a" 1).value
+          (lib.mapAttrs' (n: v: lib.nameValuePair n (v + 1)) { a = 1; })
+          ((lib.partition (x: x > 1) [ 1 2 ]).right)
+          (lib.strings.trimWith { start = true; } " a")
+          (lib.generators.toLua { } 1)
+        ]"#,
+    ));
+    has_error(&lib_call(r#"lib.elemAt [ 1 ] 0 + "s""#));
+    has_error(&lib_call(r#"(lib.nameValuePair "a" 1).value + "s""#));
+    has_error(&lib_call("(lib.partition (x: x > 1) [ 1 ]).left"));
+    has_error(&lib_call(r#"lib.strings.trimWith { middle = true; } " a""#));
+}
+
+/// Record functions keep their inputs' fields.
+#[test]
+fn record_functions_keep_fields() {
+    let lib_call = |expr: &str| {
+        format!(
+            "let
+               /** type: lib :: Lib */
+               lib = import <nixpkgs/lib>;
+             in {expr}"
+        )
+    };
+    no_error(&lib_call(
+        "[
+          ((lib.mergeAttrs { a = 1; } { b = 2; }).b + 1)
+          ((lib.recurseIntoAttrs { a = 1; }).a + 1)
+          (({ b = 1; } // lib.optionalAttrs true { a = 1; }).b + 1)
+        ]",
+    ));
+    has_error(&lib_call(
+        r#"(lib.mergeAttrs { a = 1; } { b = 2; }).b + "s""#,
+    ));
+    has_error(&lib_call("(lib.recurseIntoAttrs { a = 1; }).c"));
+    has_error(&lib_call(r#"(lib.optionalAttrs true { a = 1; }).a + "s""#));
+}

@@ -71,7 +71,7 @@ mkDerivation { name = "my-pkg"; src = ./.; }
 Tix ships with stubs for common nixpkgs functions. These are compiled into the binary and loaded by default. They cover:
 
 - **Pkgs**: `mkDerivation`, `stdenv.mkDerivation`, `fetchurl`, `fetchFromGitHub`, `runCommand`, `writeText`, etc.
-- **Lib**: ~500 declarations covering `strings`, `lists`, `attrsets`, `trivial`, `fixedPoints`, `options`, `modules`, `fileset`, `filesystem`, `path`, `sources`, `versions`, `debug`, `generators`, `customisation`, `meta`, `asserts`, `gvariant`, `network`, and more. Generated from [noogle.dev](https://noogle.dev) data.
+- **Lib**: ~750 declarations covering `strings`, `lists`, `attrsets`, `trivial`, `fixedPoints`, `options`, `modules`, `fileset`, `filesystem`, `path`, `sources`, `versions`, `debug`, `generators`, `customisation`, `meta`, `asserts`, `gvariant`, `network`, and more. Generated from [noogle.dev](https://noogle.dev) data; lib re-exports of builtins take their `builtins` types. A function noogle has no translatable signature for is untyped (`any`).
 - **Derivation**: type alias for `{ name: string, system: string, builder: path | string, ... }`
 
 Use `--no-default-stubs` if you want to replace them entirely with your own.
