@@ -160,7 +160,7 @@ In this list `x` is a name or a field path (`x.a.b`).
 - `x.a or d == lit` — narrows where the result differs from `d`
 - `isNull x` / `builtins.isNull x`
 - `isString x` / `builtins.isString x` / `lib.isString x` (and similarly for all `is*` builtins)
-- `x ? field` / `x ? a.b` / `builtins.hasAttr "field" x` — narrows x to have the field in then-branch, not have it in else-branch
+- `x ? field` / `x ? a.b` / `builtins.hasAttr "field" x` (also `lib.hasAttr`, `lib.attrsets.hasAttr`, under `with lib;`) — narrows x to have the field in then-branch, not have it in else-branch
 - `!cond` — flips the narrowing
 - `assert cond; body` — narrows in the body
 - `{ ${if cond then "name" else null} = value; }` — narrows `value` like a then-branch (`if cond then null else "name"`: like an else-branch). A binding named `null` is omitted, so its value is only evaluated when `cond` holds

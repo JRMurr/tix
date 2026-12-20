@@ -1325,30 +1325,78 @@ fn is_builtin_expr(
                         false
                     }
                 }
+                // `with builtins;` or `with lib;`
+                Some(ResolveResult::WithExprs(innermost, outer)) => std::iter::once(innermost)
+                    .chain(outer)
+                    .any(|&with| match &module[with] {
+                        Expr::With { env, .. } => {
+                            builtins_holder(module, name_res, *env, builtin_name).is_some()
+                        }
+                        _ => false,
+                    }),
                 _ => false,
             }
         }
-        // Case 2: qualified access: `builtins.isNull x`
+        // Case 2: qualified access: `builtins.isNull x`, `lib.attrsets.hasAttr`
         Expr::Select {
             set,
             attrpath,
             default_expr: None,
         } => {
-            if attrpath.len() != 1 {
+            let Some(holder) = builtins_holder(module, name_res, *set, builtin_name) else {
                 return false;
-            }
-            let is_builtins_ref =
-                matches!(name_res.get(*set), Some(ResolveResult::Builtin("builtins")));
-            if !is_builtins_ref {
+            };
+            let names: Option<Vec<&str>> = attrpath
+                .iter()
+                .map(|&key| match &module[key] {
+                    Expr::Literal(Literal::String(s)) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let Some((last, modules)) = names.as_deref().and_then(<[&str]>::split_last) else {
                 return false;
-            }
-            matches!(
-                &module[attrpath[0]],
-                Expr::Literal(Literal::String(s)) if s == builtin_name
-            )
+            };
+            *last == builtin_name
+                && match (holder, modules) {
+                    (_, []) => true,
+                    (Holder::Lib(module_names), [lib_module]) => module_names.contains(lib_module),
+                    _ => false,
+                }
         }
         _ => false,
     }
+}
+
+/// A set holding a builtin: `builtins`, or `lib` for the builtins it
+/// re-exports (in these modules).
+#[derive(Clone, Copy)]
+enum Holder {
+    Builtins,
+    Lib(&'static [&'static str]),
+}
+
+/// The lib modules re-exporting a builtin used by narrowing, besides `lib`.
+const LIB_REEXPORTS: &[(&str, &[&str])] = &[("hasAttr", &["attrsets"])];
+
+fn builtins_holder(
+    module: &Mod,
+    name_res: &NameRes,
+    set: ExprId,
+    builtin_name: &str,
+) -> Option<Holder> {
+    if matches!(name_res.get(set), Some(ResolveResult::Builtin("builtins"))) {
+        return Some(Holder::Builtins);
+    }
+    let Expr::Reference(name) = &module[set] else {
+        return None;
+    };
+    if name != "lib" {
+        return None;
+    }
+    LIB_REEXPORTS
+        .iter()
+        .find(|(builtin, _)| *builtin == builtin_name)
+        .map(|&(_, modules)| Holder::Lib(modules))
 }
 
 // ==============================================================================
@@ -2059,6 +2107,41 @@ mod tests {
             &module,
             "x",
             &NarrowPredicate::NotHasField("name".into()),
+        );
+    }
+
+    /// lib re-exports `hasAttr`: `lib.hasAttr`, `lib.attrsets.hasAttr`,
+    /// `inherit (lib) hasAttr` and `with lib;`.
+    #[test]
+    fn hasattr_through_lib() {
+        for src in [
+            r#"lib: x: if lib.hasAttr "name" x then x else x"#,
+            r#"lib: x: if lib.attrsets.hasAttr "name" x then x else x"#,
+            r#"lib: x: let inherit (lib) hasAttr; in if hasAttr "name" x then x else x"#,
+            r#"lib: x: with lib; if hasAttr "name" x then x else x"#,
+        ] {
+            let (info, module) = analyze(src);
+            assert_eq!(info.then_branch.len(), 1, "{src}");
+            assert_binding(
+                &info.then_branch[0],
+                &module,
+                "x",
+                &NarrowPredicate::HasField("name".into()),
+            );
+        }
+    }
+
+    /// Another set's `hasAttr` is not the builtin.
+    #[test]
+    fn hasattr_of_other_set_ignored() {
+        let (info, _) = analyze(r#"my: x: if my.hasAttr "name" x then x else x"#);
+        assert!(
+            !info
+                .then_branch
+                .iter()
+                .any(|b| matches!(b.predicate, NarrowPredicate::HasField(_))),
+            "{:?}",
+            info.then_branch
         );
     }
 
