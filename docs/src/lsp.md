@@ -25,7 +25,7 @@ Communicates over stdin/stdout. Stubs are loaded from `tix.toml` (auto-discovere
 | **Document Symbols** | Outline of let bindings and lambda params |
 | **Workspace Symbols** | Search for symbols across project files and open files |
 | **Document Links** | Clickable `import` and `callPackage` paths |
-| **Semantic Tokens** | Syntax highlighting based on name kind |
+| **Semantic Tokens** | Syntax highlighting based on name kind, and of code in strings: bash in build phases, python in writers ([Embedded Languages](./embedded-languages.md)) |
 | **Selection Range** | Smart expand/shrink selection |
 | **Folding Range** | Fold multi-line attrsets, lists, `let` blocks, lambdas, strings and block comments |
 | **Document Highlight** | Highlight all uses of the name under cursor |
@@ -129,18 +129,32 @@ The limit is process-wide, not per file. Inferences run concurrently, so a large
 
 ### VS Code
 
-Install the [Nix IDE](https://marketplace.visualstudio.com/items?itemName=jnoortheen.nix-ide) extension, then configure it to use `tix lsp`.
+The tix extension (`editors/vscode`) starts `tix lsp` and shows [embedded code](./embedded-languages.md) as code. It needs a Nix grammar for the rest: [Nix IDE](https://marketplace.visualstudio.com/items?itemName=jnoortheen.nix-ide) with its own language server off (`"nix.enableLanguageServer": false`).
 
-**Minimal setup** — add to your `.vscode/settings.json` (workspace) or user settings:
+It isn't on the marketplace. Build it with Nix and link it into VS Code's extensions:
+
+```bash
+ln -s "$(nix build --no-link --print-out-paths github:JRMurr/tix#vscode-extension)/share/vscode/extensions/tix.tix" \
+  ~/.vscode/extensions/tix.tix
+```
+
+or, with Home Manager, `programs.vscode.extensions = [ tix.packages.${system}.vscode-extension ];`.
+
+Settings:
 
 ```json
 {
-  "nix.enableLanguageServer": true,
-  "nix.serverPath": ["tix", "lsp"]
+  "tix.server.path": "tix",
+  "tix.server.args": ["lsp"],
+  "tix.embeddedHighlight": "tokens",
+  "tix.initializationOptions": {
+    "stubs": ["./my-stubs"],
+    "inlayHints": { "enable": true }
+  }
 }
 ```
 
-**With extra stubs and initialization options:**
+**Without the extension**, Nix IDE can run tix as its language server. Embedded code is highlighted, but its text outside any token keeps the string's color:
 
 ```json
 {
@@ -154,7 +168,19 @@ Install the [Nix IDE](https://marketplace.visualstudio.com/items?itemName=jnoort
 }
 ```
 
-### Neovim (nvim-lspconfig)
+### Neovim
+
+The tix plugin (`editors/nvim`, `nvim-plugin` in the flake) starts `tix lsp` for Nix buffers and highlights embedded code with Neovim's tree-sitter parsers:
+
+```lua
+require("tix").setup({
+  cmd = { "tix", "lsp" },
+  embedded_highlight = "client", -- or "tokens", "off"
+  init_options = {},             -- further initialization options
+})
+```
+
+Without the plugin:
 
 ```lua
 vim.api.nvim_create_autocmd("FileType", {
@@ -170,12 +196,13 @@ vim.api.nvim_create_autocmd("FileType", {
 
 ### Initialization options
 
-The LSP accepts configuration via `initializationOptions`. How you pass these depends on your editor — in VS Code they go under `nix.serverSettings`, in Neovim they go in the `init_options` field of `vim.lsp.start()`:
+The LSP accepts configuration via `initializationOptions`. How you pass these depends on your editor — in VS Code they go under `tix.initializationOptions` (or Nix IDE's `nix.serverSettings`), in Neovim in `init_options` of `require("tix").setup()` or `vim.lsp.start()`:
 
 ```json
 {
   "stubs": ["/path/to/extra/stubs"],
   "inlayHints": { "enable": true },
+  "embeddedHighlight": "tokens",
   "diagnostics": {
     "enable": true,
     "unknownType": "hint",
@@ -185,6 +212,7 @@ The LSP accepts configuration via `initializationOptions`. How you pass these de
 }
 ```
 
+- `embeddedHighlight` — who highlights [code in strings](./embedded-languages.md#highlighting): `"tokens"` (the server, default), `"client"` (the editor; no tokens inside them), `"off"`.
 - `diagnostics.suppress` — diagnostic names or codes to drop ([reference](./diagnostics/index.md)).
 - `diagnostics.excludedFiles` — globs, relative to the workspace root, of files that get no diagnostics (and no inference for diagnostics).
 
