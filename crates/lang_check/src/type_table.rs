@@ -7,63 +7,18 @@
 // constrain() and its recursive helpers stay on CheckCtx because they
 // interleave storage operations with current_expr tracking.
 
+use std::cell::Cell;
+use std::sync::Arc;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::TyId;
+use crate::nf::Nf;
 use crate::storage::{TypeEntry, TypeStorage, TypeVariable};
 use lang_ty::{PrimitiveTy, Ty};
 use smol_str::SmolStr;
 
-/// Where a literal string type comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum LitOrigin {
-    /// Written in a type (an annotation, a stub), a record key under `Map`,
-    /// or a test whose result is shown (`~"a"`, `a -> a is "a"`). Displayed
-    /// as written.
-    Declared,
-    /// The type of a string literal expression, or of `x` where `x == "a"`
-    /// holds. Displayed as `string`.
-    Value,
-}
-
-/// Coarse type-constructor tag used to distinguish genuine unions from
-/// compatible multi-bound variables. Two concrete types with the same head
-/// (e.g. two `List(...)` with different elements) are structurally compatible
-/// constraints, not a union. Different heads (e.g. `Primitive(Int)` vs
-/// `Primitive(String)`) indicate a genuine union.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TypeHead {
-    Primitive(PrimitiveTy),
-    /// Distinct literals are a genuine union, not compatible bounds.
-    StrLit(SmolStr),
-    List,
-    Lambda,
-    AttrSet,
-    Neg,
-    Inter,
-    Union,
-    Named,
-}
-
-impl TypeHead {
-    fn of(ty: &Ty<TyId>) -> Self {
-        match ty {
-            Ty::TyVar(_) => unreachable!("TyVar is not a concrete type"),
-            Ty::Primitive(p) => TypeHead::Primitive(*p),
-            Ty::StrLit(text) => TypeHead::StrLit(text.clone()),
-            Ty::List(_) => TypeHead::List,
-            Ty::Lambda { .. } => TypeHead::Lambda,
-            Ty::AttrSet(_) => TypeHead::AttrSet,
-            Ty::Neg(_) => TypeHead::Neg,
-            Ty::Pred(_) => TypeHead::Primitive(PrimitiveTy::Bool),
-            Ty::Inter(_, _) => TypeHead::Inter,
-            Ty::Union(_, _) => TypeHead::Union,
-            Ty::Named(_, _) => TypeHead::Named,
-            Ty::Frozen(_) => TypeHead::Named, // conservative — rare path
-            Ty::Map { .. } | Ty::KeyOp(_) => TypeHead::Named, // conservative, like Frozen
-        }
-    }
-}
+pub(crate) use lang_ty::LitOrigin;
 
 /// Storage layer for type allocation, caching, and resolution.
 ///
@@ -81,12 +36,14 @@ impl TypeHead {
 /// | `constrain_cache`   | `(TyId, TyId)`         | On failure (pair)    | Safe: all constraints already propagated through the pinned variable |
 /// | `neg_cache`         | `TyId → TyId`          | Never (per-file life) | Unaffected: keys are inner TyIds, not compacted variables |
 /// | `prim_cache`        | `PrimitiveTy → TyId`   | Never (per-file life) | Unaffected: keys are primitives, not variables             |
-/// | `inter_var_cache`   | `TyId → bool`          | Never (per-file life) | Conservative: may treat concrete as variable (false positive), sound but over-constraining |
-/// | `union_member_cache`| `(TyId, TyId)`         | Never (per-file life) | Unaffected: union structure is immutable once allocated    |
 /// | `variable_free`     | `TyId`                 | Explicitly updated    | Updated during compaction via `try_mark_variable_free`    |
 #[derive(Debug, Clone)]
 pub(crate) struct TypeTable {
     pub(crate) storage: TypeStorage,
+
+    /// Members set operations flattened: their share of the inference
+    /// budget's work (see `Budget`). Most of the cost of huge unions.
+    set_op_work: Cell<u64>,
 
     /// Cache (sub, sup) pairs already processed by constrain() to avoid cycles.
     /// Intentionally never cleared between SCC groups: extrusion creates fresh
@@ -98,9 +55,7 @@ pub(crate) struct TypeTable {
 
     /// Negation type cache for deduplication. Maps inner TyId → Neg(inner) TyId.
     /// Ensures that `alloc_concrete(Neg(x))` returns the same TyId for the same
-    /// `x`, which is critical for union absorption in constrain_lhs_inter:
-    /// the absorption check uses TyId equality, so identical Neg types must share
-    /// a TyId.
+    /// `x`.
     pub(crate) neg_cache: FxHashMap<TyId, TyId>,
 
     /// Primitive type cache for deduplication.
@@ -114,36 +69,43 @@ pub(crate) struct TypeTable {
     /// default value without marking every use of that primitive.
     pub(crate) default_depth: u32,
 
-    /// Cache for `inter_contains_var`: maps TyId → whether it contains a
-    /// variable (directly or through nested Inter). Valid for the lifetime
-    /// of the inference run since type entries are append-only.
-    pub(crate) inter_var_cache: FxHashMap<TyId, bool>,
-
-    /// Cache for `union_contains_member`: stores (union_id, target_id) pairs
-    /// that returned true. Valid for the lifetime of the inference run since
-    /// Union structure is immutable once allocated.
-    pub(crate) union_member_cache: FxHashSet<(TyId, TyId)>,
-
     /// TyIds whose entire reachable subtree contains no type variables —
     /// only concrete types and primitives. This is a structural property
     /// (level-independent) and never invalidated because TypeStorage is
     /// append-only. During extrusion, variable-free subtrees are returned
     /// as-is in O(1) — no clone, no recursion.
     pub(crate) variable_free: FxHashSet<TyId>,
+
+    /// Normal forms by TyId (see `nf`). Entries are immutable once allocated;
+    /// a variable later compacted into a concrete type keeps its variable
+    /// normal form, which is equivalent.
+    pub(crate) nf_cache: FxHashMap<TyId, Arc<Nf>>,
+
+    /// Types built by `mk_union`/`mk_inter`, so equal member sets share ids.
+    pub(crate) cons_cache: FxHashMap<Ty<TyId>, TyId>,
+
+    /// Ids whose normal form is being computed.
+    pub(crate) nf_active: FxHashSet<TyId>,
+
+    /// Nesting of `mk_union`/`mk_inter`.
+    pub(crate) mk_depth: u32,
 }
 
 impl TypeTable {
     pub fn new() -> Self {
         Self {
             storage: TypeStorage::new(),
+            set_op_work: Cell::default(),
             constrain_cache: FxHashSet::default(),
             neg_cache: FxHashMap::default(),
             prim_cache: FxHashMap::default(),
             lit_cache: FxHashMap::default(),
             default_depth: 0,
-            inter_var_cache: FxHashMap::default(),
-            union_member_cache: FxHashSet::default(),
             variable_free: FxHashSet::default(),
+            nf_cache: FxHashMap::default(),
+            cons_cache: FxHashMap::default(),
+            nf_active: FxHashSet::default(),
+            mk_depth: 0,
         }
     }
 
@@ -158,6 +120,15 @@ impl TypeTable {
         }
     }
 
+    /// Work set operations did so far.
+    pub(crate) fn work(&self) -> u64 {
+        self.set_op_work.get()
+    }
+
+    pub(crate) fn count_work(&self) {
+        self.set_op_work.set(self.set_op_work.get() + 1);
+    }
+
     /// Allocate a fresh type variable at the current level.
     pub fn new_var(&mut self) -> TyId {
         self.storage.new_var()
@@ -170,6 +141,9 @@ impl TypeTable {
     /// - `Neg(Inter(a,b))` → `Union(Neg(a), Neg(b))`
     /// - `Neg(Union(a,b))` → `Inter(Neg(a), Neg(b))`
     pub fn alloc_concrete(&mut self, ty: Ty<TyId>) -> TyId {
+        if matches!(ty, Ty::Top | Ty::Bottom) {
+            return self.alloc_bound(ty);
+        }
         if let Ty::Neg(inner) = &ty {
             // Deduplicate: return cached Neg if we've seen this inner before.
             if let Some(&cached) = self.neg_cache.get(inner) {
@@ -178,6 +152,8 @@ impl TypeTable {
             let inner_val = *inner;
             match self.storage.get(inner_val) {
                 TypeEntry::Concrete(Ty::Neg(x)) => return *x, // ¬¬A → A
+                TypeEntry::Concrete(Ty::Top) => return self.alloc_bound(Ty::Bottom),
+                TypeEntry::Concrete(Ty::Bottom) => return self.alloc_bound(Ty::Top),
                 TypeEntry::Concrete(Ty::Inter(a, b)) => {
                     // ¬(A ∧ B) → ¬A ∨ ¬B
                     let (a, b) = (*a, *b);
@@ -203,6 +179,29 @@ impl TypeTable {
             return id;
         }
         self.storage.new_concrete(ty)
+    }
+
+    /// `⊤` or `⊥`, interned once.
+    fn alloc_bound(&mut self, ty: Ty<TyId>) -> TyId {
+        if let Some(&id) = self.cons_cache.get(&ty) {
+            return id;
+        }
+        let id = self.storage.new_concrete(ty.clone());
+        self.variable_free.insert(id);
+        self.cons_cache.insert(ty, id);
+        id
+    }
+
+    pub fn is_top(&self, id: TyId) -> bool {
+        matches!(self.storage.get(id), TypeEntry::Concrete(Ty::Top))
+    }
+
+    pub fn alloc_top(&mut self) -> TyId {
+        self.alloc_bound(Ty::Top)
+    }
+
+    pub fn alloc_bottom(&mut self) -> TyId {
+        self.alloc_bound(Ty::Bottom)
     }
 
     /// Allocate a primitive type, deduplicating via cache (except inside
@@ -263,7 +262,10 @@ impl TypeTable {
         let TypeEntry::Concrete(ty) = self.storage.get(ty_id) else {
             return;
         };
-        // Leaves (and frozen imports, which hold no TyIds) have no children.
+        // A frozen import's instance has variables, outside its children.
+        if matches!(ty, Ty::Frozen(_)) {
+            return;
+        }
         let children_vf = ty.all_children(|child| self.variable_free.contains(&child));
         if children_vf {
             self.variable_free.insert(ty_id);
@@ -436,60 +438,41 @@ impl TypeTable {
         })
     }
 
-    /// Like `resolve_to_concrete_id`, but returns `None` when lower bounds
-    /// contain 2+ distinct type heads (indicating a genuine union like
-    /// `int | string`). Returns `Some(first_concrete_id)` when all reachable
-    /// concrete types share the same head constructor — multiple `List` bounds
-    /// from different constraint paths are compatible, not a union.
-    ///
-    /// Used by poly_type_env construction where collapsing a union variable
-    /// to a single member would lose type information.
+    /// Like `resolve_to_concrete_id`, but `None` unless exactly one concrete
+    /// type and no unbounded variable is reachable through lower bounds.
+    /// Anything more is a union: `[int] | [string]`, `a | string`.
     pub fn resolve_to_single_concrete_id(&self, ty_id: TyId) -> Option<TyId> {
         let mut visited = FxHashSet::default();
-        let mut first_id: Option<TyId> = None;
-        let mut head: Option<TypeHead> = None;
-        if self.resolve_to_single_concrete_id_inner(ty_id, &mut visited, &mut first_id, &mut head) {
-            first_id
-        } else {
-            None // 2+ distinct type heads found (genuine union)
+        let mut found = None;
+        match self.single_concrete_inner(ty_id, &mut visited, &mut found) {
+            true => found,
+            false => None,
         }
     }
 
-    /// Returns `true` to continue searching, `false` when a second distinct
-    /// type head is found (short-circuit).
-    fn resolve_to_single_concrete_id_inner(
+    /// Returns `false` once a second concrete type or an unbounded variable
+    /// is found.
+    fn single_concrete_inner(
         &self,
         ty_id: TyId,
         visited: &mut FxHashSet<TyId>,
-        first_id: &mut Option<TyId>,
-        head: &mut Option<TypeHead>,
+        found: &mut Option<TyId>,
     ) -> bool {
         if !visited.insert(ty_id) {
-            return true; // Cycle — skip.
+            return true;
         }
-        match self.storage.get(ty_id) {
-            TypeEntry::Concrete(ty) => {
-                let this_head = TypeHead::of(ty);
-                match *head {
-                    Some(ref existing) if *existing != this_head => false,
-                    Some(_) => true, // Same head — compatible, keep going.
-                    None => {
-                        *head = Some(this_head);
-                        *first_id = Some(ty_id);
-                        true
-                    }
-                }
-            }
-            TypeEntry::Variable(v) => {
-                let bounds = v.lower_bounds.clone();
-                for lb in bounds {
-                    if !self.resolve_to_single_concrete_id_inner(lb, visited, first_id, head) {
-                        return false;
-                    }
-                }
-                true
-            }
+
+        let TypeEntry::Variable(var) = self.storage.get(ty_id) else {
+            return found.replace(ty_id).is_none();
+        };
+        if var.lower_bounds.is_empty() {
+            return false;
         }
+
+        var.lower_bounds
+            .clone()
+            .into_iter()
+            .all(|lb| self.single_concrete_inner(lb, visited, found))
     }
 
     /// Walk lower bounds of a variable to find a concrete type, if one exists.
@@ -582,7 +565,9 @@ fn unwrap_inter_concrete(storage: &TypeStorage, ty: &Ty<TyId>) -> Option<Ty<TyId
                     TypeEntry::Variable(_) => None,
                 }
             }
-            TypeEntry::Concrete(Ty::Neg(_)) => None, // skip negations
+            // Negations are facts, not types to resolve on; a union is
+            // resolved by `narrowed_prim` or not at all.
+            TypeEntry::Concrete(Ty::Neg(_) | Ty::Union(..)) => None,
             TypeEntry::Concrete(c) => Some(c.clone()),
             TypeEntry::Variable(_) => None,
         }
@@ -684,12 +669,6 @@ mod tests {
         );
     }
 
-    // NOTE: resolve_to_concrete_id returns the first concrete bound when
-    // multiple exist, which can lose information for unions. The infer.rs
-    // call site uses resolve_to_single_concrete_id instead, which compares
-    // type heads to detect genuine unions (different constructors) while
-    // still resolving compatible multi-bound variables (same constructor).
-
     #[test]
     fn resolve_to_single_concrete_id_single_bound() {
         let mut tt = TypeTable::new();
@@ -715,7 +694,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_to_single_concrete_id_compatible_bounds() {
+    fn resolve_to_single_concrete_id_same_head_returns_none() {
         let mut tt = TypeTable::new();
         let var = tt.new_var();
         let int_elem = tt.alloc_prim(PrimitiveTy::Int);
@@ -725,8 +704,23 @@ mod tests {
         tt.storage.add_lower_bound(var, list1);
         tt.storage.add_lower_bound(var, list2);
 
-        // Both are List — same head constructor, returns first found.
-        assert_eq!(tt.resolve_to_single_concrete_id(var), Some(list1));
+        // `[int] | [a]` is a union even though both are lists.
+        assert_eq!(tt.resolve_to_single_concrete_id(var), None);
+    }
+
+    #[test]
+    fn resolve_to_single_concrete_id_shared_bound() {
+        let mut tt = TypeTable::new();
+        let outer = tt.new_var();
+        let inner = tt.new_var();
+        let int_ty = tt.alloc_prim(PrimitiveTy::Int);
+        let list = tt.alloc_concrete(Ty::List(int_ty));
+        tt.storage.add_lower_bound(inner, list);
+        tt.storage.add_lower_bound(outer, list);
+        tt.storage.add_lower_bound(outer, inner);
+
+        // One type reached by two paths.
+        assert_eq!(tt.resolve_to_single_concrete_id(outer), Some(list));
     }
 
     #[test]

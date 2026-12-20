@@ -13,7 +13,7 @@ use rustc_hash::FxHashSet as HashSet;
 
 use smol_str::SmolStr;
 
-use crate::{Bindings, Expr, ExprId, Module, NameResolution};
+use crate::{BindingValue, Bindings, Expr, ExprId, Module, NameResolution};
 
 // ==============================================================================
 // Public Types
@@ -23,6 +23,10 @@ use crate::{Bindings, Expr, ExprId, Module, NameResolution};
 pub enum NixFileKind {
     NixosModule,
     HomeManagerModule,
+    /// A nix-darwin module. No built-in context: gets none.
+    DarwinModule,
+    /// A module of a system the file itself doesn't reveal.
+    Module,
     CallPackage,
     Overlay,
     Library,
@@ -35,6 +39,8 @@ impl std::fmt::Display for NixFileKind {
         match self {
             NixFileKind::NixosModule => write!(f, "NixOS module"),
             NixFileKind::HomeManagerModule => write!(f, "Home Manager module"),
+            NixFileKind::DarwinModule => write!(f, "nix-darwin module"),
+            NixFileKind::Module => write!(f, "module (system unknown)"),
             NixFileKind::CallPackage => write!(f, "callPackage"),
             NixFileKind::Overlay => write!(f, "overlay"),
             NixFileKind::Library => write!(f, "library"),
@@ -52,6 +58,9 @@ pub struct Classification {
     pub explicit_context: Option<SmolStr>,
     /// Human-readable explanation of why this classification was chosen.
     pub reason: String,
+    /// For a module: the systems with an option it sets (all if it sets
+    /// none). Empty for other kinds.
+    pub fits: Vec<ModuleSystem>,
 }
 
 // ==============================================================================
@@ -78,26 +87,7 @@ pub fn classify_nix_file(module: &Module, _name_res: &NameResolution) -> Classif
             pat: Some(pat),
             body,
             ..
-        } => {
-            let param_names: HashSet<SmolStr> = pat
-                .fields
-                .iter()
-                .filter_map(|(name_id, _)| name_id.map(|id| module[id].text.clone()))
-                .collect();
-            let has_ellipsis = pat.ellipsis;
-
-            let body_refs = collect_body_references(module, *body);
-            let body_keys = collect_body_attrset_keys(module, *body);
-
-            score_pattern_lambda(
-                &param_names,
-                has_ellipsis,
-                &body_refs,
-                &body_keys,
-                module,
-                *body,
-            )
-        }
+        } => classify_pattern_lambda(module, pat, *body),
 
         // Two nested plain lambdas: final: prev: { ... } → overlay
         Expr::Lambda {
@@ -126,6 +116,7 @@ pub fn classify_nix_file(module: &Module, _name_res: &NameResolution) -> Classif
                     confidence: overlay_score / (overlay_score + 1.0),
                     explicit_context: None,
                     reason: "two nested plain lambdas (overlay pattern)".into(),
+                    fits: Vec::new(),
                 }
             } else {
                 // Single plain lambda — likely a library function.
@@ -134,6 +125,7 @@ pub fn classify_nix_file(module: &Module, _name_res: &NameResolution) -> Classif
                     confidence: 0.4,
                     explicit_context: None,
                     reason: "single plain lambda".into(),
+                    fits: Vec::new(),
                 }
             }
         }
@@ -147,6 +139,7 @@ pub fn classify_nix_file(module: &Module, _name_res: &NameResolution) -> Classif
             confidence: 0.8,
             explicit_context: None,
             reason: "not a lambda or attrset".into(),
+            fits: Vec::new(),
         },
     }
 }
@@ -157,212 +150,410 @@ pub fn classify_nix_file(module: &Module, _name_res: &NameResolution) -> Classif
 
 /// Check doc comments for `/** context: X */` annotations.
 fn check_explicit_context(module: &Module) -> Option<Classification> {
-    // Check doc comments on the entry expression.
-    let docs = module.type_dec_map.docs_for_expr(module.entry_expr)?;
-
-    for doc in docs {
-        let trimmed = doc.trim();
-        if let Some(ctx_name) = trimmed.strip_prefix("context:") {
-            let ctx_name = ctx_name.trim();
-            let kind = match ctx_name {
-                "nixos" => NixFileKind::NixosModule,
-                "home-manager" => NixFileKind::HomeManagerModule,
-                "callpackage" | "callPackage" => NixFileKind::CallPackage,
-                "overlay" => NixFileKind::Overlay,
-                "library" => NixFileKind::Library,
-                "flake" => NixFileKind::Flake,
-                _ => NixFileKind::PlainExpression,
-            };
-            return Some(Classification {
-                kind,
-                confidence: 1.0,
-                explicit_context: Some(SmolStr::from(ctx_name)),
-                reason: format!("explicit /** context: {ctx_name} */ annotation"),
-            });
-        }
-    }
-    None
-}
-
-// ==============================================================================
-// Pattern Lambda Scoring
-// ==============================================================================
-
-/// Score contribution of one classification signal: added to the
-/// (NixOS module, Home Manager module, callPackage) scores when it fires.
-struct SignalWeight {
-    nixos: f32,
-    hm: f32,
-    callpkg: f32,
-}
-
-const W_PARAM_CONFIG: SignalWeight = SignalWeight {
-    nixos: 4.0,
-    hm: 2.0,
-    callpkg: 0.0,
-};
-/// osConfig is definitive for Home Manager.
-const W_PARAM_OSCONFIG: SignalWeight = SignalWeight {
-    nixos: 0.0,
-    hm: 10.0,
-    callpkg: 0.0,
-};
-const W_PARAM_STDENV: SignalWeight = SignalWeight {
-    nixos: 0.0,
-    hm: 0.0,
-    callpkg: 6.0,
-};
-const W_PARAM_FETCHERS: SignalWeight = SignalWeight {
-    nixos: 0.0,
-    hm: 0.0,
-    callpkg: 3.0,
-};
-/// config absent + pkgs/stdenv present suggests callPackage, not NixOS module.
-const W_PKGS_WITHOUT_CONFIG: SignalWeight = SignalWeight {
-    nixos: -3.0,
-    hm: 0.0,
-    callpkg: 0.0,
-};
-const W_BODY_MKOPTION: SignalWeight = SignalWeight {
-    nixos: 4.0,
-    hm: 0.0,
-    callpkg: 0.0,
-};
-const W_BODY_MKDERIVATION: SignalWeight = SignalWeight {
-    nixos: 0.0,
-    hm: 0.0,
-    callpkg: 5.0,
-};
-const W_BODY_LANG_BUILDERS: SignalWeight = SignalWeight {
-    nixos: 0.0,
-    hm: 0.0,
-    callpkg: 4.0,
-};
-const W_BODY_MK_MODIFIERS: SignalWeight = SignalWeight {
-    nixos: 2.0,
-    hm: 2.0,
-    callpkg: 0.0,
-};
-const W_KEY_OPTIONS: SignalWeight = SignalWeight {
-    nixos: 3.0,
-    hm: 0.0,
-    callpkg: 0.0,
-};
-const W_KEY_IMPORTS: SignalWeight = SignalWeight {
-    nixos: 1.0,
-    hm: 1.0,
-    callpkg: 0.0,
-};
-const W_MODULE_RETURN_SHAPE: SignalWeight = SignalWeight {
-    nixos: 2.0,
-    hm: 1.0,
-    callpkg: 0.0,
-};
-
-/// Score a pattern-lambda file based on parameter names, body references,
-/// and body attrset keys.
-fn score_pattern_lambda(
-    param_names: &HashSet<SmolStr>,
-    _has_ellipsis: bool,
-    body_refs: &HashSet<SmolStr>,
-    body_keys: &HashSet<SmolStr>,
-    module: &Module,
-    body: ExprId,
-) -> Classification {
-    let mut nixos_score: f32 = 0.0;
-    let mut hm_score: f32 = 0.0;
-    let mut callpkg_score: f32 = 0.0;
-
-    let mut apply = |fires: bool, w: &SignalWeight| {
-        if fires {
-            nixos_score += w.nixos;
-            hm_score += w.hm;
-            callpkg_score += w.callpkg;
-        }
+    let ctx_name = module.annotations.context(module.entry_expr)?;
+    let kind = match ctx_name.as_str() {
+        "nixos" => NixFileKind::NixosModule,
+        "home-manager" => NixFileKind::HomeManagerModule,
+        "callpackage" | "callPackage" => NixFileKind::CallPackage,
+        "overlay" => NixFileKind::Overlay,
+        "library" => NixFileKind::Library,
+        "flake" => NixFileKind::Flake,
+        _ => NixFileKind::PlainExpression,
     };
+    Some(Classification {
+        kind,
+        confidence: 1.0,
+        explicit_context: Some(ctx_name.clone()),
+        reason: format!("explicit /** context: {ctx_name} */ annotation"),
+        fits: Vec::new(),
+    })
+}
 
-    // ---- Parameter name scoring ----
-    // lib is common across all module types but doesn't help disambiguate.
-    apply(param_names.contains("config"), &W_PARAM_CONFIG);
-    apply(param_names.contains("osConfig"), &W_PARAM_OSCONFIG);
-    apply(param_names.contains("stdenv"), &W_PARAM_STDENV);
-    apply(
-        param_names.contains("fetchFromGitHub") || param_names.contains("fetchurl"),
-        &W_PARAM_FETCHERS,
-    );
-    apply(
-        !param_names.contains("config")
-            && (param_names.contains("pkgs") || param_names.contains("stdenv")),
-        &W_PKGS_WITHOUT_CONFIG,
-    );
+// ==============================================================================
+// Pattern Lambda Classification
+// ==============================================================================
 
-    // ---- Body reference scoring ----
-    apply(
-        body_refs.contains("mkOption") || body_refs.contains("mkEnableOption"),
-        &W_BODY_MKOPTION,
-    );
-    apply(body_refs.contains("mkDerivation"), &W_BODY_MKDERIVATION);
-    apply(
-        body_refs.contains("buildPythonPackage")
-            || body_refs.contains("buildGoModule")
-            || body_refs.contains("buildRustPackage"),
-        &W_BODY_LANG_BUILDERS,
-    );
-    apply(
-        body_refs.contains("mkIf")
-            || body_refs.contains("mkDefault")
-            || body_refs.contains("mkForce"),
-        &W_BODY_MK_MODIFIERS,
-    );
+/// A module system with its own option tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModuleSystem {
+    Nixos,
+    HomeManager,
+    Darwin,
+}
 
-    // ---- Body attrset key scoring ----
-    apply(body_keys.contains("options"), &W_KEY_OPTIONS);
-    apply(body_keys.contains("imports"), &W_KEY_IMPORTS);
-
-    // ---- `{ options, config, ... }` return shape (NixOS module convention) ----
-    // A NixOS module typically returns an attrset with `options` and/or
-    // `config` keys, or is wrapped in mkMerge / mkIf.
-    apply(is_module_return_shape(module, body), &W_MODULE_RETURN_SHAPE);
-
-    // ---- Pick the winner ----
-    let scores = [
-        (NixFileKind::NixosModule, nixos_score),
-        (NixFileKind::HomeManagerModule, hm_score),
-        (NixFileKind::CallPackage, callpkg_score),
+impl ModuleSystem {
+    pub const ALL: [ModuleSystem; 3] = [
+        ModuleSystem::Nixos,
+        ModuleSystem::HomeManager,
+        ModuleSystem::Darwin,
     ];
 
-    let (best_kind, best_score) = scores
-        .iter()
-        .copied()
-        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
-        .unwrap();
+    pub fn kind(self) -> NixFileKind {
+        match self {
+            ModuleSystem::Nixos => NixFileKind::NixosModule,
+            ModuleSystem::HomeManager => NixFileKind::HomeManagerModule,
+            ModuleSystem::Darwin => NixFileKind::DarwinModule,
+        }
+    }
 
-    let second_score = scores
-        .iter()
-        .filter(|(k, _)| *k != best_kind)
-        .map(|(_, s)| *s)
-        .fold(0.0_f32, f32::max);
+    /// The system's top-level options.
+    fn top_level(self) -> &'static [&'static str] {
+        match self {
+            ModuleSystem::Nixos => NIXOS_TOP_LEVEL,
+            ModuleSystem::HomeManager => HM_TOP_LEVEL,
+            ModuleSystem::Darwin => DARWIN_TOP_LEVEL,
+        }
+    }
+}
 
-    // If best score is <= 0, classify as Library (pattern lambda without strong signals).
-    if best_score <= 0.0 {
+const NIXOS_TOP_LEVEL: &[&str] = &[
+    "_module",
+    "appstream",
+    "assertions",
+    "boot",
+    "console",
+    "containers",
+    "docker-containers",
+    "documentation",
+    "dysnomia",
+    "ec2",
+    "environment",
+    "fileSystems",
+    "fonts",
+    "gtk",
+    "hardware",
+    "i18n",
+    "ids",
+    "image",
+    "isoImage",
+    "jobs",
+    "krb5",
+    "lib",
+    "location",
+    "meta",
+    "networking",
+    "nix",
+    "nixpkgs",
+    "oci",
+    "power",
+    "powerManagement",
+    "programs",
+    "qt",
+    "sdImage",
+    "security",
+    "services",
+    "sound",
+    "specialisation",
+    "swapDevices",
+    "system",
+    "systemd",
+    "time",
+    "users",
+    "virtualisation",
+    "warnings",
+    "xdg",
+    "zramSwap",
+];
+
+const HM_TOP_LEVEL: &[&str] = &[
+    "_module",
+    "accounts",
+    "assertions",
+    "dbus",
+    "dconf",
+    "editorconfig",
+    "fonts",
+    "gtk",
+    "home",
+    "i18n",
+    "launchd",
+    "lib",
+    "manual",
+    "meta",
+    "mozilla",
+    "news",
+    "nix",
+    "nixGL",
+    "nixpkgs",
+    "pam",
+    "programs",
+    "qt",
+    "services",
+    "specialisation",
+    "submoduleSupport",
+    "systemd",
+    "targets",
+    "uninstall",
+    "warnings",
+    "wayland",
+    "xdg",
+    "xfconf",
+    "xresources",
+    "xsession",
+];
+
+const DARWIN_TOP_LEVEL: &[&str] = &[
+    "_module",
+    "assertions",
+    "documentation",
+    "environment",
+    "fonts",
+    "homebrew",
+    "launchd",
+    "lib",
+    "meta",
+    "networking",
+    "nix",
+    "nixpkgs",
+    "power",
+    "programs",
+    "security",
+    "services",
+    "system",
+    "time",
+    "users",
+    "warnings",
+];
+
+/// Top-level options that also name common non-module attributes: setting
+/// one doesn't make an attrset a module.
+const AMBIGUOUS_TOP_LEVEL: &[&str] = &["image", "lib", "meta", "nix", "nixpkgs", "system", "time"];
+
+/// Option paths (`top` or `top.sub`) only one system defines.
+const SYSTEM_ONLY_PATHS: &[(&str, ModuleSystem)] = &[
+    ("boot", ModuleSystem::Nixos),
+    ("console", ModuleSystem::Nixos),
+    ("fileSystems", ModuleSystem::Nixos),
+    ("hardware", ModuleSystem::Nixos),
+    ("isoImage", ModuleSystem::Nixos),
+    ("powerManagement", ModuleSystem::Nixos),
+    ("sdImage", ModuleSystem::Nixos),
+    ("sound", ModuleSystem::Nixos),
+    ("swapDevices", ModuleSystem::Nixos),
+    ("virtualisation", ModuleSystem::Nixos),
+    ("zramSwap", ModuleSystem::Nixos),
+    ("networking.firewall", ModuleSystem::Nixos),
+    ("networking.networkmanager", ModuleSystem::Nixos),
+    ("services.xserver", ModuleSystem::Nixos),
+    ("systemd.network", ModuleSystem::Nixos),
+    ("systemd.services", ModuleSystem::Nixos),
+    ("systemd.sockets", ModuleSystem::Nixos),
+    ("systemd.timers", ModuleSystem::Nixos),
+    ("systemd.tmpfiles", ModuleSystem::Nixos),
+    ("accounts", ModuleSystem::HomeManager),
+    ("dbus", ModuleSystem::HomeManager),
+    ("dconf", ModuleSystem::HomeManager),
+    ("home", ModuleSystem::HomeManager),
+    ("mozilla", ModuleSystem::HomeManager),
+    ("nixGL", ModuleSystem::HomeManager),
+    ("pam", ModuleSystem::HomeManager),
+    ("submoduleSupport", ModuleSystem::HomeManager),
+    ("targets", ModuleSystem::HomeManager),
+    ("xfconf", ModuleSystem::HomeManager),
+    ("xresources", ModuleSystem::HomeManager),
+    ("xsession", ModuleSystem::HomeManager),
+    ("launchd.agents", ModuleSystem::HomeManager),
+    ("programs.home-manager", ModuleSystem::HomeManager),
+    ("xdg.cacheFile", ModuleSystem::HomeManager),
+    ("xdg.configFile", ModuleSystem::HomeManager),
+    ("xdg.dataFile", ModuleSystem::HomeManager),
+    ("xdg.stateFile", ModuleSystem::HomeManager),
+    ("homebrew", ModuleSystem::Darwin),
+    ("launchd.daemons", ModuleSystem::Darwin),
+    ("launchd.user", ModuleSystem::Darwin),
+    ("system.defaults", ModuleSystem::Darwin),
+    ("system.keyboard", ModuleSystem::Darwin),
+    ("system.primaryUser", ModuleSystem::Darwin),
+    ("system.startup", ModuleSystem::Darwin),
+];
+
+/// Module attrs that aren't options.
+const MODULE_STRUCTURE_KEYS: &[&str] = &[
+    "_class",
+    "_file",
+    "config",
+    "disabledModules",
+    "freeformType",
+    "imports",
+    "key",
+    "options",
+];
+
+/// Keys that make the returned attrset a module in the full form.
+const MODULE_FORM_KEYS: &[&str] = &["config", "imports", "options"];
+
+/// Module params only Home Manager passes.
+const HM_PARAMS: &[&str] = &["osConfig"];
+
+/// A module whose content names options of one system.
+const CONFIDENCE_SYSTEM: f32 = 0.9;
+/// A module whose content names no system-only option.
+const CONFIDENCE_MODULE: f32 = 0.6;
+
+/// Classify a pattern lambda: a module if it has a module's shape, else a
+/// callPackage function or a library.
+fn classify_pattern_lambda(module: &Module, pat: &crate::Pat, body: ExprId) -> Classification {
+    let param_names: HashSet<SmolStr> = pat
+        .fields
+        .iter()
+        .filter_map(|(name_id, _)| name_id.map(|id| module[id].text.clone()))
+        .collect();
+
+    let config_paths = collect_config_paths(module, body);
+    if is_module(module, pat, body, &config_paths) {
+        return classify_module(module, body, &param_names, &config_paths);
+    }
+
+    let body_refs = collect_body_references(module, body);
+    score_callpackage(&param_names, &body_refs)
+}
+
+/// Whether a pattern lambda is a module: it takes the module args (`...`,
+/// `config` without a default) and returns the full form or sets options.
+fn is_module(
+    module: &Module,
+    pat: &crate::Pat,
+    body: ExprId,
+    config_paths: &HashSet<SmolStr>,
+) -> bool {
+    if !pat.ellipsis {
+        return false;
+    }
+
+    let config_has_default = pat.fields.iter().any(|(name_id, default)| {
+        default.is_some() && name_id.is_some_and(|id| module[id].text == "config")
+    });
+    if config_has_default {
+        return false;
+    }
+
+    let body_keys = collect_body_attrset_keys(module, body);
+    if MODULE_FORM_KEYS.iter().any(|k| body_keys.contains(*k)) {
+        return true;
+    }
+
+    config_paths.iter().any(|path| {
+        let top = path.split('.').next().unwrap_or(path);
+        !AMBIGUOUS_TOP_LEVEL.contains(&top)
+            && ModuleSystem::ALL
+                .iter()
+                .any(|sys| sys.top_level().contains(&top))
+    })
+}
+
+/// Pick the module's system from options only one system has.
+fn classify_module(
+    module: &Module,
+    body: ExprId,
+    param_names: &HashSet<SmolStr>,
+    config_paths: &HashSet<SmolStr>,
+) -> Classification {
+    let read_paths = collect_config_reads(module, body);
+
+    let mut systems: Vec<ModuleSystem> = config_paths
+        .iter()
+        .chain(read_paths.iter())
+        .filter_map(|path| system_only(path))
+        .collect();
+    if HM_PARAMS.iter().any(|p| param_names.contains(*p)) {
+        systems.push(ModuleSystem::HomeManager);
+    }
+    systems.sort_by_key(|s| *s as u8);
+    systems.dedup();
+
+    let fits = fitting_systems(config_paths);
+
+    if let [system] = systems[..] {
+        return Classification {
+            kind: system.kind(),
+            confidence: CONFIDENCE_SYSTEM,
+            explicit_context: None,
+            reason: format!("module setting or reading {system:?}-only options"),
+            fits,
+        };
+    }
+
+    Classification {
+        kind: NixFileKind::Module,
+        confidence: CONFIDENCE_MODULE,
+        explicit_context: None,
+        reason: "module naming no system-only option".into(),
+        fits,
+    }
+}
+
+/// The system an option path belongs to alone, if any.
+fn system_only(path: &str) -> Option<ModuleSystem> {
+    let top = path.split('.').next().unwrap_or(path);
+    SYSTEM_ONLY_PATHS
+        .iter()
+        .find(|(p, _)| *p == path || *p == top)
+        .map(|(_, sys)| *sys)
+}
+
+/// Systems with an option the module sets; every system if it sets none.
+fn fitting_systems(config_paths: &HashSet<SmolStr>) -> Vec<ModuleSystem> {
+    let tops: HashSet<&str> = config_paths
+        .iter()
+        .map(|p| p.split('.').next().unwrap_or(p))
+        .collect();
+    if tops.is_empty() {
+        return ModuleSystem::ALL.to_vec();
+    }
+
+    ModuleSystem::ALL
+        .into_iter()
+        .filter(|sys| tops.iter().any(|t| sys.top_level().contains(t)))
+        .collect()
+}
+
+/// Score a non-module pattern lambda as callPackage by its params and the
+/// builders it calls.
+fn score_callpackage(
+    param_names: &HashSet<SmolStr>,
+    body_refs: &HashSet<SmolStr>,
+) -> Classification {
+    const W_PARAM_STDENV: f32 = 6.0;
+    const W_PARAM_FETCHERS: f32 = 3.0;
+    const W_BODY_MKDERIVATION: f32 = 5.0;
+    const W_BODY_LANG_BUILDERS: f32 = 4.0;
+
+    let signals = [
+        (param_names.contains("stdenv"), W_PARAM_STDENV),
+        (
+            param_names.contains("fetchFromGitHub") || param_names.contains("fetchurl"),
+            W_PARAM_FETCHERS,
+        ),
+        (body_refs.contains("mkDerivation"), W_BODY_MKDERIVATION),
+        (
+            body_refs.contains("buildPythonPackage")
+                || body_refs.contains("buildGoModule")
+                || body_refs.contains("buildRustPackage"),
+            W_BODY_LANG_BUILDERS,
+        ),
+    ];
+    let score: f32 = signals
+        .iter()
+        .filter(|(fires, _)| *fires)
+        .map(|(_, w)| w)
+        .sum();
+
+    if score <= 0.0 {
         return Classification {
             kind: NixFileKind::Library,
             confidence: 0.3,
             explicit_context: None,
             reason: "pattern lambda with no strong classification signals".into(),
+            fits: Vec::new(),
         };
     }
 
-    let confidence = best_score / (best_score + second_score + 1.0);
-
-    let reason =
-        format!("scores: nixos={nixos_score:.0}, hm={hm_score:.0}, callpkg={callpkg_score:.0}");
-
     Classification {
-        kind: best_kind,
-        confidence,
+        kind: NixFileKind::CallPackage,
+        confidence: score / (score + 1.0),
         explicit_context: None,
-        reason,
+        reason: format!("callpackage score {score:.0}"),
+        fits: Vec::new(),
     }
 }
 
@@ -385,6 +576,7 @@ fn classify_bare_attrset(module: &Module, bindings: &Bindings) -> Classification
             confidence: 0.95,
             explicit_context: None,
             reason: "bare attrset with `inputs` and `outputs` keys".into(),
+            fits: Vec::new(),
         };
     }
 
@@ -393,6 +585,7 @@ fn classify_bare_attrset(module: &Module, bindings: &Bindings) -> Classification
         confidence: 0.7,
         explicit_context: None,
         reason: "bare attrset without flake keys".into(),
+        fits: Vec::new(),
     }
 }
 
@@ -461,31 +654,146 @@ fn collect_body_attrset_keys(module: &Module, body: ExprId) -> HashSet<SmolStr> 
     keys
 }
 
-/// Unwrap nested let-in expressions to find the inner body.
+/// Unwrap nested let-in, `with` and `assert` to find the inner body.
 fn unwrap_let_in(module: &Module, expr: ExprId) -> ExprId {
     let mut current = expr;
     loop {
         match &module[current] {
-            Expr::LetIn { body, .. } => current = *body,
+            Expr::LetIn { body, .. } | Expr::With { body, .. } | Expr::Assert { body, .. } => {
+                current = *body
+            }
             _ => return current,
         }
     }
 }
 
-/// Check if the body expression looks like a NixOS/HM module return shape:
-/// typically an attrset with keys like `options`, `config`, `imports`, `meta`.
-fn is_module_return_shape(module: &Module, body: ExprId) -> bool {
+/// Option paths a module sets, as `top` and `top.sub`: the keys of its
+/// `config` attr, or of the returned set itself in the shorthand form.
+/// Looks through `mkIf`/`mkMerge`-style applications, lists, `if` and `//`.
+fn collect_config_paths(module: &Module, body: ExprId) -> HashSet<SmolStr> {
+    let mut paths = HashSet::default();
     let target = unwrap_let_in(module, body);
-    if let Expr::AttrSet { bindings, .. } = &module[target] {
-        let keys: HashSet<SmolStr> = bindings
-            .statics
-            .iter()
-            .map(|(name_id, _)| module[*name_id].text.clone())
-            .collect();
-        keys.contains("options") || (keys.contains("config") && keys.len() <= 5)
-    } else {
-        false
+
+    let root = match &module[target] {
+        Expr::AttrSet { bindings, .. } => {
+            let config = bindings
+                .statics
+                .iter()
+                .find_map(|(name_id, value)| match value {
+                    BindingValue::Expr(e) if module[*name_id].text == "config" => Some(*e),
+                    _ => None,
+                });
+            let full_form = bindings
+                .statics
+                .iter()
+                .any(|(name_id, _)| MODULE_FORM_KEYS.contains(&module[*name_id].text.as_str()));
+            match (config, full_form) {
+                (Some(config), _) => config,
+                (None, true) => return paths,
+                (None, false) => target,
+            }
+        }
+        _ => target,
+    };
+
+    for set in config_sets(module, root) {
+        for (top, value) in static_bindings(module, set) {
+            if MODULE_STRUCTURE_KEYS.contains(&top.as_str()) {
+                continue;
+            }
+            paths.insert(top.clone());
+
+            let Some(value) = value else { continue };
+            for sub_set in config_sets(module, value) {
+                for (sub, _) in static_bindings(module, sub_set) {
+                    paths.insert(SmolStr::from(format!("{top}.{sub}")));
+                }
+            }
+        }
     }
+
+    paths
+}
+
+/// The attrsets a config value merges: looks through let-in, applications
+/// (their last arg), lists, `if` branches and `//`.
+fn config_sets(module: &Module, expr: ExprId) -> Vec<ExprId> {
+    let mut sets = Vec::new();
+    let mut stack = vec![expr];
+
+    while let Some(expr) = stack.pop() {
+        match &module[expr] {
+            Expr::AttrSet { .. } => sets.push(expr),
+            Expr::LetIn { body, .. } | Expr::With { body, .. } | Expr::Assert { body, .. } => {
+                stack.push(*body)
+            }
+            Expr::Apply { arg, .. } => stack.push(*arg),
+            Expr::List(items) => stack.extend(items.iter().copied()),
+            Expr::IfThenElse {
+                then_body,
+                else_body,
+                ..
+            } => stack.extend([*then_body, *else_body]),
+            Expr::BinOp { lhs, rhs, .. } => stack.extend([*lhs, *rhs]),
+            _ => {}
+        }
+    }
+
+    sets
+}
+
+/// An attrset's static keys with their value expressions.
+fn static_bindings(module: &Module, set: ExprId) -> Vec<(SmolStr, Option<ExprId>)> {
+    let Expr::AttrSet { bindings, .. } = &module[set] else {
+        return Vec::new();
+    };
+
+    bindings
+        .statics
+        .iter()
+        .map(|(name_id, value)| {
+            let value = match value {
+                BindingValue::Expr(e) => Some(*e),
+                _ => None,
+            };
+            (module[*name_id].text.clone(), value)
+        })
+        .collect()
+}
+
+/// Option paths read as `config.top.sub` (or `config.top`) anywhere in the body.
+fn collect_config_reads(module: &Module, body: ExprId) -> HashSet<SmolStr> {
+    let mut paths = HashSet::default();
+    let mut stack = vec![body];
+
+    while let Some(expr) = stack.pop() {
+        let current = &module[expr];
+        current.walk_child_exprs(|child| stack.push(child));
+
+        let Expr::Select { set, attrpath, .. } = current else {
+            continue;
+        };
+        if !matches!(&module[*set], Expr::Reference(name) if name == "config") {
+            continue;
+        }
+
+        let segments: Vec<&SmolStr> = attrpath
+            .iter()
+            .take(2)
+            .map_while(|attr| match &module[*attr] {
+                Expr::Literal(crate::Literal::String(s)) => Some(s),
+                _ => None,
+            })
+            .collect();
+        if let Some(top) = segments.first() {
+            paths.insert((*top).clone());
+        }
+        if let [top, sub] = segments[..] {
+            paths.insert(SmolStr::from(format!("{top}.{sub}")));
+        }
+    }
+
+    paths
 }
 
 // ==============================================================================
@@ -506,6 +814,7 @@ mod tests {
         let c = classify(
             r#"{ config, lib, pkgs, ... }: {
                 options.services.foo.enable = true;
+                config.boot.kernelModules = [ "foo" ];
             }"#,
         );
         assert_eq!(c.kind, NixFileKind::NixosModule);
@@ -577,6 +886,17 @@ mod tests {
     }
 
     #[test]
+    fn explicit_context_ignores_rest_of_doc() {
+        let c = classify(
+            r#"/** context: nixos
+              Configures foo. */
+            { pkgs, ... }: pkgs"#,
+        );
+        assert_eq!(c.kind, NixFileKind::NixosModule);
+        assert_eq!(c.explicit_context, Some(SmolStr::from("nixos")));
+    }
+
+    #[test]
     fn classify_ambiguous_low_confidence() {
         // { lib, ... }: { ... } — could be anything.
         let c = classify("{ lib, ... }: { }");
@@ -597,6 +917,7 @@ mod tests {
                     enable = lib.mkEnableOption "myservice";
                     port = lib.mkOption {};
                 };
+                config.systemd.services.myservice = {};
             }"#,
         );
         assert_eq!(c.kind, NixFileKind::NixosModule);
@@ -624,6 +945,117 @@ mod tests {
                 config = lib.mkIf cfg.enable {
                     systemd.services.foo = {};
                 };
+            }"#,
+        );
+        assert_eq!(c.kind, NixFileKind::NixosModule);
+    }
+
+    #[test]
+    fn option_only_module_has_no_system() {
+        let c = classify(
+            r#"{ config, lib, ... }: {
+                options.services.foo.enable = lib.mkEnableOption "foo";
+            }"#,
+        );
+        assert_eq!(c.kind, NixFileKind::Module);
+    }
+
+    #[test]
+    fn home_namespace_is_home_manager() {
+        let c = classify(
+            r#"{ config, lib, pkgs, ... }:
+            let cfg = config.programs.foo;
+            in {
+                options.programs.foo.enable = lib.mkEnableOption "foo";
+                config = lib.mkIf cfg.enable {
+                    home.packages = [ pkgs.foo ];
+                };
+            }"#,
+        );
+        assert_eq!(c.kind, NixFileKind::HomeManagerModule);
+    }
+
+    #[test]
+    fn xdg_config_file_is_home_manager() {
+        let c = classify(
+            r#"{ config, lib, ... }: {
+                config = lib.mkMerge [
+                    { programs.foo.enable = true; }
+                    (lib.mkIf true { xdg.configFile."foo".text = ""; })
+                ];
+            }"#,
+        );
+        assert_eq!(c.kind, NixFileKind::HomeManagerModule);
+    }
+
+    #[test]
+    fn darwin_namespaces_are_darwin() {
+        let c = classify(
+            r#"{ config, lib, ... }: {
+                system.defaults.dock.autohide = true;
+                launchd.daemons.foo.serviceConfig = { };
+            }"#,
+        );
+        assert_eq!(c.kind, NixFileKind::DarwinModule);
+    }
+
+    #[test]
+    fn custom_system_module_has_no_system() {
+        // devenv: `packages`, `enterShell` aren't NixOS options.
+        let c = classify(
+            r#"{ config, lib, pkgs, ... }:
+            let cfg = config.languages.foo;
+            in {
+                options.languages.foo.enable = lib.mkEnableOption "foo";
+                config = lib.mkIf cfg.enable {
+                    packages = [ pkgs.foo ];
+                    enterShell = "foo";
+                };
+            }"#,
+        );
+        assert_eq!(c.kind, NixFileKind::Module);
+    }
+
+    #[test]
+    fn imports_only_module_has_no_system() {
+        let c = classify("{ lib, ... }: { imports = [ ./a.nix ]; }");
+        assert_eq!(c.kind, NixFileKind::Module);
+    }
+
+    #[test]
+    fn config_param_with_default_is_not_module() {
+        // A mock nixpkgs: modules never default `config`.
+        let c = classify("{ config ? { }, ... }: { lib = { }; pkgs = { }; }");
+        assert_ne!(c.kind, NixFileKind::NixosModule);
+        assert_ne!(c.kind, NixFileKind::Module);
+    }
+
+    #[test]
+    fn module_factory_is_not_module() {
+        // `importApply` args wrapping a module.
+        let c = classify(
+            r#"{ name ? "foo", package ? null, config ? null }@args:
+            { lib, ... }: { options.foo = lib.mkOption { }; }"#,
+        );
+        assert_ne!(c.kind, NixFileKind::NixosModule);
+        assert_ne!(c.kind, NixFileKind::Module);
+    }
+
+    #[test]
+    fn config_param_alone_is_not_module() {
+        let c = classify("{ config, lib, ... }: lib.optional config.foo 1");
+        assert_ne!(c.kind, NixFileKind::NixosModule);
+        assert_ne!(c.kind, NixFileKind::Module);
+    }
+
+    #[test]
+    fn module_under_with_is_module() {
+        let c = classify(
+            r#"{ config, lib, ... }:
+            with lib;
+            let cfg = config.hardware.foo;
+            in {
+                options.hardware.foo.enable = mkEnableOption "foo";
             }"#,
         );
         assert_eq!(c.kind, NixFileKind::NixosModule);

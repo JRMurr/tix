@@ -62,8 +62,8 @@ pub fn goto_type_definition(
 
         // Then check for an expression.
         if let Some(expr_id) = analysis.syntax.source_map.expr_for_node(ptr) {
-            if let Some(&ty_ref) = inference.expr_ty_map.get(expr_id) {
-                let alias = extract_alias_name(&ty_at(&inference.arena, ty_ref));
+            if let Some(ty) = inference.expr_ty(expr_id) {
+                let alias = extract_alias_name(&ty);
                 let locs = resolve_decl_locations(alias.as_ref(), registry);
                 if !locs.is_empty() {
                     return locs;

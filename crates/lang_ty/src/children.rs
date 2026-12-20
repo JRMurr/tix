@@ -16,9 +16,12 @@ impl<R: RefType + Copy, V: Clone> Ty<R, V> {
     /// arguments as written.
     pub fn try_for_each_child<B>(&self, mut f: impl FnMut(R) -> ControlFlow<B>) -> ControlFlow<B> {
         match self {
-            Ty::TyVar(_) | Ty::Primitive(_) | Ty::StrLit(_) | Ty::Frozen(_) => {
-                ControlFlow::Continue(())
-            }
+            Ty::TyVar(_)
+            | Ty::Primitive(_)
+            | Ty::Top
+            | Ty::Bottom
+            | Ty::StrLit(_)
+            | Ty::Frozen(_) => ControlFlow::Continue(()),
             Ty::List(inner) | Ty::Pred(inner) | Ty::Named(_, inner) | Ty::Neg(inner) => f(*inner),
             Ty::Lambda { param, body } => {
                 f(*param)?;
@@ -57,7 +60,12 @@ impl<R: RefType + Copy, V: Clone> Ty<R, V> {
     /// Replace each direct child in place, in `try_for_each_child` order.
     pub fn for_each_child_mut(&mut self, mut f: impl FnMut(&mut R)) {
         match self {
-            Ty::TyVar(_) | Ty::Primitive(_) | Ty::StrLit(_) | Ty::Frozen(_) => {}
+            Ty::TyVar(_)
+            | Ty::Primitive(_)
+            | Ty::Top
+            | Ty::Bottom
+            | Ty::StrLit(_)
+            | Ty::Frozen(_) => {}
             Ty::List(inner) | Ty::Pred(inner) | Ty::Named(_, inner) | Ty::Neg(inner) => f(inner),
             Ty::Lambda { param, body } => {
                 f(param);

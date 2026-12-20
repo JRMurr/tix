@@ -214,3 +214,123 @@ fn generate_module_stub_from_evalmodules_and_use_it() {
     // opaque attrset type for the same arg name.
     assert_binding(&inspect_stdout, "w", "int");
 }
+
+/// Generate a stub at `max_depth` for a module file whose body is
+/// `options_body` (`options.*` bindings, with `lib`, `types` and `mkOption`
+/// in scope), and return its text. A file, not `--expr`: the extractor reads
+/// `apply` bindings from source.
+fn generate_stub(options_body: &str, max_depth: u32) -> String {
+    let tmp = tempfile::tempdir().expect("failed to create temp dir");
+    let module = tmp.path().join("module.nix");
+    std::fs::write(
+        &module,
+        format!("{{ lib, ... }}:\nlet inherit (lib) types mkOption; in\n{{\n{options_body}}}\n"),
+    )
+    .unwrap();
+
+    let options_expr = format!(
+        "let lib = (import {nixpkgs} {{}}).lib; in (lib.evalModules {{ modules = [ {module} {{ _module.check = false; }} ]; }}).options",
+        nixpkgs = nixpkgs_src().display(),
+        module = module.display(),
+    );
+
+    let stub_path = tmp.path().join("dummy.tix");
+    let output = Command::new(tix_cli())
+        .args(["stubs", "generate", "module", "--name", "dummy"])
+        .args(["--options-expr", &options_expr])
+        .args(["--max-depth", &max_depth.to_string()])
+        .arg("-o")
+        .arg(&stub_path)
+        .output()
+        .expect("failed to run tix stubs generate module");
+    assert!(
+        output.status.success(),
+        "tix stubs generate module failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    std::fs::read_to_string(&stub_path).unwrap()
+}
+
+/// Option types describe the config value: `types.path` holds strings too,
+/// and `apply` replaces the declared type (a rename's keeps it).
+#[test]
+fn generated_option_types_follow_config_values() {
+    let stub = generate_stub(
+        indoc! {r#"
+            options.dir = mkOption { type = types.path; };
+            options.home = mkOption { type = types.path; apply = toString; };
+            options.home2 = mkOption { type = types.nullOr types.path; apply = p: toString p; };
+            options.flags = mkOption { type = types.listOf types.str; apply = lib.concatStringsSep " "; };
+            options.port = mkOption { type = types.int; };
+            imports = [
+              (lib.mkRenamedOptionModule [ "oldPort" ] [ "port" ])
+              (lib.mkRenamedOptionModule [ "gone" ] [ "nowhere" ])
+            ];
+        "#},
+        8,
+    );
+
+    for field in [
+        "dir: path | string,",
+        "home: string,",
+        "home2: string,",
+        "flags: any,",
+        "oldPort: int,",
+        "gone: any,",
+    ] {
+        assert!(stub.contains(field), "stub missing `{field}`:\n{stub}");
+    }
+}
+
+/// Wrappers such as `nullOr` add no depth: at the depth limit they keep
+/// their inner type.
+#[test]
+fn generated_option_types_unwrap_at_depth_limit() {
+    let stub = generate_stub(
+        indoc! {r#"
+            options.pkg = mkOption { type = types.nullOr types.package; };
+            options.name = mkOption { type = types.uniq (types.nullOr types.str); };
+        "#},
+        1,
+    );
+
+    for field in ["pkg: Derivation | null,", "name: string | null,"] {
+        assert!(stub.contains(field), "stub missing `{field}`:\n{stub}");
+    }
+}
+
+/// Each submodule is a named record (named after its first use), whatever
+/// the depth limit; equal submodules share it and a recursive one refers to
+/// itself.
+#[test]
+fn generated_submodules_are_aliases() {
+    let stub = generate_stub(
+        indoc! {r#"
+            options.users = mkOption {
+              type = types.attrsOf (types.submodule { options.uid = mkOption { type = types.int; }; });
+            };
+            options.admins = mkOption {
+              type = types.listOf (types.submodule { options.uid = mkOption { type = types.int; }; });
+            };
+            options.free = mkOption { type = types.submodule { freeformType = types.attrs; }; };
+            options.tree = mkOption {
+              type = let node = types.submodule {
+                options.children = mkOption { type = types.listOf node; };
+              }; in types.nullOr node;
+            };
+        "#},
+        1,
+    );
+
+    for field in [
+        "users: { _: DummyAdmins },",
+        "admins: [DummyAdmins],",
+        "tree: DummyTree | null,",
+        "free: { ... },",
+        "type DummyAdmins = {\n  uid: int,\n  ...\n};",
+        "type DummyTree = {\n  children: [DummyTree],\n  ...\n};",
+    ] {
+        assert!(stub.contains(field), "stub missing `{field}`:\n{stub}");
+    }
+}

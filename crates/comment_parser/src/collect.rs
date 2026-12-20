@@ -8,7 +8,7 @@
 // made possible by the shared `type_expr.pest` grammar.
 
 use lang_ty::PrimitiveTy;
-use pest::iterators::Pairs;
+use pest::iterators::{Pair, Pairs};
 use smol_str::SmolStr;
 
 use crate::collect_shared::CollectCtx;
@@ -16,68 +16,40 @@ use crate::{CollectError, ParsedTy, ParsedTyRef, Rule, TypeDecl, TypeVarValue};
 
 crate::type_expr_collect::impl_type_expr_collection!();
 
-pub fn collect_type_decls(pairs: Pairs<Rule>) -> Result<Vec<TypeDecl>, CollectError> {
-    let mut decls = Vec::new();
+/// The declaration in a `type_line` pair.
+pub fn collect_type_line(pair: Pair<Rule>) -> Result<TypeDecl, CollectError> {
+    let mut inner = pair.into_inner();
+    let ident_rule = inner
+        .next()
+        .ok_or_else(|| CollectError::new("type_line missing identifier"))?;
 
-    for pair in pairs {
-        match pair.as_rule() {
-            Rule::type_block | Rule::block_content => {
-                // Descend into children to find type_line
-                decls.extend(collect_type_decls(pair.into_inner())?);
-            }
-            Rule::type_line => {
-                let mut inner = pair.into_inner();
-                let ident_rule = inner
-                    .next()
-                    .ok_or_else(|| CollectError::new("type_line missing identifier"))?;
+    // Doc comment annotations have no use for field docs yet — collect into
+    // a throwaway ctx.
+    let mut ctx = CollectCtx::new();
+    let type_expr = collect_type_expr(inner, &mut ctx)?.ok_or_else(|| {
+        CollectError::new(format!(
+            "type_line for '{}' missing type expression",
+            ident_rule.as_str()
+        ))
+    })?;
 
-                // Doc comment annotations have no use for field docs yet —
-                // collect into a throwaway ctx.
-                let mut ctx = CollectCtx::new();
-                let type_expr = collect_type_expr(inner, &mut ctx)?.ok_or_else(|| {
-                    CollectError::new(format!(
-                        "type_line for '{}' missing type expression",
-                        ident_rule.as_str()
-                    ))
-                })?;
-
-                decls.push(TypeDecl {
-                    identifier: ident_rule.as_str().into(),
-                    type_expr,
-                });
-            }
-            Rule::comment_content => {
-                decls.extend(collect_type_decls(pair.into_inner())?);
-            }
-            Rule::other_text
-            | Rule::EOI
-            | Rule::WHITESPACE
-            | Rule::NEWLINE
-            | Rule::ANY_WHITESPACE => {}
-            _ => {
-                return Err(CollectError::new(format!(
-                    "unexpected rule {:?} in type_block (should be handled by type_line)",
-                    pair.as_rule()
-                )));
-            }
-        }
-    }
-
-    Ok(decls)
+    Ok(TypeDecl {
+        identifier: ident_rule.as_str().into(),
+        type_expr,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{known_ty, parse_and_collect, parse_comment_text};
+    use crate::{known_ty, parse_and_collect};
     use indoc::indoc;
 
     macro_rules! comment_decl_case {
         ($name:ident, $comment:expr, $ident:literal => $ty:tt) => {
             #[test]
             fn $name() {
-                let pairs = parse_comment_text($comment).expect("No parse error");
-                let decs = collect_type_decls(pairs).expect("No collect error");
+                let decs = parse_and_collect($comment).expect("parses");
                 let expected = vec![TypeDecl {
                     identifier: $ident.into(),
                     type_expr: known_ty! $ty,
@@ -101,8 +73,7 @@ mod tests {
         ```
         Some more doc lines
     "#;
-        let pairs = parse_comment_text(example_comment).expect("No parse error");
-        let decs = collect_type_decls(pairs).expect("No collect error");
+        let decs = parse_and_collect(example_comment).expect("parses");
 
         let expected = vec![
             TypeDecl {
@@ -258,8 +229,7 @@ mod tests {
             a
             : The first number
         "};
-        let pairs = parse_comment_text(example_comment).expect("No parse error");
-        let decs = collect_type_decls(pairs).expect("No collect error");
+        let decs = parse_and_collect(example_comment).expect("parses");
 
         let expected = vec![TypeDecl {
             identifier: "add".into(),
@@ -278,8 +248,7 @@ mod tests {
             bar :: string
             ```
         "};
-        let pairs = parse_comment_text(example_comment).expect("No parse error");
-        let decs = collect_type_decls(pairs).expect("No collect error");
+        let decs = parse_and_collect(example_comment).expect("parses");
 
         assert_eq!(decs.len(), 2);
         assert_eq!(decs[0].identifier.as_str(), "foo");

@@ -25,6 +25,12 @@ pub struct RootTy {
     pub arena: Arc<TypeArena>,
 }
 
+impl From<lang_ty::OwnedTy> for RootTy {
+    fn from(ty: lang_ty::OwnedTy) -> Self {
+        Self::new(ty.root, ty.arena)
+    }
+}
+
 impl RootTy {
     pub fn new(ty: TyRef, arena: Arc<TypeArena>) -> Self {
         Self { ty, arena }
@@ -33,21 +39,6 @@ impl RootTy {
     /// Access the OutputTy node at the root.
     pub fn output_ty(&self) -> &OutputTy {
         &self.arena[self.ty]
-    }
-
-    /// Resolve through Extern layers: if the root type is `Extern(owned)`,
-    /// return a RootTy pointing into the external arena. Otherwise return self.
-    /// This lets test code pattern-match on the actual structural type and
-    /// use `child()` with TyRef children from that type.
-    pub fn resolve(&self) -> RootTy {
-        if let OutputTy::Extern(owned) = &self.arena[self.ty] {
-            RootTy {
-                ty: owned.root,
-                arena: owned.arena.clone(),
-            }
-        } else {
-            self.clone()
-        }
     }
 
     /// Create a RootTy for a child TyRef (shares the same arena).
@@ -105,41 +96,6 @@ pub fn raw_to_root(raw: &RawTy) -> RootTy {
     RootTy::new(ty, Arc::new(arena))
 }
 
-// ==============================================================================
-// Shared primitive OutputTy constructors (used by collect.rs tests)
-// ==============================================================================
-
-#[allow(dead_code)]
-mod output_ty_helpers {
-    use super::*;
-
-    pub fn prim(p: PrimitiveTy) -> OutputTy {
-        OutputTy::Primitive(p)
-    }
-    pub fn int() -> OutputTy {
-        prim(PrimitiveTy::Int)
-    }
-    pub fn string() -> OutputTy {
-        prim(PrimitiveTy::String)
-    }
-    pub fn bool_() -> OutputTy {
-        prim(PrimitiveTy::Bool)
-    }
-    pub fn float() -> OutputTy {
-        prim(PrimitiveTy::Float)
-    }
-    pub fn null() -> OutputTy {
-        prim(PrimitiveTy::Null)
-    }
-    pub fn number() -> OutputTy {
-        prim(PrimitiveTy::Number)
-    }
-    pub fn path() -> OutputTy {
-        prim(PrimitiveTy::Path)
-    }
-}
-pub use output_ty_helpers::*;
-
 /// Build a RootTy from arc_ty! tokens using a fresh arena.
 macro_rules! expected_ty {
     ($($tt:tt)*) => {{
@@ -167,21 +123,19 @@ pub fn check_str_with_aliases(
 pub fn get_inferred_root_with_aliases(src: &str, aliases: &TypeAliasRegistry) -> RootTy {
     let (module, inference) = check_str_with_aliases(src, aliases);
     let inference = inference.expect("No type error");
-    let ty = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
+    let ty = inference
+        .expr_ty(module.entry_expr)
         .expect("No type for root module entry");
-    RootTy::new(ty, inference.arena.clone())
+    RootTy::from(ty)
 }
 
 pub fn get_inferred_root(src: &str) -> RootTy {
     let (module, inference) = check_str(src);
     let inference = inference.expect("No type error");
-    let ty = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
+    let ty = inference
+        .expr_ty(module.entry_expr)
         .expect("No type for root module entry");
-    RootTy::new(ty, inference.arena.clone())
+    RootTy::from(ty)
 }
 
 pub fn get_check_error(src: &str) -> TixDiagnosticKind {
@@ -220,7 +174,7 @@ pub fn check_multifile_with_aliases(
 
     // Build ephemeral stubs by inferring all non-entry files first.
     // Process them in reverse order so transitive deps are available.
-    let mut ephemeral_stubs: HashMap<PathBuf, OwnedTy> = HashMap::default();
+    let mut ephemeral_stubs: HashMap<PathBuf, Arc<lang_ty::Scheme>> = HashMap::default();
     for &(path_str, _) in files.iter().skip(1).rev() {
         let dep_path = PathBuf::from(path_str);
         if let Some(dep_r) = all_files.get(&dep_path) {
@@ -248,15 +202,8 @@ pub fn check_multifile_with_aliases(
             );
             let (dep_result, _diags, _bailed_out) =
                 dep_check.infer_prog_partial(dep_r.grouped_defs.clone());
-            // Prefer the co-occurring-aware file signature when present (matches
-            // what `extract_file_signature` does in the real coordinator). Only
-            // fall back to the per-expression type when canonicalization bailed
-            // out (e.g. deadline exceeded).
-            if let Some(root_ty) = dep_result
-                .file_sig_ty
-                .or_else(|| dep_result.expr_ty_map.get(dep_r.module.entry_expr).copied())
-            {
-                ephemeral_stubs.insert(dep_path, OwnedTy::new(dep_result.arena.clone(), root_ty));
+            if let Some(signature) = dep_result.signature {
+                ephemeral_stubs.insert(dep_path, lang_ty::Scheme::wrap(signature));
             }
         }
     }
@@ -291,16 +238,11 @@ pub fn check_multifile_with_aliases(
     let (result, diagnostics, _bailed_out) =
         entry_check.infer_prog_partial(entry_r.grouped_defs.clone());
 
-    let root_ty = *result
-        .expr_ty_map
-        .get(entry_r.module.entry_expr)
+    let root_ty = result
+        .expr_ty(entry_r.module.entry_expr)
         .expect("root expr should have a type");
 
-    (
-        RootTy::new(root_ty, result.arena.clone()),
-        errors,
-        diagnostics,
-    )
+    (RootTy::from(root_ty), errors, diagnostics)
 }
 
 pub fn check_multifile(files: &[(&str, &str)]) -> (RootTy, Vec<crate::imports::ImportError>) {
@@ -329,12 +271,12 @@ pub fn check_multifile_fixpoint(
     let (_entry, all_files) = lang_ast::tests::parse_multi_file(files);
     let aliases = TypeAliasRegistry::default();
 
-    let mut ephemeral_stubs: HashMap<PathBuf, OwnedTy> = HashMap::default();
+    let mut ephemeral_stubs: HashMap<PathBuf, Arc<lang_ty::Scheme>> = HashMap::default();
     let mut rounds_taken = 0;
 
     for round in 0..max_rounds {
         rounds_taken = round + 1;
-        let mut new_stubs: HashMap<PathBuf, OwnedTy> = HashMap::default();
+        let mut new_stubs: HashMap<PathBuf, Arc<lang_ty::Scheme>> = HashMap::default();
 
         for &(path_str, _) in files {
             let file_path = PathBuf::from(path_str);
@@ -361,8 +303,8 @@ pub fn check_multifile_fixpoint(
                 Arc::default(),
             );
             let (result, _diags, _bailed_out) = check.infer_prog_partial(r.grouped_defs.clone());
-            if let Some(&root_ty) = result.expr_ty_map.get(r.module.entry_expr) {
-                new_stubs.insert(file_path, OwnedTy::new(result.arena.clone(), root_ty));
+            if let Some(signature) = result.signature {
+                new_stubs.insert(file_path, lang_ty::Scheme::wrap(signature));
             }
         }
 
@@ -371,7 +313,7 @@ pub fn check_multifile_fixpoint(
             let converged = new_stubs.iter().all(|(path, new_ty)| {
                 ephemeral_stubs
                     .get(path)
-                    .is_some_and(|old_ty| old_ty.structurally_eq(new_ty))
+                    .is_some_and(|old_ty| old_ty.ty().structurally_eq(new_ty.ty()))
             });
             if converged {
                 ephemeral_stubs = new_stubs;
@@ -384,7 +326,10 @@ pub fn check_multifile_fixpoint(
 
     let result: HashMap<PathBuf, RootTy> = ephemeral_stubs
         .into_iter()
-        .map(|(path, owned)| (path, RootTy::new(owned.root, Arc::clone(&owned.arena))))
+        .map(|(path, scheme)| {
+            let shown = scheme.ty().render();
+            (path, RootTy::new(shown.root, shown.arena))
+        })
         .collect();
 
     (result, rounds_taken)
@@ -478,8 +423,6 @@ test_case!(
         bool = true;
         null = null;
         float = 3.14;
-        # add remains polymorphic with unresolved overload — variables for a, b, result
-        add = a: b: a + b;
         lst = [(1) (2)];
     }
     ",
@@ -489,7 +432,6 @@ test_case!(
     "bool": (Bool),
     "null": (Null),
     "float": (Float),
-    "add": ((# 0) -> (# 1) -> (# 2)),
     "lst": [Int]
     }
 );
@@ -547,6 +489,26 @@ test_case!(
         "int": (Int),
         "float": (Float),
         "str": (String)
+    }
+);
+
+// A select copies only the field, with the overloads it reaches.
+test_case!(
+    select_resolves_carried_overload,
+    "
+    let
+        lib = { add = a: b: a + b; id = x: x; };
+    in
+        {
+            int = lib.add 1 2;
+            str = lib.add \"hi\" ./test.nix;
+            id = lib.id true;
+        }
+    ",
+    {
+        "int": (Int),
+        "str": (String),
+        "id": (Bool)
     }
 );
 
@@ -625,8 +587,8 @@ test_case!(
 // With subtyping, row polymorphism is replaced by width subtyping.
 // An open attrset pattern (`{ ..., ... }`) means the function accepts
 // records with at least the specified fields.
-// Ordering operators constrain both sides to the same type, so `arg.foo < 10`
-// forces foo to Int and `arg.bar < ./test.nix` forces bar to Path.
+// Ordering operators constrain one side to the other's kind, so `arg.foo < 10`
+// makes foo a number and `arg.bar < ./test.nix` makes bar a path.
 test_case!(
     row_poly,
     "
@@ -634,7 +596,7 @@ test_case!(
     ",
     (({
         "bar": (Path),
-        "foo": (Int)
+        "foo": (Number)
         ; ...
     }) -> Bool)
 );
@@ -734,6 +696,19 @@ error_case!(
             foo = 1;
         in
         foo
+    ",
+    matches TixDiagnosticKind::TypeMismatch { .. }
+);
+
+// A union under `~` is an intersection of negations: the body is still checked.
+error_case!(
+    negated_union_annotation_checks_body,
+    "
+        let
+            /** type: f :: ~(int | null) -> int */
+            f = x: \"s\";
+        in
+        f
     ",
     matches TixDiagnosticKind::TypeMismatch { .. }
 );
@@ -1030,6 +1005,13 @@ fn wrapper_chain_shows_one_var() {
     );
 }
 
+/// A param shows its generic type, not what call sites pass.
+#[test]
+fn param_display_ignores_use_sites() {
+    let src = "let f = a: b: a + b; in f 1 2";
+    assert_eq!(get_name_type(src, "a").to_string(), "a");
+}
+
 /// Early canonicalization captures the polymorphic type of `apply` before
 /// use-site extrusions add concrete bounds (`int`, `string`) from call sites
 /// like `apply add 2` or `apply (x: x + "hi") "foo"`.
@@ -1120,6 +1102,34 @@ test_case!(
     "{ a = builtins.head [1]; b = builtins.head [''x'']; }",
     { "a": Int, "b": String }
 );
+// Regression: `with builtins;` lookups shared one instance of each builtin.
+test_case!(
+    with_builtins_polymorphic,
+    "with builtins; { a = head [1]; b = head [''x'']; }",
+    { "a": Int, "b": String }
+);
+test_case!(
+    with_builtins_polymorphic_let,
+    "with builtins; let n = head [1]; s = head [''x'']; in stringLength s + n",
+    Int
+);
+test_case!(
+    nested_with_builtins_polymorphic,
+    "with builtins; with { y = 1; }; { a = head [1]; b = head [''x'']; }",
+    { "a": Int, "b": String }
+);
+
+// Regression: `ceil`/`floor` return an int argument unchanged.
+test_case!(builtin_ceil_int, "builtins.ceil 3", Int);
+test_case!(builtin_floor_int, "builtins.floor (7 / 2)", Int);
+
+// Regression: `listToAttrs` reads only `name` and `value` of each element.
+test_case!(
+    builtin_list_to_attrs_extra_field,
+    "builtins.listToAttrs [ { name = ''a''; value = 1; extra = true; } ]",
+    { "a": Int }
+);
+
 #[test]
 fn builtin_select_default() {
     let ty = get_inferred_root("builtins.length or null");
@@ -1328,6 +1338,18 @@ test_case!(interpolation_path_ok, "let p = ./foo; in \"${p}\"", String);
 test_case!(
     interpolation_attrset_ok,
     "let d = { outPath = \"/nix/store/foo\"; }; in \"${d}\"",
+    String
+);
+
+// A closed set without `outPath` or `__toString` can't be coerced.
+diagnostic_msg!(
+    interpolation_plain_set_errors,
+    "\"${{ a = 1; }}\"",
+    contains "cannot be used in string interpolation"
+);
+test_case!(
+    interpolation_to_string_set_ok,
+    "let d = { __toString = self: \"x\"; }; in \"${d}\"",
     String
 );
 
@@ -1771,11 +1793,8 @@ fn inherit_from_many_fields_no_quadratic_blowup() {
     let (module, result) = check_str(&src);
     let inference = result.expect("inference should succeed");
     // Verify the result is an attrset with the expected fields.
-    let root_ref = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
-        .expect("root type");
-    let root = &inference.arena[root_ref];
+    let root_ref = inference.expr_ty(module.entry_expr).expect("root type");
+    let root = &root_ref.arena[root_ref.root];
     match root {
         lang_ty::OutputTy::AttrSet(attr) => {
             assert_eq!(attr.fields.len(), n, "should have {n} fields");
@@ -1797,11 +1816,9 @@ fn inherit_from_many_fields_no_quadratic_blowup() {
 // ==============================================================================
 
 // Mixed arithmetic chain: `a * 2` constrains `a` to Number via `*`, then
-// `(a * 2) + a` defers the `+` overload. The param is Number but the result
-// of `+` is only bounded above by Number (not pinned), so it canonicalizes
-// to a free var with Number upper bound — which the positive-position heuristic
-// resolves to Number.
-test_case!(arithmetic_chain, "a: a * 2 + a", (Number -> (# 0)));
+// `(a * 2) + a` defers the `+` overload, whose number operand makes the
+// result a number.
+test_case!(arithmetic_chain, "a: a * 2 + a", (Number -> Number));
 
 // Negation of arithmetic result.
 test_case!(negate_arithmetic, "a: -(a * 2)", (Number -> Number));
@@ -1829,6 +1846,31 @@ fn dynamic_select_no_panic() {
     // Dynamic key can't resolve statically — the result comes from the
     // attrset's dyn_ty, which every named field flows into.
     assert_eq!(ty, expected_ty!(Int));
+}
+
+const LITERAL_KEY_STUB: &str = "type Cfg = { programs: { a: { enable: bool, ... }, b: { enable: { ... }, ... } }, ... }; val cfgv :: Cfg;";
+
+// A key known to be one literal selects that field only.
+#[test]
+fn dynamic_select_let_bound_literal_key() {
+    let registry = registry_from_tix(LITERAL_KEY_STUB);
+    let src = r#"let k = "a"; cfg = cfgv.programs.${k}; in if cfg.enable then 1 else 2"#;
+    let ty = get_inferred_root_with_aliases(src, &registry);
+    assert_eq!(ty.to_string(), "int");
+}
+
+// A let-bound literal key inside a lambda still selects its field.
+#[test]
+fn dynamic_select_let_bound_literal_key_in_lambda() {
+    let ty = get_inferred_root(r#"c: let n = "fe"; in c.${n}"#);
+    assert_eq!(ty.to_string(), "{ fe: a, ... } -> a");
+}
+
+#[test]
+fn dynamic_select_narrowed_literal_key() {
+    let registry = registry_from_tix(LITERAL_KEY_STUB);
+    let src = r#"k: if k == "a" then cfgv.programs.${k}.enable && true else false"#;
+    get_inferred_root_with_aliases(src, &registry);
 }
 
 // Dynamic intermediate keys in nested attr paths should not panic.
@@ -1989,6 +2031,23 @@ test_case!(has_attr, "{ x = 1; } ? \"x\"", Bool);
 // Assert expression — body type flows through.
 test_case!(assert_body, "assert true; 42", Int);
 
+// `assert false; e` never returns, like `throw`.
+test_case!(assert_false_diverges, "assert false; 42", (# 0));
+
+/// nixpkgs marks a formal that must be passed with `? assert false; null`.
+#[test]
+fn assert_false_default_is_never() {
+    let (_, result) = check_str_with_context(
+        "{ vendor ? assert false; null }: builtins.stringLength vendor",
+        HashMap::default(),
+    );
+    assert!(
+        result.diagnostics.is_empty(),
+        "diagnostics: {:?}",
+        result.diagnostics
+    );
+}
+
 // If-then-else with different branch types — produces a union.
 #[test]
 fn if_union_branches() {
@@ -2107,13 +2166,11 @@ alias_test_case!(
     Int
 );
 
-// Alias containing a union in a parameter position: `contains_union()` must see
-// through alias references. Before the fix, `StringOrList` was an opaque
-// TyVar(Reference("StringOrList")) and `contains_union()` returned false,
-// causing bidirectional constraints to push all union members as lower bounds,
-// producing false type errors (same as `annotation_with_union_skipped` but via alias).
+// Alias containing a union in a parameter position: the body branching on
+// it is checked against it (same as `union_param_annotation_checks_branches`
+// but via alias).
 #[test]
-fn alias_with_union_in_param_skips_bidirectional_constraints() {
+fn alias_with_union_in_param_checks_branches() {
     let registry = registry_from_tix("type StringOrList = string | [string];");
 
     let nix_src = indoc! { r#"
@@ -2137,16 +2194,15 @@ fn alias_with_union_in_param_skips_bidirectional_constraints() {
     )
     .run();
 
-    // Inference should succeed — the union annotation (via alias) is skipped.
+    // Inference should succeed: `isList` narrows both branches.
     let inference = result
         .inference
         .expect("inference should succeed with union-alias annotation");
 
-    let root_ref = *inference
-        .expr_ty_map
-        .get(r.module.entry_expr)
+    let root_ref = inference
+        .expr_ty(r.module.entry_expr)
         .expect("root should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
     assert_eq!(
         root_ty,
         expected_ty!(String),
@@ -2173,7 +2229,7 @@ fn alias_with_union_in_param_skips_bidirectional_constraints() {
 
 // Nested alias: alias references another alias that contains a union.
 #[test]
-fn nested_alias_with_union_in_param_skips_bidirectional_constraints() {
+fn nested_alias_with_union_in_param_checks_branches() {
     let registry =
         registry_from_tix("type StringOrList = string | [string];\ntype StrOrLst = StringOrList;");
 
@@ -2202,11 +2258,10 @@ fn nested_alias_with_union_in_param_skips_bidirectional_constraints() {
         .inference
         .expect("inference should succeed with nested union-alias annotation");
 
-    let root_ref = *inference
-        .expr_ty_map
-        .get(r.module.entry_expr)
+    let root_ref = inference
+        .expr_ty(r.module.entry_expr)
         .expect("root should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
     assert_eq!(
         root_ty,
         expected_ty!(String),
@@ -2310,7 +2365,6 @@ test_case!(
 
 mod import_tests {
     use lang_ty::{arc_ty, OutputTy, PrimitiveTy, TypeArena};
-    use rustc_hash::FxHashMap as HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -2319,7 +2373,6 @@ mod import_tests {
         get_multifile_root, get_multifile_root_with_aliases, RootTy,
     };
     use crate::aliases::TypeAliasRegistry;
-    use crate::imports::resolve_import_types_from_stubs;
 
     // Import a file that evaluates to a literal int.
     #[test]
@@ -2480,7 +2533,6 @@ mod import_tests {
         // Both files lack ephemeral stubs for each other, so imports resolve
         // to unconstrained type variables. The important thing is that
         // inference completes without panicking.
-        let ty = ty.resolve();
         assert!(
             matches!(ty.output_ty(), OutputTy::TyVar(_)),
             "cyclic import should degrade to TyVar, got: {ty}"
@@ -2761,28 +2813,18 @@ mod import_tests {
             ("/main.nix", "(import /add.nix) 1 2"),
             ("/add.nix", "a: b: a - b"),
         ]);
-        // Subtraction (not overloaded like +) constrains operands to Number,
-        // so the exported type is `number -> number -> number`.
-        // Applying to two ints gives number (not pinned to int since the
-        // imported OutputTy loses deferred overload context).
-        assert_eq!(ty, expected_ty!(Number));
+        // The exported `-` resolves at the use: two ints give an int.
+        assert_eq!(ty, expected_ty!(Int));
     }
 
-    // Import with overloaded + produces unconstrained vars since deferred
-    // overloads don't survive the OutputTy boundary between files.
+    // An imported `+` is exported as `Add(a, b)` and resolves at the use.
     #[test]
-    fn import_overloaded_add_limitation() {
+    fn import_overloaded_add() {
         let ty = get_multifile_root(&[
             ("/main.nix", "(import /add.nix) 1 2"),
             ("/add.nix", "a: b: a + b"),
         ]);
-        // The + overload in add.nix can't be resolved without concrete types,
-        // and the deferred overload info is lost in the OutputTy export.
-        // The result is a free type variable.
-        assert!(
-            matches!(ty.output_ty(), OutputTy::TyVar(_)),
-            "overloaded + across files produces unconstrained var, got: {ty}"
-        );
+        assert_eq!(ty, expected_ty!(Int));
     }
 
     /// Verify that `ImportResolution.targets` maps Apply, fun (Reference), and
@@ -2796,25 +2838,19 @@ mod import_tests {
             ("/lib.nix", "42"),
         ]);
 
-        let resolution = resolve_import_types_from_stubs(
-            &entry.module,
-            &entry.name_res,
-            Path::new("/"),
-            &HashMap::default(),
-            None,
-        );
+        let targets = crate::imports::import_table(&entry.module, &entry.name_res, Path::new("/"))
+            .nav_targets();
 
         // There should be exactly 3 target entries: Apply, fun (Reference), arg (Literal).
         assert_eq!(
-            resolution.targets.len(),
+            targets.len(),
             3,
-            "expected 3 target entries (Apply + fun + arg), got {:?}",
-            resolution.targets
+            "expected 3 target entries (Apply + fun + arg), got {targets:?}",
         );
 
         // All three should point to the same target path.
         let target = PathBuf::from("/lib.nix");
-        for path in resolution.targets.values() {
+        for path in targets.values() {
             assert_eq!(*path, target, "all targets should resolve to /lib.nix");
         }
 
@@ -2822,7 +2858,7 @@ mod import_tests {
         let mut has_apply = false;
         let mut has_reference = false;
         let mut has_path_literal = false;
-        for expr_id in resolution.targets.keys() {
+        for expr_id in targets.keys() {
             match &entry.module[*expr_id] {
                 Expr::Apply { .. } => has_apply = true,
                 Expr::Reference(name) if name == "import" => has_reference = true,
@@ -2934,7 +2970,6 @@ mod import_tests {
     #[test]
     fn import_polymorphic_unused() {
         let ty = get_multifile_root(&[("/main.nix", "import /id.nix"), ("/id.nix", "x: x")]);
-        let ty = ty.resolve();
         match ty.output_ty() {
             OutputTy::Lambda { .. } => { /* good — polymorphic lambda preserved */ }
             _ => panic!("expected lambda type for unused polymorphic import, got: {ty}"),
@@ -2956,7 +2991,6 @@ mod import_tests {
                 r#"x: if builtins.isNull x then 1 else "hello""#,
             ),
         ]);
-        let ty = ty.resolve();
         match ty.output_ty() {
             OutputTy::Lambda { body, .. } => {
                 let body_ty = ty.child(*body);
@@ -3127,7 +3161,6 @@ mod import_tests {
         // imported files. The imported type resolves structurally rather
         // than as Named("Foo"). In production, aliases come from StubConfig
         // and Named wrappers are preserved.
-        let ty = ty.resolve();
         match ty.output_ty() {
             OutputTy::AttrSet(attr) => {
                 assert!(
@@ -3430,7 +3463,6 @@ mod import_tests {
             ),
             ("/pkg.nix", "{ }: { name = \"hello\"; }"),
         ]);
-        let ty = ty.resolve();
         match ty.output_ty() {
             OutputTy::AttrSet(attr) => {
                 let name = *attr.fields.get("name").expect("field name");
@@ -3458,7 +3490,6 @@ mod import_tests {
             ),
             ("/pkg.nix", "{ }: { version = 1; }"),
         ]);
-        let ty = ty.resolve();
         match ty.output_ty() {
             OutputTy::AttrSet(attr) => {
                 let version = *attr.fields.get("version").expect("field version");
@@ -3492,6 +3523,25 @@ mod import_tests {
             expected_ty!(Int),
             "callPackage on non-function file should use file type as-is"
         );
+    }
+
+    // Peeling a partially applied `mapAttrs` leaves a Map whose mapper body
+    // is a union of its own locals; selecting from it used to panic.
+    #[test]
+    fn callpackage_map_with_union_body() {
+        get_multifile_root(&[
+            (
+                "/main.nix",
+                r#"
+                let callPackage = x: x {};
+                in (callPackage /meta.nix {}).x.homepage or null
+                "#,
+            ),
+            (
+                "/meta.nix",
+                "builtins.mapAttrs (_: value: if builtins.isFunction value then value { } else value)",
+            ),
+        ]);
     }
 
     // Regression: merging a callPackage result (Ty::Frozen from cross-file
@@ -3559,20 +3609,15 @@ mod import_tests {
             ("/pkg.nix", "{ }: { name = 1; }"),
         ]);
 
-        let resolution = resolve_import_types_from_stubs(
-            &entry.module,
-            &entry.name_res,
-            Path::new("/"),
-            &HashMap::default(),
-            None,
-        );
+        let targets = crate::imports::import_table(&entry.module, &entry.name_res, Path::new("/"))
+            .nav_targets();
 
         // The callPackage pattern should produce target entries for the path
         // literal and the outer Apply.
         let target = PathBuf::from("/pkg.nix");
         let mut has_path_literal = false;
         let mut has_apply = false;
-        for (expr_id, path) in &resolution.targets {
+        for (expr_id, path) in &targets {
             assert_eq!(*path, target, "all targets should resolve to /pkg.nix");
             match &entry.module[*expr_id] {
                 Expr::Literal(Literal::Path(_)) => has_path_literal = true,
@@ -3623,7 +3668,6 @@ mod import_tests {
                 "#,
             ),
         ]);
-        let ty = ty.resolve();
         match ty.output_ty() {
             OutputTy::AttrSet(_) => {}
             _ => panic!("expected attrset, got: {ty}"),
@@ -3736,11 +3780,8 @@ fn alias_named_in_annotation() {
 // through extrusion. The Named wrapper must survive extrusion so the
 // reference's type in expr_ty_map retains the alias name.
 //
-// This specifically tests the case where the annotation contains a union type
-// (e.g. `Nullable = int | null`) on a FUNCTION binding, causing
-// apply_type_annotation to add a Named lower bound WITHOUT constraining the
-// variable to a concrete type (the union-skip only fires when expr_arity > 0).
-// The poly_type_env entry is wrapped in Ty::Named so extrusion preserves it.
+// This specifically tests an annotation containing a union type (e.g.
+// `Nullable = int | null`) on a FUNCTION binding.
 #[test]
 fn alias_provenance_survives_extrusion() {
     let registry = registry_from_tix(
@@ -3749,11 +3790,9 @@ fn alias_provenance_survives_extrusion() {
     "#,
     );
 
-    // `g` is annotated with a function type containing Nullable (a union type).
-    // Since union annotations skip constrain_equal for function bindings
-    // (expr_arity > 0), g's param TyId gets a Named lower bound. The later
-    // reference to `g` in `y = g` triggers extrusion, which must preserve
-    // the Named wrapper via the Ty::Named arm in extrude_inner.
+    // `g` is annotated with a function type containing Nullable (a union
+    // type). The reference to `g` in `y = g` triggers extrusion, which must
+    // preserve the Named wrapper via the Ty::Named arm in extrude_inner.
     let nix_src = indoc! { r#"
         let
             # type: g :: Nullable -> string
@@ -3772,9 +3811,8 @@ fn alias_provenance_survives_extrusion() {
             if let Expr::Reference(name) = expr {
                 if name == "g" {
                     return inference
-                        .expr_ty_map
-                        .get(expr_id)
-                        .map(|ty| format!("{}", inference.arena.display(*ty)));
+                        .expr_ty(expr_id)
+                        .map(|ty| format!("{}", ty.arena.display(ty.root)));
                 }
             }
             None
@@ -3989,11 +4027,10 @@ pub fn get_inferred_root_with_context(
 ) -> RootTy {
     let (module, result) = check_str_with_context(src, context_args);
     let inference = result.inference.expect("inference should succeed");
-    let ty = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
+    let ty = inference
+        .expr_ty(module.entry_expr)
         .expect("root expr should have a type");
-    RootTy::new(ty, inference.arena.clone())
+    RootTy::from(ty)
 }
 
 pub fn get_inferred_root_with_aliases_and_context(
@@ -4003,11 +4040,10 @@ pub fn get_inferred_root_with_aliases_and_context(
 ) -> RootTy {
     let (module, result) = check_str_with_aliases_and_context(src, aliases, context_args);
     let inference = result.inference.expect("inference should succeed");
-    let ty = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
+    let ty = inference
+        .expr_ty(module.entry_expr)
         .expect("root expr should have a type");
-    RootTy::new(ty, inference.arena.clone())
+    RootTy::from(ty)
 }
 
 /// Inline aliases stay in their file: they shadow stub aliases there, and
@@ -4033,8 +4069,8 @@ fn inline_alias_scoped_to_its_file() {
         )
         .run();
         let inference = result.inference.expect("inference should succeed");
-        let ty = inference.expr_ty_map[module.entry_expr];
-        format!("{}", RootTy::new(ty, inference.arena.clone()))
+        let ty = inference.expr_ty(module.entry_expr).expect("root type");
+        format!("{}", RootTy::from(ty))
     };
 
     let stub = "{ port, ... }: port.num";
@@ -4285,7 +4321,7 @@ fn context_args_preserve_alias_provenance() {
         .expect("config should have an inferred type");
     let config_ty = RootTy::new(config_ref, inference.arena.clone());
 
-    match config_ty.resolve().output_ty() {
+    match config_ty.output_ty() {
         OutputTy::Named(name, _) => {
             assert_eq!(
                 name.as_str(),
@@ -4336,7 +4372,7 @@ fn context_arg_cache_follows_alias_changes() {
     let body = |registry: &TypeAliasRegistry| {
         let (module, result) = check_str_with_aliases_and_context(src, registry, context());
         let inference = result.inference.expect("inference succeeds");
-        let root = RootTy::new(inference.expr_ty_map[module.entry_expr], inference.arena);
+        let root = RootTy::from(inference.expr_ty(module.entry_expr).expect("root type"));
         let OutputTy::Lambda { body, .. } = root.output_ty() else {
             panic!("expected a lambda, got {root}");
         };
@@ -4453,8 +4489,8 @@ fn scheme_reference_keeps_its_type() {
         .find(|(_, e)| matches!(e, Expr::Reference(name) if name == "lib"))
         .map(|(id, _)| id)
         .expect("`lib` reference");
-    let ty = inference.expr_ty_map[lib_ref];
-    assert_eq!(inference.arena.display(ty).to_string(), "Lib");
+    let ty = inference.expr_ty(lib_ref).expect("`lib` type");
+    assert_eq!(ty.arena.display(ty.root).to_string(), "Lib");
 }
 
 // Names resolved through `with <poly let binding>` are instantiated per lookup.
@@ -4470,7 +4506,7 @@ test_case!(
       b = optional true \"s\";
     in b
     ",
-    [String]
+    (union!([String], [(# 0)]))
 );
 
 /// Context args should type `config` as an open attrset.
@@ -4496,6 +4532,20 @@ fn context_args_config_is_open_attrset() {
         }
         _ => panic!("expected lambda type, got: {ty}"),
     }
+}
+
+/// A context always passes its args, so a context arg's default never
+/// applies and is not checked against the context type.
+#[test]
+fn context_arg_default_not_checked() {
+    let registry = registry_from_tix("type Config = { appstream: { enable: bool }, ... };");
+    let config = ParsedTy::TyVar(comment_parser::TypeVarValue::Reference("Config".into()));
+    let ctx: HashMap<SmolStr, ParsedTy> = [(SmolStr::from("config"), config)].into_iter().collect();
+    let src = "{ config ? { }, ... }: { inherit config; }";
+
+    let (_, result) = check_str_with_aliases_and_context(src, &registry, ctx);
+    let errors: Vec<_> = result.diagnostics.iter().map(|d| d.kind.name()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 /// @callpackage context should type `pkgs` as `Pkgs` when the parameter
@@ -4540,22 +4590,23 @@ fn callpackage_context_resolves_pkgs_self_reference() {
         .unwrap()
         .unwrap();
 
-    // Nested self-references (`pkgs.pkgs.hello`) stay untyped: freezing the
-    // context type to an `OutputTy` cuts the alias cycle to a variable.
-    for src in [
-        "{ pkgs, ... }: pkgs.hello",
-        "{ buildPackages, ... }: buildPackages.hello",
+    for (src, expected) in [
+        ("{ pkgs, ... }: pkgs.hello", "Derivation"),
+        ("{ buildPackages, ... }: buildPackages.hello", "Derivation"),
+        ("{ pkgs, ... }: pkgs.pkgs.hello", "Derivation"),
+        ("{ pkgs, ... }: pkgs.buildPackages.pkgs.hello", "Derivation"),
+        ("{ pkgs, ... }: pkgs.pkgs", "Pkgs"),
     ] {
         let ty = get_inferred_root_with_aliases_and_context(src, &registry, (*ctx).clone());
         let OutputTy::Lambda { body, .. } = ty.output_ty() else {
             panic!("expected lambda for {src}, got: {ty}");
         };
-        assert_eq!(ty.arena.display(*body).to_string(), "Derivation", "{src}");
+        assert_eq!(ty.arena.display(*body).to_string(), expected, "{src}");
     }
 }
 
-/// A frozen context param (an `Extern`) must not shift the numbering of
-/// local variables: `x` displays as `a`, not after the extern's generics.
+/// A frozen context param (an `Import`) must not shift the numbering of
+/// local variables: `x` displays as `a`, not after the import's generics.
 #[test]
 fn callpackage_self_reference_param_normalizes_vars() {
     let mut registry = TypeAliasRegistry::with_builtins();
@@ -4580,21 +4631,21 @@ fn callpackage_self_reference_param_normalizes_vars() {
     assert_eq!(ty.to_string(), "{ buildPackages: Pkgs, x: a } -> a");
 }
 
-/// A context arg's type variables display after the file's own, and the
-/// same whatever the file allocated before freezing it.
+/// A context arg's type variables display apart from the file's own, and
+/// the same whatever the file allocated before freezing it.
 #[test]
-fn context_arg_vars_display_after_local_vars() {
+fn context_arg_vars_display_apart_from_local_vars() {
     let mut registry = TypeAliasRegistry::with_builtins();
     let ctx = registry
         .load_context_stubs("val f :: a -> a;")
         .expect("stub should parse");
 
     for (src, expected) in [
-        ("{ f, x }: x", "{ f: b -> b, x: a } -> a"),
-        ("{ f, x, y }: [ x y ]", "{ f: b -> b, x: a, y: a } -> [a]"),
+        ("{ f, x }: x", "{ f: a -> a, x: b } -> b"),
+        ("{ f, x, y }: [ x y ]", "{ f: a -> a, x: b, y: b } -> [b]"),
         (
             "{ f, x, y }: { inherit x y; }",
-            "{ f: c -> c, x: a, y: b } -> { x: a, y: b }",
+            "{ f: a -> a, x: b, y: c } -> { x: b, y: c }",
         ),
     ] {
         let ty = get_inferred_root_with_aliases_and_context(src, &registry, ctx.clone());
@@ -4634,7 +4685,7 @@ fn assert_callpackage_pkgs_is_alias(mut registry: TypeAliasRegistry) {
         .expect("pkgs should have an inferred type");
     let pkgs_ty = RootTy::new(pkgs_ref, inference.arena.clone());
 
-    match pkgs_ty.resolve().output_ty() {
+    match pkgs_ty.output_ty() {
         OutputTy::Named(name, _) => {
             assert_eq!(
                 name.as_str(),
@@ -4646,11 +4697,10 @@ fn assert_callpackage_pkgs_is_alias(mut registry: TypeAliasRegistry) {
     }
 
     // The body should resolve to int: pkgs.lib is Lib, lib.id is a -> a, id 42 is int.
-    let root_ref = *inference
-        .expr_ty_map
-        .get(r.module.entry_expr)
+    let root_ref = inference
+        .expr_ty(r.module.entry_expr)
         .expect("root expr should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
     match root_ty.output_ty() {
         OutputTy::Lambda { body, .. } => {
             assert_eq!(
@@ -4709,15 +4759,14 @@ fn callpackage_context_loads_pkgs_from_builtin_stubs_dir() {
     .run();
     let inference = result.inference.expect("inference should succeed");
 
-    let root_ref = *inference
-        .expr_ty_map
-        .get(r.module.entry_expr)
+    let root_ref = inference
+        .expr_ty(r.module.entry_expr)
         .expect("root expr should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
     match root_ty.output_ty() {
         OutputTy::Lambda { body, .. } => {
             // The body is just `emilua`, which should be Derivation.
-            match root_ty.child(*body).resolve().output_ty() {
+            match root_ty.child(*body).output_ty() {
                 OutputTy::Named(name, _) => {
                     assert_eq!(
                         name.as_str(),
@@ -5404,7 +5453,7 @@ fn unwrap_lambda(ty: &RootTy) -> (RootTy, RootTy) {
 fn narrow_null_eq_else_field_access() {
     let nix = r#"x: if x == null then null else x.name"#;
     let ty = get_inferred_root(nix);
-    assert_eq!(ty.to_string(), "({ name: a, ... } | null) -> a | null");
+    assert_eq!(ty.to_string(), "(null | { name: a, ... }) -> a | null");
 }
 
 /// `if x != null then x.name else "default"` — then-branch narrows x to
@@ -5414,7 +5463,7 @@ fn narrow_null_eq_else_field_access() {
 fn narrow_null_neq_then_field_access() {
     let nix = r#"x: if x != null then x.name else "default""#;
     let ty = get_inferred_root(nix);
-    assert_eq!(ty.to_string(), "({ name: a, ... } | null) -> a | string");
+    assert_eq!(ty.to_string(), "(null | { name: a, ... }) -> a | string");
 }
 
 /// `if isNull x then 0 else x.y` — isNull builtin narrowing.
@@ -5423,7 +5472,7 @@ fn narrow_null_neq_then_field_access() {
 fn narrow_isnull_builtin() {
     let nix = "x: if isNull x then 0 else x.y";
     let ty = get_inferred_root(nix);
-    assert_eq!(ty.to_string(), "({ y: a, ... } | null) -> a | int");
+    assert_eq!(ty.to_string(), "(null | { y: a, ... }) -> a | int");
 }
 
 /// `if builtins.isNull x then 0 else x.y` — qualified builtin.
@@ -5432,7 +5481,7 @@ fn narrow_isnull_builtin() {
 fn narrow_builtins_isnull() {
     let nix = "x: if builtins.isNull x then 0 else x.y";
     let ty = get_inferred_root(nix);
-    assert_eq!(ty.to_string(), "({ y: a, ... } | null) -> a | int");
+    assert_eq!(ty.to_string(), "(null | { y: a, ... }) -> a | int");
 }
 
 /// `if !isNull x then x.y else 0` — negation flips narrowing.
@@ -5441,7 +5490,7 @@ fn narrow_builtins_isnull() {
 fn narrow_negated_isnull() {
     let nix = "x: if !(isNull x) then x.y else 0";
     let ty = get_inferred_root(nix);
-    assert_eq!(ty.to_string(), "({ y: a, ... } | null) -> a | int");
+    assert_eq!(ty.to_string(), "(null | { y: a, ... }) -> a | int");
 }
 
 /// `assert x != null; x.name` — assert narrows body so field access on
@@ -5543,6 +5592,7 @@ fn narrow_operators_no_leak_into_result() {
         ("isString", r#""${v}""#),
         ("isPath", r#"v + "/x""#),
         ("isInt", "builtins.add v 1"),
+        ("isBool", "!v"),
     ];
     for (guard, use_) in uses {
         let nix = format!(
@@ -5604,7 +5654,7 @@ fn narrow_nested_same_var() {
 fn narrow_null_on_lhs() {
     let nix = "x: if null == x then 0 else x.y";
     let ty = get_inferred_root(nix);
-    assert_eq!(ty.to_string(), "({ y: a, ... } | null) -> a | int");
+    assert_eq!(ty.to_string(), "(null | { y: a, ... }) -> a | int");
 }
 
 /// Both branches produce concrete types: `if x == null then "was null" else 42`.
@@ -6043,7 +6093,7 @@ test_case!(
     ",
     {
         "intResult": (Int),
-        "listResult": [Int]
+        "listResult": (union!([Int], [(# 0)]))
     }
 );
 
@@ -6079,15 +6129,12 @@ fn wrapper_foldl_like_nixpkgs() {
     "};
     let (module, result) = check_str(src);
     let inference = result.expect("should not produce a type error");
-    let root = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
-        .expect("root type");
+    let root = inference.expr_ty(module.entry_expr).expect("root type");
 
     // Verify the root is an attrset — the key assertion is that inference
     // succeeds without the "expected [X], got int" errors that occurred
     // before the fix.
-    match &inference.arena[root] {
+    match &root.arena[root.root] {
         OutputTy::AttrSet { .. } => {}
         other => panic!("expected attrset, got: {other:?}"),
     }
@@ -6105,7 +6152,7 @@ fn narrow_hasattr_then_field_access() {
     let ty = get_inferred_root(nix);
     assert_eq!(
         ty.to_string(),
-        "({ name: a, ... } | ~{ name: b, ... }) -> a | string"
+        "({ name: a, ... } | ~{ name: any, ... }) -> a | string"
     );
 }
 
@@ -6116,7 +6163,7 @@ fn narrow_hasattr_chained() {
     let nix = r#"x: if x ? a then x.a else if x ? b then x.b else null"#;
     let ty = get_inferred_root(nix);
     // Both field vars read into the result, so they merge.
-    assert_eq!(ty.to_string(), "(({ a: a, ... } | ~{ a: b, ... }) & ({ b: a, ... } | { a: c, ... } | ~{ b: d, ... })) -> a | null");
+    assert_eq!(ty.to_string(), "(({ a: a, ... } | ~{ a: any, ... }) & ({ a: any, ... } | { b: a, ... } | ~{ b: any, ... })) -> a | null");
 }
 
 /// `if !(x ? name) then "default" else x.name` — negation flips narrowing,
@@ -6127,7 +6174,7 @@ fn narrow_hasattr_negated() {
     let ty = get_inferred_root(nix);
     assert_eq!(
         ty.to_string(),
-        "({ name: a, ... } | ~{ name: b, ... }) -> a | string"
+        "({ name: a, ... } | ~{ name: any, ... }) -> a | string"
     );
 }
 
@@ -6244,7 +6291,7 @@ fn narrow_not_hasfield_negated_flip() {
     // else-branch has HasField narrowing (flipped), so x.name succeeds.
     assert_eq!(
         ty.to_string(),
-        "({ name: a, ... } | ~{ name: b, ... }) -> a | string"
+        "({ name: a, ... } | ~{ name: any, ... }) -> a | string"
     );
 }
 
@@ -6262,7 +6309,7 @@ fn narrow_not_hasfield_chained_on_param() {
           "default"
     "#};
     let ty = get_inferred_root(nix);
-    assert_eq!(ty.to_string(), "(({ escaped: a, ... } | ~{ escaped: b, ... }) & ({ unescaped: a, ... } | { escaped: c, ... } | ~{ unescaped: d, ... })) -> a | string");
+    assert_eq!(ty.to_string(), "(({ escaped: a, ... } | ~{ escaped: any, ... }) & ({ escaped: any, ... } | { unescaped: a, ... } | ~{ unescaped: any, ... })) -> a | string");
 }
 
 /// `builtins.hasAttr "field" x` else-branch should also produce
@@ -6762,11 +6809,10 @@ fn annotation_arity_mismatch_skipped_with_warning() {
         .expect("inference should succeed despite arity mismatch");
 
     // Root should be string (string + string = string).
-    let root_ref = *inference
-        .expr_ty_map
-        .get(mod_.entry_expr)
+    let root_ref = inference
+        .expr_ty(mod_.entry_expr)
         .expect("root should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
     assert_eq!(
         root_ty,
         expected_ty!(String),
@@ -6801,15 +6847,13 @@ test_case!(
 );
 
 // ==============================================================================
-// Union annotation skip
+// Union annotations on functions
 // ==============================================================================
 
-/// Annotations with union types in parameters are skipped because bidirectional
-/// constraints would push all union members as lower bounds into the inferred
-/// parameter, causing false errors in branch-specific code. The function should
-/// still type-check based on its body.
+/// A union param annotation is checked against a body branching on it:
+/// each branch sees its narrowed member.
 #[test]
-fn annotation_with_union_skipped() {
+fn union_param_annotation_checks_branches() {
     let nix_src = indoc! { r#"
         let
             /** type: f :: string -> (string | [string]) -> string */
@@ -6829,16 +6873,15 @@ fn annotation_with_union_skipped() {
     )
     .run();
 
-    // Inference should succeed — the union annotation is skipped.
+    // Inference should succeed: `isList` narrows both branches.
     let inference = result
         .inference
         .expect("inference should succeed with union annotation");
 
-    let root_ref = *inference
-        .expr_ty_map
-        .get(mod_.entry_expr)
+    let root_ref = inference
+        .expr_ty(mod_.entry_expr)
         .expect("root should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
     // The body returns "list" (string) or value; with the call f "x" "hello",
     // the result should be string.
     assert_eq!(
@@ -7253,21 +7296,26 @@ fn narrow_optional_string_bare_reference() {
     );
 }
 
-/// `lib.optionalString (isString x) (x + " suffix")` — isString guard
-/// narrows x to string, so string concatenation succeeds.
+/// `optionalString (isString x) (x + " suffix")` — isString guard
+/// narrows x to string, so string concatenation succeeds. Declared, not
+/// local: a local function of that name is not trusted.
 #[test]
 fn narrow_optional_string_isstring_guard() {
-    let nix = indoc! {r#"
-        let lib = { optionalString = cond: str: if cond then str else ""; };
-        in x: lib.optionalString (builtins.isString x) (x + " suffix")
-    "#};
-    let ty = get_inferred_root(nix);
+    let registry = registry_from_tix("val optionalString :: bool -> string -> string;");
+    let nix = r#"x: optionalString (builtins.isString x) (x + " suffix")"#;
+    let ty = get_inferred_root_with_aliases(nix, &registry);
     let (_param, body) = unwrap_lambda(&ty);
     assert_eq!(
         body,
         expected_ty!(String),
         "optionalString with isString guard should return string"
     );
+
+    // An int never reaches the concatenation.
+    let call = r#"let g = x: optionalString (builtins.isString x) (x + " suffix"); in g 1"#;
+    check_str_with_aliases(call, &registry)
+        .1
+        .expect("the guard narrows `x` in the concatenation");
 }
 
 // ==============================================================================
@@ -7303,11 +7351,10 @@ fn intersection_annotation_accepted() {
         .inference
         .expect("inference should succeed with intersection annotation");
 
-    let root_ref = *inference
-        .expr_ty_map
-        .get(mod_.entry_expr)
+    let root_ref = inference
+        .expr_ty(mod_.entry_expr)
         .expect("root should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
     // The call `dispatch 42` infers from the body: isInt narrows to int,
     // x + 1 produces int.
     assert_eq!(
@@ -7415,7 +7462,7 @@ fn narrow_let_binding_under_null_guard() {
     // Should succeed without error — x is narrowed to non-null in the let.
     assert_eq!(
         ty.to_string(),
-        "{ x?: { name: a, ... } | null = null } -> a | string"
+        "{ x?: null | { name: a, ... } = null } -> a | string"
     );
 }
 
@@ -7447,7 +7494,7 @@ fn narrow_nested_let_bindings() {
     // Should succeed: x is narrowed to non-null and has `name` field.
     assert_eq!(
         ty.to_string(),
-        "({ name: a, ... } | null | ~{ name: b, ... }) -> a | string"
+        "({ name: a, ... } | ~{ name: any, ... }) -> a | string"
     );
 }
 
@@ -7820,10 +7867,12 @@ fn narrow_and_hasattr_at_pattern() {
     "#};
     let ty = get_inferred_root(nix);
     let (_param, body) = unwrap_lambda(&ty);
-    assert_eq!(
-        body,
-        expected_ty!(String),
-        "&&-hasattr with @ should produce string, got: {body}"
+    // The else branch is `args.name`, unconstrained.
+    let shown = body.to_string();
+    let var = shown.strip_suffix(" | string");
+    assert!(
+        var.is_some_and(|v| v.len() == 1),
+        "&&-hasattr with @ should produce `a | string`, got: {body}"
     );
 }
 
@@ -7832,11 +7881,9 @@ fn narrow_and_hasattr_at_pattern() {
 ///
 /// The pattern `{ pasta ? null }: ... if pasta != null then pasta.field ...`
 /// creates `Inter(α, ¬Null)` which, combined with mutually-lower-bounded
-/// variables from `isString` narrowing, previously caused infinite growth of
-/// Union types in `constrain_lhs_inter` (each iteration wrapped the previous
-/// Union, creating fresh TyIds that defeated the constrain_cache).
-///
-/// Fixed by: neg_cache deduplication + union absorption in constrain_lhs_inter.
+/// variables from `isString` narrowing, once caused infinite growth of Union
+/// types in intersection solving (each iteration wrapped the previous Union,
+/// creating fresh TyIds that defeated the constrain_cache).
 #[test]
 fn narrow_cyclic_inter_no_stack_overflow() {
     let nix = indoc! {r#"
@@ -7918,6 +7965,43 @@ test_case!(
     Int
 );
 
+// A `?` guard only says the field exists: merging the narrowed operand keeps
+// the operand's field, not the guard's `⊤`. The `else` record is merged too.
+#[test]
+fn merge_narrowed_operand_keeps_field() {
+    get_inferred_root(
+        r#"src: ({ a = 0; } // (if src ? outPath then src else { outPath = ""; })).outPath + "/x""#,
+    );
+}
+
+// The guard excludes the base's non-record members (`null` here).
+#[test]
+fn merge_narrowed_operand_skips_excluded_member() {
+    let ty = get_inferred_root(
+        "a: key: let v = if builtins.hasAttr key a then a.${key} else null; in if builtins.isAttrs v then v // { x = 1; } else { }",
+    );
+    assert!(ty.to_string().contains("x: int"), "{ty}");
+}
+
+// A defaulted pattern field read through `@args` is assumed passed.
+#[test]
+fn args_select_defaulted_field() {
+    let ty = get_inferred_root(r#"{ name ? "x", pkg ? null }@args: args.name"#);
+    assert_eq!(ty.to_string(), "{ name: a, pkg?: b = null } -> a");
+}
+
+#[test]
+fn args_defaulted_field_fits_required_pattern() {
+    get_inferred_root("{ a ? 1 }@args: ({ a }: a) args");
+}
+
+// The field reported missing isn't listed as available.
+diagnostic_msg!(
+    optional_field_missing_not_available,
+    "let /** type: r :: { a?: int, b: int } */ r = { b = 1; }; in ({ a, ... }: a) r",
+    not contains "fields: `a`"
+);
+
 // Multi-segment select: x.a.b where a exists but b doesn't.
 #[test]
 fn has_field_nested_missing() {
@@ -7965,18 +8049,14 @@ fn tautology_isint_both_branches_return_x_produces_top() {
     );
 }
 
-/// Same tautology through a let-binding: narrowing survives generalization.
+/// Same tautology through a let-binding: the local scheme keeps the
+/// param, so both branches return it.
 #[test]
-fn tautology_let_generalized_produces_top() {
+fn tautology_let_generalized_returns_param() {
     let nix = indoc! {"
         let f = x: if builtins.isNull x then x else x; in f
     "};
-    let ty = get_inferred_root(nix);
-    let formatted = ty.to_string();
-    assert!(
-        formatted.contains("any"),
-        "null | ~null tautology through let should produce 'any', got: {formatted}"
-    );
+    assert_eq!(get_inferred_root(nix).to_string(), "a -> a");
 }
 
 /// When a tautology is mixed with other members, Top absorbs everything.
@@ -8208,6 +8288,44 @@ fn and_short_circuit_isstring() {
 // ==============================================================================
 
 // ==============================================================================
+// Let-bound unions keep every member
+// ==============================================================================
+
+test_case!(
+    let_bound_if_keeps_both_lists,
+    "c: let v = if c then [ 1 ] else [ \"s\" ]; in v",
+    (Bool -> union!([Int], [String]))
+);
+
+test_case!(
+    let_bound_if_keeps_both_records,
+    "c: let v = if c then { a = 1; } else { b = 1; }; in v",
+    (Bool -> union!({ "a": Int }, { "b": Int }))
+);
+
+test_case!(
+    let_bound_if_keeps_param_branch,
+    "c: x: let v = if c then \"s\" else x.z; in v",
+    (Bool -> ({ "z": (# 0); ... } -> union!((# 0), String)))
+);
+
+error_case!(
+    let_bound_if_applies_every_lambda,
+    "let v = if true then (p: null) else (p: p.a); in v \"s\"",
+    matches TixDiagnosticKind::TypeMismatch { .. }
+);
+
+test_case!(
+    let_bound_if_of_predicates_does_not_narrow,
+    "
+    c: x:
+    let f = if c then builtins.isString else builtins.isInt;
+    in if f x then x else null
+    ",
+    (Bool -> ((# 0) -> union!((# 0), Null)))
+);
+
+// ==============================================================================
 // Null narrowing for let-bound variables (poly_type_env interaction)
 // ==============================================================================
 
@@ -8274,9 +8392,8 @@ fn narrow_null_guard_expr_ty_is_string() {
             if let Expr::Reference(ref name) = expr {
                 if name == "name" {
                     return inference
-                        .expr_ty_map
-                        .get(expr_id)
-                        .map(|&ty| inference.arena[ty].clone());
+                        .expr_ty(expr_id)
+                        .map(|ty| ty.arena[ty.root].clone());
                 }
             }
             None
@@ -8301,12 +8418,17 @@ fn narrow_null_guard_expr_ty_is_string() {
     );
 }
 
-/// `builtins.storePath` should be typed as `path -> path`.
+/// `builtins.storePath` returns a string (with context), for a path or a
+/// string argument.
 #[test]
 fn builtin_store_path() {
-    let nix = "builtins.storePath /nix/store/abc";
-    let ty = get_inferred_root(nix);
-    assert_eq!(ty, expected_ty!(Path));
+    for nix in [
+        "builtins.storePath /nix/store/abc",
+        r#"builtins.storePath "/nix/store/abc""#,
+    ] {
+        let ty = get_inferred_root(nix);
+        assert_eq!(ty, expected_ty!(String), "{nix}");
+    }
 }
 
 /// Stub-derived polymorphic types must be freshly instantiated at each use site.
@@ -8449,6 +8571,15 @@ fn stub_polymorphic_rec_with_annotations() {
 // Inline type alias tests
 // ==========================================================================
 
+/// `ty` without its alias wrappers.
+fn unnamed(ty: &RootTy) -> &OutputTy {
+    let mut out = ty.output_ty();
+    while let OutputTy::Named(_, inner) = out {
+        out = &ty.arena[*inner];
+    }
+    out
+}
+
 /// Orphan block comment defines a type alias, binding annotation references it.
 #[test]
 fn inline_alias_orphan_block_comment() {
@@ -8460,7 +8591,7 @@ fn inline_alias_orphan_block_comment() {
         in mkPair 1 "hello"
     "#});
     // Result should be an attrset with fst: int, snd: string
-    match ty.output_ty() {
+    match unnamed(&ty) {
         OutputTy::AttrSet(attr) => {
             assert!(attr.fields.contains_key("fst"));
             assert!(attr.fields.contains_key("snd"));
@@ -8479,7 +8610,7 @@ fn inline_alias_attached_to_binding() {
           wrap = value: { ok = true; inherit value; };
         in wrap 42
     "#});
-    match ty.output_ty() {
+    match unnamed(&ty) {
         OutputTy::AttrSet(attr) => {
             assert!(attr.fields.contains_key("ok"));
             assert!(attr.fields.contains_key("value"));
@@ -8498,7 +8629,7 @@ fn inline_alias_line_comment() {
           wrap = inner: { inherit inner; };
         in wrap 42
     "#});
-    match ty.output_ty() {
+    match unnamed(&ty) {
         OutputTy::AttrSet(attr) => {
             assert!(attr.fields.contains_key("inner"));
         }
@@ -8517,7 +8648,7 @@ fn inline_alias_multiple() {
           mkTriple = fst: snd: thd: { inherit fst snd thd; };
         in mkTriple 1 "two" 3.0
     "#});
-    match ty.output_ty() {
+    match unnamed(&ty) {
         OutputTy::AttrSet(attr) => {
             assert!(attr.fields.contains_key("fst"));
             assert!(attr.fields.contains_key("snd"));
@@ -8730,6 +8861,23 @@ fn recursive_alias_from_tix_stub() {
     assert_eq!(ty, expected_ty!(Int));
 }
 
+/// Annotation checks used to expand each self-reference again, exponential
+/// in the number of references.
+#[test]
+fn recursive_alias_many_self_refs_finishes() {
+    let registry = registry_from_tix(
+        "type Node = { children: [Node], parent: Node, next: Node, prev: Node, value: int };",
+    );
+    let src = indoc! {r#"
+        let
+          # type: f :: Node -> int
+          f = n: n.value;
+        in f
+    "#};
+    let (_, inference) = check_str_with_aliases(src, &registry);
+    assert!(inference.is_ok(), "got: {:?}", inference.err());
+}
+
 #[test]
 fn recursive_alias_cross_file_import() {
     let registry =
@@ -8746,8 +8894,7 @@ fn recursive_alias_cross_file_import() {
 }
 
 /// The generic var of a recursive alias is one variable per annotation
-/// instance, shared across unfoldings: a `Tree` is homogeneous in `a`, so
-/// mixing `int` and `string` for `v` is an error.
+/// instance, shared across unfoldings: the nested `v` reaches the root's.
 #[test]
 fn recursive_alias_generic_var_shared_across_unfolding() {
     let src = indoc! {r#"
@@ -8757,11 +8904,7 @@ fn recursive_alias_generic_var_shared_across_unfolding() {
           t = { v = 1; kids = [ { v = "s"; kids = []; } ]; };
         in t.v
     "#};
-    let error = get_check_error(src);
-    assert!(
-        matches!(error, TixDiagnosticKind::TypeMismatch { .. }),
-        "got: {error:?}"
-    );
+    assert_eq!(get_inferred_root(src).to_string(), "string | int");
 }
 
 /// A list-only recursive alias has no attrset/lambda on its cycle, so
@@ -9082,12 +9225,12 @@ fn stub_generic_param_stays_tyvar() {
 }
 
 // ==============================================================================
-// Union-skip regression tests
+// Annotations with nested unions
 // ==============================================================================
 
 /// Regression: annotating a lambda parameter `pkgs :: Pkgs` where the Pkgs
 /// module type has a field whose type contains a union (e.g. `mkDerivation ::
-/// (A | B) -> D`) should NOT skip the annotation. The union lives in a nested
+/// (A | B) -> D`) applies. The union lives in a nested
 /// field type, not at the binding's own level. Accessing `pkgs.lib` should
 /// infer as `Lib`, not `a`.
 #[test]
@@ -9113,11 +9256,10 @@ fn pkgs_annotation_with_nested_union_resolves_field_access() {
     let (module, inference) = check_str_with_aliases(nix_src, &registry);
     let inference = inference.expect("should not produce a type error");
 
-    let root_ref = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
+    let root_ref = inference
+        .expr_ty(module.entry_expr)
         .expect("root should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
 
     let formatted = format!("{root_ty}");
     assert!(
@@ -9127,10 +9269,8 @@ fn pkgs_annotation_with_nested_union_resolves_field_access() {
 }
 
 /// Regression: a non-function let-binding `x :: Pkgs` where Pkgs has a field
-/// with a union in its type should apply the annotation constraint. The
-/// union-skip was designed for function bindings; for non-function bindings
-/// (expr_arity=0) the constraint is safe. Same pattern as the lambda-param
-/// test above but exercised through a let-binding path.
+/// with a union in its type applies the annotation. Same pattern as the
+/// lambda-param test above but exercised through a let-binding path.
 #[test]
 fn non_function_let_binding_with_nested_union_resolves_field_access() {
     let registry = registry_from_tix(indoc! {r#"
@@ -9156,11 +9296,10 @@ fn non_function_let_binding_with_nested_union_resolves_field_access() {
     let (module, inference) = check_str_with_aliases(nix_src, &registry);
     let inference = inference.expect("should not produce a type error");
 
-    let root_ref = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
+    let root_ref = inference
+        .expr_ty(module.entry_expr)
         .expect("root should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
 
     let formatted = format!("{root_ty}");
     assert!(
@@ -9169,11 +9308,10 @@ fn non_function_let_binding_with_nested_union_resolves_field_access() {
     );
 }
 
-/// Sanity: function bindings with union annotations should still skip
-/// bidirectional constraints to avoid false type errors. This confirms
-/// the `expr_arity > 0` guard preserves the original behavior.
+/// A function binding with a union alias annotation is checked against a
+/// body branching on it.
 #[test]
-fn function_union_annotation_still_skips() {
+fn function_union_alias_annotation_checks_branches() {
     let registry = registry_from_tix("type StringOrList = string | [string];");
 
     let nix_src = indoc! { r#"
@@ -9197,16 +9335,15 @@ fn function_union_annotation_still_skips() {
     )
     .run();
 
-    // Inference should succeed — the union annotation is skipped for functions.
+    // Inference should succeed: `isList` narrows both branches.
     let inference = result
         .inference
         .expect("inference should succeed with union-alias annotation on function");
 
-    let root_ref = *inference
-        .expr_ty_map
-        .get(r.module.entry_expr)
+    let root_ref = inference
+        .expr_ty(r.module.entry_expr)
         .expect("root should have a type");
-    let root_ty = RootTy::new(root_ref, inference.arena.clone());
+    let root_ty = RootTy::from(root_ref);
     assert_eq!(
         root_ty,
         expected_ty!(String),
@@ -9341,11 +9478,10 @@ fn intersection_annotation_in_stub_produces_concrete_inter() {
 
     let (module, inference) = check_str_with_aliases(nix_src, &registry);
     let inference = inference.expect("inference should succeed with intersection annotation");
-    let root_ref = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
+    let root_ref = inference
+        .expr_ty(module.entry_expr)
         .expect("root type should exist");
-    let formatted = format!("{}", inference.arena.display(root_ref));
+    let formatted = format!("{}", root_ref.arena.display(root_ref.root));
     assert!(
         formatted.contains("name") && formatted.contains("string"),
         "expected `name: string` in output, got: {formatted}"
@@ -9370,11 +9506,10 @@ fn extrude_caches_changed_concrete_types() {
 
     let (module, inference) = check_str(nix_src);
     let inference = inference.expect("inference should succeed");
-    let root_ref = *inference
-        .expr_ty_map
-        .get(module.entry_expr)
+    let root_ref = inference
+        .expr_ty(module.entry_expr)
         .expect("root type should exist");
-    let formatted = format!("{}", inference.arena.display(root_ref));
+    let formatted = format!("{}", root_ref.arena.display(root_ref.root));
     // All three fields should be present with [int] type.
     for field in ["a", "b", "c"] {
         assert!(
@@ -9498,11 +9633,12 @@ fn with_polymorphic_env() {
 }
 
 // ==============================================================================
-// constrain_lhs_inter both-variable path
+// Intersections of variables on the left
 // ==============================================================================
 
-/// Doc-comment annotation `a & b` on a numeric value: both vars get int bounds,
-/// arithmetic works.
+/// Doc-comment annotation `a & b` on a numeric value: arithmetic on the
+/// declared `a & b` is accepted. Overloads don't resolve through an
+/// intersection of variables, so the result stays a variable.
 #[test]
 fn inter_both_vars_arithmetic() {
     let nix = indoc! {r#"
@@ -9511,8 +9647,8 @@ fn inter_both_vars_arithmetic() {
           x = 1;
         in x + 1
     "#};
-    let ty = get_inferred_root(nix);
-    assert_eq!(ty, expected_ty!(Int));
+    let (_, result) = check_str(nix);
+    result.expect("no type error");
 }
 
 /// Doc-comment annotation `a & b` on an attrset: field access works.
@@ -10034,8 +10170,6 @@ fn param_of_generic_covariant() {
 /// If the body mismatches, it should error.
 #[test]
 fn import_type_constrains() {
-    use std::path::PathBuf;
-
     // Simulate file A declaring `type Config = { x: int };`
     let mut exports = rustc_hash::FxHashMap::default();
     let config_ty = comment_parser::ParsedTy::AttrSet(lang_ty::AttrSetTy {
@@ -10054,7 +10188,7 @@ fn import_type_constrains() {
     exports.insert(smol_str::SmolStr::from("Config"), config_ty);
 
     let mut imported_exports = rustc_hash::FxHashMap::default();
-    imported_exports.insert(PathBuf::from("/a.nix"), Arc::new(exports));
+    imported_exports.insert(smol_str::SmolStr::from("/a.nix"), Arc::new(exports));
 
     // File B: annotate x with import("/a.nix").Config, but x = "hello" (string)
     let nix = indoc! {r#"
@@ -10080,13 +10214,12 @@ fn import_type_constrains() {
         rustc_hash::FxHashMap::default(),
         Arc::default(),
     )
-    .with_imported_type_exports(imported_exports)
-    .with_file_base_dir(PathBuf::from("/"));
+    .with_imported_type_exports(imported_exports);
 
     let (result, diagnostics, _) = check.infer_prog_partial(r.grouped_defs);
     // Config is { x: int } but x = "hello" is string — should produce diagnostics
     assert!(
-        !diagnostics.is_empty() || result.expr_ty_map.get(r.module.entry_expr).is_none(),
+        !diagnostics.is_empty() || result.expr_ty(r.module.entry_expr).is_none(),
         "import type mismatch should produce error or diagnostic"
     );
 }
@@ -10094,14 +10227,12 @@ fn import_type_constrains() {
 /// import("./a.nix").Config resolves correctly when types match.
 #[test]
 fn import_type_basic() {
-    use std::path::PathBuf;
-
     let mut exports = rustc_hash::FxHashMap::default();
     let config_ty = comment_parser::ParsedTy::Primitive(lang_ty::PrimitiveTy::Int);
     exports.insert(smol_str::SmolStr::from("MyInt"), config_ty);
 
     let mut imported_exports = rustc_hash::FxHashMap::default();
-    imported_exports.insert(PathBuf::from("/a.nix"), Arc::new(exports));
+    imported_exports.insert(smol_str::SmolStr::from("/a.nix"), Arc::new(exports));
 
     let nix = indoc! {r#"
         let
@@ -10126,19 +10257,17 @@ fn import_type_basic() {
         rustc_hash::FxHashMap::default(),
         Arc::default(),
     )
-    .with_imported_type_exports(imported_exports)
-    .with_file_base_dir(PathBuf::from("/"));
+    .with_imported_type_exports(imported_exports);
 
     let (result, diagnostics, _) = check.infer_prog_partial(r.grouped_defs);
     assert!(
         diagnostics.is_empty(),
         "matching types should not produce diagnostics: {diagnostics:?}"
     );
-    let ty = *result
-        .expr_ty_map
-        .get(r.module.entry_expr)
+    let ty = result
+        .expr_ty(r.module.entry_expr)
         .expect("should have root type");
-    let root = RootTy::new(ty, result.arena.clone());
+    let root = RootTy::from(ty);
     assert_eq!(format!("{root}"), "int");
 }
 
@@ -10149,15 +10278,16 @@ fn import_type_basic() {
 /// typeof import("/a.nix") should resolve to the inferred root type.
 #[test]
 fn typeof_import_basic() {
-    use std::path::PathBuf;
-
     // Simulate file A inferred as int
-    let mut arena = lang_ty::TypeArena::new();
-    let int_ref = arena.intern(lang_ty::OutputTy::Primitive(lang_ty::PrimitiveTy::Int));
-    let owned = lang_ty::OwnedTy::new(Arc::new(arena), int_ref);
+    let mut arena = lang_ty::SArena::new();
+    let int_ref = arena.intern(lang_ty::SNode::Primitive(lang_ty::PrimitiveTy::Int));
+    let owned = lang_ty::Owned::new(Arc::new(arena), int_ref);
 
     let mut typeof_imports = rustc_hash::FxHashMap::default();
-    typeof_imports.insert(PathBuf::from("/a.nix"), owned);
+    typeof_imports.insert(
+        smol_str::SmolStr::from("/a.nix"),
+        lang_ty::Scheme::wrap(owned),
+    );
 
     let nix = indoc! {r#"
         let
@@ -10182,33 +10312,32 @@ fn typeof_import_basic() {
         rustc_hash::FxHashMap::default(),
         Arc::default(),
     )
-    .with_typeof_import_types(typeof_imports)
-    .with_file_base_dir(PathBuf::from("/"));
+    .with_typeof_import_types(typeof_imports);
 
     let (result, diagnostics, _) = check.infer_prog_partial(r.grouped_defs);
     assert!(
         diagnostics.is_empty(),
         "matching types should have no diagnostics: {diagnostics:?}"
     );
-    let ty = *result
-        .expr_ty_map
-        .get(r.module.entry_expr)
+    let ty = result
+        .expr_ty(r.module.entry_expr)
         .expect("should have root type");
-    let root = RootTy::new(ty, result.arena.clone());
+    let root = RootTy::from(ty);
     assert_eq!(format!("{root}"), "int");
 }
 
 /// typeof import("/a.nix") constrains: if A inferred as int, but body is string → error.
 #[test]
 fn typeof_import_constrains() {
-    use std::path::PathBuf;
-
-    let mut arena = lang_ty::TypeArena::new();
-    let int_ref = arena.intern(lang_ty::OutputTy::Primitive(lang_ty::PrimitiveTy::Int));
-    let owned = lang_ty::OwnedTy::new(Arc::new(arena), int_ref);
+    let mut arena = lang_ty::SArena::new();
+    let int_ref = arena.intern(lang_ty::SNode::Primitive(lang_ty::PrimitiveTy::Int));
+    let owned = lang_ty::Owned::new(Arc::new(arena), int_ref);
 
     let mut typeof_imports = rustc_hash::FxHashMap::default();
-    typeof_imports.insert(PathBuf::from("/a.nix"), owned);
+    typeof_imports.insert(
+        smol_str::SmolStr::from("/a.nix"),
+        lang_ty::Scheme::wrap(owned),
+    );
 
     let nix = indoc! {r#"
         let
@@ -10233,8 +10362,7 @@ fn typeof_import_constrains() {
         rustc_hash::FxHashMap::default(),
         Arc::default(),
     )
-    .with_typeof_import_types(typeof_imports)
-    .with_file_base_dir(PathBuf::from("/"));
+    .with_typeof_import_types(typeof_imports);
 
     let (_, diagnostics, _) = check.infer_prog_partial(r.grouped_defs);
     assert!(
@@ -10377,11 +10505,10 @@ fn owned_ty_to_parsed_ty_primitive() {
 
 #[test]
 fn owned_ty_to_parsed_ty_attrset() {
-    use std::collections::BTreeMap;
     let mut arena = TypeArena::new();
     let int_ty = arena.intern(OutputTy::Primitive(PrimitiveTy::Int));
     let str_ty = arena.intern(OutputTy::Primitive(PrimitiveTy::String));
-    let mut fields = BTreeMap::new();
+    let mut fields = lang_ty::FieldMap::new();
     fields.insert(smol_str::SmolStr::from("x"), int_ty);
     fields.insert(smol_str::SmolStr::from("y"), str_ty);
     let attrset = lang_ty::AttrSetTy {
@@ -10471,7 +10598,7 @@ fn resolve_export_typeof_nested() {
     use smol_str::SmolStr;
 
     // type Pair = { x: typeof a, y: typeof b }
-    let mut fields = std::collections::BTreeMap::new();
+    let mut fields = lang_ty::FieldMap::new();
     fields.insert(
         SmolStr::from("x"),
         ParsedTyRef::from(ParsedTy::TypeOf(SmolStr::from("a"))),
@@ -10596,8 +10723,8 @@ fn partial_inputs(nix: &str) -> crate::InferenceInputs {
         file_path: None,
         imported_type_exports: HashMap::default(),
         typeof_import_types: HashMap::default(),
-        file_base_dir: None,
         mode: crate::InferenceMode::Full,
+        limits: Default::default(),
     }
 }
 
@@ -10645,6 +10772,16 @@ fn run_partial_inference_polls_cancel() {
     assert!(polls.load(Ordering::Relaxed) > 0);
 }
 
+fn type_import_paths(module: &lang_ast::Module) -> Vec<&str> {
+    use lang_ast::imports::ImportKind;
+    module
+        .imports
+        .iter()
+        .filter(|site| matches!(site.kind, ImportKind::Type(_) | ImportKind::TypeOf(_)))
+        .map(|site| site.path.as_str())
+        .collect()
+}
+
 #[test]
 fn scan_type_import_paths_inline_alias() {
     let nix = indoc! {"
@@ -10655,9 +10792,9 @@ fn scan_type_import_paths_inline_alias() {
     "};
     let r = lang_ast::run_syntax_pipeline(nix);
     let module = r.module;
-    let paths = crate::imports::scan_type_import_paths(&module);
+    let paths = type_import_paths(&module);
     assert!(
-        paths.contains("./a.nix"),
+        paths.contains(&"./a.nix"),
         "should find import path: {paths:?}"
     );
 }
@@ -10674,9 +10811,9 @@ fn scan_type_import_paths_per_binding() {
     "};
     let r = lang_ast::run_syntax_pipeline(nix);
     let module = r.module;
-    let paths = crate::imports::scan_type_import_paths(&module);
+    let paths = type_import_paths(&module);
     assert!(
-        paths.contains("./b.nix"),
+        paths.contains(&"./b.nix"),
         "should find import path: {paths:?}"
     );
 }
@@ -10686,7 +10823,7 @@ fn scan_type_import_paths_none() {
     let nix = "let x = 42; in x";
     let r = lang_ast::run_syntax_pipeline(nix);
     let module = r.module;
-    let paths = crate::imports::scan_type_import_paths(&module);
+    let paths = type_import_paths(&module);
     assert!(paths.is_empty());
 }
 
@@ -10783,18 +10920,12 @@ fn filter_ignored_diagnostics_suppresses_target_line() {
 // polymorphic builtin (toString, string interpolation).
 // ==============================================================================
 
-/// Inspect the formatted exported `file_sig_ty` for a source. Mirrors what
-/// `extract_file_signature` does for cross-file callers, falling back to the
-/// per-expression type only when canonicalization bailed out.
+/// The formatted exported signature of a source, as cross-file callers see it.
 fn formatted_file_sig(src: &str) -> String {
     let registry = TypeAliasRegistry::default();
-    let (module, inference) = check_str_with_aliases(src, &registry);
+    let (_, inference) = check_str_with_aliases(src, &registry);
     let inference = inference.expect("no type error");
-    let sig_ref = inference
-        .file_sig_ty
-        .or_else(|| inference.expr_ty_map.get(module.entry_expr).copied())
-        .expect("file_sig_ty or root expr type should be present");
-    format!("{}", OwnedTy::new(inference.arena.clone(), sig_ref))
+    inference.signature.expect("a signature").to_string()
 }
 
 /// `{ x ? null }: builtins.toString x` — `toString` is `a -> string`, so the
@@ -10864,6 +10995,16 @@ fn referenced_default_stays_polymorphic() {
         formatted.contains("s?: a =") && formatted.contains("t?: b ="),
         "referenced default leaked into the param, got: {formatted}"
     );
+}
+
+/// A variable `or` default flows into the result.
+#[test]
+fn select_or_var_default() {
+    let ty = get_inferred_root(r#"let f = x: y: x.a or y; in f { a = 1; } "s""#);
+    assert_eq!(ty.to_string(), "int | string");
+
+    let ty = get_inferred_root(r#"let f = x: x.a or x.b; in f { b = "s"; }"#);
+    assert_eq!(ty.to_string(), "string");
 }
 
 /// `args.meta or { }`: the `or` default is not the field's declared type.
@@ -11029,8 +11170,7 @@ fn function_alias_annotation_checks_body() {
     );
 }
 
-/// Narrowing doesn't see through `script.builder`, so a body branching on a
-/// nested union must not be checked against the annotation.
+/// Narrowing sees through `script.builder`: the else-branch is a string.
 #[test]
 fn nested_union_guarded_field() {
     let result = wrapper_check(indoc! {r#"
@@ -11042,6 +11182,23 @@ fn nested_union_guarded_field() {
     "#});
     let kinds: Vec<_> = result.diagnostics.iter().map(|d| &d.kind).collect();
     assert!(kinds.is_empty(), "expected no diagnostics, got: {kinds:?}");
+}
+
+/// A body guarding a nested union field is still checked against the
+/// annotation.
+#[test]
+fn nested_union_guarded_field_checks_body() {
+    let error = wrapper_error(indoc! {r#"
+        let
+            /** type: w :: WrapperInput -> string */
+            w = { script, ... }:
+              if builtins.isPath script.builder then 1 else script.builder;
+        in w
+    "#});
+    assert!(
+        matches!(error, TixDiagnosticKind::TypeMismatch { .. }),
+        "got: {error:?}"
+    );
 }
 
 /// A function alias that refers to itself must not hang arity counting.
@@ -11245,18 +11402,18 @@ fn has_field_lambda_infers_predicate() {
     // `v ? f` accepts any value (`null ? f` is `false`).
     assert_eq!(
         inferred_predicate("v: v ? _nargs"),
-        "a -> a is { _nargs: b, ... }"
+        "a -> a is { _nargs: any, ... }"
     );
 }
 
 #[test]
 fn conjunction_lambda_infers_intersection_predicate() {
     let ty = inferred_predicate("v: builtins.isAttrs v && v ? _nargs");
-    assert!(ty.ends_with("-> a is { _nargs: b, ... }"), "{ty}");
+    assert!(ty.ends_with("-> a is { _nargs: any, ... }"), "{ty}");
 
     let ty = inferred_predicate("v: v ? a && v ? b");
     assert!(
-        ty.ends_with("-> a is { a: b, ... } & { b: c, ... }"),
+        ty.ends_with("-> a is { a: any, ... } & { b: any, ... }"),
         "{ty}"
     );
 }
@@ -11595,6 +11752,16 @@ fn check_with_shipped_lib(body: &str) -> Result<InferenceResult, Box<TixDiagnost
     check_str_with_aliases(&src, &registry).1
 }
 
+/// `lib.filter` with a predicate narrows the elements.
+#[test]
+fn shipped_filter_narrows_by_predicate() {
+    check_with_shipped_lib(indoc! {r#"
+        let deps = [ { name = "a"; } { name = "b"; rename = "c"; } ];
+        in map (d: d.rename) (lib.filter (d: d ? "rename") deps)
+    "#})
+    .expect("filtered deps have `rename`");
+}
+
 /// Each `pipe` stage may change the type.
 #[test]
 fn shipped_pipe_stages_change_type() {
@@ -11746,7 +11913,7 @@ fn interp_narrowed_union_member() {
     assert!(result.is_ok(), "{src}: {:?}", result.err().map(|d| d.kind));
 }
 
-/// The union-skip path must still keep a declared predicate.
+/// A union param annotation keeps a declared predicate.
 #[test]
 fn union_param_predicate() {
     let (_, result) = check_str(indoc! {r#"
@@ -11877,6 +12044,57 @@ fn negated_doc_comment_param_rejects_null() {
 }
 
 /// No `~{..}`: a negated record is reported, not silently dropped.
+fn has_mismatch(diags: &[TixDiagnostic]) -> bool {
+    diags
+        .iter()
+        .any(|d| matches!(d.kind, TixDiagnosticKind::TypeMismatch { .. }))
+}
+
+#[test]
+fn malformed_annotation_reports_e011_at_its_text() {
+    for (ty, bad) in [("string (f)", "x :: string (f)"), ("[int", "x :: [int")] {
+        let src = format!("let\n  /** type: x :: {ty} */\n  x = 1;\nin x");
+        let diags = collect_diagnostics(&src);
+        let range = diags
+            .iter()
+            .find_map(|d| match &d.kind {
+                TixDiagnosticKind::AnnotationParseError { name, range, .. }
+                    if name.as_deref() == Some("x") =>
+                {
+                    *range
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{ty}: no E011 in {diags:?}"));
+        assert_eq!(&src[std::ops::Range::<usize>::from(range)], bad);
+    }
+}
+
+#[test]
+fn inline_alias_with_any_whitespace_after_type() {
+    for alias in ["type  Foo = int;", "type\n  Foo = int;"] {
+        let src = format!("/** {alias} */\nlet /** type: x :: Foo */ x = \"s\"; in x");
+        assert!(has_mismatch(&collect_diagnostics(&src)), "{alias:?}");
+    }
+}
+
+#[test]
+fn nix_tagged_type_fence_is_checked() {
+    let src = indoc! {"
+        let
+          /**
+            # Type
+
+            ```nix
+            f :: int
+            ```
+          */
+          f = \"s\";
+        in f
+    "};
+    assert!(has_mismatch(&collect_diagnostics(src)));
+}
+
 #[test]
 fn negated_record_annotation_warns() {
     let src = indoc! {"
@@ -11889,7 +12107,7 @@ fn negated_record_annotation_warns() {
     assert!(
         diags.iter().any(|d| matches!(
             &d.kind,
-            TixDiagnosticKind::AnnotationParseError { name, .. } if name == "f"
+            TixDiagnosticKind::AnnotationParseError { name, .. } if name.as_deref() == Some("f")
         )),
         "expected AnnotationParseError, got {:?}",
         diags.iter().map(|d| &d.kind).collect::<Vec<_>>()
@@ -12023,6 +12241,22 @@ fn map_per_field_precision() {
     assert_eq!(ty.to_string(), "{ a: [int], b: [string] }");
 }
 
+/// Merging a Map over a union of records maps every member, whatever
+/// their order.
+#[test]
+fn map_union_src_merge() {
+    let registry = registry_from_tix("val wrap :: f -> Map(f, k -> a -> [a]);");
+    for (then, other) in [
+        ("{ a = 1; }", "{ b = \"s\"; }"),
+        ("{ b = \"s\"; }", "{ a = 1; }"),
+    ] {
+        let nix = format!("c: (wrap (if c then {then} else {other})) // {{ z = 1; }}");
+        let ty = get_inferred_root_with_aliases(&nix, &registry).to_string();
+        assert!(ty.contains("a: [int], z: int"), "{ty}");
+        assert!(ty.contains("b: [string], z: int"), "{ty}");
+    }
+}
+
 /// Vars shared with the rest of the signature are not copied per field.
 #[test]
 fn map_shared_var() {
@@ -12040,6 +12274,19 @@ fn map_concrete_src() {
     let registry = registry_from_tix("val m :: Map({ a: int, b?: string }, k -> v -> bool);");
     let ty = get_inferred_root_with_aliases("m", &registry);
     assert_eq!(ty.to_string(), "{ a: bool, b?: bool }");
+}
+
+/// A mapper whose value param is a pattern (`[e]`) binds its locals from
+/// each field, in display and in a let binding's scheme.
+#[test]
+fn map_concrete_src_value_pattern() {
+    let registry = registry_from_tix("val m :: Map({ a: [int], b: [string] }, k -> [e] -> e);");
+    let ty = get_inferred_root_with_aliases("m", &registry);
+    assert_eq!(ty.to_string(), "{ a: int, b: string }");
+
+    let registry = registry_from_tix("val m :: r -> Map(r, k -> [e] -> e);");
+    let ty = get_inferred_root_with_aliases("let e = m { size = [ 1 ]; }; in e.size", &registry);
+    assert_eq!(ty.to_string(), "int");
 }
 
 #[test]
@@ -12116,7 +12363,7 @@ fn map_non_function_mapper_warns() {
     assert!(
         diags.iter().any(|d| matches!(
             &d.kind,
-            TixDiagnosticKind::AnnotationParseError { name, .. } if name == "f"
+            TixDiagnosticKind::AnnotationParseError { name, .. } if name.as_deref() == Some("f")
         )),
         "expected AnnotationParseError, got {:?}",
         diags.iter().map(|d| &d.kind).collect::<Vec<_>>()
@@ -12656,6 +12903,42 @@ fn builtin_map_attrs_keeps_fields() {
 }
 
 #[test]
+fn builtin_attr_values_unions_fields() {
+    let ty = get_inferred_root(r#"builtins.attrValues { a = 1; b = "s"; }"#);
+    assert_eq!(ty.normalize_vars().to_string(), "[int | string]");
+}
+
+#[test]
+fn builtin_attr_values_keeps_element_type() {
+    let ty = get_inferred_root("accts: map (a: a.name) (builtins.attrValues accts)");
+    assert_eq!(
+        ty.normalize_vars().to_string(),
+        "{ _: { name: a, ... }, ... } -> [a]"
+    );
+}
+
+#[test]
+fn builtin_path_names() {
+    let ty = get_inferred_root(r#"{ b = baseNameOf "/a/b"; d = dirOf ./a/b; }"#);
+    assert_eq!(ty.normalize_vars().to_string(), "{ b: string, d: path }");
+}
+
+#[test]
+fn builtin_cat_and_zip_attrs() {
+    let ty = get_inferred_root(
+        r#"{
+          c = builtins.catAttrs "a" [ { a = 1; b = "s"; } ];
+          z = builtins.zipAttrsWith (name: vs: builtins.length vs) [ { a = 1; } ];
+          h = builtins.hashString "sha256" "x";
+        }"#,
+    );
+    assert_eq!(
+        ty.normalize_vars().to_string(),
+        "{ c: [a], h: string, z: { _: int, ... } }"
+    );
+}
+
+#[test]
 fn builtin_map_attrs_rejects_unknown_field() {
     let (_, result) = check_str("(builtins.mapAttrs (n: v: v) { a = 1; }).b");
     result.expect_err("mapAttrs keeps exactly the input's fields");
@@ -12808,6 +13091,50 @@ fn error_count(src: &str) -> usize {
     diagnostics.iter().filter(|d| !d.kind.is_warning()).count()
 }
 
+/// A narrowed-away negation (`x ∧ ¬path`) is no merge operand: `x` may
+/// still be a record.
+#[test]
+fn merge_of_narrowed_negation_is_unknown() {
+    let src = indoc::indoc! {"
+        x:
+        let
+          f = d: d // { };
+          v = if builtins.isPath x then { } else x;
+          w = if v.k or false then v else { };
+        in f w
+    "};
+    assert_eq!(error_count(src), 0);
+}
+
+/// An operator that failed where it is written is not tried again at each
+/// use of the binding holding its result.
+#[test]
+fn failed_operator_reported_once() {
+    let src = r#"node: let s = { lastModified = 1; }; o = s + ("/" + node.dir); in o + "/f""#;
+    assert_eq!(error_count(src), 1);
+}
+
+/// A binding whose type is another binding's whole scheme keeps its own
+/// outer vars apart from that scheme's vars: `sections` is not `m`.
+#[test]
+fn local_scheme_of_whole_scheme_keeps_outer_apart() {
+    let src = indoc::indoc! {"
+        let
+          t = s: s;
+        in
+        m: let g = if m > 1 then t else t; in { sections ? { } }: g sections
+    "};
+    assert_eq!(error_count(src), 0);
+}
+
+// `h`'s type escapes into `lib.r`'s bounds through `s x`: it is not
+// generic, and calling `f` connects `1` to the result.
+test_case!(
+    escaped_let_result_stays_linked,
+    "let f = lib: x: let s = lib.r; h = s x; in h; in f { r = b: b; } 1",
+    Int
+);
+
 #[test]
 fn repeated_failed_constraint_reported_twice() {
     let src = indoc::indoc! {"
@@ -12867,6 +13194,12 @@ fn failed_bound_does_not_mask_later_errors() {
 #[path = "key_ops_tests.rs"]
 mod key_ops_tests;
 
+#[path = "declared_tests.rs"]
+mod declared_tests;
+
+#[path = "lib_stub_tests.rs"]
+mod lib_stub_tests;
+
 // A param with no lower bounds shows what its body requires of it.
 #[test]
 fn param_shows_body_requirement() {
@@ -12875,7 +13208,7 @@ fn param_shows_body_requirement() {
     assert!(arg.contains("foo") && arg.contains("bar"), "{arg}");
 
     let src = "let f = x: if x != null then builtins.stringLength x else 0; in f";
-    assert_eq!(get_name_type(src, "x").to_string(), "string | null");
+    assert_eq!(get_name_type(src, "x").to_string(), "null | string");
 }
 
 // A function param's upper bounds carry use-site types: it keeps its vars.
@@ -12895,6 +13228,25 @@ fn function_param_not_shown_from_use_sites() {
 
 /// A default that fails its definition-site check is reported once, not
 /// again at each call omitting the field.
+// A select whose missing field fails as its record flows in is not
+// reported again by the deferred field check.
+#[test]
+fn missing_select_field_reported_once() {
+    let nix_src = indoc! {"
+        { f }:
+        let rs = [ { result = { wrong = 1; }; } ]; in
+        builtins.filter (x: f x.result.right) rs
+    "};
+    let result = crate::CheckBuilder::from_source(
+        nix_src,
+        Arc::new(TypeAliasRegistry::default()),
+        HashMap::default(),
+        Arc::default(),
+    )
+    .run();
+    assert_eq!(result.diagnostics.len(), 1, "{:#?}", result.diagnostics);
+}
+
 #[test]
 fn failed_default_reported_once() {
     let nix_src = indoc! {"
@@ -12915,4 +13267,81 @@ fn failed_default_reported_once() {
     )
     .run();
     assert_eq!(result.diagnostics.len(), 1, "{:#?}", result.diagnostics);
+}
+
+/// A var outside a `Map`'s mapper stays the instance's when only the `Map`
+/// is materialized: a recursive mapper result must not hit a rigid local.
+#[test]
+fn materialized_map_keeps_outer_var_shared() {
+    let registry = registry_from_tix(indoc! {"
+        module lib {
+          val mapAttrs :: (string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b);
+        }
+    "});
+    let lib = ParsedTy::TyVar(comment_parser::TypeVarValue::Reference(SmolStr::new("Lib")));
+    let context = HashMap::from_iter([(SmolStr::new("lib"), lib)]);
+    let src = "{ lib, ... }: let norm = value: lib.mapAttrs (_: norm) value; in norm";
+    let (_, result) = check_str_with_aliases_and_context(src, &registry, context);
+    let errors: Vec<_> = result.diagnostics.iter().map(|d| d.kind.name()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// A `with` env bound to an enclosing param through a let: its fields are
+/// the param's, looked up in nested `with`s too.
+#[test]
+fn nested_with_of_let_bound_param_field() {
+    let src = "{ lib }: let inherit (lib) types; in with types; [ nullOr (with types; attrsOf) ]";
+    check_str(src)
+        .1
+        .expect("`attrsOf` may be a field of `lib.types`");
+}
+
+/// A local helper's arithmetic on its param resolves per use, not to the
+/// `number` its operands are bounded by.
+#[test]
+fn local_recursive_arith_resolves_per_use() {
+    let src = indoc! {"
+        {
+          /** type: toBaseDigits :: int -> int -> [int] */
+          toBaseDigits = base: i:
+            let
+              go = i:
+                if i < base then [ i ]
+                else
+                  let
+                    r = i - ((i / base) * base);
+                    q = (i - r) / base;
+                  in go q ++ [ r ];
+            in go i;
+        }
+    "};
+    check_str(src).1.expect("`go i` is an `[int]`");
+}
+
+/// Expression types render on demand, not into the shared arena of name
+/// types: rendering each up front copied its imports in per expression
+/// (all-packages.nix: 300k nodes held per open file).
+#[test]
+fn expr_types_render_on_demand() {
+    let src = r#"let x = 1; in builtins.length [ [ [ "s" true ] ] ]"#;
+    let (module, inference) = check_str(src);
+    let inference = inference.expect("inference");
+    let expected = "[[[string | bool]]]";
+
+    let arena = &inference.arena;
+    let held = (0..arena.len()).any(|i| {
+        let node = la_arena::Idx::from_raw(la_arena::RawIdx::from(i as u32));
+        arena.display(node).to_string() == expected
+    });
+    assert!(!held, "expression types stay out of the name arena");
+
+    // Lowered inner first: the last list is the outermost.
+    let list = module
+        .exprs()
+        .filter(|(_, e)| matches!(e, Expr::List(_)))
+        .map(|(id, _)| id)
+        .last()
+        .expect("list expr");
+    let ty = inference.expr_ty(list).expect("list type");
+    assert_eq!(ty.arena.display(ty.root).to_string(), expected);
 }

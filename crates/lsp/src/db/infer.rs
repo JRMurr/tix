@@ -6,7 +6,7 @@
 // as import types; `check_file` runs Full inference for open files only.
 // Both demand other files' signatures recursively through salsa, so an edit
 // to any file in the import graph invalidates exactly the dependents whose
-// inputs changed, and `Signature` equality cuts off propagation when an
+// inputs changed, and `Scheme` equality cuts off propagation when an
 // edit leaves a file's exported type unchanged.
 //
 // Cycles (A imports B imports A) are solved by salsa's fixpoint iteration:
@@ -24,20 +24,19 @@ use std::sync::{Arc, Weak};
 use comment_parser::ParsedTy;
 use lang_check::coordinator::TypeImportResolution;
 use lang_check::imports::{
-    import_errors_to_diagnostics, resolve_import_types_with, scan_type_import_anchors,
-    scan_typeof_import_paths, ImportError, ImportErrorKind, ImportLookup, ImportResolution,
+    import_errors_to_diagnostics, resolve_import_types_with, ImportError, ImportErrorKind,
+    ImportLookup, ImportResolution, ImportTable,
 };
 use lang_check::{CheckResult, InferOutcome, InferenceInputs, InferenceMode};
 use lang_ty::stack::with_stack;
-use lang_ty::Signature;
+use lang_ty::Scheme;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use smol_str::SmolStr;
 
 use super::inputs::{Config, SourceFile};
 use super::source::{
-    base_dir, context_args, file_exists, imports, module_data, type_import_path, with_module,
-    ModuleData,
+    context_args, file_exists, import_table_of, imports, module_data, with_module, ModuleData,
 };
 use super::Db;
 
@@ -51,7 +50,7 @@ pub enum FileSig {
     Cycle,
     /// Inference produced no root type.
     Untyped,
-    Typed(Signature),
+    Typed(Arc<Scheme>),
 }
 
 /// Fixpoint rounds before a cycle falls back to ⊤. Cycles whose types don't
@@ -66,9 +65,8 @@ pub fn file_signature(db: &dyn Db, file: SourceFile) -> FileSig {
 
     // An open file's full check has its signature too.
     if file.open(db) {
-        let entry = module_data(db, file).module.entry_expr;
         return match check_file(db, file).get() {
-            Some(result) => sig_of_result(&result, entry),
+            Some(result) => sig_of_result(&result),
             None => FileSig::Untyped,
         };
     }
@@ -80,12 +78,12 @@ pub fn file_signature(db: &dyn Db, file: SourceFile) -> FileSig {
         inference_inputs(db, file, data, InferenceMode::SignatureOnly)
     });
     let result = infer(db, file, &inputs);
-    sig_of_result(&result, inputs.module.entry_expr)
+    sig_of_result(&result)
 }
 
-fn sig_of_result(result: &CheckResult, entry: lang_ast::ExprId) -> FileSig {
-    match lang_check::extract_file_signature(result, entry) {
-        Some(sig) => FileSig::Typed(Signature::new(&sig.root_ty)),
+fn sig_of_result(result: &CheckResult) -> FileSig {
+    match lang_check::extract_file_signature(result) {
+        Some(sig) => FileSig::Typed(Scheme::new(sig.scheme.ty())),
         None => FileSig::Untyped,
     }
 }
@@ -149,8 +147,8 @@ fn exports_of(db: &dyn Db, file: SourceFile, data: &ModuleData) -> TypeExports {
         .max()
         .unwrap_or(0);
     let mut inputs = base_inputs(db, file, data, InferenceMode::Full);
-    inputs.import_types = value_imports(db, file, data).types;
-    inputs.file_base_dir = None;
+    let table = import_table_of(db, file, data);
+    inputs.import_types = value_imports(db, file, &table).types;
 
     let partial = lang_check::run_partial_inference(&inputs, max_group, &typeof_targets);
     rerun_if_bailed(db, partial.outcome);
@@ -302,7 +300,8 @@ fn inference_inputs(
 ) -> InferenceInputs {
     let mut inputs = base_inputs(db, file, data, mode);
 
-    let imports = value_imports(db, file, data);
+    let table = import_table_of(db, file, data);
+    let imports = value_imports(db, file, &table);
     let mut import_diagnostics = import_errors_to_diagnostics(&imports.errors);
     // Only the full check's diagnostics reach the user; and asking whether
     // `file` is in a cycle from inside its own signature would recurse.
@@ -310,7 +309,7 @@ fn inference_inputs(
         InferenceMode::Full => CycleReport::Report,
         InferenceMode::SignatureOnly => CycleReport::Ignore,
     };
-    let type_imports = type_imports(db, file, data, report);
+    let type_imports = type_imports(db, file, data, &table, report);
     import_diagnostics.extend(import_errors_to_diagnostics(&type_imports.errors));
 
     inputs.import_types = imports.types;
@@ -341,27 +340,25 @@ fn base_inputs(
         file_path: Some(file.path(db).clone()),
         imported_type_exports: HashMap::default(),
         typeof_import_types: HashMap::default(),
-        file_base_dir: Some(base_dir(db, file)),
         mode,
+        limits: Config::get(db).limits(db),
     }
 }
 
 /// Value imports typed by their targets' signatures. A self-import is ⊤:
 /// its type would grow every fixpoint round (`override = args: import
 /// ./self.nix args`) without ever converging.
-fn value_imports(db: &dyn Db, file: SourceFile, data: &ModuleData) -> ImportResolution {
+fn value_imports(db: &dyn Db, file: SourceFile, table: &ImportTable) -> ImportResolution {
     let registry = Config::get(db).registry(db);
     let own_path = file.path(db);
     resolve_import_types_with(
-        &data.module,
-        &data.name_res,
-        &base_dir(db, file),
+        table,
         |path| {
             if path == own_path {
                 return ImportLookup::Untyped;
             }
             match signature_of(db, path) {
-                FileSig::Typed(sig) => ImportLookup::Found(sig.ty().clone()),
+                FileSig::Typed(sig) => ImportLookup::Found(Arc::clone(sig)),
                 FileSig::Missing => ImportLookup::Missing,
                 FileSig::Cycle | FileSig::Untyped => ImportLookup::Untyped,
             }
@@ -370,7 +367,7 @@ fn value_imports(db: &dyn Db, file: SourceFile, data: &ModuleData) -> ImportReso
     )
 }
 
-/// Signature of the file at `path`. Grows the stack: the query recursion is
+/// Scheme of the file at `path`. Grows the stack: the query recursion is
 /// as deep as the import chain.
 fn signature_of<'db>(db: &'db dyn Db, path: &Path) -> &'db FileSig {
     let target = db.file(path);
@@ -390,40 +387,36 @@ fn type_imports(
     db: &dyn Db,
     file: SourceFile,
     data: &ModuleData,
+    table: &ImportTable,
     report: CycleReport,
 ) -> TypeImportResolution {
-    let dir = base_dir(db, file);
-    let anchors = scan_type_import_anchors(&data.module, &data.indices.binding_expr);
-    let typeof_paths = scan_typeof_import_paths(&data.module);
     let mut res = TypeImportResolution::default();
 
-    for (path_str, at_expr) in anchors {
-        let canonical = type_import_path(&dir, &path_str);
-        let target = db.file(&canonical);
-        let needs_signature = typeof_paths.contains(&path_str);
+    for import in &table.types {
+        let target = db.file(&import.target);
 
         if let TypeExports::Exports(exports) = with_stack(|| type_exports(db, target)) {
             if !exports.is_empty() {
                 res.imported_type_exports
-                    .insert(canonical.clone(), Arc::clone(exports));
+                    .insert(import.written.clone(), Arc::clone(exports));
             }
         }
 
-        if needs_signature {
-            if let FileSig::Typed(sig) = signature_of(db, &canonical) {
+        if import.needs_signature {
+            if let FileSig::Typed(sig) = signature_of(db, &import.target) {
                 res.typeof_import_types
-                    .insert(canonical.clone(), sig.ty().clone());
+                    .insert(import.written.clone(), Arc::clone(sig));
             }
         }
 
-        let need = match needs_signature {
+        let need = match import.needs_signature {
             true => Need::Signature,
             false => Need::Exports,
         };
         if matches!(report, CycleReport::Report) && leads_back(db, target, need, file) {
             res.errors.push(ImportError {
-                kind: ImportErrorKind::CyclicTypeImport(canonical),
-                at_expr,
+                kind: ImportErrorKind::CyclicTypeImport(import.target.clone()),
+                at_expr: import.at_expr(&data.module, &data.indices.binding_expr),
             });
         }
     }
@@ -461,8 +454,8 @@ fn leads_back(db: &dyn Db, start: SourceFile, need: Need, file: SourceFile) -> b
             continue;
         }
 
-        for import in &edges.type_imports {
-            let target = db.file(&import.path);
+        for import in &edges.table.types {
+            let target = db.file(&import.target);
             stack.push((target, Need::Exports));
             if import.needs_signature {
                 stack.push((target, Need::Signature));

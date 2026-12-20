@@ -80,13 +80,13 @@ area "circle"   # ok
 area "square"   # error: type mismatch
 ```
 
-Every string literal expression has its literal type, so the check above is exact. Inferred types still show it as `string` (`{ name = "hi"; }` is `{ name: string }`); literal types written in annotations and stubs show as written.
+Every string literal expression has its literal type, so the check above is exact, also for a value imported from another file. A literal a file passes to a function parameter (`{ build }: build { pname = "foo"; }`) is exported as `string`. Inferred types still show it as `string` (`{ name = "hi"; }` is `{ name: string }`); literal types written in annotations and stubs show as written.
 
 A string with interpolation (`"${x}"`) is a `string`. Comparing against a literal [narrows](#type-narrowing): in `if x == "circle" then a else b`, `x` is `"circle"` in `a` and `~"circle"` in `b`.
 
 ## Type narrowing
 
-When a condition checks whether a variable is `null`, has a specific field, or is a particular type, tix narrows the variable's type in each branch. This prevents false errors from idiomatic guard patterns.
+When a condition checks whether a variable or a field path (`x.a.b`) is `null`, has a specific field, or is a particular type, tix narrows its type in each branch. This prevents false errors from idiomatic guard patterns.
 
 ### Null guards
 
@@ -108,7 +108,31 @@ getField = arg:
 # each branch narrows arg to have the checked field
 ```
 
-Only single-key attrpaths are supported (`x ? field`, not `x ? a.b.c`).
+Multi-key paths narrow each step in the then-branch (`x ? a.b` makes `x.a` and `x.a.b` present). In the else-branch, `x` lacks the whole path. A dynamic key (`x ? a.${k}`) narrows up to the key before it.
+
+### Field paths
+
+Every guard below works on a field path as well as a name:
+
+```nix
+show = cfg:
+  if cfg.port != null then toString cfg.port.number
+  else "none";
+# show :: { port: null | { number: a, ... }, ... } -> string
+```
+
+### Tags
+
+Comparing a field with a string literal also narrows the record holding it, so the members of a union with another tag drop out:
+
+```nix
+shape: if shape.type == "circle" then shape.radius else shape.width
+# with shape :: { type: "circle", radius: int } | { type: "rect", width: int }
+```
+
+### Defaults (`or`)
+
+The default of `x.a or d` sees `x` without `a`. A defaulted field compared with a literal narrows where the result differs from the default: in `if m._type or "module" == "module" then … else …`, the else-branch has `m._type` present and not `"module"`.
 
 ### Type predicate guards
 
@@ -123,19 +147,28 @@ dispatch = x:
 # each branch sees x as the appropriate type
 ```
 
-Structural predicates (`isAttrs`, `isList`, `isFunction`) narrow in the then-branch only — `isAttrs x` narrows `x` to an attrset, etc. Else-branch narrowing for these is not yet supported.
+The shipped lib stubs give `lib.is*` the same predicate types, so with a typed `lib` (`Lib`) a name bound by `inherit (lib) isString` narrows too.
+
+Structural predicates (`isAttrs`, `isList`, `isFunction`) narrow both branches too: `isList x` narrows `x` to a list in the then-branch and excludes lists (`~[any]`) in the else-branch.
 
 ### Supported narrowing conditions
 
+In this list `x` is a name or a field path (`x.a.b`).
+
 - `x == null` / `null == x` / `x != null` / `null != x`
-- `x == "lit"` / `"lit" == x` (and `!=`) — narrows x to `"lit"` in the then-branch, `~"lit"` in the else-branch
+- `x == "lit"` / `"lit" == x` (and `!=`) — narrows x to `"lit"` in the then-branch, `~"lit"` in the else-branch; on a field, also narrows the record by that tag
+- `x.a or d == lit` — narrows where the result differs from `d`
 - `isNull x` / `builtins.isNull x`
 - `isString x` / `builtins.isString x` / `lib.isString x` (and similarly for all `is*` builtins)
-- `x ? field` / `builtins.hasAttr "field" x` — narrows x to have the field in then-branch, not have it in else-branch
+- `x ? field` / `x ? a.b` / `builtins.hasAttr "field" x` — narrows x to have the field in then-branch, not have it in else-branch
 - `!cond` — flips the narrowing
 - `assert cond; body` — narrows in the body
-- `cond1 && cond2` — both narrowings apply in the then-branch
-- `cond1 || cond2` — both narrowings apply in the else-branch
+- `{ ${if cond then "name" else null} = value; }` — narrows `value` like a then-branch (`if cond then null else "name"`: like an else-branch). A binding named `null` is omitted, so its value is only evaluated when `cond` holds
+- `cond1 && cond2` — both narrowings apply in the then-branch; in the else-branch one of them fails (for guards on one variable)
+- `cond1 || cond2` — both narrowings apply in the else-branch; in the then-branch one of them holds (for guards on one variable: `isInt x || isString x` gives `int | string`)
+- `cond || throw "…"` (or `abort`) — narrows like `cond`
+- `cond1 -> cond2` — in the else-branch `cond1` holds and `cond2` fails
+- `ok`, a `let` binding of a condition (`ok = x != null;`) — narrows like the condition
 - `pred x` where `pred = v: cond` is a `let` or `rec` binding in the same file — narrows as `cond` with `v` replaced by `x` (up to 3 nested predicates)
 - `pred x` where `pred` has a [predicate type](#predicate-types) `a -> a is T` — from another file, an attrset field (`lib.isCommand x`), a stub, or an annotation
 
@@ -167,6 +200,21 @@ safe = x: x == null || x + 1 > 0;
 safe = x: x != null && isString x.name;
 ```
 
+### Let-bindings used under a guard
+
+A `let` value is evaluated only where it is used. When every use of a binding is under a guard, tix checks the value under it too, so a value derived from a narrowed variable is narrowed as well:
+
+```nix
+{ shell ? null }:
+let
+  shell_ = import shell;        # checked with shell non-null
+  devShell = shell_ { };        # used only below: also checked under the guard
+in
+if shell != null then devShell else null
+```
+
+A use inside another binding's value counts that binding's guards. A binding also used outside the guard is not narrowed.
+
 ### Predicate types
 
 A function's type can say what a `true` result proves about its argument: `a -> a is T` means "returns `true` exactly when the argument is a `T`". Calling it in a condition narrows the argument, wherever the function comes from.
@@ -176,9 +224,10 @@ Tix infers a predicate type when the whole body is a test on the parameter:
 ```nix
 # tree.nix
 {
-  isCommand = v: builtins.isAttrs v && v ? _nargs;   # … -> _ is { _nargs: a, ... }
+  isCommand = v: builtins.isAttrs v && v ? _nargs;   # … -> _ is { _nargs: any, ... }
   notNull   = v: v != null;                          # a -> a is ~null
   isScalar  = v: builtins.isInt v || builtins.isString v;  # a -> a is int | string
+  hasConfig = p: p.config != null;                   # … -> _ is { config: ~null, ... }
   isShort   = v: builtins.isString v && builtins.stringLength v < 8;  # … -> bool
 }
 ```
@@ -190,7 +239,7 @@ in result: if tree.isCommand result then result._nargs else null
 # then-branch: result has field `_nargs`
 ```
 
-`isShort` is not a predicate: its second conjunct is not a test tix recognizes, so `false` would not mean "not a string". Only exact bodies are inferred — built from `is*` builtins, `x ? field`, `x == null`, calls to other predicates, and `&&`, `||`, `!`.
+`isShort` is not a predicate: its second conjunct is not a test tix recognizes, so `false` would not mean "not a string". Only exact bodies are inferred — built from `is*` builtins, `x ? field`, `x == null`, a test on a field (`x.f != null`), calls to other predicates, and `&&`, `||`, `!`.
 
 The `is*` builtins have predicate types themselves (`builtins.isString :: a -> a is string`), so a renamed one (`check = builtins.isString`) still narrows.
 
@@ -214,8 +263,17 @@ Declared predicates are trusted; the body is not checked against them. An annota
 
 What each branch gets:
 
-- **then**: the argument is narrowed to `T`. Not for a union `T` (`int | string`).
-- **else**: `T` is excluded when that is expressible — primitives (`a is string` excludes `string`), unions of them, and "has field" (`a is { f: b, ... }` excludes values with `f`). A record alias like `Command` leaves the else-branch unchanged.
+- **then**: the argument is narrowed to `T`.
+- **else**: `T` is excluded (`a is string` excludes `string`; `a is { f: any, ... }` excludes values with `f`).
+
+A parameter can take a predicate whose `T` is a type variable, which then stands for what the argument asserts (`any` for a plain `a -> bool`). `builtins.filter` and `lib.filter` use this to narrow the elements they keep:
+
+```nix
+builtins.filter :: (a -> a is t) -> [a] -> [a & t]
+
+map (d: d.rename) (lib.filter (d: d ? rename) deps)       # each d has `rename`
+lib.concatStrings (builtins.filter (s: s != null) parts)  # no null left
+```
 
 ### Conditional library functions
 
@@ -293,7 +351,11 @@ f { }          # null
 f { x = 1; }   # int, not int | null
 ```
 
-The default is checked once, where it is written, against how the body uses the field. An error there is not repeated at each call that omits the field.
+A closed record whose field is optional may lack it, so it doesn't fit where the field is required: `{ a?: int }` is not a `{ a: int }`, and `/** type: f :: { a?: int } -> int */ f = { a }: a;` is an error. An open record (`{ a?: int, ... }`) is accepted, like an open record that doesn't list `a`.
+
+Through an `@` binding, a defaulted field reads as passed: in `{ name ? "x" }@args: args.name`, `args.name` is the passed `name`, and callers must pass it (Nix throws on `args.name` otherwise). The inferred type is `{ name: a } -> a`.
+
+The default is checked once, where it is written, against how the body uses the field. An error there is not repeated at each call that omits the field. A default that never returns (`throw "…"`, `assert false; e`) marks a field callers must pass, and fits any use. A default of a [context](./configuration.md#what-contexts-do) arg (`config ? { }` in a NixOS module) is not checked: the context always passes the arg.
 
 Required fields (no default) still produce an error if omitted:
 
@@ -329,9 +391,21 @@ merged = base // override;
 | `path` | `string` | `path` |
 | `string` | `path` | `string` |
 
-Other arithmetic operators (`-`, `*`, `/`) work on `int` and `float`.
+A record with `outPath` (a derivation, a flake input) counts as a `string` on the left of `+`. Other arithmetic operators (`-`, `*`, `/`) work on `int` and `float`.
 
-When tix can see the concrete types of the operands, it resolves the overload immediately. When the types are still polymorphic (e.g. in a generic function), resolution is deferred until more information is available.
+Comparisons (`<`, `<=`, `>`, `>=`) take two numbers (`int` and `float` mix), two strings, two paths or two lists, compared elementwise.
+
+An operand that can be one of several types, such as an `if`/`else`, is checked for each: `c: (if c then 1 else 2.0) + 1` is `bool -> int | float`, and an invalid member is an error. `//` treats a union of records the same way.
+
+When the types are still polymorphic (e.g. in a generic function), resolution waits until they are known. A `+` whose operands never become known shows as `Add(a, b)`; it resolves wherever the function is used, in other files too:
+
+```nix
+add = a: b: a + b;   # add :: a -> b -> Add(a, b)
+add 1 2              # int
+add "x" "y"          # string
+```
+
+`Add(a, b)` can be written in annotations. A `+` with a number operand shows as `number`, and `-`, `*`, `/` always do.
 
 ## Let polymorphism
 
@@ -346,7 +420,16 @@ in {
 }
 ```
 
-Each use of `id` gets a fresh copy of the type, so `id` can be applied to both `int` and `string` without conflict.
+Each use of `id` gets a fresh instance of its type, so `id` can be applied to both `int` and `string` without conflict. Operators the binding leaves unresolved (`+`, `//`, `<`) resolve at each use, as they do for an imported function:
+
+```nix
+let
+  merge = a: b: a // b;
+in [ (merge { x = 1; } { y = "s"; }) (merge { z = true; } { }) ]
+# [{ x: int, y: string } | { z: bool }]
+```
+
+Hover and inlay hints show a function's own parameters at their generic type: in `let f = a: b: a + b; in f 1 2`, `a` shows as `a`, not as the `int` passed at the call.
 
 ## Recursive bindings
 
@@ -361,11 +444,11 @@ in fib 10
 
 ## Builtins
 
-Tix knows the types of ~75 Nix builtins. Some examples:
+Tix knows the types of ~70 Nix builtins, declared in [`builtins.tix`](https://github.com/JRMurr/tix/blob/main/crates/lang_check/src/builtins.tix). Every use, including through `with builtins;`, gets its own instance. Some examples:
 
 ```
 builtins.map       :: (a -> b) -> [a] -> [b]
-builtins.filter    :: (a -> bool) -> [a] -> [a]
+builtins.filter    :: (a -> a is t) -> [a] -> [a & t]
 builtins.head      :: [a] -> a
 builtins.attrNames :: (r & { ... }) -> [Keys(r)]
 builtins.length    :: [a] -> int

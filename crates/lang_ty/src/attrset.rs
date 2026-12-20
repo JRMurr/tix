@@ -4,12 +4,12 @@ use std::ops::ControlFlow;
 use derive_more::Debug;
 use smol_str::SmolStr;
 
-use crate::arc_ty::TyRef;
+use crate::field_map::FieldMap;
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 pub struct AttrSetTy<RefType> {
-    pub fields: BTreeMap<SmolStr, RefType>,
+    pub fields: FieldMap<RefType>,
 
     // TODO: this only allows for one dynamic field
     // once type level literals work we should support a map of these
@@ -130,7 +130,7 @@ impl<RefType> AttrSetTy<RefType> {
         }
     }
 
-    pub fn from_fields(fields: BTreeMap<SmolStr, RefType>) -> Self {
+    pub fn from_fields(fields: FieldMap<RefType>) -> Self {
         Self {
             fields,
             dyn_ty: None,
@@ -139,7 +139,7 @@ impl<RefType> AttrSetTy<RefType> {
         }
     }
 
-    pub fn keys(&self) -> std::collections::btree_map::Keys<'_, SmolStr, RefType> {
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &SmolStr> + ExactSizeIterator + Clone {
         self.fields.keys()
     }
 
@@ -154,6 +154,13 @@ impl<RefType> AttrSetTy<RefType> {
 
     pub fn is_optional(&self, key: &str) -> bool {
         self.optional_fields().contains(key)
+    }
+
+    /// Whether Nix coerces it to a string: it has `outPath` or `__toString`.
+    pub fn is_coercible(&self) -> bool {
+        ["outPath", "__toString"]
+            .iter()
+            .any(|field| self.fields.contains_key(*field))
     }
 
     /// The default value type of field `key` (`{ key ? d }`).
@@ -269,13 +276,13 @@ impl<RefType: Clone + Debug> AttrSetTy<RefType> {
     }
 }
 
-impl PartialOrd for AttrSetTy<TyRef> {
+impl<R: Ord> PartialOrd for AttrSetTy<R> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for AttrSetTy<TyRef> {
+impl<R: Ord> Ord for AttrSetTy<R> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.fields
             .cmp(&other.fields)
@@ -285,17 +292,32 @@ impl Ord for AttrSetTy<TyRef> {
     }
 }
 
-impl AttrSetTy<TyRef> {
+impl<R: Copy + PartialEq> AttrSetTy<R> {
     /// The default to display after field `key`'s type: none when it
     /// adds nothing (it is the field's type itself).
-    pub fn shown_default(&self, key: &SmolStr) -> Option<TyRef> {
+    pub fn shown_default(&self, key: &SmolStr) -> Option<R> {
         let default = *self.default_of(key)?;
         (self.fields.get(key) != Some(&default)).then_some(default)
     }
 
-    /// Build an AttrSetTy from pre-interned TyRef children.
-    pub fn from_internal<'a>(iter: impl IntoIterator<Item = (&'a str, TyRef)>, open: bool) -> Self {
-        let fields: BTreeMap<SmolStr, TyRef> = iter
+    /// The same record with every child replaced by `f`'s result, in
+    /// child order.
+    pub fn map<S>(&self, mut f: impl FnMut(R) -> S) -> AttrSetTy<S> {
+        AttrSetTy {
+            fields: self
+                .fields
+                .iter()
+                .map(|(k, &v)| (k.clone(), f(v)))
+                .collect(),
+            dyn_ty: self.dyn_ty.map(&mut f),
+            open: self.open,
+            extras: self.extras.map(|&d| f(d)),
+        }
+    }
+
+    /// Build an AttrSetTy from pre-interned children.
+    pub fn from_internal<'a>(iter: impl IntoIterator<Item = (&'a str, R)>, open: bool) -> Self {
+        let fields: FieldMap<R> = iter
             .into_iter()
             .map(|(name, ty)| (SmolStr::from(name), ty))
             .collect();
@@ -311,11 +333,11 @@ impl AttrSetTy<TyRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{arc_ty, TypeArena};
+    use crate::{arc_ty, TyRef, TypeArena};
 
     /// Helper: build a simple closed AttrSetTy from field name-type pairs using an arena.
     fn make_attrset(arena: &mut TypeArena, fields: &[(&str, crate::OutputTy)]) -> AttrSetTy<TyRef> {
-        let map: BTreeMap<SmolStr, TyRef> = fields
+        let map: FieldMap<TyRef> = fields
             .iter()
             .map(|(k, v)| (SmolStr::from(*k), arena.intern(v.clone())))
             .collect();
@@ -516,7 +538,7 @@ mod hegel_tests {
                 .max_size(MAX_FIELDS)
                 .unique(true),
         );
-        let mut fields = BTreeMap::new();
+        let mut fields = FieldMap::new();
         let mut optional_fields = BTreeSet::new();
         for k in keys {
             fields.insert(SmolStr::from(k), tc.draw(generators::integers::<u32>()));
@@ -596,9 +618,9 @@ mod hegel_tests {
 fn attrset_stays_small() {
     use std::mem::size_of;
     assert!(
-        size_of::<AttrSetTy<TyRef>>() <= 48,
+        size_of::<AttrSetTy<crate::TyRef>>() <= 48,
         "{}",
-        size_of::<AttrSetTy<TyRef>>()
+        size_of::<AttrSetTy<crate::TyRef>>()
     );
     assert!(
         size_of::<crate::OutputTy>() <= 48,

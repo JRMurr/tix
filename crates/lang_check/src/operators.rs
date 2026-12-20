@@ -27,6 +27,27 @@ pub struct OverloadSpec {
     pub early_ret_from_lhs: fn(&PrimitiveTy) -> Option<PrimitiveTy>,
 }
 
+/// The syntax of an exported operator.
+pub fn ast_op(kind: lang_ty::OpKind) -> Option<OverloadBinOp> {
+    match kind {
+        lang_ty::OpKind::Add => Some(OverloadBinOp::Add),
+        lang_ty::OpKind::Sub => Some(OverloadBinOp::Sub),
+        lang_ty::OpKind::Mul => Some(OverloadBinOp::Mul),
+        lang_ty::OpKind::Div => Some(OverloadBinOp::Div),
+        lang_ty::OpKind::Merge => None,
+    }
+}
+
+/// The exported kind of an operator.
+pub fn op_kind(op: OverloadBinOp) -> lang_ty::OpKind {
+    match op {
+        OverloadBinOp::Add => lang_ty::OpKind::Add,
+        OverloadBinOp::Sub => lang_ty::OpKind::Sub,
+        OverloadBinOp::Mul => lang_ty::OpKind::Mul,
+        OverloadBinOp::Div => lang_ty::OpKind::Div,
+    }
+}
+
 pub fn overload_spec(op: OverloadBinOp) -> OverloadSpec {
     match op {
         OverloadBinOp::Add => OverloadSpec {

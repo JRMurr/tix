@@ -13,23 +13,30 @@ pub use crate::arena::TyRef;
 // ==============================================================================
 //
 // During inference we use `Ty<TyId>`, whose binary `Inter`/`Union` nodes and
-// type variables live in a bounds graph. Canonicalization produces `OutputTy`:
-// n-ary `Union`/`Intersection`, `Top`/`Bottom`, and imports as `Extern`.
+// type variables live in a bounds graph. Canonicalization produces scheme
+// nodes (`SNode`), which may point into other files' schemes; `OutputTy` is
+// the display form rendered from them, imports inlined.
 //
 // TyRef is now `la_arena::Idx<OutputTy>` — a 4-byte Copy index into a TypeArena.
 // All TyRef children are meaningless without their owning arena.
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Variants are declared in display sort order: derived `Ord` sorts union
+/// members by it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum OutputTy {
-    #[debug("TyVar({_0:?})")]
-    TyVar(u32),
+    /// The uninhabited (bottom) type. Displayed as `never`.
+    #[debug("Bottom")]
+    Bottom,
+
+    /// The universal (top) type. Displayed as `any`.
+    #[debug("Top")]
+    Top,
 
     #[debug("{_0:?}")]
     Primitive(PrimitiveTy),
 
-    /// Literal string type `"a"`. Displayed quoted, with `"` and `\\` escaped.
-    #[debug("StrLit({_0:?})")]
-    StrLit(smol_str::SmolStr),
+    #[debug("TyVar({_0:?})")]
+    TyVar(u32),
 
     #[debug("List({_0:?})")]
     List(TyRef),
@@ -62,19 +69,6 @@ pub enum OutputTy {
     #[debug("Pred({_0:?})")]
     Pred(TyRef),
 
-    /// The uninhabited (bottom) type. Displayed as `never`.
-    #[debug("Bottom")]
-    Bottom,
-
-    /// The universal (top) type. Displayed as `any`.
-    #[debug("Top")]
-    Top,
-
-    /// A type that lives in an external arena (zero-copy import from another file).
-    /// Treated as a leaf: no TyRef children in the owning arena.
-    #[debug("Extern({_0:?})")]
-    Extern(crate::arena::OwnedTy),
-
     /// Mapped type `Map(src, k -> a -> T)` whose `src` is not a record.
     /// Type variables only in `mapper` are its own (fresh per field).
     #[debug("Map({src:?}, {mapper:?}, {mods:?})")]
@@ -84,91 +78,22 @@ pub enum OutputTy {
         mods: crate::MapMods,
     },
 
+    /// Literal string type `"a"`. Displayed quoted, with `"` and `\\` escaped.
+    #[debug("StrLit({_0:?})")]
+    StrLit(smol_str::SmolStr),
+
     /// Key operator whose arguments are not concrete.
     #[debug("{_0:?}")]
     KeyOp(crate::KeyOp<TyRef>),
-}
 
-impl PartialOrd for OutputTy {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
+    /// Arithmetic whose operands are not known: `Add(a, b)`.
+    #[debug("{_0:?}")]
+    Op(crate::OpTy<TyRef>),
 
-impl Ord for OutputTy {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-
-        /// Discriminant index for ordering OutputTy variants.
-        fn disc(ty: &OutputTy) -> u8 {
-            match ty {
-                OutputTy::Bottom => 0,
-                OutputTy::Top => 1,
-                OutputTy::Primitive(_) => 2,
-                OutputTy::TyVar(_) => 3,
-                OutputTy::List(_) => 4,
-                OutputTy::Lambda { .. } => 5,
-                OutputTy::AttrSet(_) => 6,
-                OutputTy::Union(_) => 7,
-                OutputTy::Intersection(_) => 8,
-                OutputTy::Named(..) => 9,
-                OutputTy::Neg(_) => 10,
-                OutputTy::Extern(_) => 11,
-                OutputTy::Pred(_) => 12,
-                OutputTy::Map { .. } => 13,
-                OutputTy::StrLit(_) => 14,
-                OutputTy::KeyOp(_) => 15,
-            }
-        }
-
-        let d = disc(self).cmp(&disc(other));
-        if d != Ordering::Equal {
-            return d;
-        }
-
-        match (self, other) {
-            (OutputTy::Bottom, OutputTy::Bottom) | (OutputTy::Top, OutputTy::Top) => {
-                Ordering::Equal
-            }
-            (OutputTy::Primitive(a), OutputTy::Primitive(b)) => a.cmp(b),
-            (OutputTy::StrLit(a), OutputTy::StrLit(b)) => a.cmp(b),
-            (OutputTy::TyVar(a), OutputTy::TyVar(b)) => a.cmp(b),
-            (OutputTy::List(a), OutputTy::List(b)) => a.cmp(b),
-            (
-                OutputTy::Lambda {
-                    param: pa,
-                    body: ba,
-                },
-                OutputTy::Lambda {
-                    param: pb,
-                    body: bb,
-                },
-            ) => pa.cmp(pb).then_with(|| ba.cmp(bb)),
-            (OutputTy::AttrSet(a), OutputTy::AttrSet(b)) => a.cmp(b),
-            (OutputTy::Union(a), OutputTy::Union(b))
-            | (OutputTy::Intersection(a), OutputTy::Intersection(b)) => a.cmp(b),
-            (OutputTy::Named(na, ta), OutputTy::Named(nb, tb)) => {
-                na.cmp(nb).then_with(|| ta.cmp(tb))
-            }
-            (OutputTy::Neg(a), OutputTy::Neg(b)) => a.cmp(b),
-            (OutputTy::Pred(a), OutputTy::Pred(b)) => a.cmp(b),
-            (
-                OutputTy::Map {
-                    src: sa,
-                    mapper: ma,
-                    mods: da,
-                },
-                OutputTy::Map {
-                    src: sb,
-                    mapper: mb,
-                    mods: db,
-                },
-            ) => sa.cmp(sb).then_with(|| ma.cmp(mb)).then_with(|| da.cmp(db)),
-            (OutputTy::Extern(a), OutputTy::Extern(b)) => a.cmp(b),
-            (OutputTy::KeyOp(a), OutputTy::KeyOp(b)) => a.cmp(b),
-            _ => unreachable!(),
-        }
-    }
+    /// Back-edge of a recursive alias: the nearest enclosing `Named` of
+    /// this name. Displayed as the name.
+    #[debug("Rec({_0:?})")]
+    Rec(smol_str::SmolStr),
 }
 
 pub type Substitutions = FxHashMap<u32, u32>;
@@ -191,6 +116,31 @@ pub(crate) fn tyvar_name(idx: u32) -> String {
         letter.to_string()
     } else {
         format!("{letter}{suffix}")
+    }
+}
+
+/// Whether a field name must be quoted in type syntax: it doesn't match the
+/// grammar's `identifier` rule, or is `_` (the dynamic field).
+pub fn needs_quoting(name: &str) -> bool {
+    if name.is_empty() || name == "_" {
+        return true;
+    }
+    let first = name.as_bytes()[0];
+    let valid_first = first.is_ascii_alphabetic() || first == b'_' || first.is_ascii_digit();
+    if !valid_first {
+        return true;
+    }
+    name.bytes()
+        .skip(1)
+        .any(|b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'\'' && b != b'-')
+}
+
+/// A field name as written in type syntax, quoted when it isn't an identifier.
+pub fn field_name(name: &str) -> String {
+    if needs_quoting(name) {
+        format!("\"{name}\"")
+    } else {
+        name.to_string()
     }
 }
 
@@ -308,50 +258,21 @@ impl DisplayConfig {
             max_chars: 500,
         }
     }
-
-    pub(crate) fn is_unlimited(&self) -> bool {
-        self.max_fields == 0 && self.max_members == 0 && self.max_depth == 0 && self.max_chars == 0
-    }
 }
 
 // ==============================================================================
-// Child traversal helpers on OutputTy
+// Child traversal
 // ==============================================================================
-//
-// These iterate over the direct TyRef children stored in the enum variants.
-// They do NOT need the arena — children are TyRef (Idx) values embedded in
-// the variant. Only RESOLVING a TyRef to its OutputTy requires the arena.
 
-impl OutputTy {
-    /// Apply `f` to every direct child TyRef, producing a new OutputTy with the
-    /// same variant structure.
-    pub(crate) fn map_children(&self, f: &mut impl FnMut(TyRef) -> TyRef) -> OutputTy {
-        let mut out = self.clone();
-        out.for_each_child_mut(&mut |child| *child = f(*child));
-        out
-    }
-
-    /// Visit every direct child TyRef for read-only inspection.
-    pub fn for_each_child(&self, f: &mut impl FnMut(TyRef)) {
-        let _ = self.try_for_each_child(&mut |child| {
-            f(child);
-            ControlFlow::Continue(())
-        });
-    }
-
-    /// Visit every direct child TyRef, stopping at the first `Break`. Order:
-    /// param before body; fields, dyn field, then defaults; members in order.
-    pub(crate) fn try_for_each_child(
-        &self,
-        f: &mut impl FnMut(TyRef) -> ControlFlow<()>,
-    ) -> ControlFlow<()> {
+impl crate::arena::TyNode for OutputTy {
+    fn try_for_each_child(&self, f: &mut impl FnMut(TyRef) -> ControlFlow<()>) -> ControlFlow<()> {
         match self {
             OutputTy::TyVar(_)
             | OutputTy::Primitive(_)
             | OutputTy::StrLit(_)
+            | OutputTy::Rec(_)
             | OutputTy::Bottom
-            | OutputTy::Top
-            | OutputTy::Extern(_) => ControlFlow::Continue(()),
+            | OutputTy::Top => ControlFlow::Continue(()),
             OutputTy::List(inner)
             | OutputTy::Named(_, inner)
             | OutputTy::Neg(inner)
@@ -368,18 +289,18 @@ impl OutputTy {
                 members.iter().try_for_each(|&m| f(m))
             }
             OutputTy::KeyOp(op) => op.args().try_for_each(|&arg| f(arg)),
+            OutputTy::Op(op) => op.args.iter().try_for_each(|&arg| f(arg)),
         }
     }
 
-    /// `try_for_each_child`, mutably.
     fn for_each_child_mut(&mut self, f: &mut impl FnMut(&mut TyRef)) {
         match self {
             OutputTy::TyVar(_)
             | OutputTy::Primitive(_)
             | OutputTy::StrLit(_)
+            | OutputTy::Rec(_)
             | OutputTy::Bottom
-            | OutputTy::Top
-            | OutputTy::Extern(_) => {}
+            | OutputTy::Top => {}
             OutputTy::List(inner)
             | OutputTy::Named(_, inner)
             | OutputTy::Neg(inner)
@@ -396,6 +317,25 @@ impl OutputTy {
                 members.iter_mut().for_each(f)
             }
             OutputTy::KeyOp(op) => op.args_mut().for_each(f),
+            OutputTy::Op(op) => op.args.iter_mut().for_each(f),
+        }
+    }
+
+    fn var(&self) -> Option<u32> {
+        match self {
+            OutputTy::TyVar(var) => Some(*var),
+            _ => None,
+        }
+    }
+
+    fn of_var(var: u32) -> Self {
+        OutputTy::TyVar(var)
+    }
+
+    fn named_inner(&self) -> Option<TyRef> {
+        match self {
+            OutputTy::Named(_, inner) => Some(*inner),
+            _ => None,
         }
     }
 }

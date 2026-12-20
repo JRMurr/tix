@@ -294,7 +294,7 @@ mod tests {
     }
 
     /// Context arg types are frozen: bindings typed from them have an
-    /// `Extern` root. Hints must normalize them like hover does.
+    /// `Import` root. Hints must normalize them like hover does.
     #[test]
     fn context_arg_binding_matches_hover() {
         use crate::test_util::ContextTestSetup;
@@ -329,10 +329,39 @@ mod tests {
         }
     }
 
-    /// Bindings typed from one frozen context type share an `Extern` root:
+    /// An imported function partly applied: hints name the import's vars
+    /// apart from the binding's own, as hover does.
+    #[test]
+    fn import_hint_names_vars_apart() {
+        use crate::test_util::{TempProject, TestDb};
+
+        let helpers = "{ pair = x: y: { inherit x y; }; }";
+        let src =
+            "let h = import ./helpers.nix; k = v: h.pair v; m = h.pair 1; in { inherit k m; }";
+        let project = TempProject::new(&[("helpers.nix", helpers), ("main.nix", src)]);
+        let mut db = TestDb::new(lang_check::aliases::TypeAliasRegistry::default());
+        let path = project.path("main.nix");
+        db.update_file(path.clone(), src.to_string());
+        let analysis = db.snapshot(&path);
+        let root = rnix::Root::parse(src).tree();
+
+        let full_range = Range::new(Position::new(0, 0), Position::new(u32::MAX, 0));
+        let labels = hint_labels(&inlay_hints(&analysis, full_range, &root));
+        assert_eq!(
+            labels,
+            [
+                " :: { pair: a -> ... -> ... }",
+                " :: a",
+                " :: a -> b -> { ... 2 fields ... }",
+                " :: a -> { x: int, y: a }",
+            ]
+        );
+    }
+
+    /// Bindings typed from one frozen context type share an `Import` root:
     /// a request normalizes it once, not once per binding.
     #[test]
-    fn shared_extern_root_normalized_once() {
+    fn shared_import_root_normalized_once() {
         use crate::test_util::ContextTestSetup;
         use crate::ty_nav::display_binding;
 

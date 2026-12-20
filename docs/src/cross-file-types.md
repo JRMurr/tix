@@ -194,6 +194,8 @@ Import a type declaration from another file's doc comments:
 args: args.name
 ```
 
+The path is relative to the annotated file (`../types.nix` works); a directory means its `default.nix`. `tix check`, `tix inspect` and the LSP all resolve it.
+
 A [parameterized](./annotations.md#parameterized-aliases) declaration takes its arguments after the name: `import("./lib.nix").Box(int)`. Unlike a local application it displays expanded.
 
 If the type declaration is a simple type (e.g. `{ name: string }`), this only reads the target file's doc comments — no inference required.

@@ -12,12 +12,28 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use comment_parser::{ParsedTy, ParsedTyRef, SourceLocation, TixDeclFile, TixDeclaration};
-use lang_ty::{AttrSetTy, OwnedTy, TypeArena};
+use lang_ty::{AttrSetTy, LitOrigin, SArena};
 use smol_str::SmolStr;
 
 const BUILTIN_STUBS: &str = include_str!("../../../stubs/lib.tix");
 const NIXOS_CONTEXT_STUBS: &str = include_str!("../../../stubs/contexts/nixos.tix");
 const HM_CONTEXT_STUBS: &str = include_str!("../../../stubs/contexts/home-manager.tix");
+/// The stubs above parsed by `build.rs`: decoding the NixOS one takes tens of
+/// milliseconds, parsing it hundreds.
+const BUILTIN_STUBS_TIXB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lib.tixb"));
+const NIXOS_CONTEXT_TIXB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nixos.tixb"));
+const HM_CONTEXT_TIXB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/home-manager.tixb"));
+
+/// A compiled-in stub, through its build-time encoding.
+fn parse_compiled_in(
+    source: &str,
+    tixb: &[u8],
+) -> Result<comment_parser::TixDeclFile, comment_parser::TixError> {
+    match comment_parser::compiled::decode(tixb, source) {
+        Some(file) => Ok(file),
+        None => comment_parser::parse_tix_file(source),
+    }
+}
 
 // =============================================================================
 // DocIndex — documentation storage for .tix declarations and fields
@@ -118,6 +134,9 @@ pub const SOURCE_ROOTS_FILE: &str = "source-roots.txt";
 // TypeAliasRegistry
 // =============================================================================
 
+/// One context type's canonical form, built by the first file needing it.
+type FrozenContext = Arc<std::sync::OnceLock<lang_ty::SchemeRef>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct TypeAliasRegistry {
     /// Type alias name -> body (e.g. `Derivation` -> `{ name: string, ... }`).
@@ -151,7 +170,7 @@ pub struct TypeAliasRegistry {
     cached_context_args: HashMap<SmolStr, Arc<HashMap<SmolStr, ParsedTy>>>,
 
     /// Context arg types canonicalized for freezing; see `frozen_context`.
-    frozen_contexts: Arc<Mutex<HashMap<ParsedTy, OwnedTy>>>,
+    frozen_contexts: Arc<Mutex<HashMap<ParsedTy, FrozenContext>>>,
 
     /// Source locations for declarations (type aliases, modules, vals) loaded
     /// from disk-based `.tix` files. Multiple locations per name when it
@@ -193,7 +212,7 @@ impl TypeAliasRegistry {
     /// Create a registry pre-loaded with the shipped nixpkgs stubs.
     pub fn with_builtins() -> Self {
         let mut registry = Self::new();
-        match comment_parser::parse_tix_file(BUILTIN_STUBS) {
+        match parse_compiled_in(BUILTIN_STUBS, BUILTIN_STUBS_TIXB) {
             Ok(file) => registry.load_tix_file(&file),
             Err(e) => log::warn!("Failed to parse builtin stubs: {e}"),
         }
@@ -598,25 +617,30 @@ impl TypeAliasRegistry {
     /// The canonical form of context arg type `ty`, from `build` on the
     /// first request. Cleared when aliases change, since `ty` may name them.
     /// Types reaching an inline alias are built per call.
-    pub fn frozen_context(&self, ty: &ParsedTy, build: impl FnOnce() -> OwnedTy) -> OwnedTy {
+    pub fn frozen_context(
+        &self,
+        ty: &ParsedTy,
+        build: impl FnOnce() -> lang_ty::SchemeRef,
+    ) -> lang_ty::SchemeRef {
         if !self.local_aliases.is_empty() && !self.is_file_independent(ty) {
             return build();
         }
 
         let cached = self.frozen_contexts.lock().unwrap().get(ty).cloned();
-        if let Some(owned) = cached {
-            return owned;
-        }
+        let cell = match cached {
+            Some(cell) => cell,
+            None if !self.is_file_independent(ty) => return build(),
+            None => Arc::clone(
+                self.frozen_contexts
+                    .lock()
+                    .unwrap()
+                    .entry(ty.clone())
+                    .or_default(),
+            ),
+        };
 
-        // Built unlocked: a concurrent miss builds an equal copy.
-        let owned = build();
-        if self.is_file_independent(ty) {
-            self.frozen_contexts
-                .lock()
-                .unwrap()
-                .insert(ty.clone(), owned.clone());
-        }
-        owned
+        // Built outside the map's lock; concurrent misses wait for one build.
+        cell.get_or_init(build).clone()
     }
 
     /// Whether `ty` means the same in every file: through its aliases it
@@ -666,6 +690,7 @@ impl TypeAliasRegistry {
             ParsedTy::Union(members) | ParsedTy::Intersection(members) => all(&mut members.iter()),
             ParsedTy::App { head, args } => all(&mut std::iter::once(head).chain(args)),
             ParsedTy::KeyOp(op) => all(&mut op.args().chain(op.key_set())),
+            ParsedTy::Op(op) => all(&mut op.args.iter()),
         }
     }
 
@@ -679,9 +704,14 @@ impl TypeAliasRegistry {
     /// Note: `"callpackage"` (and other module-derived contexts) are handled
     /// by `load_context_by_name` via alias lookup, not by this function.
     pub fn builtin_context_source(name: &str) -> Option<&'static str> {
+        Self::builtin_context(name).map(|(source, _)| source)
+    }
+
+    /// A compiled-in context stub and its build-time encoding.
+    fn builtin_context(name: &str) -> Option<(&'static str, &'static [u8])> {
         match name {
-            "nixos" => Some(NIXOS_CONTEXT_STUBS),
-            "home-manager" => Some(HM_CONTEXT_STUBS),
+            "nixos" => Some((NIXOS_CONTEXT_STUBS, NIXOS_CONTEXT_TIXB)),
+            "home-manager" => Some((HM_CONTEXT_STUBS, HM_CONTEXT_TIXB)),
             _ => None,
         }
     }
@@ -796,8 +826,10 @@ impl TypeAliasRegistry {
         }
 
         // Fall back to compiled-in stubs.
-        if let Some(source) = Self::builtin_context_source(name) {
-            let result = self.load_context_stubs(source);
+        if let Some((source, tixb)) = Self::builtin_context(name) {
+            let result = parse_compiled_in(source, tixb)
+                .map(|file| self.load_context_decls(&file))
+                .map_err(Into::into);
             return Some(match result {
                 Ok(args) => {
                     self.preload_module_stubs_for_context_args(&args);
@@ -1080,13 +1112,13 @@ pub fn applied_alias_name(
 
 /// `Name(arg, ...)` with each argument shown as an output type.
 fn render_app(name: &str, args: &[ParsedTyRef], registry: &TypeAliasRegistry) -> String {
-    let mut arena = TypeArena::default();
+    let mut arena = SArena::default();
     let args: Vec<String> = args
         .iter()
         .map(|arg| {
-            let ty = parsed_ty_to_output_ty(&arg.0, registry, &mut arena, 0);
+            let ty = parsed_ty_to_snode(&arg.0, registry, &mut arena, 0);
             let ty = arena.intern(ty);
-            arena.display(ty).to_string()
+            lang_ty::render(&arena, ty).to_string()
         })
         .collect();
     format!("{name}({})", args.join(", "))
@@ -1124,7 +1156,7 @@ fn module_to_attrset(declarations: &[TixDeclaration]) -> ParsedTy {
 }
 
 fn module_to_attrset_inner(declarations: &[TixDeclaration], counter: &mut usize) -> ParsedTy {
-    let mut fields = std::collections::BTreeMap::new();
+    let mut fields = lang_ty::FieldMap::new();
 
     for decl in declarations {
         match decl {
@@ -1259,6 +1291,11 @@ fn collect_references_inner(ty: &ParsedTy, depth: usize, refs: &mut Vec<(SmolStr
             collect_references_inner(&src.0, depth, refs);
             collect_references_inner(&mapper.0, depth, refs);
         }
+        ParsedTy::Op(op) => {
+            for arg in &op.args {
+                collect_references_inner(&arg.0, depth, refs);
+            }
+        }
         ParsedTy::Abs { body, .. } => collect_references_inner(&body.0, depth, refs),
         ParsedTy::App { head, args } => {
             collect_references_inner(&head.0, depth, refs);
@@ -1275,31 +1312,30 @@ fn collect_references_inner(ty: &ParsedTy, depth: usize, refs: &mut Vec<(SmolStr
 }
 
 // ==============================================================================
-// ParsedTy → OutputTy conversion
+// ParsedTy → SNode conversion
 // ==============================================================================
 
-/// Convert a `ParsedTy` to `OutputTy`, resolving type alias references through
+/// Convert a `ParsedTy` to `SNode`, resolving type alias references through
 /// a `TypeAliasRegistry`. Shared by CLI and LSP code paths.
 ///
-/// `arena` is used to intern child `TyRef` nodes. All `TyRef` values in the
-/// returned `OutputTy` are valid indices into the same arena.
+/// `arena` is used to intern child `SRef` nodes. All `SRef` values in the
+/// returned `SNode` are valid indices into the same arena.
 ///
-/// A recursive alias is unfolded once: `OutputTy` has no back-reference
-/// form, so re-entering an alias yields `Named(name, <var>)`, which
+/// A recursive alias is unfolded once: re-entering an alias yields `Named(name, <var>)`, which
 /// displays as the alias name. `depth` is a safety net against deep
 /// alias chains. Each generic name gets one var per scope (the type, or an
 /// alias body); unresolved references become fresh vars.
-pub fn parsed_ty_to_output_ty(
+pub fn parsed_ty_to_snode(
     ty: &ParsedTy,
     registry: &TypeAliasRegistry,
-    arena: &mut TypeArena,
+    arena: &mut SArena,
     depth: usize,
-) -> lang_ty::OutputTy {
+) -> lang_ty::SNode {
     let mut st = LowerState::default();
-    parsed_ty_to_output_ty_inner(ty, registry, arena, depth, &mut st)
+    parsed_ty_to_snode_inner(ty, registry, arena, depth, &mut st)
 }
 
-/// Threaded through one `parsed_ty_to_output_ty` call.
+/// Threaded through one `parsed_ty_to_snode` call.
 #[derive(Default)]
 struct LowerState {
     /// Aliases being unfolded, to stop at back-references.
@@ -1310,32 +1346,32 @@ struct LowerState {
 }
 
 impl LowerState {
-    fn fresh(&mut self) -> lang_ty::OutputTy {
+    fn fresh(&mut self) -> lang_ty::SNode {
         let id = self.next_var;
         self.next_var += 1;
-        lang_ty::OutputTy::TyVar(id)
+        lang_ty::SNode::TyVar(id)
     }
 
-    fn generic(&mut self, name: &SmolStr) -> lang_ty::OutputTy {
+    fn generic(&mut self, name: &SmolStr) -> lang_ty::SNode {
         if let Some(&id) = self.generics.get(name) {
-            return lang_ty::OutputTy::TyVar(id);
+            return lang_ty::SNode::TyVar(id);
         }
         let id = self.next_var;
         self.next_var += 1;
         self.generics.insert(name.clone(), id);
-        lang_ty::OutputTy::TyVar(id)
+        lang_ty::SNode::TyVar(id)
     }
 }
 
-fn parsed_ty_to_output_ty_inner(
+fn parsed_ty_to_snode_inner(
     ty: &ParsedTy,
     registry: &TypeAliasRegistry,
-    arena: &mut TypeArena,
+    arena: &mut SArena,
     depth: usize,
     st: &mut LowerState,
-) -> lang_ty::OutputTy {
+) -> lang_ty::SNode {
     use comment_parser::TypeVarValue;
-    use lang_ty::OutputTy;
+    use lang_ty::SNode;
 
     if depth > 20 {
         return st.fresh();
@@ -1343,20 +1379,20 @@ fn parsed_ty_to_output_ty_inner(
 
     macro_rules! recurse {
         ($ty:expr) => {
-            parsed_ty_to_output_ty_inner($ty, registry, arena, depth + 1, st)
+            parsed_ty_to_snode_inner($ty, registry, arena, depth + 1, st)
         };
     }
 
     match ty {
-        ParsedTy::Primitive(p) => OutputTy::Primitive(*p),
-        ParsedTy::StrLit(text) => OutputTy::StrLit(text.clone()),
+        ParsedTy::Primitive(p) => SNode::Primitive(*p),
+        ParsedTy::StrLit(text) => SNode::StrLit(text.clone(), LitOrigin::Declared),
         ParsedTy::TyVar(TypeVarValue::Reference(name)) => {
             if st.in_progress.contains(name) {
                 let hole = {
                     let hole = st.fresh();
                     arena.intern(hole)
                 };
-                return OutputTy::Named(name.clone(), hole);
+                return SNode::Named(name.clone(), hole);
             }
             let Some(alias_body) = registry.get(name) else {
                 return st.fresh();
@@ -1374,17 +1410,17 @@ fn parsed_ty_to_output_ty_inner(
             st.in_progress.pop();
 
             let inner_ref = arena.intern(inner);
-            OutputTy::Named(name.clone(), inner_ref)
+            SNode::Named(name.clone(), inner_ref)
         }
         ParsedTy::TyVar(TypeVarValue::Generic(name)) => st.generic(name),
         ParsedTy::List(inner) => {
             let inner_ty = recurse!(&inner.0);
-            OutputTy::List(arena.intern(inner_ty))
+            SNode::List(arena.intern(inner_ty))
         }
         ParsedTy::Lambda { param, body } => {
             let param_ty = recurse!(&param.0);
             let body_ty = recurse!(&body.0);
-            OutputTy::Lambda {
+            SNode::Lambda {
                 param: arena.intern(param_ty),
                 body: arena.intern(body_ty),
             }
@@ -1403,14 +1439,14 @@ fn parsed_ty_to_output_ty_inner(
                 arena.intern(d_ty)
             });
             // Annotations can't spell defaults.
-            OutputTy::AttrSet(AttrSetTy {
+            SNode::AttrSet(AttrSetTy {
                 fields,
                 dyn_ty,
                 open: attr.open,
                 extras: lang_ty::Extras::new(attr.optional_fields().clone(), Default::default()),
             })
         }
-        ParsedTy::Union(members) => OutputTy::Union(
+        ParsedTy::Union(members) => SNode::Union(
             members
                 .iter()
                 .map(|m| {
@@ -1419,7 +1455,7 @@ fn parsed_ty_to_output_ty_inner(
                 })
                 .collect(),
         ),
-        ParsedTy::Intersection(members) => OutputTy::Intersection(
+        ParsedTy::Intersection(members) => SNode::Intersection(
             members
                 .iter()
                 .map(|m| {
@@ -1430,16 +1466,16 @@ fn parsed_ty_to_output_ty_inner(
         ),
         ParsedTy::Pred(asserted) => {
             let asserted = recurse!(&asserted.0);
-            OutputTy::Pred(arena.intern(asserted))
+            SNode::Pred(arena.intern(asserted))
         }
         ParsedTy::Neg(inner) => {
             let inner = recurse!(&inner.0);
-            OutputTy::Neg(arena.intern(inner))
+            SNode::Neg(arena.intern(inner))
         }
         ParsedTy::Map { src, mapper, mods } => {
             let src = recurse!(&src.0);
             let mapper = recurse!(&mapper.0);
-            OutputTy::Map {
+            SNode::Map {
                 src: arena.intern(src),
                 mapper: arena.intern(mapper),
                 mods: *mods,
@@ -1458,7 +1494,7 @@ fn parsed_ty_to_output_ty_inner(
             // non-regular recursion (no finite unfolding) stops.
             if st.in_progress.contains(name) {
                 return match display {
-                    Some(display) => OutputTy::Named(display, {
+                    Some(display) => SNode::Named(display, {
                         let hole = st.fresh();
                         arena.intern(hole)
                     }),
@@ -1471,7 +1507,7 @@ fn parsed_ty_to_output_ty_inner(
             st.in_progress.pop();
 
             match display {
-                Some(display) => OutputTy::Named(display, arena.intern(inner)),
+                Some(display) => SNode::Named(display, arena.intern(inner)),
                 None => inner,
             }
         }
@@ -1482,14 +1518,18 @@ fn parsed_ty_to_output_ty_inner(
             let Some(op) = crate::key_ops::parsed_key_sets(op, &lookup) else {
                 return st.fresh();
             };
-            OutputTy::KeyOp(op.map(|arg| {
+            SNode::KeyOp(op.map(|arg| {
                 let arg = recurse!(&arg.0);
                 arena.intern(arg)
             }))
         }
-        ParsedTy::Top => OutputTy::Top,
-        ParsedTy::Bottom => OutputTy::Bottom,
-        // Type-level operators are not resolvable at the ParsedTy→OutputTy level
+        ParsedTy::Op(op) => SNode::Op(op.map(|arg| {
+            let arg = recurse!(&arg.0);
+            arena.intern(arg)
+        })),
+        ParsedTy::Top => SNode::Top,
+        ParsedTy::Bottom => SNode::Bottom,
+        // Type-level operators are not resolvable at the ParsedTy→SNode level
         // (they require inference context). Degrade to a fresh type variable.
         ParsedTy::TypeOf(_)
         | ParsedTy::TypeOfImport(_)
@@ -1502,6 +1542,56 @@ fn parsed_ty_to_output_ty_inner(
 
 #[cfg(test)]
 mod tests {
+    // -- compiled-in stubs ----------------------------------------------------
+
+    /// Each compiled-in stub decodes from its build-time encoding; a key
+    /// mismatch would fall back to parsing, hundreds of ms per run.
+    #[test]
+    fn compiled_in_stubs_decode() {
+        let stubs = [
+            (BUILTIN_STUBS, BUILTIN_STUBS_TIXB),
+            (NIXOS_CONTEXT_STUBS, NIXOS_CONTEXT_TIXB),
+            (HM_CONTEXT_STUBS, HM_CONTEXT_TIXB),
+        ];
+        for (source, tixb) in stubs {
+            assert!(comment_parser::compiled::decode(tixb, source).is_some());
+        }
+    }
+
+    // -- frozen context cache -------------------------------------------------
+
+    /// Files checked in parallel share one build of a context type: building
+    /// a big one (the NixOS `config`) per thread multiplied `tix check`'s CPU.
+    #[test]
+    fn frozen_context_built_once_across_threads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = 8;
+        let reg = TypeAliasRegistry::default();
+        let ty = ParsedTy::Primitive(lang_ty::PrimitiveTy::Int);
+        let builds = AtomicUsize::new(0);
+        let barrier = Barrier::new(THREADS);
+
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    barrier.wait();
+                    reg.frozen_context(&ty, || {
+                        builds.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        let mut arena = lang_ty::scheme::SArena::new();
+                        let root = arena
+                            .intern(lang_ty::scheme::SNode::Primitive(lang_ty::PrimitiveTy::Int));
+                        lang_ty::Owned::new(Arc::new(arena), root).into()
+                    });
+                });
+            }
+        });
+
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+    }
+
     // -- source-roots.txt loading ---------------------------------------------
 
     /// A pre-baked stubs dir (TIX_BUILTIN_STUBS) must carry its own
@@ -1532,7 +1622,7 @@ mod tests {
 
     use super::*;
     use comment_parser::{parse_tix_file, TypeVarValue};
-    use lang_ty::OutputTy;
+    use lang_ty::SNode;
 
     #[test]
     fn load_type_alias() {
@@ -1643,13 +1733,13 @@ mod tests {
 
     /// Each generic name gets its own var; repeats share it.
     #[test]
-    fn parsed_ty_to_output_ty_distinct_generics() {
+    fn parsed_ty_to_snode_distinct_generics() {
         let file = parse_tix_file("val f :: a -> b -> a;").expect("parse error");
         let mut registry = TypeAliasRegistry::new();
         registry.load_tix_file(&file);
-        let mut arena = TypeArena::new();
+        let mut arena = SArena::new();
 
-        let out = parsed_ty_to_output_ty(&registry.global_vals()["f"], &registry, &mut arena, 0);
+        let out = parsed_ty_to_snode(&registry.global_vals()["f"], &registry, &mut arena, 0);
         let root = arena.intern(out);
         assert_eq!(format!("{}", arena.display(root)), "a -> b -> a");
     }
@@ -1657,36 +1747,36 @@ mod tests {
     /// Re-entering a recursive alias stops at the first back-reference,
     /// emitting `Named("A", <hole>)` instead of unfolding 20 levels deep.
     #[test]
-    fn parsed_ty_to_output_ty_recursive_alias_terminates() {
+    fn parsed_ty_to_snode_recursive_alias_terminates() {
         let file = parse_tix_file("type A = [ A | int ];").expect("parse error");
         let mut registry = TypeAliasRegistry::new();
         registry.load_tix_file(&file);
-        let mut arena = TypeArena::new();
+        let mut arena = SArena::new();
 
         let reference = ParsedTy::TyVar(TypeVarValue::Reference("A".into()));
-        let out = parsed_ty_to_output_ty(&reference, &registry, &mut arena, 0);
+        let out = parsed_ty_to_snode(&reference, &registry, &mut arena, 0);
 
         // Named(A, [ A | int ]) where the inner A is Named("A", TyVar) — one
         // level of unfolding only.
-        let OutputTy::Named(_, body) = out else {
+        let SNode::Named(_, body) = out else {
             panic!("expected Named, got {out:?}");
         };
-        let OutputTy::List(elem) = &arena[body] else {
+        let SNode::List(elem) = &arena[body] else {
             panic!("expected List, got {:?}", arena[body]);
         };
         let elem = *elem;
-        let OutputTy::Union(members) = &arena[elem] else {
+        let SNode::Union(members) = &arena[elem] else {
             panic!("expected Union, got {:?}", arena[elem]);
         };
         let named = members
             .iter()
             .find_map(|m| match &arena[*m] {
-                OutputTy::Named(name, inner) if name == "A" => Some(*inner),
+                SNode::Named(name, inner) if name == "A" => Some(*inner),
                 _ => None,
             })
             .expect("union should contain Named(A)");
         assert!(
-            matches!(arena[named], OutputTy::TyVar(_)),
+            matches!(arena[named], SNode::TyVar(_)),
             "back-reference should be a hole, got {:?}",
             arena[named]
         );
@@ -2601,7 +2691,7 @@ mod hegel_tests {
     use comment_parser::{parse_tix_file, TixDeclaration};
     use lang_ty::hegel_gen::raw_tys;
     use lang_ty::raw_ty::{intern_raw, RawTy};
-    use lang_ty::{OutputTy, TypeArena};
+    use lang_ty::{OutputTy, TyRef, TypeArena};
 
     const DEPTH: u32 = 4;
 
@@ -2610,6 +2700,19 @@ mod hegel_tests {
     /// (no keyword), and no type variables (var ids are not preserved).
     fn printable(raw: &RawTy) -> bool {
         !raw.contains_neg() && !raw.contains_named() && raw.free_type_vars().is_empty()
+    }
+
+    /// `parsed` lowered, rendered into `arena`.
+    fn lower_display(
+        parsed: &ParsedTy,
+        registry: &TypeAliasRegistry,
+        arena: &mut TypeArena,
+    ) -> TyRef {
+        let mut nodes = SArena::new();
+        let node = parsed_ty_to_snode(parsed, registry, &mut nodes, 0);
+        let node = nodes.intern(node);
+        let shown = lang_ty::render(&nodes, node);
+        lang_ty::import_from_arena(arena, &shown.arena, shown.root, &mut Default::default())
     }
 
     fn parse_val(src: &str) -> Option<ParsedTy> {
@@ -2671,7 +2774,7 @@ mod hegel_tests {
         assert_eq!(valid, matches!(self_ref, SelfRef::Guarded), "src: {src}");
 
         let reference = ParsedTy::TyVar(comment_parser::TypeVarValue::Reference("Rec".into()));
-        let _ = parsed_ty_to_output_ty(&reference, &registry, &mut arena, 0);
+        let _ = parsed_ty_to_snode(&reference, &registry, &mut SArena::new(), 0);
 
         let nix = "let /** type: x :: Rec */ x = null; in x";
         let _ = crate::check_source_with_aliases(nix, &registry);
@@ -2696,8 +2799,7 @@ mod hegel_tests {
         let src = format!("val p :: {printed};");
         let parsed = parse_val(&src).unwrap_or_else(|| panic!("failed to parse: {src}"));
         let registry = TypeAliasRegistry::new();
-        let back = parsed_ty_to_output_ty(&parsed, &registry, &mut arena, 0);
-        let back = arena.intern(back);
+        let back = lower_display(&parsed, &registry, &mut arena);
         let back = arena.normalize_set_ops(back);
 
         assert_eq!(
@@ -2731,8 +2833,8 @@ mod hegel_tests {
         let (module, result) = crate::tests::check_str_with_aliases(nix, &registry);
         match result {
             Ok(inference) => {
-                let root = inference.expr_ty_map[module.entry_expr];
-                inference.arena.display(root).to_string()
+                let root = inference.expr_ty(module.entry_expr).expect("root type");
+                root.arena.display(root.root).to_string()
             }
             Err(diagnostic) => format!("error: {}", diagnostic.kind),
         }
@@ -2800,8 +2902,7 @@ mod hegel_tests {
         // Lower into the same arena: it is hash-consed, so equal structure
         // means equal TyRef. (Set-op order after normalization depends on
         // TyRef indices, so a cross-arena comparison would be order-sensitive.)
-        let back = parsed_ty_to_output_ty(&parsed, &registry, &mut arena, 0);
-        let back = arena.intern(back);
+        let back = lower_display(&parsed, &registry, &mut arena);
         let back = arena.normalize_set_ops(back);
 
         assert_eq!(

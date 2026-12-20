@@ -96,7 +96,7 @@ Crates under `crates/`, listed in pipeline order:
 | Crate | Role |
 |-------|------|
 | `lang_ast` | Parse Nix via rnix, lower to Tix AST, name resolution, SCC grouping |
-| `lang_ty` | Type representation: `Ty<R, VarType>` for inference, `OutputTy` with Union/Intersection for output |
+| `lang_ty` | Type representation: `Ty<R, VarType>` for inference, `SNode` for canonical (scheme) types, `OutputTy` for display |
 | `comment_parser` | Parse type annotations from doc comments (pest grammar) |
 | `lang_check` | SimpleSub type inference engine — the core of the project |
 | `project` (`tix_project`) | Shared by CLI and LSP: `tix.toml` config, context resolution, diagnostic filter, stub loading, stub generation (`gen_stubs`, `store_stubs`) |
@@ -115,25 +115,30 @@ Nix source → [lang_ast::lower] Parse with rnix → Tix AST
                ├─ Per SCC group:
                │   ├─ [infer_expr] Single-pass AST walk, constrain() inline
                │   ├─ [constrain] Directional subtyping constraint recording
+               │   │   └─ [solve] Set operations (∧ left, ∨ right, ¬) by normal forms
                │   ├─ Resolve deferred overloads/merges
                │   └─ [extrude] Level-based generalization
-               └─ [collect::Collector] Canonicalize to OutputTy
+               └─ [collect::Collector] Canonicalize to SNode; render to OutputTy
            → CLI prints bindings and root type
 ```
 
 ### Key design decisions
 
 - **Bounds-based variables, not union-find**: type variables store upper/lower bounds; `constrain(sub, sup)` propagates bounds inline (no separate solve phase).
-- **Extrude replaces instantiate/generalize**: a reference copies the variables at or above the scheme's level (`PolyTy`) to fresh variables with both bound sets, and links original <: copy; copies skip those links. Nested groups get deeper levels so enclosing params stay shared.
-- **Two type representations**: `Ty<R, VarType>` during inference (includes `Neg`, `Inter`, `Union` for narrowing, `Named` for alias tracking); `OutputTy` after canonicalization (has Union/Intersection/Neg/Named).
-- **Named is fully transparent**: `Named(name, inner)` is semantically identical to `inner`. Constrain unwraps it, extrude re-wraps it, canonicalize converts it to `OutputTy::Named`. Alias names flow structurally through the type system — no side-channel needed.
+- **Local bindings are schemes, like imports**: a reference to a generalized let/rec binding is a frozen instance of its canonical scheme (`build_local_scheme`, built at the first use; vars of the enclosing scope stay shared via `LocalScheme::outer`), materialized only where a use reaches it. See `docs/internal/local-schemes.md`. Extrusion remains for context args: a reference copies the variables at or above the scheme's level (`PolyTy`) to fresh variables with both bound sets, and links original <: copy; copies skip those links. Nested groups get deeper levels so enclosing params stay shared.
+- **Three type representations**: `Ty<R, VarType>` during inference (includes `Neg`, `Inter`, `Union` for narrowing, `Named` for alias tracking); `SNode` after canonicalization (has Union/Intersection/Neg/Named, and `Import` for imported types), the form of schemes; `OutputTy`, the display form: `SNode` without `Import`, rendered by `lang_ty::Renderer` (`render.rs`), which inlines imports.
+- **Named is fully transparent**: `Named(name, inner)` is semantically identical to `inner`. Constrain unwraps it, extrude re-wraps it, canonicalize converts it to `SNode::Named`. Alias names flow structurally through the type system — no side-channel needed.
+- **Set operations solve by normal forms**: `constrain` handles structural pairs itself; a constraint with `∧` on the left, `∨` on the right or `¬` becomes `nf(S) ∧ ¬nf(T)` in DNF (`nf/`), each conjunct emptied by isolating a variable (MLstruct) or checked per head (`solve.rs`). No member routing. See `docs/internal/bas-solver-design.md`.
+- **Annotations are declared types**: a binding checks `inferred <: declared` (`bind_annotated` in `annotations.rs`) and references see the declared type. Lambda params equate with theirs. Intersections of functions are display-only.
 - **Polarity-aware canonicalization**: positive positions expand to union of lower bounds; negative positions expand to intersection of upper bounds.
 - **Overload resolution is deferred**: operators like `+` and `*` are resolved after the SCC group is fully inferred.
+- **Exported types are schemes**: `lang_ty::Scheme` (`scheme.rs`) holds a file's exported `Owned<SNode>`, its per-node occurrence/mapper-local caches and a 128-bit fingerprint (salsa and coordinator equality). `SchemeRef` is a node of one. A recursive alias revisited during canonicalization becomes `SNode::Rec(name)`, resolved per scheme by `Scheme::rec_binder`.
+- **Imports stay frozen**: an import is `Ty::Frozen { ty, inst }`, a `SchemeRef` plus an instance (`storage.rs` `Instance`) holding the variables materialized so far; extrude copies instances like variables, and a local binding's references are instances too. Canonicalized, it is `SNode::Import(SchemeRef, slot)`: `Import`s of one slot share vars, `OWN_SLOT` ones have their own. Collect rebuilds the parts of an instance holding materialized vars, those vars as their bounds; the rest stay `Import`s of the instance's slot. Rendering copies them in.
 - **Recursive aliases tie the knot with a placeholder var**: `intern_alias_ref` hands back-references a fresh var and pins it to the finished `Named` (only when a List/Lambda/AttrSet guards the cycle; unguarded cycles degrade to `any`). Compaction can pin that var into a var-free cycle, so extrude has a placeholder for `Named` just like Lambda/AttrSet.
 
 ### LSP architecture
 
-- `lsp/src/db/` — salsa database. Inputs: file text, config. Queries: `parse`, `syntax`, `imports`, `file_signature` (SignatureOnly inference, structural `Signature` Eq for early cutoff), `check_file` (Full inference, open files only), `diagnostics`. Import cycles fall back to ⊤.
+- `lsp/src/db/` — salsa database. Inputs: file text, config. Queries: `parse`, `syntax`, `imports`, `file_signature` (SignatureOnly inference, `Scheme` fingerprint Eq for early cutoff), `check_file` (Full inference, open files only), `diagnostics`. Import cycles fall back to ⊤.
 - `lsp/src/server/` — `lsp-server` main loop (rust-analyzer/ty style): notifications set inputs on the main thread; requests run on workers against database clones; writes cancel them via `salsa::Cancelled`, which inference polls through `CheckBuilder::cancel_check`.
 - Closed import targets are lowered without memoizing (`lower_untracked`): salsa's LRU only evicts at the next revision, so memoized syntax for a big import closure (nixpkgs: ~16k files) stays resident.
 - `tix check` doesn't use salsa: it runs `lang_check::coordinator::InferenceCoordinator`.
@@ -143,9 +148,11 @@ Nix source → [lang_ast::lower] Parse with rnix → Tix AST
 - `lang_check/src/infer.rs` — orchestration, SCC iteration, extrude, generalization
 - `lang_check/src/infer_expr.rs` — single-pass AST inference walk
 - `lang_check/src/constrain.rs` — core subtyping constraint function
-- `lang_check/src/collect.rs` — canonicalization from bounds to OutputTy
+- `lang_check/src/solve.rs` — normal-form solving of set operations
+- `lang_check/src/nf/` — normal forms and canonical `Union`/`Inter` constructors (`mk_union`, `mk_inter`)
+- `lang_check/src/collect.rs` — canonicalization from bounds to SNode
 - `lang_check/src/storage.rs` — bounds-based type variable storage
-- `lang_check/src/builtins.rs` — Nix builtin type synthesis (uses `synth_ty!` macro)
+- `lang_check/src/builtins.rs` — builtin types, declared in `lang_check/src/builtins.tix` (compiled in, not a stub dir file)
 
 
 ### Boolean-Algebraic Subtyping + Type Narrowing
@@ -160,20 +167,23 @@ Tix extends SimpleSub with BAS (Boolean-Algebraic Subtyping): negation types (`N
 
 **Recognized guards (pattern-match on if-conditions):**
 - `builtins.isNull x`, `builtins.isString x`, `isInt`, `isFloat`, `isBool`, `isPath` → then: `α ∧ T`, else: `α ∧ ¬T`
-- `builtins.isAttrs x`, `isList x`, `isFunction x` → then-branch only (no `¬{..}` representation)
+- `builtins.isAttrs x`, `isList x`, `isFunction x` → then: `α ∧ {..}` / `[⊤]` / `⊥ → ⊤`, else: their negation
 - `x == null` / `null == x` → then: `α ∧ Null`, else: `α ∧ ¬Null`
 - `x == "lit"` / `"lit" == x` → then: `α ∧ "lit"`, else: `α ∧ ¬"lit"`
-- `x ? attr` / `builtins.hasAttr "attr" x` → then: `α ∧ {attr: β_fresh}`, else: `α ∧ ¬{attr: ⊤}`
+- `x ? attr` / `builtins.hasAttr "attr" x` → then: `α ∧ {attr: ⊤, ...}`, else: `α ∧ ¬{attr: ⊤, ...}`
 - `!cond` → flips then/else narrowings
+- `{ ${if c then "n" else null} = v; }` → `v` under `c`'s then-narrowings (else-narrowings for `if c then null else "n"`): a binding named `null` is omitted (`narrow::dynamic_key_facts`)
 - `a && b` → combines then-branch narrowings; `a || b` → combines else-branch narrowings
-- `f x` with `f :: a -> a is T` (predicate type) → then: `α ∧ T`, else: `α ∧ ¬T` where usable. Inferred for lambdas whose body is exactly a test on the param; declared in stubs/annotations (trusted)
+- `f x` with `f :: a -> a is T` (predicate type) → then: `α ∧ T`, else: `α ∧ ¬T` where usable. Inferred for lambdas whose body is exactly a test on the param or a field of it; declared in stubs/annotations (trusted)
+- `filter p xs` → `[α ∧ T]` for a predicate `p :: a -> a is T`: `filter :: (a -> a is t) -> [a] -> [a & t]`, and a predicate flowing into `_ is t` (a variable) binds `t` (`⊤` for a plain `bool`; `constrain.rs` `bind_pred_var`)
+- A `let` binding whose every use is under some facts is inferred under them (laziness: it's only evaluated there); a use in another binding's value inherits that binding's facts (`nameres` `guard_by_uses`)
 - Unrecognized conditions → no narrowing, both branches see original type
 
 **Key files for narrowing:**
 - `lang_ast/src/narrow.rs` — guard recognition, `NarrowPredicate` enum, `analyze_condition()`
 - `lang_check/src/infer_expr.rs` — `infer_with_narrowing()`, `compute_narrow_override()`
 - `lang_check/src/predicate.rs` — predicate types: synthesis from `predicate_shape`, call-site facts
-- `lang_check/src/constrain.rs` — `are_types_disjoint()`, negation constraint rules
+- `lang_check/src/solve.rs` — negation and narrowing constraints (`narrowed_away` for dead branches); `constrain.rs` — `are_types_disjoint()`
 
 **Key references:**
 - `github.com/fo5for/sebas` — BAS reference impl (POPL 2026 artifact)
@@ -260,6 +270,7 @@ mkDerivation { name = "my-package"; src = ./.; }
 | `{}` | Empty closed attrset |
 | `{ name: string, ... }` | Open attrset |
 | `{ _: int }` | Dynamic field type |
+| `Add(A, B)` | Type of `a + b` (`SNode::Op`); a scheme's unresolved `+` (`TypeStorage::op_results`), resolved by the importer |
 | `Map(R, k -> a -> T)` | `R`'s fields, each `T` (`k` = key, `a` = field type); locals of the mapper are fresh per field |
 | `Partial(R)` / `Required(R)` | `R` with every named field optional / required (a Map with identity mapper and `MapMods`) |
 | `type Foo(a, b) = T;` / `Foo(int, s)` | Parameterized alias (`ParsedTy::Abs`) / application (`ParsedTy::App`); interned with params bound to the interned args (`intern_alias_app`). Ground applications display as `Named("Foo(int, string)")`. Recursion must pass params unchanged |
@@ -267,7 +278,7 @@ mkDerivation { name = "my-package"; src = ./.; }
 ## Testing
 
 - **Unit tests**: inline in each crate (`tests.rs`, `#[cfg(test)]` modules)
-- **Property-based tests**: use [hegel](https://github.com/hegeltest) (`#[hegel::test]`, package `hegeltest`, crate name `hegel`). Put them in a `hegel_tests` module next to the code under test. Shared generators: `lang_ty/src/hegel_gen.rs` (`raw_tys`, `prims`, `idents`, `shuffle`) and `lang_check/src/pbt/gen.rs` (Nix source text paired with its expected `RawTy`). Inference-level suites live in `lang_check/src/pbt/`, LSP crash-freedom suites in `lsp/src/pbt*.rs`. `HEGEL_TEST_CASES=N` overrides every test's case count; `./scripts/pbt.sh N` runs all of them at N cases.
+- **Property-based tests**: use [hegel](https://github.com/hegeltest) (`#[hegel::test]`, package `hegeltest`, crate name `hegel`). Put them in a `hegel_tests` module next to the code under test. Shared generators: `lang_ty/src/hegel_gen.rs` (`raw_tys`, `printable_raw_tys` (with `Pred`/`Map`/`KeyOp`), `prims`, `idents`, `shuffle`) and `lang_check/src/pbt/gen.rs` (Nix source text paired with its expected `RawTy`). Inference-level suites live in `lang_check/src/pbt/`, LSP crash-freedom suites in `lsp/src/pbt*.rs`. `lang_check/src/pbt/invariants/` is the invariant suite (order independence, print/parse and export round-trips, `nix eval` oracle behind `TIX_NIX_ORACLE=1`); known counterexamples are `#[ignore]`d tests, listed with `--run-ignored only`. `HEGEL_TEST_CASES=N` overrides every test's case count; `./scripts/pbt.sh N` runs all of them at N cases.
 - **LSP e2e tests**: `lsp/tests/e2e_*.rs` — protocol-level tests using in-process duplex transport via `LspTestHarness` (in `lsp/tests/common/mod.rs`). Tests cover diagnostics, hover, completion, config reload, multi-file, and lifecycle.
 - **Test fixtures**: Nix files in `test/` directory (e.g., `test/basic.nix`)
 - **Stub e2e**: `checks.stub-e2e` type-checks `nix/stub-e2e/fixtures/` (one folder per context: `@callpackage`, `@nixos`, `@home-manager`) against the generated stubs (`.#stubs`, same runtime Nix as `[stubs.generate]`) and diffs `tix inspect` output with `nix/stub-e2e/expected.txt`. Add a fixture for each stub-generation bug; accept output changes with `dev stub-e2e` and review the diff.

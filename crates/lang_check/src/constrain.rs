@@ -34,21 +34,15 @@ use super::{CheckCtx, InferenceError, LocatedError, Polarity, TyId};
 use crate::mapped::MapTy;
 use crate::storage::TypeEntry;
 use lang_ty::{
-    arc_ty::OutputTy,
     disjoint::{are_shapes_disjoint, ConstructorShape},
-    AttrSetTy, KeyOp, OwnedTy, PrimitiveTy, Ty, TyRef, TypeArena,
+    AttrSetTy, Frozen, KeyOp, PrimitiveTy, SNode, Ty,
 };
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-/// Frozen lambda bodies with more than this many attrset fields get lazy
-/// decomposition (separate Frozen wrappers for param/body). Below this
-/// threshold, full interning preserves TyVar sharing for polymorphic types.
-const FROZEN_LAMBDA_FIELD_THRESHOLD: usize = 64;
-
 /// What union routing counts as ruling a member out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Disjointness {
+pub(crate) enum Disjointness {
     /// Any provable disjointness, including missing or extra record fields.
     Full,
     /// Only a shared record field with disjoint types (the union's tag) or
@@ -72,7 +66,7 @@ impl CheckCtx<'_> {
     ///
     /// Also records the equivalence in storage so that later canonicalization
     /// can collapse `a` and `b` to a single representative in exported
-    /// `OutputTy::TyVar` emissions — otherwise let-bound bridges like
+    /// `SNode::TyVar` emissions — otherwise let-bound bridges like
     /// `let r = x; in r` export the param and body slot as distinct free
     /// vars and callers lose cross-file polymorphism.
     pub(crate) fn constrain_equal(&mut self, a: TyId, b: TyId) -> Result<(), LocatedError> {
@@ -87,12 +81,12 @@ impl CheckCtx<'_> {
         // hotpath. This catches cases where a single infer_expr call triggers
         // a huge constrain() cascade (e.g. structural subtyping on large
         // attrsets). `should_bail()` caches a positive result in `bailed_out`.
-        if self.budget.bailed_out() {
+        if self.budget.stopped() {
             return Ok(());
         }
-        if self.budget.tick() {
+        if self.budget.tick(self.types.work()) {
             log::warn!(
-                "inference aborted during constrain (after {} operations, {} cache entries, {} type slots)",
+                "inference stopped during constrain (after {} operations, {} cache entries, {} type slots)",
                 self.budget.ops(),
                 self.types.constrain_cache.len(),
                 self.types.storage.len(),
@@ -104,6 +98,7 @@ impl CheckCtx<'_> {
         // trusted, never checked. Demoting here also keeps `Pred` out of
         // variable bounds, so it cannot leak into the return type of a
         // lambda whose argument it does not describe (`x: isCommand y`).
+        self.bind_pred_var(sub, sup)?;
         let sub = self.demote_pred(sub);
         let sup = self.demote_pred(sup);
 
@@ -115,6 +110,12 @@ impl CheckCtx<'_> {
 
         // Reflexivity: identical ids are trivially subtypes.
         if sub == sup {
+            return Ok(());
+        }
+        // ⊥ <: x, x <: ⊤.
+        if matches!(self.types.storage.get(sub), TypeEntry::Concrete(Ty::Bottom))
+            || matches!(self.types.storage.get(sup), TypeEntry::Concrete(Ty::Top))
+        {
             return Ok(());
         }
 
@@ -192,7 +193,39 @@ impl CheckCtx<'_> {
         if result.is_err() && self.is_atom(sub) && self.is_atom(sup) {
             self.types.constrain_cache.remove(&(sub, sup));
         }
+        if let Err(InferenceError::MissingField { field, .. }) = &result {
+            self.diags.missing_fields.insert((sup, field.clone()));
+        }
         result
+    }
+
+    /// `sub <: t is v` for a variable `v` (`filter :: (a -> a is t) -> …`):
+    /// `v` is what `sub` asserts, `⊤` if it asserts nothing. A predicate
+    /// with a declared type stays trusted, unchecked.
+    fn bind_pred_var(&mut self, sub: TyId, sup: TyId) -> Result<(), InferenceError> {
+        let Some(asserted) = self.pred_of(sup) else {
+            return Ok(());
+        };
+        if !self.types.is_var(asserted) {
+            return Ok(());
+        }
+
+        let fact = match self.pred_of(sub) {
+            Some(fact) => fact,
+            None => self.types.alloc_concrete(Ty::Top),
+        };
+        self.constrain(fact, asserted)
+    }
+
+    /// `T` if `ty` is `Pred(T)`.
+    fn pred_of(&self, ty: TyId) -> Option<TyId> {
+        if self.types.is_var(ty) {
+            return None;
+        }
+        match self.types.concrete_ref(ty) {
+            Ty::Pred(asserted) => Some(*asserted),
+            _ => None,
+        }
     }
 
     /// `bool` if `ty` is a predicate type, `ty` otherwise.
@@ -223,6 +256,10 @@ impl CheckCtx<'_> {
     /// needs (or clones only what it must) before making `&mut self` calls.
     /// This is the hottest function in inference — no unconditional clones.
     fn constrain_concrete(&mut self, sub_id: TyId, sup_id: TyId) -> Result<(), InferenceError> {
+        if self.wants_nf(sub_id, sup_id) {
+            return self.constrain_nf(sub_id, sup_id);
+        }
+
         match (
             self.types.concrete_ref(sub_id),
             self.types.concrete_ref(sup_id),
@@ -237,68 +274,53 @@ impl CheckCtx<'_> {
                 self.constrain(sub_id, inner)
             }
 
-            // ── Frozen import types: lazy materialization ──────────────────
-            //
-            // Frozen wraps an entire OutputTy tree in a single TyId. Instead
-            // of eagerly interning all fields (O(N) TyId allocations), we
-            // materialize only the parts actually demanded by constraints.
-
-            // Frozen on LHS vs AttrSet on RHS: the hot path for large imports.
-            // Only intern the fields the supertype demands.
-            (Ty::Frozen(owned), Ty::AttrSet(sup_attr)) => {
-                let owned = owned.clone();
-                let sup_attr = sup_attr.clone();
-                self.constrain_frozen_attrset(&owned, &sup_attr)
+            // ── Frozen imports: materialized lazily, per demanded part ─────
+            // `a <: b & c` holds per member.
+            (_, Ty::Frozen(frozen)) if frozen_is_intersection(frozen) => {
+                let frozen = frozen.clone();
+                for member in self.frozen_members(&frozen) {
+                    self.constrain(sub_id, member)?;
+                }
+                Ok(())
             }
-
-            // Frozen on LHS vs Lambda on RHS: decompose structurally without
-            // interning the entire tree.
-            (
-                Ty::Frozen(owned),
-                Ty::Lambda {
-                    param: sup_param,
-                    body: sup_body,
-                },
-            ) => {
-                let owned = owned.clone();
-                let sup_param = *sup_param;
-                let sup_body = *sup_body;
-                self.constrain_frozen_lambda(&owned, sup_param, sup_body)
+            (Ty::Frozen(frozen), Ty::AttrSet(sup_attr)) => {
+                let (frozen, sup_attr) = (frozen.clone(), sup_attr.clone());
+                self.constrain_frozen_attrset(&frozen, &sup_attr)
             }
-
-            // Frozen on LHS, any other RHS: full interning fallback.
-            (Ty::Frozen(owned), _) => {
-                let owned = owned.clone();
-                let interned = self.intern_output_ty(&owned);
-                self.constrain(interned, sup_id)
+            (Ty::AttrSet(sub_attr), Ty::Frozen(frozen)) => {
+                let (frozen, sub_attr) = (frozen.clone(), sub_attr.clone());
+                self.constrain_attrset_frozen(&sub_attr, &frozen)
             }
-
-            // Lambda on LHS vs Frozen on RHS.
-            (
-                Ty::Lambda {
-                    param: sub_param,
-                    body: sub_body,
-                },
-                Ty::Frozen(owned),
-            ) => {
-                let owned = owned.clone();
-                let sub_param = *sub_param;
-                let sub_body = *sub_body;
-                self.constrain_lambda_frozen(sub_param, sub_body, &owned)
+            (Ty::Frozen(frozen), Ty::Lambda { param, body }) => {
+                let (frozen, param, body) = (frozen.clone(), *param, *body);
+                self.constrain_frozen_lambda(&frozen, Side::Sub, param, body)
             }
-
-            // AttrSet on LHS vs Frozen on RHS: mirror of constrain_frozen_attrset.
-            (Ty::AttrSet(sub_attr), Ty::Frozen(owned)) => {
-                let owned = owned.clone();
-                let sub_attr = sub_attr.clone();
-                self.constrain_attrset_frozen(&sub_attr, &owned)
+            (Ty::Lambda { param, body }, Ty::Frozen(frozen)) => {
+                let (frozen, param, body) = (frozen.clone(), *param, *body);
+                self.constrain_frozen_lambda(&frozen, Side::Sup, param, body)
             }
-
-            // Frozen on RHS: full interning fallback.
-            (_, Ty::Frozen(owned)) => {
-                let owned = owned.clone();
-                let interned = self.intern_output_ty(&owned);
-                self.constrain(sub_id, interned)
+            // Between imports, `sup`'s fields stay frozen too.
+            (Ty::Frozen(frozen), Ty::Frozen(sup)) if frozen_is_attrset(sup) => {
+                let (frozen, sup) = (frozen.clone(), sup.clone());
+                let sup_attr = self.frozen_attrset(&sup);
+                self.constrain_frozen_attrset(&frozen, &sup_attr)
+            }
+            // One level unfolded, e.g. into `x.a or d`'s `{ a?: β, ... } ∨ ¬{ ... }`.
+            (Ty::Frozen(frozen), _) if frozen_is_attrset(frozen) => {
+                let frozen = frozen.clone();
+                let attr = self.frozen_attrset(&frozen);
+                let record = self.alloc_concrete(Ty::AttrSet(attr));
+                self.constrain(record, sup_id)
+            }
+            (Ty::Frozen(frozen), _) => {
+                let frozen = frozen.clone();
+                let materialized = self.materialize(&frozen);
+                self.constrain(materialized, sup_id)
+            }
+            (_, Ty::Frozen(frozen)) => {
+                let frozen = frozen.clone();
+                let materialized = self.materialize(&frozen);
+                self.constrain(sub_id, materialized)
             }
 
             // Lambda: contravariant in param, covariant in body.
@@ -343,36 +365,10 @@ impl CheckCtx<'_> {
             (Ty::StrLit(a), Ty::StrLit(b)) if a == b => Ok(()),
             (Ty::StrLit(_), Ty::Primitive(PrimitiveTy::String)) => Ok(()),
 
-            // ── Negation rules (BAS) ────────────────────────────────────────
-            //
-            // Neg(A) <: Neg(B) iff B <: A (contravariant flip).
-            (Ty::Neg(a), Ty::Neg(b)) => {
-                let (a, b) = (*a, *b);
-                self.constrain(b, a)
-            }
-
-            // Concrete <: Neg(inner): succeeds when the concrete type is
-            // provably disjoint from the negated type. Handles all constructor
-            // kinds — primitives, attrsets, lists, lambdas — not just primitives.
-            // E.g. AttrSet <: ¬Null succeeds because attrsets and null are
-            // disjoint constructors; Int <: ¬Null succeeds because Int ≠ Null.
-            (sub, Ty::Neg(inner)) if !matches!(sub, Ty::Inter(..) | Ty::Union(..)) => {
-                // Check disjointness without cloning the inner entry.
-                let disjoint = matches!(
-                    self.types.storage.get(*inner),
-                    TypeEntry::Concrete(inner_ty) if are_types_disjoint(sub, inner_ty)
-                );
-                if disjoint {
-                    Ok(())
-                } else {
-                    Err(InferenceError::TypeMismatch(Box::new((
-                        sub.clone(),
-                        Ty::Neg(*inner),
-                    ))))
-                }
-            }
-
             // ── Intersection / Union rules (MLstruct-style) ─────────────────
+            //
+            // The rest (`∧` on the left, `∨` on the right, `¬`) go through
+            // normal forms above.
 
             // Intersection on RHS: V <: A ∧ B → V <: A and V <: B
             // Always decomposable regardless of what the sub-type is.
@@ -396,46 +392,26 @@ impl CheckCtx<'_> {
             // Same placement as Map below: after set-op decomposition.
             (Ty::KeyOp(op), sup) => {
                 let (op, sup) = (op.clone(), sup.clone());
-                self.constrain_key_op_sub(sub_id, &op, sup_id, &sup)
+                self.constrain_key_op_sub(&op, sup_id, &sup)
             }
-            (sub, Ty::KeyOp(op)) if !matches!(sub, Ty::Inter(..)) => {
+            (sub, Ty::KeyOp(op)) => {
                 let (sub, op) = (sub.clone(), op.clone());
                 self.constrain_key_op_sup(&sub, sub_id, &op)
             }
 
             // ── Mapped types ────────────────────────────────────────────────
             //
-            // After set-op decomposition: a Map sub meets a record, Map, union
-            // or constructor; a Map sup meets anything but an intersection
-            // (variable isolation below handles that).
+            // After set-op decomposition: a Map sub meets a record, Map or
+            // constructor; a Map sup meets anything but a set operation.
             (Ty::Map { src, mapper, mods }, sup) => {
                 let map = MapTy::new(*src, *mapper, *mods);
                 let sup = sup.clone();
                 self.constrain_map_sub(sub_id, map, sup_id, &sup)
             }
-            (sub, Ty::Map { src, mapper, mods }) if !matches!(sub, Ty::Inter(..)) => {
+            (sub, Ty::Map { src, mapper, mods }) => {
                 let map = MapTy::new(*src, *mapper, *mods);
                 let sub = sub.clone();
                 self.constrain_map_sup(&sub, sub_id, map)
-            }
-
-            // Intersection on LHS — the "annoying" case (MLstruct-style).
-            // Variable isolation: when one member is a variable, move the
-            // other across the <: boundary with negation flipped.
-            //   α ∧ C <: U → α <: U ∨ ¬C
-            (Ty::Inter(a, b), sup) => {
-                let (a, b) = (*a, *b);
-                // Clone only here: the helper needs the sup value for
-                // disjointness checks and error reporting.
-                let sup = sup.clone();
-                self.constrain_lhs_inter(a, b, sup_id, &sup)
-            }
-
-            // Union on RHS: route concrete sub to the appropriate member.
-            (sub, Ty::Union(a, b)) => {
-                let (a, b) = (*a, *b);
-                let sub = sub.clone();
-                self.constrain_rhs_union(&sub, a, b, sub_id)
             }
 
             // ── __functor calling convention ──────────────────────────────
@@ -467,299 +443,6 @@ impl CheckCtx<'_> {
         }
     }
 
-    /// `Inter(a, b) <: sup` — the "annoying" case. Use variable isolation
-    /// (MLstruct-style) when one member is a variable.
-    ///
-    /// Before applying variable isolation, we check if the concrete member is
-    /// provably disjoint from the super-type. If so, the intersection is
-    /// uninhabitable and we fail immediately. This catches cases like
-    /// `Inter(α, Null) <: String` where Null and String are disjoint.
-    fn constrain_lhs_inter(
-        &mut self,
-        a: TyId,
-        b: TyId,
-        sup_id: TyId,
-        sup: &Ty<TyId>,
-    ) -> Result<(), InferenceError> {
-        // Determine if each side contains a variable (possibly nested in Inter).
-        let a_has_var = self.inter_contains_var(a);
-        let b_has_var = self.inter_contains_var(b);
-        let a_is_var = self.types.is_var(a);
-        let b_is_var = self.types.is_var(b);
-
-        match (
-            a_is_var || (a_has_var && !b_has_var),
-            b_is_var || (b_has_var && !a_has_var),
-        ) {
-            (true, false) => {
-                // Check: if b is concrete and provably disjoint from sup.
-                // For composed narrowing constraints (Inter(C1, C2)), check
-                // recursively — if any leaf of the intersection is disjoint
-                // from sup, the whole intersection is disjoint.
-                if self.is_disjoint_from_sup(b, sup) {
-                    return Err(InferenceError::TypeMismatch(Box::new((
-                        Ty::Inter(a, b),
-                        sup.clone(),
-                    ))));
-                }
-                // C <: U already gives α ∧ C <: U, whatever α is.
-                if self.is_prim_below_sup(b, sup) {
-                    return Ok(());
-                }
-                // α ∧ C <: U → α <: U ∨ ¬C (α side absorbs the constraint)
-                let neg_b = self.alloc_concrete(Ty::Neg(b));
-                // Union absorption: (A ∨ B) ∨ B = A ∨ B. If sup_id's union
-                // tree already contains neg_b, skip wrapping — the constraint
-                // is already captured. This prevents infinite growth when two
-                // mutually-lower-bounded variables both carry Inter wrappers
-                // (e.g. from narrowing), which would otherwise create ever-deeper
-                // Union nesting with fresh TyIds that defeat the constrain_cache.
-                let target = if self.union_contains_member(sup_id, neg_b) {
-                    sup_id
-                } else {
-                    self.alloc_concrete(Ty::Union(sup_id, neg_b))
-                };
-                self.constrain(a, target)
-            }
-            (false, true) => {
-                if self.is_disjoint_from_sup(a, sup) {
-                    return Err(InferenceError::TypeMismatch(Box::new((
-                        Ty::Inter(a, b),
-                        sup.clone(),
-                    ))));
-                }
-                if self.is_prim_below_sup(a, sup) {
-                    return Ok(());
-                }
-                // C ∧ α <: U → α <: U ∨ ¬C
-                let neg_a = self.alloc_concrete(Ty::Neg(a));
-                let target = if self.union_contains_member(sup_id, neg_a) {
-                    sup_id
-                } else {
-                    self.alloc_concrete(Ty::Union(sup_id, neg_a))
-                };
-                self.constrain(b, target)
-            }
-            _ => {
-                // Both have variables or neither — can't isolate cleanly.
-                // Constrain each member individually. This is conservative
-                // (over-constraining): it skips the disjointness check that
-                // the variable-isolation paths perform. For example,
-                // `Inter(α, String) <: Int` going through this path would
-                // over-constrain α rather than detecting the disjointness.
-                // This only triggers for nested Inter trees with variables
-                // on both sides, which is rare in practice.
-                // TODO: handle both-variable case with DNF decomposition.
-                self.constrain(a, sup_id)?;
-                self.constrain(b, sup_id)
-            }
-        }
-    }
-
-    /// Check if a TyId (possibly a composed Inter from narrowing) is provably
-    /// disjoint from a super-type. For `Inter(A, B)`, if EITHER member is
-    /// disjoint from sup, the intersection is disjoint (since `A ∧ B ⊆ A`).
-    fn is_disjoint_from_sup(&self, id: TyId, sup: &Ty<TyId>) -> bool {
-        match self.types.storage.get(id) {
-            TypeEntry::Concrete(ty @ Ty::Inter(a, b)) => {
-                let (a, b) = (*a, *b);
-                // Check the Inter itself first (unlikely to match, but handles
-                // exotic cases). Then recurse into members.
-                are_types_disjoint(ty, sup)
-                    || lang_ast::stack::with_stack(|| {
-                        self.is_disjoint_from_sup(a, sup) || self.is_disjoint_from_sup(b, sup)
-                    })
-            }
-            TypeEntry::Concrete(ty) => are_types_disjoint(ty, sup),
-            _ => false,
-        }
-    }
-
-    /// Whether a concrete (possibly composed `Inter`) narrowing `id` has a
-    /// primitive member that is a subtype of a primitive `sup`. Then `id <: sup`,
-    /// since `A ∧ B ⊆ A`.
-    fn is_prim_below_sup(&self, id: TyId, sup: &Ty<TyId>) -> bool {
-        let Ty::Primitive(sup_prim) = sup else {
-            return false;
-        };
-
-        match self.types.storage.get(id) {
-            TypeEntry::Concrete(Ty::Inter(a, b)) => {
-                let (a, b) = (*a, *b);
-                lang_ast::stack::with_stack(|| {
-                    self.is_prim_below_sup(a, sup) || self.is_prim_below_sup(b, sup)
-                })
-            }
-            TypeEntry::Concrete(Ty::Primitive(prim)) => {
-                prim == sup_prim || prim.is_subtype_of(sup_prim)
-            }
-            TypeEntry::Concrete(Ty::StrLit(_)) => *sup_prim == PrimitiveTy::String,
-            _ => false,
-        }
-    }
-
-    /// Check if a TyId is or transitively contains a type variable
-    /// (through Inter nesting). Used to find the variable side for
-    /// MLstruct-style variable isolation. Results are cached since type
-    /// entries are append-only (immutable once allocated).
-    fn inter_contains_var(&mut self, id: TyId) -> bool {
-        if let Some(&cached) = self.types.inter_var_cache.get(&id) {
-            return cached;
-        }
-        let result = match self.types.storage.get(id) {
-            TypeEntry::Variable(_) => true,
-            TypeEntry::Concrete(Ty::Inter(a, b)) => {
-                let (a, b) = (*a, *b);
-                lang_ast::stack::with_stack(|| {
-                    self.inter_contains_var(a) || self.inter_contains_var(b)
-                })
-            }
-            TypeEntry::Concrete(Ty::Named(_, inner)) => {
-                let inner = *inner;
-                self.inter_contains_var(inner)
-            }
-            _ => false,
-        };
-        self.types.inter_var_cache.insert(id, result);
-        result
-    }
-
-    /// Check if a Union type tree contains a specific TyId as a leaf member.
-    /// Used for union absorption: `(A ∨ B) ∨ B = A ∨ B`. When variable
-    /// isolation creates `Union(sup, neg_c)` and sup already contains neg_c,
-    /// wrapping would be redundant and cause infinite growth in cyclic variable
-    /// chains.
-    ///
-    /// Only checks TyId equality (not structural equivalence), which is
-    /// sufficient because `alloc_concrete(Neg(x))` is deduplicated via
-    /// `neg_cache` — the same `Neg(x)` always returns the same TyId.
-    /// Results are cached since Union structure is immutable once allocated.
-    fn union_contains_member(&mut self, id: TyId, target: TyId) -> bool {
-        if id == target {
-            return true;
-        }
-        if self.types.union_member_cache.contains(&(id, target)) {
-            return true;
-        }
-        let result = match self.types.storage.get(id) {
-            TypeEntry::Concrete(Ty::Union(a, b)) => {
-                let (a, b) = (*a, *b);
-                lang_ast::stack::with_stack(|| {
-                    self.union_contains_member(a, target) || self.union_contains_member(b, target)
-                })
-            }
-            TypeEntry::Concrete(Ty::Named(_, inner)) => {
-                let inner = *inner;
-                self.union_contains_member(inner, target)
-            }
-            _ => false,
-        };
-        if result {
-            self.types.union_member_cache.insert((id, target));
-        }
-        result
-    }
-
-    /// `sub <: Union(a, b)` — route the sub-type to the correct union member.
-    ///
-    /// Uses a two-phase approach: try concrete match first, fall to variable.
-    /// This avoids speculative constraint tries which would cause spurious
-    /// bounds (the constrain_cache is non-rollbackable).
-    pub(crate) fn constrain_rhs_union(
-        &mut self,
-        sub: &Ty<TyId>,
-        a: TyId,
-        b: TyId,
-        sub_id: TyId,
-    ) -> Result<(), InferenceError> {
-        let a_is_var = self.types.is_var(a);
-        let b_is_var = self.types.is_var(b);
-
-        match (a_is_var, b_is_var) {
-            // One variable, one concrete: route to concrete if compatible, else variable.
-            (false, true) => {
-                if is_concrete_compatible(sub, self.types.storage.get(a)) {
-                    self.constrain(sub_id, a)
-                } else {
-                    self.constrain(sub_id, b)
-                }
-            }
-            (true, false) => {
-                if is_concrete_compatible(sub, self.types.storage.get(b)) {
-                    self.constrain(sub_id, b)
-                } else {
-                    self.constrain(sub_id, a)
-                }
-            }
-            // Both concrete: use disjointness analysis.
-            (false, false) => {
-                let disjoint_a = self.is_disjoint_from_member(sub, a, Disjointness::Full, 0);
-                let disjoint_b = self.is_disjoint_from_member(sub, b, Disjointness::Full, 0);
-
-                // Borrow both entries just long enough to compute the
-                // tiebreak predicates — no clones.
-                let (a_ty, b_ty) = (
-                    self.types.concrete_ref(self.unwrap_named(a)),
-                    self.types.concrete_ref(self.unwrap_named(b)),
-                );
-                let disc_a = discriminant_matches(sub, a_ty);
-                let disc_b = discriminant_matches(sub, b_ty);
-                let neg_a = matches!(a_ty, Ty::Neg(_));
-                let neg_b = matches!(b_ty, Ty::Neg(_));
-
-                match (disjoint_a, disjoint_b) {
-                    (true, false) => self.constrain(sub_id, b),
-                    (false, true) => self.constrain(sub_id, a),
-                    (true, true) => {
-                        // Nothing fits. If one member is the intended one,
-                        // report against it (`unexpected field default`)
-                        // rather than against the whole union.
-                        let tag_a = self.is_disjoint_from_member(sub, a, Disjointness::Intended, 0);
-                        let tag_b = self.is_disjoint_from_member(sub, b, Disjointness::Intended, 0);
-                        match (tag_a, tag_b) {
-                            (false, true) => self.constrain(sub_id, a),
-                            (true, false) => self.constrain(sub_id, b),
-                            _ => Err(InferenceError::TypeMismatch(Box::new((
-                                sub.clone(),
-                                Ty::Union(a, b),
-                            )))),
-                        }
-                    }
-                    (false, false) => {
-                        // Tiebreaker: same-constructor match.
-                        if disc_a && !disc_b {
-                            self.constrain(sub_id, a)
-                        } else if disc_b && !disc_a {
-                            self.constrain(sub_id, b)
-                        } else if !disc_a && !disc_b && neg_a != neg_b {
-                            // Prefer the positive side: in
-                            // `({ d?: e, ... } | ~{ ... }) | ~{ d: f, ... }`
-                            // (an `or` select under `? d`), a record fits the
-                            // left. One member is never stricter than both.
-                            if neg_b {
-                                self.constrain(sub_id, a)
-                            } else {
-                                self.constrain(sub_id, b)
-                            }
-                        } else {
-                            // Can't route deterministically — constrain to both.
-                            // Sound but over-constraining.
-                            // TODO: snapshot/rollback for full DNF generality.
-                            self.constrain(sub_id, a)?;
-                            self.constrain(sub_id, b)
-                        }
-                    }
-                }
-            }
-            // Both variables: can't route deterministically.
-            (true, true) => {
-                // Conservative: constrain to both.
-                self.constrain(sub_id, a)?;
-                self.constrain(sub_id, b)
-            }
-        }
-    }
-
     /// An interned leaf type: a primitive or a literal string.
     fn is_atom(&self, ty: TyId) -> bool {
         matches!(
@@ -780,7 +463,7 @@ impl CheckCtx<'_> {
     /// `member`. Sees through aliases and nested unions, and treats records
     /// as disjoint when a shared field's types are (`type: "bool"` vs
     /// `type?: "string"`), so discriminated unions route by their tag.
-    fn is_disjoint_from_member(
+    pub(crate) fn is_disjoint_from_member(
         &self,
         sub: &Ty<TyId>,
         member: TyId,
@@ -921,6 +604,23 @@ impl CheckCtx<'_> {
         let mut pairs: SmallVec<[(TyId, TyId); 8]> = SmallVec::new();
         for (key, &sup_field) in &sup_attr.fields {
             match sub_attr.fields.get(key) {
+                // A closed sub that may omit the field, as a missing one.
+                Some(_)
+                    if sub_attr.is_optional(key)
+                        && !sub_attr.open
+                        && sub_attr.dyn_ty.is_none()
+                        && !sup_attr.is_optional(key) =>
+                {
+                    return Err(InferenceError::MissingField {
+                        field: key.clone(),
+                        available: sub_attr
+                            .fields
+                            .keys()
+                            .filter(|k| *k != key)
+                            .cloned()
+                            .collect(),
+                    });
+                }
                 Some(&sub_field) => pairs.push((sub_field, sup_field)),
                 None => {
                     // The argument may omit the field: a pattern default
@@ -994,258 +694,228 @@ impl CheckCtx<'_> {
         Ok(())
     }
 
-    /// Lazy field-level materialization for `Frozen(OutputTy) <: AttrSet`.
-    ///
-    /// Instead of interning the entire frozen OutputTy (which may have hundreds
-    /// of fields), only intern the specific fields demanded by the supertype's
-    /// attrset. This is the hot path for large imports like `lib/default.nix`
-    /// where the importer accesses a small subset of fields.
+    /// `Frozen <: AttrSet`: materializes only the fields `sup` constrains.
+    /// Same rules as `constrain_attrsets`.
     fn constrain_frozen_attrset(
         &mut self,
-        owned: &OwnedTy,
-        sup_attr: &AttrSetTy<TyId>,
+        frozen: &Frozen,
+        sup: &AttrSetTy<TyId>,
     ) -> Result<(), InferenceError> {
-        // Unwrap Named wrappers to find the structural type inside.
-        let root = owned.arena.unwrap_named(owned.root);
-        let inner = owned.arena.get(root);
+        let arena = frozen.ty.arena().clone();
+        let SNode::AttrSet(sub) = arena.get(arena.unwrap_named(frozen.ty.node)) else {
+            let materialized = self.materialize(frozen);
+            let sup_id = self.alloc_concrete(Ty::AttrSet(sup.clone()));
+            return self.constrain(materialized, sup_id);
+        };
+        let closed = !sub.open && sub.dyn_ty.is_none();
 
-        match inner {
-            OutputTy::AttrSet(frozen_attr) => {
-                let frozen_attr = frozen_attr.clone();
-                // For each field demanded by the supertype, look it up in the
-                // frozen attrset and intern just that field's type.
-                for (key, sup_field) in &sup_attr.fields {
-                    match frozen_attr.fields.get(key) {
-                        Some(&frozen_field_ref) => {
-                            let field_owned = OwnedTy::new(owned.arena.clone(), frozen_field_ref);
-                            let field_ty = self.intern_frozen_owned_ty(&field_owned);
-                            self.constrain(field_ty, *sup_field)?;
-                        }
-                        None => {
-                            if let Some(&default) = sup_attr.default_of(key) {
-                                if !self.defaults.failed.contains(&default) {
-                                    self.constrain(default, *sup_field)?;
-                                }
-                            }
-                            if let Some(frozen_dyn) = frozen_attr.dyn_ty {
-                                let dyn_owned = OwnedTy::new(owned.arena.clone(), frozen_dyn);
-                                let dyn_ty = self.intern_frozen_owned_ty(&dyn_owned);
-                                self.constrain(dyn_ty, *sup_field)?;
-                            } else if !frozen_attr.open && !sup_attr.is_optional(key) {
-                                return Err(InferenceError::MissingField {
-                                    field: key.clone(),
-                                    available: frozen_attr.fields.keys().cloned().collect(),
-                                });
-                            }
-                        }
-                    }
+        for (key, &sup_field) in &sup.fields {
+            if let Some(&sub_field) = sub.fields.get(key) {
+                if sub.is_optional(key) && closed && !sup.is_optional(key) {
+                    return Err(missing_field(key, sub.fields.keys()));
                 }
-
-                // Same rules as `constrain_attrsets`: a closed sup without a
-                // dyn field rejects fields it doesn't name.
-                if !sup_attr.open && sup_attr.dyn_ty.is_none() {
-                    if let Some(extra) = frozen_attr
-                        .fields
-                        .keys()
-                        .find(|key| !sup_attr.fields.contains_key(*key))
-                    {
-                        return Err(InferenceError::UnexpectedField {
-                            field: extra.clone(),
-                            expected: sup_attr.fields.keys().cloned().collect(),
-                        });
-                    }
-                }
-
-                // Propagate dyn_ty constraints.
-                if let (Some(frozen_dyn), Some(sup_dyn)) = (frozen_attr.dyn_ty, sup_attr.dyn_ty) {
-                    let dyn_owned = OwnedTy::new(owned.arena.clone(), frozen_dyn);
-                    let dyn_ty = self.intern_frozen_owned_ty(&dyn_owned);
-                    self.constrain(dyn_ty, sup_dyn)?;
-                }
-
-                // Fields the sup doesn't name fall under the sup's dyn_ty.
-                if let Some(sup_dyn) = sup_attr.dyn_ty {
-                    for (key, &frozen_field_ref) in &frozen_attr.fields {
-                        if sup_attr.fields.contains_key(key) {
-                            continue;
-                        }
-
-                        let field_owned = OwnedTy::new(owned.arena.clone(), frozen_field_ref);
-                        let field_ty = self.intern_frozen_owned_ty(&field_owned);
-                        self.constrain(field_ty, sup_dyn)?;
-                    }
-                }
-
-                Ok(())
+                let sub_field = self.frozen_part(frozen, sub_field);
+                self.constrain(sub_field, sup_field)?;
+                continue;
             }
-            _ => {
-                let interned = self.intern_output_ty(owned);
-                let sup_id = self.alloc_concrete(Ty::AttrSet(sup_attr.clone()));
-                self.constrain(interned, sup_id)
+
+            if let Some(&default) = sup.default_of(key) {
+                if !self.defaults.failed.contains(&default) {
+                    self.constrain(default, sup_field)?;
+                }
+            }
+            if let Some(sub_dyn) = sub.dyn_ty {
+                let sub_dyn = self.frozen_part(frozen, sub_dyn);
+                self.constrain(sub_dyn, sup_field)?;
+            } else if !sub.open && !sup.is_optional(key) {
+                return Err(missing_field(key, sub.fields.keys()));
             }
         }
-    }
 
-    /// Lazy structural decomposition for `Frozen(OutputTy) <: Lambda`.
-    ///
-    /// For large imported types (e.g. hackage-packages.nix returning a 16K-field
-    /// attrset), interning the entire tree is prohibitively expensive. This method
-    /// decomposes the lambda structurally, keeping param and body as separate
-    /// Frozen wrappers so the massive body stays opaque until fields are demanded.
-    ///
-    /// For small types, falls back to full interning to preserve TyVar sharing
-    /// across param and body (needed for polymorphic functions like `x: x`).
-    fn constrain_frozen_lambda(
-        &mut self,
-        owned: &OwnedTy,
-        sup_param: TyId,
-        sup_body: TyId,
-    ) -> Result<(), InferenceError> {
-        let root = owned.arena.unwrap_named(owned.root);
-        let inner = owned.arena.get(root);
-
-        match inner {
-            OutputTy::Lambda { param, body } => {
-                let (param, body) = (*param, *body);
-                if output_ty_field_count_arena(&owned.arena, body) > FROZEN_LAMBDA_FIELD_THRESHOLD {
-                    let param_owned = OwnedTy::new(owned.arena.clone(), param);
-                    let frozen_param = self.intern_frozen_owned_ty(&param_owned);
-                    self.constrain(sup_param, frozen_param)?;
-                    let body_owned = OwnedTy::new(owned.arena.clone(), body);
-                    let frozen_body = self.intern_frozen_owned_ty(&body_owned);
-                    self.constrain(frozen_body, sup_body)?;
-                    Ok(())
-                } else {
-                    let interned = self.intern_output_ty(owned);
-                    let sup_id = self.alloc_concrete(Ty::Lambda {
-                        param: sup_param,
-                        body: sup_body,
-                    });
-                    self.constrain(interned, sup_id)
-                }
-            }
-            _ => {
-                let interned = self.intern_output_ty(owned);
-                let sup_id = self.alloc_concrete(Ty::Lambda {
-                    param: sup_param,
-                    body: sup_body,
-                });
-                self.constrain(interned, sup_id)
+        if !sup.open && sup.dyn_ty.is_none() {
+            if let Some(extra) = sub.fields.keys().find(|key| !sup.fields.contains_key(*key)) {
+                return Err(unexpected_field(extra, sup.fields.keys()));
             }
         }
-    }
 
-    /// Mirror of `constrain_frozen_lambda` for `Lambda <: Frozen(OwnedTy)`.
-    fn constrain_lambda_frozen(
-        &mut self,
-        sub_param: TyId,
-        sub_body: TyId,
-        owned: &OwnedTy,
-    ) -> Result<(), InferenceError> {
-        let root = owned.arena.unwrap_named(owned.root);
-        let inner = owned.arena.get(root);
-
-        match inner {
-            OutputTy::Lambda { param, body } => {
-                let (param, body) = (*param, *body);
-                if output_ty_field_count_arena(&owned.arena, body) > FROZEN_LAMBDA_FIELD_THRESHOLD {
-                    let param_owned = OwnedTy::new(owned.arena.clone(), param);
-                    let frozen_param = self.intern_frozen_owned_ty(&param_owned);
-                    self.constrain(frozen_param, sub_param)?;
-                    let body_owned = OwnedTy::new(owned.arena.clone(), body);
-                    let frozen_body = self.intern_frozen_owned_ty(&body_owned);
-                    self.constrain(sub_body, frozen_body)?;
-                    Ok(())
-                } else {
-                    let interned = self.intern_output_ty(owned);
-                    let sub_id = self.alloc_concrete(Ty::Lambda {
-                        param: sub_param,
-                        body: sub_body,
-                    });
-                    self.constrain(sub_id, interned)
-                }
-            }
-            _ => {
-                let interned = self.intern_output_ty(owned);
-                let sub_id = self.alloc_concrete(Ty::Lambda {
-                    param: sub_param,
-                    body: sub_body,
-                });
-                self.constrain(sub_id, interned)
-            }
+        if let (Some(sub_dyn), Some(sup_dyn)) = (sub.dyn_ty, sup.dyn_ty) {
+            let sub_dyn = self.frozen_part(frozen, sub_dyn);
+            self.constrain(sub_dyn, sup_dyn)?;
         }
+
+        let Some(sup_dyn) = sup.dyn_ty else {
+            return Ok(());
+        };
+        for (key, &sub_field) in &sub.fields {
+            if sup.fields.contains_key(key) {
+                continue;
+            }
+            let sub_field = self.frozen_part(frozen, sub_field);
+            self.constrain(sub_field, sup_dyn)?;
+        }
+        Ok(())
     }
 
-    /// Lazy field-level materialization for `AttrSet <: Frozen(OutputTy)`.
-    ///
-    /// Mirror of `constrain_frozen_attrset`. For each field in the sub attrset,
-    /// look it up in the frozen attrset and constrain field-by-field without
-    /// interning the entire frozen type.
+    /// The members of `frozen`'s intersection, each frozen.
+    fn frozen_members(&mut self, frozen: &Frozen) -> Vec<TyId> {
+        let arena = frozen.ty.arena().clone();
+        let SNode::Intersection(members) = &arena[arena.unwrap_named(frozen.ty.node)] else {
+            unreachable!("checked by `frozen_is_intersection`");
+        };
+        members
+            .iter()
+            .map(|&member| self.frozen_part(frozen, member))
+            .collect()
+    }
+
+    /// `frozen`'s record, its fields frozen parts of the same instance.
+    fn frozen_attrset(&mut self, frozen: &Frozen) -> AttrSetTy<TyId> {
+        let arena = frozen.ty.arena().clone();
+        let SNode::AttrSet(attr) = &arena[arena.unwrap_named(frozen.ty.node)] else {
+            unreachable!("checked by `frozen_is_attrset`");
+        };
+        attr.map(|field| self.frozen_part(frozen, field))
+    }
+
+    /// `AttrSet <: Frozen`: same rules as `constrain_attrsets`, materializing
+    /// only the fields `sub` has.
     fn constrain_attrset_frozen(
         &mut self,
-        sub_attr: &AttrSetTy<TyId>,
-        owned: &OwnedTy,
+        sub: &AttrSetTy<TyId>,
+        frozen: &Frozen,
     ) -> Result<(), InferenceError> {
-        let root = owned.arena.unwrap_named(owned.root);
-        let inner = owned.arena.get(root);
+        let arena = frozen.ty.arena().clone();
+        let SNode::AttrSet(sup) = arena.get(arena.unwrap_named(frozen.ty.node)) else {
+            let materialized = self.materialize(frozen);
+            let sub_id = self.alloc_concrete(Ty::AttrSet(sub.clone()));
+            return self.constrain(sub_id, materialized);
+        };
+        let sub_closed = !sub.open && sub.dyn_ty.is_none();
 
-        match inner {
-            OutputTy::AttrSet(frozen_attr) => {
-                let frozen_attr = frozen_attr.clone();
-                // For each field in the sub attrset, constrain against the
-                // corresponding frozen field.
-                for (key, &sub_field) in &sub_attr.fields {
-                    if let Some(&frozen_field_ref) = frozen_attr.fields.get(key) {
-                        let field_owned = OwnedTy::new(owned.arena.clone(), frozen_field_ref);
-                        let field_ty = self.intern_frozen_owned_ty(&field_owned);
-                        self.constrain(sub_field, field_ty)?;
-                    }
-                    // If the frozen attrset doesn't have this field but is open,
-                    // that's fine — no constraint needed.
+        for (key, &sup_field) in &sup.fields {
+            if let Some(&sub_field) = sub.fields.get(key) {
+                if sub.is_optional(key) && sub_closed && !sup.is_optional(key) {
+                    return Err(missing_field(key, sub.fields.keys()));
                 }
-
-                // Propagate dyn_ty constraints.
-                if let (Some(sub_dyn), Some(frozen_dyn)) = (sub_attr.dyn_ty, frozen_attr.dyn_ty) {
-                    let dyn_owned = OwnedTy::new(owned.arena.clone(), frozen_dyn);
-                    let dyn_ty = self.intern_frozen_owned_ty(&dyn_owned);
-                    self.constrain(sub_dyn, dyn_ty)?;
-                }
-
-                Ok(())
+                let sup_field = self.frozen_part(frozen, sup_field);
+                self.constrain(sub_field, sup_field)?;
+                continue;
             }
-            _ => {
-                let interned = self.intern_output_ty(owned);
-                let sup_id = self.alloc_concrete(Ty::AttrSet(sub_attr.clone()));
-                self.constrain(sup_id, interned)
+
+            // The argument may omit the field: the default takes its place.
+            if let Some(&default) = sup.default_of(key) {
+                let default = self.frozen_part(frozen, default);
+                let sup_field = self.frozen_part(frozen, sup_field);
+                self.constrain(default, sup_field)?;
+            }
+            if let Some(sub_dyn) = sub.dyn_ty {
+                let sup_field = self.frozen_part(frozen, sup_field);
+                self.constrain(sub_dyn, sup_field)?;
+            } else if !sub.open && !sup.is_optional(key) {
+                return Err(missing_field(key, sub.fields.keys()));
+            }
+        }
+
+        if !sup.open && sup.dyn_ty.is_none() {
+            if let Some(extra) = sub.fields.keys().find(|key| !sup.fields.contains_key(*key)) {
+                return Err(unexpected_field(extra, sup.fields.keys()));
+            }
+        }
+
+        let Some(sup_dyn) = sup.dyn_ty else {
+            return Ok(());
+        };
+        let sup_dyn = self.frozen_part(frozen, sup_dyn);
+        if let Some(sub_dyn) = sub.dyn_ty {
+            self.constrain(sub_dyn, sup_dyn)?;
+        }
+        for (key, &sub_field) in &sub.fields {
+            if !sup.fields.contains_key(key) {
+                self.constrain(sub_field, sup_dyn)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `Frozen <: param -> body` (`side` is `Sub`) or `param -> body <:
+    /// Frozen`: param and body as parts of the same instance.
+    fn constrain_frozen_lambda(
+        &mut self,
+        frozen: &Frozen,
+        side: Side,
+        param: TyId,
+        body: TyId,
+    ) -> Result<(), InferenceError> {
+        let arena = frozen.ty.arena().clone();
+        let SNode::Lambda {
+            param: frozen_param,
+            body: frozen_body,
+        } = *arena.get(arena.unwrap_named(frozen.ty.node))
+        else {
+            let materialized = self.materialize(frozen);
+            let lambda = self.alloc_concrete(Ty::Lambda { param, body });
+            return match side {
+                Side::Sub => self.constrain(materialized, lambda),
+                Side::Sup => self.constrain(lambda, materialized),
+            };
+        };
+
+        let frozen_param = self.frozen_part(frozen, frozen_param);
+        let frozen_body = self.frozen_part(frozen, frozen_body);
+        match side {
+            Side::Sub => {
+                self.constrain(param, frozen_param)?;
+                self.constrain(frozen_body, body)
+            }
+            Side::Sup => {
+                self.constrain(frozen_param, param)?;
+                self.constrain(body, frozen_body)
             }
         }
     }
 }
 
-/// Check if sub could be a subtype of target based on constructor shape.
-/// Read-only — no side effects. Used by `constrain_rhs_union` to decide
-/// which union member to route a concrete sub-type to.
-fn is_concrete_compatible(sub: &Ty<TyId>, target: &TypeEntry) -> bool {
-    // Named and Frozen are transparent/opaque — conservatively compatible.
-    let sub = match sub {
-        Ty::Named(_, _) | Ty::Frozen(_) => return true,
-        other => other,
-    };
-    match target {
-        TypeEntry::Variable(_) => true,
-        TypeEntry::Concrete(Ty::Named(_, _) | Ty::Frozen(_)) => true, // conservative
-        TypeEntry::Concrete(target_ty) => {
-            discriminant_matches(sub, target_ty)
-                || matches!(
-                    (sub, target_ty),
-                    (Ty::Primitive(p1), Ty::Primitive(p2)) if p1.is_subtype_of(p2)
-                )
-                // __functor attrsets are compatible with Lambda targets.
-                || matches!(
-                    (sub, target_ty),
-                    (Ty::AttrSet(attr), Ty::Lambda { .. }) if attr.fields.contains_key("__functor")
-                )
-        }
+/// Whether `frozen` is, under aliases, an intersection.
+fn frozen_is_intersection(frozen: &Frozen) -> bool {
+    let arena = &frozen.ty.arena();
+    matches!(
+        arena[arena.unwrap_named(frozen.ty.node)],
+        SNode::Intersection(_)
+    )
+}
+
+/// Whether `frozen` is, under aliases, a record.
+fn frozen_is_attrset(frozen: &Frozen) -> bool {
+    let arena = &frozen.ty.arena();
+    matches!(arena[arena.unwrap_named(frozen.ty.node)], SNode::AttrSet(_))
+}
+
+/// Which side of `<:` a frozen import is on.
+#[derive(Debug, Clone, Copy)]
+enum Side {
+    Sub,
+    Sup,
+}
+
+/// `field` is missing; `available` are the record's fields, the field itself
+/// (present but optional) left out.
+fn missing_field<'a>(
+    field: &SmolStr,
+    available: impl Iterator<Item = &'a SmolStr>,
+) -> InferenceError {
+    InferenceError::MissingField {
+        field: field.clone(),
+        available: available.filter(|name| *name != field).cloned().collect(),
+    }
+}
+
+fn unexpected_field<'a>(
+    field: &SmolStr,
+    expected: impl Iterator<Item = &'a SmolStr>,
+) -> InferenceError {
+    InferenceError::UnexpectedField {
+        field: field.clone(),
+        expected: expected.cloned().collect(),
     }
 }
 
@@ -1256,20 +926,6 @@ fn is_record_like(ty: &Ty<TyId>) -> bool {
         Ty::KeyOp(op) => op.is_record(),
         _ => false,
     }
-}
-
-/// Check if two types have the same top-level constructor (discriminant).
-/// A Map is a record; a literal string and `Keys(..)` are primitives.
-fn discriminant_matches(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
-    let prim_or_lit = |ty: &Ty<TyId>| {
-        matches!(
-            ty,
-            Ty::Primitive(_) | Ty::StrLit(_) | Ty::KeyOp(KeyOp::Keys(_))
-        )
-    };
-    std::mem::discriminant(a) == std::mem::discriminant(b)
-        || (is_record_like(a) && is_record_like(b))
-        || (prim_or_lit(a) && prim_or_lit(b))
 }
 
 /// Check whether two concrete types are provably disjoint (their intersection
@@ -1333,43 +989,4 @@ fn are_types_disjoint(a: &Ty<TyId>, b: &Ty<TyId>) -> bool {
     };
 
     are_shapes_disjoint(&a_shape, &b_shape)
-}
-
-/// Count the total number of attrset fields reachable from an OutputTy.
-/// Used to decide whether a Frozen lambda body is "large" enough to warrant
-/// lazy decomposition. Stops counting at the threshold to avoid traversing
-/// the entire tree for very large types.
-fn output_ty_field_count_arena(arena: &TypeArena, ty: TyRef) -> usize {
-    output_ty_field_count_inner_arena(arena, ty, FROZEN_LAMBDA_FIELD_THRESHOLD + 1)
-}
-
-fn output_ty_field_count_inner_arena(arena: &TypeArena, ty: TyRef, budget: usize) -> usize {
-    if budget == 0 {
-        return 0;
-    }
-    match &arena[ty] {
-        OutputTy::AttrSet(attr) => attr.fields.len(),
-        OutputTy::Lambda { param, body } => {
-            let (param, body) = (*param, *body);
-            let p = output_ty_field_count_inner_arena(arena, param, budget);
-            let b = output_ty_field_count_inner_arena(arena, body, budget.saturating_sub(p));
-            p + b
-        }
-        OutputTy::Named(_, inner) | OutputTy::List(inner) | OutputTy::Neg(inner) => {
-            let inner = *inner;
-            output_ty_field_count_inner_arena(arena, inner, budget)
-        }
-        OutputTy::Union(members) | OutputTy::Intersection(members) => {
-            let members = members.clone();
-            let mut total = 0;
-            for m in &members {
-                total += output_ty_field_count_inner_arena(arena, *m, budget.saturating_sub(total));
-                if total > budget {
-                    return total;
-                }
-            }
-            total
-        }
-        _ => 0,
-    }
 }

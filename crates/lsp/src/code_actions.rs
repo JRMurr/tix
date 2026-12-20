@@ -599,7 +599,9 @@ fn add_type_annotation_actions(
             continue;
         }
 
-        let ty_str = inference.arena.display(*ty).to_string();
+        let ty_str = crate::ty_nav::ty_at(&inference.arena, *ty)
+            .normalized()
+            .to_string();
         let name_text = &name.text;
         let comment = format!("/** type: {name_text} :: {ty_str} */");
         let edit = annotation_edit(analysis, &binding, &comment);

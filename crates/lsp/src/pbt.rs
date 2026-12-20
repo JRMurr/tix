@@ -264,14 +264,7 @@ fn pbt_completion_no_crash(tc: TestCase) {
     let positions = interesting_positions(&snapshot, &t.root);
     for ip in &positions {
         let pos = snapshot.syntax.line_index.position(ip.byte_offset());
-        let _ = completion(
-            &snapshot,
-            pos,
-            &t.root,
-            &docs,
-            &snapshot.syntax.line_index,
-            None,
-        );
+        let _ = completion(&snapshot, pos, &t.root, &docs, &snapshot.syntax.line_index);
     }
 }
 

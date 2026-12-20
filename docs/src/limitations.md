@@ -18,24 +18,24 @@ If no `with` scope has the field, a `MissingField` error is reported.
 
 ### Literal / singleton types
 
-Only string literals have [literal types](./type-system.md#literal-types); `1` and `true` are `int` and `bool`. Inferred types display literals as `string`, and discriminated unions don't narrow by field (`if shape.type == "circle"` narrows nothing, since narrowing only applies to local names).
+Only string literals have [literal types](./type-system.md#literal-types); `1` and `true` are `int` and `bool`. Inferred types display literals as `string`. Discriminated unions narrow by a string tag (`if shape.type == "circle"`), not by a bool one (`if r.success`).
 
-Enum option types in generated NixOS stubs are still `string`.
+Enum option types in generated NixOS stubs are still `string`. Option types the generator doesn't recognize (custom `mkOptionType`s, untyped options), and options with an `apply` other than `toString` or a rename, are `any`.
 
 ### Dynamic field access
 
-Dynamic attrset field access (`x.${name}`) uses a general dynamic field type but can't track which specific field is being accessed.
+Dynamic attrset field access (`x.${name}`) selects one field only when `name` is known to be one string literal (`let name = "a"; in x.${name}`, or under `if name == "a"`). Otherwise the result is the union of every field's type.
 
 ## Type narrowing
 
 Narrowing works well for most common patterns (see [Type System](./type-system.md#type-narrowing)), but has some gaps:
 
-- **Structural predicates** (`isAttrs`, `isList`, `isFunction`) only narrow in the then-branch. The else-branch doesn't exclude these types.
-- **Multi-element attrpaths**: `x ? a.b.c` doesn't narrow — only single-key `x ? field` works.
+- **Derived values**: `let n = x.a; in if n != null then x.a.b` narrows `n`, not `x.a`.
+- **Derived values used both inside and outside a guard**: `let r = f x; in [ (if x != null then r else 0) r ]` checks `r` without the guard everywhere. A binding used only under a guard is narrowed ([details](./type-system.md#let-bindings-used-under-a-guard)).
+- **Disjunctions over several variables**: `x == null || y == null` narrows nothing in the then-branch.
 - **Predicate types** (`a -> a is T`, see [Type System](./type-system.md#predicate-types)):
   - Inferred only for bodies made entirely of recognized tests. `v: isString v && f v` is `bool` across files; declare the type or test at the call site.
   - Declared predicates are trusted, not checked against the body.
-  - A union predicate (`a is int | string`) narrows the else-branch only.
   - Curried predicates (`isType "option" v`) don't narrow.
   - Negated records, lists and functions (e.g. the inferred `~{ x: a, ... }` from `!(v ? x)`) can't be written in an annotation; `~T` works only on primitives, literal strings and type variables.
 - **Value equality**: only string literals narrow both branches; `x == 1` narrows `x` to `int` in the then-branch only.
@@ -45,7 +45,6 @@ Narrowing works well for most common patterns (see [Type System](./type-system.m
 ## Cross-file inference
 
 - **Imports without stubs** are inferred as `any` (the top type). For precise cross-file types, use `[project] analyze` in `tix.toml` or write `.tix` stubs.
-- **Overloaded operators** (like `+` with polymorphic arguments) don't survive file boundaries. If a generic function using `+` is imported from another file, the overload may not resolve correctly.
 
 ## Mapped types
 

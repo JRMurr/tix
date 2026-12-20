@@ -113,6 +113,7 @@ macro_rules! impl_type_expr_collection {
                 Rule::bool_ref => ParsedTy::Primitive(PrimitiveTy::Bool),
                 Rule::float_ref => ParsedTy::Primitive(PrimitiveTy::Float),
                 Rule::path_ref => ParsedTy::Primitive(PrimitiveTy::Path),
+                Rule::uri_ref => ParsedTy::Primitive(PrimitiveTy::Uri),
                 Rule::null_ref => ParsedTy::Primitive(PrimitiveTy::Null),
                 Rule::any_ref => ParsedTy::Top,
                 Rule::never_ref => ParsedTy::Bottom,
@@ -231,6 +232,7 @@ macro_rules! impl_type_expr_collection {
                 Rule::bool_ref => Ok(ParsedTy::Primitive(PrimitiveTy::Bool)),
                 Rule::float_ref => Ok(ParsedTy::Primitive(PrimitiveTy::Float)),
                 Rule::path_ref => Ok(ParsedTy::Primitive(PrimitiveTy::Path)),
+                Rule::uri_ref => Ok(ParsedTy::Primitive(PrimitiveTy::Uri)),
                 Rule::null_ref => Ok(ParsedTy::Primitive(PrimitiveTy::Null)),
                 Rule::any_ref => Ok(ParsedTy::Top),
                 Rule::never_ref => Ok(ParsedTy::Bottom),
@@ -349,8 +351,10 @@ macro_rules! impl_type_expr_collection {
                 return collect_map(iter, ctx);
             }
             let func_name = func.as_str();
-            if matches!(func_name, "Pick" | "Omit" | "Record") {
-                return collect_key_op(func_name, iter, ctx);
+            if matches!(func_name, "Pick" | "Omit" | "Record")
+                || lang_ty::OpKind::written(func_name).is_some()
+            {
+                return collect_binary(func_name, iter, ctx);
             }
             let mut args: Vec<_> = iter.collect();
             if args.len() != 1 {
@@ -431,8 +435,9 @@ macro_rules! impl_type_expr_collection {
             $crate::collect_shared::map_type(src, mapper)
         }
 
-        /// Collect the arguments of `Pick(R, K)`, `Omit(R, K)` or `Record(K, T)`.
-        fn collect_key_op(
+        /// Collect `Pick(R, K)`, `Omit(R, K)`, `Record(K, T)` or an operator
+        /// type (`Add(A, B)`).
+        fn collect_binary(
             keyword: &str,
             mut args: Pairs<Rule>,
             ctx: &mut $crate::collect_shared::CollectCtx,
@@ -448,6 +453,13 @@ macro_rules! impl_type_expr_collection {
             let second = next_arg()?;
             if args.next().is_some() {
                 return Err(CollectError::new(format!("{keyword} takes two arguments")));
+            }
+            if let Some(kind) = lang_ty::OpKind::written(keyword) {
+                return Ok(ParsedTy::Op(lang_ty::OpTy::new(
+                    kind,
+                    first.into(),
+                    second.into(),
+                )));
             }
             $crate::collect_shared::key_op(keyword, first, second, ctx.alias_params())
         }
@@ -501,8 +513,7 @@ macro_rules! impl_type_expr_collection {
             pairs: Pairs<Rule>,
             ctx: &mut $crate::collect_shared::CollectCtx,
         ) -> Result<ParsedTy, CollectError> {
-            let mut fields: std::collections::BTreeMap<SmolStr, ParsedTyRef> =
-                std::collections::BTreeMap::new();
+            let mut fields: lang_ty::FieldMap<ParsedTyRef> = lang_ty::FieldMap::new();
             let mut dyn_ty: Option<ParsedTyRef> = None;
             let mut open = false;
             let mut optional_fields = std::collections::BTreeSet::new();

@@ -55,6 +55,48 @@ Bindings:
 Root type:
   { config: HomeManagerConfig, lib: Lib, pkgs: Pkgs, ... } -> { home: { packages: [Derivation], sessionVariables: { USER_NAME: string } }, programs: { bash: { enable: bool } } }
 
+== ./home/option-types.nix
+Bindings:
+  GIT :: string
+  config :: HomeManagerConfig
+  enabled :: string -> bool
+  home :: { sessionVariables: { GIT: string } }
+  lib :: Lib
+  name :: string
+  sessionVariables :: { GIT: string }
+
+Root type:
+  { config: HomeManagerConfig, lib: Lib, ... } -> { home: { sessionVariables: { GIT: string } } }
+
+== ./home/path-options.nix
+Bindings:
+  CERTS :: string
+  REL :: string
+  UNDER :: string
+  certs :: null | string | path
+  config :: HomeManagerConfig
+  home :: { sessionVariables: { CERTS: string, REL: string, UNDER: string } }
+  lib :: Lib
+  relConfig :: string
+  sessionVariables :: { CERTS: string, REL: string, UNDER: string }
+  underHome :: bool
+
+Root type:
+  { config: HomeManagerConfig, lib: Lib, ... } -> { home: { sessionVariables: { CERTS: string, REL: string, UNDER: string } } }
+
+== ./home/submodules.nix
+Bindings:
+  PRIMARY :: string
+  config :: HomeManagerConfig
+  home :: { sessionVariables: { PRIMARY: string } }
+  lib :: Lib
+  primary :: bool
+  sessionVariables :: { PRIMARY: string }
+  work :: HomeManagerAccountsCalendarAccounts
+
+Root type:
+  { config: HomeManagerConfig, lib: Lib, ... } -> { home: { sessionVariables: { PRIMARY: string } } }
+
 == ./nixos/module.nix
 Bindings:
   allowedTCPPorts :: [int]
@@ -68,4 +110,21 @@ Bindings:
 
 Root type:
   { config: NixosConfig, lib: Lib, pkgs: Pkgs, ... } -> { config: { _type: "if", condition: bool, content: { environment: { systemPackages: [...] }, networking: { firewall: { ... 1 fields ... } } } } }
+
+== ./nixos/option-types.nix
+Bindings:
+  build :: { kernelCmdline: string }
+  config :: NixosConfig
+  enabled :: string -> bool
+  environment :: { etc: { programs: { text: string } } }
+  etc :: { programs: { text: string } }
+  kernelCmdline :: string
+  lib :: Lib
+  name :: string
+  programs :: { text: string }
+  system :: { build: { kernelCmdline: string } }
+  text :: string
+
+Root type:
+  { config: NixosConfig, lib: Lib, ... } -> { environment: { etc: { programs: { text: string } } }, system: { build: { kernelCmdline: string } } }
 

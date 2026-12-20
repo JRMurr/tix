@@ -83,16 +83,16 @@ pub(crate) fn build_name_to_import(
     let mut name_to_import = HashMap::default();
     for group in grouped_defs.iter() {
         for typedef in group {
+            // Import targets are canonical; canonicalize the fallback once
+            // here so per-request consumers (e.g. import_nav's pass-through
+            // scans) can compare directly.
             let target =
                 chase_import_target(module, import_targets, typedef.expr()).or_else(|| {
                     let dir = file_dir?;
-                    find_path_literal_target(module, typedef.expr(), dir)
+                    let path = find_path_literal_target(module, typedef.expr(), dir)?;
+                    Some(path.canonicalize().unwrap_or(path))
                 });
             if let Some(path) = target {
-                // Canonicalize once here so per-request consumers (e.g.
-                // import_nav's pass-through scans) can compare directly
-                // instead of canonicalizing per element.
-                let path = path.canonicalize().unwrap_or(path);
                 name_to_import.insert(typedef.name(), path);
             }
         }

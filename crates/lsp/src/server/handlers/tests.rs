@@ -104,6 +104,7 @@ impl Fixture {
             context,
             project: None,
             diagnostics: None,
+            inference: Default::default(),
         };
         let mut db = TestDb::with_project(registry, &config, &root);
 
@@ -353,7 +354,6 @@ mod hegel_tests {
                 &root,
                 &registry.docs,
                 &snap.syntax.line_index,
-                Some(&f.path),
             ),
             "completion at {pos:?}"
         );

@@ -29,8 +29,9 @@ impl crate::InferenceResult {
         Self {
             arena: Arc::new(lang_ty::TypeArena::new()),
             name_ty_map: la_arena::ArenaMap::default(),
-            expr_ty_map: la_arena::ArenaMap::default(),
-            file_sig_ty: None,
+            exprs: crate::ExprTypes::default(),
+            declared_ty_map: la_arena::ArenaMap::default(),
+            signature: None,
             type_slots: 0,
         }
     }
@@ -160,8 +161,8 @@ mod tests {
             file_path: None,
             imported_type_exports: HashMap::default(),
             typeof_import_types: HashMap::default(),
-            file_base_dir: None,
             mode: crate::InferenceMode::Full,
+            limits: Default::default(),
         };
         let result = crate::run_inference(&inputs);
 

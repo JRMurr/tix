@@ -19,7 +19,6 @@ log = { workspace = true }
 rnix = { workspace = true }
 
 dashmap = { workspace = true }
-rayon = { workspace = true }
 petgraph = { workspace = true }
 parking_lot = { workspace = true }
 itertools = "0.14.0"
@@ -28,12 +27,15 @@ smallvec = { workspace = true }
 stacker = { workspace = true }
 tracing = { workspace = true }
 
+[build-dependencies]
+comment_parser = { path = "../comment_parser" }
 
 [dev-dependencies]
 indoc = { workspace = true }
 hegeltest = { workspace = true }
 rowan = { workspace = true }
 tempfile = "3"
+serde_json = { workspace = true }
 divan = "0.1"
 lang_ast = { path = "../lang_ast", features = ["test_support"] }
 lang_ty = { path = "../lang_ty", features = ["hegel_support"] }

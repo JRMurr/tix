@@ -4,40 +4,11 @@
 //
 // Type-expression rules come from type_expr.pest (shared with tix_decl.pest
 // via a second #[grammar] attribute). WHITESPACE here deliberately excludes
-// newlines: doc comment annotations treat newlines as terminators, so type
-// bodies (including attrset types) must be single-line.
+// newlines: doc.rs finds annotation lines and joins a fenced declaration's
+// continuation lines before parsing each one here.
 
-WHITESPACE     = _{ " " | "\t" }
-NEWLINE        = _{ "\r\n" | "\n" }
-ANY_WHITESPACE = _{ WHITESPACE | NEWLINE }
+WHITESPACE = _{ " " | "\t" }
+NEWLINE    = _{ "\r\n" | "\n" }
 
-comment_content = {
-    SOI ~ (type_block | other_text)* ~ EOI
-}
-
-// Two trigger formats:
-// 1. "type:" prefix (tix-native): unfenced or fenced
-// 2. "# Type" markdown heading (nixpkgs/typednix convention): always fenced
-type_block = {
-    "type:" ~ (WHITESPACE | NEWLINE)*
-  ~ ("```" ~ block_content ~ "```" // triple-tick-fenced
-  | block_content // free-text (unfenced)
-  )
-  | "#" ~ "Type" ~ NEWLINE ~ (WHITESPACE | NEWLINE)*
-  ~ "```" ~ block_content ~ "```"
-}
-
-// Everything else that's not a `type_block`.
-other_text = _{ (!type_block ~ ANY)+ }
-
-// -------------------------------------------------------------------------
-// The unified content rule for types
-// -------------------------------------------------------------------------
-block_content = {
-    (ANY_WHITESPACE)* ~ (type_line)+ ~ (ANY_WHITESPACE)*
-}
-
-// A “type line” is `identifier :: type_expr`, e.g. `mapMe :: [a] -> (a -> b) -> [b]`.
-type_line = {
-    (ANY_WHITESPACE)* ~ identifier ~ "::" ~ type_expr ~ (NEWLINE | EOI)
-}
+// One declaration, e.g. `mapMe :: [a] -> (a -> b) -> [b]`.
+type_line = { SOI ~ identifier ~ "::" ~ type_expr ~ EOI }

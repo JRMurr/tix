@@ -117,7 +117,7 @@ async fn labels_at_marker(h: &mut LspTestHarness, name: &str) -> Vec<String> {
     items.into_iter().map(|item| item.label).collect()
 }
 
-/// An imported value's type lives in the import's arena (`Extern`);
+/// An imported value's type lives in the import's arena (`Import`);
 /// completion must follow it there.
 #[tokio::test]
 async fn completion_through_imports() {

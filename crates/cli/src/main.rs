@@ -727,12 +727,8 @@ fn run_gen_stub(
     let (arena, root_ty) = result
         .inference
         .as_ref()
-        .and_then(|inf| {
-            inf.expr_ty_map
-                .get(entry_expr)
-                .copied()
-                .map(|ty| (inf.arena.clone(), ty))
-        })
+        .and_then(|inf| inf.expr_ty(entry_expr))
+        .map(|ty| (ty.arena, ty.root))
         .ok_or("Failed to infer root type for file")?;
 
     // Format as a .tix val declaration.
@@ -870,12 +866,8 @@ fn run_verify_stubs(
     let (inf_arena, root_ty) = result
         .inference
         .as_ref()
-        .and_then(|inf| {
-            inf.expr_ty_map
-                .get(syntax.module.entry_expr)
-                .copied()
-                .map(|ty| (inf.arena.clone(), ty))
-        })
+        .and_then(|inf| inf.expr_ty(syntax.module.entry_expr))
+        .map(|ty| (ty.arena, ty.root))
         .ok_or(VerifyStubsError::NoRootType {
             path: file_path.clone(),
         })?;
@@ -886,14 +878,16 @@ fn run_verify_stubs(
     let mut mismatches = Vec::new();
 
     for (name, declared_ty, &(span_start, span_end)) in &val_decls {
-        let mut decl_arena = TypeArena::new();
-        let declared_output = parsed_ty_to_output_ty(declared_ty, &registry, &mut decl_arena, 0);
-        let declared_root = decl_arena.intern(declared_output);
+        let mut decl_nodes = lang_ty::SArena::new();
+        let declared = parsed_ty_to_snode(declared_ty, &registry, &mut decl_nodes, 0);
+        let declared = decl_nodes.intern(declared);
+        let declared = lang_ty::render(&decl_nodes, declared);
+        let (decl_arena, declared_root) = (&*declared.arena, declared.root);
         let mut diffs = Vec::new();
         compare_types(
             &inf_arena,
             root_ty,
-            &decl_arena,
+            decl_arena,
             declared_root,
             &format!("val {name}"),
             &mut diffs,
@@ -911,7 +905,7 @@ fn run_verify_stubs(
     Ok(mismatches)
 }
 
-use lang_check::aliases::parsed_ty_to_output_ty;
+use lang_check::aliases::parsed_ty_to_snode;
 
 /// Structural comparison of inferred vs declared types. Reports mismatches
 /// as human-readable strings. This is a best-effort check — it catches
@@ -1234,7 +1228,11 @@ fn run_check(
     // Demand-driven import resolution: use the coordinator to recursively
     // infer imported files so cross-file types are available.
     let registry = Arc::new(registry);
-    let coordinator = lang_check::coordinator::InferenceCoordinator::new();
+    let limits = toml_config
+        .as_ref()
+        .map(|cfg| cfg.inference.limits())
+        .unwrap_or_default();
+    let coordinator = lang_check::coordinator::InferenceCoordinator::new().with_limits(limits);
 
     // Build a syntax provider for transitive imports. Each import gets its
     // own tix.toml context (e.g. NixOS module vs home-manager file), not the
@@ -1251,15 +1249,12 @@ fn run_check(
             let contents = std::fs::read_to_string(path).ok()?;
             let r = lang_ast::run_syntax_pipeline_for_file(path, &contents);
 
-            Some(lang_check::SyntaxBundle {
-                path: path.to_path_buf(),
-                module: r.module,
-                module_indices: r.module_indices,
-                name_res: r.name_res,
-                grouped_defs: r.grouped_defs,
-                registry: Arc::clone(&self.registry),
-                context_args: (self.context_args_for)(path),
-            })
+            Some(lang_check::SyntaxBundle::new(
+                path,
+                r,
+                Arc::clone(&self.registry),
+                (self.context_args_for)(path),
+            ))
         }
     }
 
@@ -1269,19 +1264,27 @@ fn run_check(
     };
 
     // Resolve imports using the coordinator (demand-driven).
+    let import_table = lang_check::imports::import_table(&module, &name_res, base_dir);
     let import_resolution = lang_check::imports::resolve_import_types(
-        &module,
-        &name_res,
-        base_dir,
+        &import_table,
         |dep_path| {
             // Demand the dependency's type from the coordinator.
             let result = coordinator.demand_file(dep_path, &syntax_provider)?;
-            result.signature.map(|s| s.root_ty)
+            result.signature.map(|s| s.scheme)
         },
         Some(&registry),
     );
 
-    let import_diagnostics = import_errors_to_diagnostics(&import_resolution.errors);
+    let type_imports = coordinator.resolve_type_imports(
+        &canonical_path,
+        &module,
+        &module_indices.binding_expr,
+        &import_table,
+        lang_check::coordinator::Deps::Demand(&syntax_provider),
+    );
+
+    let mut import_diagnostics = import_errors_to_diagnostics(&import_resolution.errors);
+    import_diagnostics.extend(import_errors_to_diagnostics(&type_imports.errors));
     timer.mark("import-resolution");
 
     let mut result = lang_check::CheckBuilder::from_precomputed(
@@ -1293,6 +1296,8 @@ fn run_check(
         import_resolution.types,
         context_args,
     )
+    .type_imports(type_imports)
+    .limits(limits)
     .run();
     timer.mark("inference+collect");
 
@@ -1340,7 +1345,7 @@ fn run_check(
     let site = DiagnosticSite {
         path: &canonical_path,
         source_map: &source_map,
-        nocheck: module.nocheck,
+        nocheck: module.nocheck || limits.skips(&module),
         ignore_lines: &module.ignore_lines,
     };
     finalize_diagnostics(
@@ -1476,16 +1481,11 @@ fn collect_bindings_and_root(
             );
         }
 
-        root_type = inference
-            .expr_ty_map
-            .get(module.entry_expr)
-            .copied()
-            .map(|ty| {
-                inference
-                    .arena
-                    .display_truncated(ty, display_config)
-                    .to_string()
-            });
+        root_type = inference.expr_ty(module.entry_expr).map(|ty| {
+            ty.arena
+                .display_truncated(ty.root, display_config)
+                .to_string()
+        });
     }
 
     (bindings, root_type)
@@ -1713,14 +1713,14 @@ mod tests {
     #[test]
     fn compare_types_attrset_missing_field() {
         let (ia, ir) = make_arena(OutputTy::AttrSet(AttrSetTy {
-            fields: std::collections::BTreeMap::new(),
+            fields: Default::default(),
             dyn_ty: None,
             open: false,
             extras: Default::default(),
         }));
         let mut decl_arena = TypeArena::new();
         let x_int = decl_arena.intern(oty_int());
-        let mut decl_fields = std::collections::BTreeMap::new();
+        let mut decl_fields = lang_ty::FieldMap::new();
         decl_fields.insert(smol_str::SmolStr::from("x"), x_int);
         let dr = decl_arena.intern(OutputTy::AttrSet(AttrSetTy {
             fields: decl_fields,

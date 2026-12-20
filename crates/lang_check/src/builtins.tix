@@ -1,0 +1,91 @@
+# Types of the Nix builtins, as fields of `builtins` (and bare globals like
+# `map`). Compiled into tix; not a stub file, so `--stubs` dirs never load it.
+
+# Type tests
+val isAttrs :: a -> a is { ... };
+val isBool :: a -> a is bool;
+val isFloat :: a -> a is float;
+val isFunction :: a -> a is (b -> c);
+val isInt :: a -> a is int;
+val isList :: a -> a is [b];
+val isNull :: a -> a is null;
+val isPath :: a -> a is path;
+val isString :: a -> a is string;
+val typeOf :: a -> string;
+
+# Lists
+val head :: [a] -> a;
+val tail :: [a] -> [a];
+val length :: [a] -> int;
+val elemAt :: [a] -> int -> a;
+val elem :: a -> [a] -> bool;
+val map :: (a -> b) -> [a] -> [b];
+val filter :: (a -> a is t) -> [a] -> [a & t];
+val foldl' :: (a -> b -> a) -> a -> [b] -> a;
+val genList :: (int -> a) -> int -> [a];
+val concatLists :: [[a]] -> [a];
+val concatMap :: (a -> [b]) -> [a] -> [b];
+val sort :: (a -> a -> bool) -> [a] -> [a];
+val all :: (a -> bool) -> [a] -> bool;
+val any :: (a -> bool) -> [a] -> bool;
+val partition :: (a -> bool) -> [a] -> { right: [a], wrong: [a] };
+val groupBy :: (a -> string) -> [a] -> { _: [a], ... };
+
+# Numbers
+val ceil :: number -> int;
+val floor :: number -> int;
+
+# Strings
+val stringLength :: string -> int;
+val toString :: a -> string;
+val substring :: int -> int -> string -> string;
+val split :: string -> string -> [a];
+val match :: string -> string -> a;
+val replaceStrings :: [string] -> [string] -> string -> string;
+val concatStringsSep :: string -> [string] -> string;
+val compareVersions :: string -> string -> int;
+val hashString :: string -> string -> string;
+val parseDrvName :: string -> { name: string, version: string };
+val unsafeDiscardStringContext :: string -> string;
+val appendContext :: string -> { ... } -> string;
+
+# Attribute sets
+val attrNames :: (r & { ... }) -> [Keys(r)];
+val attrValues :: { _: a, ... } -> [a];
+# The selected field isn't tracked (a union of all fields would be too wide).
+val catAttrs :: string -> [{ ... }] -> [a];
+val zipAttrsWith :: (string -> [a] -> b) -> [{ _: a, ... }] -> { _: b, ... };
+val hasAttr :: string -> { ... } -> bool;
+val getAttr :: string -> { _: a, ... } -> a;
+val removeAttrs :: { ... } -> [string] -> { ... };
+val mapAttrs :: (string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b);
+val listToAttrs :: [{ name: k, value: a, ... }] -> Record(k, a);
+val functionArgs :: (a -> b) -> { _: bool, ... };
+
+# Serialization and files
+val toJSON :: a -> string;
+val fromJSON :: string -> a;
+val fromTOML :: string -> a;
+val readFile :: a -> string;
+val baseNameOf :: (path | string) -> string;
+val dirOf :: (a & (path | string)) -> a;
+val pathExists :: a -> bool;
+val getEnv :: string -> string;
+val import :: a -> b;
+val scopedImport :: a -> b -> c;
+val storePath :: (path | string) -> string;
+
+# Evaluation control
+val seq :: a -> b -> b;
+val deepSeq :: a -> b -> b;
+val trace :: a -> b -> b;
+val tryEval :: a -> { success: bool, value: a };
+val throw :: string -> a;
+val abort :: string -> a;
+
+# Constants
+val langVersion :: int;
+val currentTime :: int;
+val nixVersion :: string;
+val currentSystem :: string;
+val storeDir :: string;

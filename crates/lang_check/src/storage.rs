@@ -12,7 +12,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use super::TyId;
-use lang_ty::Ty;
+use lang_ty::{SRef, Ty};
 
 /// A type variable with directional bounds and a level for let-polymorphism.
 #[derive(Debug, Clone)]
@@ -24,6 +24,9 @@ pub struct TypeVariable {
     /// The binding level — used to determine which variables are polymorphic.
     /// Variables created at a deeper level than the current scope are generalizable.
     pub level: u32,
+    /// An operator's result, or a variable one flows into
+    /// (`TypeStorage::op_inflow`): its upper bounds carry it on.
+    carries_op: bool,
 }
 
 /// Each slot in the type storage is either a variable (with bounds) or a concrete type.
@@ -31,6 +34,52 @@ pub struct TypeVariable {
 pub enum TypeEntry {
     Variable(TypeVariable),
     Concrete(Ty<TyId>),
+}
+
+/// An instance of an imported type: the variables its frozen parts share.
+#[derive(Debug, Clone)]
+pub(crate) struct Instance {
+    /// Level of the variables it materializes.
+    pub(crate) level: u32,
+    /// The whole imported type, in the arena of its parts.
+    pub(crate) root: lang_ty::SRef,
+    /// Allocated on first materialization.
+    pub(crate) vars: Option<Box<InstanceVars>>,
+}
+
+/// What an instance has materialized.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InstanceVars {
+    /// The imported type's variables.
+    pub(crate) vars: FxHashMap<u32, TyId>,
+    /// Materialized nodes of the imported arena.
+    pub(crate) nodes: FxHashMap<SRef, TyId>,
+    /// Instances of the `Import`s inside it.
+    pub(crate) nested: FxHashMap<Nested, u32>,
+    /// Recursive aliases by node, frozen: their back-edges reach the same
+    /// part.
+    pub(crate) aliases: FxHashMap<SRef, TyId>,
+}
+
+/// Which instance an `Import` of an imported arena stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Nested {
+    /// Shared by the `Import`s of a slot, of one scheme (by arena).
+    Slot(u32, usize),
+    /// An `Import` of its own slot.
+    Node(SRef),
+}
+
+impl Nested {
+    pub(crate) fn of(node: SRef, slot: u32, target: &lang_ty::SchemeRef) -> Self {
+        match slot {
+            lang_ty::OWN_SLOT => Nested::Node(node),
+            slot => {
+                let scheme = std::sync::Arc::as_ptr(target.through_imports().arena()) as usize;
+                Nested::Slot(slot, scheme)
+            }
+        }
+    }
 }
 
 /// A variable's upper bounds other than its instantiation links.
@@ -45,12 +94,23 @@ pub struct TypeStorage {
     entries: Vec<TypeEntry>,
     pub(crate) current_level: u32,
     /// Pairs recorded by `constrain_equal`. Used at canonicalization time to
-    /// build a DSU so equivalent TyIds emit the same `OutputTy::TyVar(id)`
+    /// build a DSU so equivalent TyIds emit the same `SNode::TyVar(id)`
     /// and thus collapse to a single free variable under `normalize_vars`.
     /// Without this, `{ x ? null }: let r = x; in r` exports with the param
     /// slot and body slot as distinct free vars, severing caller-side
     /// polymorphism across file boundaries.
     pub(crate) equiv_pairs: Vec<(TyId, TyId)>,
+    /// The arithmetic a variable is the result of, while unresolved:
+    /// exported as an operator type (`Add(a, b)`).
+    pub(crate) op_results: rustc_hash::FxHashMap<TyId, (lang_ast::OverloadBinOp, TyId, TyId)>,
+    /// The `lhs // rhs` a variable is the result of, still unresolved when
+    /// its group was generalized: kept in local schemes as `Merge(a, b)`.
+    pub(crate) merge_results: rustc_hash::FxHashMap<TyId, (TyId, TyId)>,
+    /// For variables with no lower bounds that an operator's result flows
+    /// into through such variables: that result, the first to arrive.
+    /// Var-var bounds are recorded on the lower side only, so this is
+    /// kept as they are added rather than searched for.
+    pub(crate) op_inflow: FxHashMap<TyId, TyId>,
     /// Concrete types allocated while inferring a default value (`{ x ? d }`
     /// or `s.a or d`). A default is a value the code falls back to, not a
     /// declared type, so canonicalization's Negative empty-fallback skips
@@ -72,6 +132,11 @@ pub struct TypeStorage {
     own_upper: FxHashMap<TyId, OwnUpper>,
     /// The variable each link's copy was made from: `copy -> var`.
     link_sources: FxHashMap<TyId, TyId>,
+    /// Instances of imported types, by `Frozen::inst`.
+    pub(crate) instances: Vec<Instance>,
+    /// Name slots a narrowing intersects: their uses under a guard bound
+    /// them, not the expression slot `constrain_equal` linked them to.
+    pub(crate) narrowed: FxHashSet<TyId>,
 }
 
 impl TypeStorage {
@@ -80,10 +145,15 @@ impl TypeStorage {
             entries: Vec::new(),
             current_level: 0,
             equiv_pairs: Vec::new(),
+            op_results: Default::default(),
+            merge_results: Default::default(),
+            op_inflow: FxHashMap::default(),
             default_values: FxHashSet::default(),
             value_lits: FxHashSet::default(),
             own_upper: FxHashMap::default(),
             link_sources: FxHashMap::default(),
+            narrowed: FxHashSet::default(),
+            instances: Vec::new(),
         }
     }
 
@@ -92,10 +162,15 @@ impl TypeStorage {
             entries: Vec::with_capacity(cap),
             current_level: 0,
             equiv_pairs: Vec::new(),
+            op_results: Default::default(),
+            merge_results: Default::default(),
+            op_inflow: FxHashMap::default(),
             default_values: FxHashSet::default(),
             value_lits: FxHashSet::default(),
             own_upper: FxHashMap::default(),
             link_sources: FxHashMap::default(),
+            narrowed: FxHashSet::default(),
+            instances: Vec::new(),
         }
     }
 
@@ -140,8 +215,59 @@ impl TypeStorage {
             lower_bounds: SmallVec::new(),
             upper_bounds: SmallVec::new(),
             level: self.current_level,
+            carries_op: false,
         }));
         id
+    }
+
+    /// A fresh type variable at `level`, or the current level if lower.
+    pub fn new_var_at(&mut self, level: u32) -> TyId {
+        let id = self.new_var();
+        self.set_var_level(id, level.min(self.current_level));
+        id
+    }
+
+    /// A new instance of the type at `root`, whose variables live at `level`.
+    pub(crate) fn new_instance(&mut self, level: u32, root: lang_ty::SRef) -> u32 {
+        let inst = self.instances.len() as u32;
+        self.instances.push(Instance {
+            level,
+            root,
+            vars: None,
+        });
+        inst
+    }
+
+    /// Move `inst` and the instances nested in it to `level` where `move_to`
+    /// says so, pushing the variables of those it moved onto `vars`.
+    pub(crate) fn relevel_instance(
+        &mut self,
+        inst: u32,
+        level: u32,
+        move_to: fn(u32, u32) -> bool,
+        vars: &mut Vec<TyId>,
+    ) {
+        let mut stack = vec![inst];
+        while let Some(inst) = stack.pop() {
+            let inst = self.instance_mut(inst);
+            if !move_to(inst.level, level) {
+                continue;
+            }
+            inst.level = level;
+            let Some(iv) = &inst.vars else {
+                continue;
+            };
+            vars.extend(iv.vars.values());
+            stack.extend(iv.nested.values().copied());
+        }
+    }
+
+    pub(crate) fn instance(&self, inst: u32) -> &Instance {
+        &self.instances[inst as usize]
+    }
+
+    pub(crate) fn instance_mut(&mut self, inst: u32) -> &mut Instance {
+        &mut self.instances[inst as usize]
     }
 
     /// Store a concrete (non-variable) type and return its TyId.
@@ -202,6 +328,61 @@ impl TypeStorage {
         }
         if let Some(own) = self.own_upper.get_mut(&var) {
             own.bounds.push(bound);
+        }
+        if self.get_var(var).is_some_and(|v| v.carries_op) {
+            let result = self.op_inflow.get(&var).copied().unwrap_or(var);
+            self.spread_inflow(result, bound);
+        }
+    }
+
+    /// Record `ret` as the result of `op(lhs, rhs)`.
+    pub(crate) fn set_op_result(&mut self, ret: TyId, op: (lang_ast::OverloadBinOp, TyId, TyId)) {
+        self.op_results.insert(ret, op);
+        self.spread_from(ret);
+    }
+
+    /// Record `ret` as the result of `lhs // rhs`.
+    pub(crate) fn set_merge_result(&mut self, ret: TyId, operands: (TyId, TyId)) {
+        self.merge_results.insert(ret, operands);
+        self.spread_from(ret);
+    }
+
+    /// Carry `result` from `ret` to the variables already above it.
+    fn spread_from(&mut self, ret: TyId) {
+        let TypeEntry::Variable(v) = &mut self.entries[ret.0 as usize] else {
+            return;
+        };
+        v.carries_op = true;
+        let uppers: SmallVec<[TyId; 4]> = self.upper_bounds_below(ret, 0).iter().copied().collect();
+        for upper in uppers {
+            self.spread_inflow(ret, upper);
+        }
+    }
+
+    /// Mark `var` as carrying `result` if nothing else flows into it yet.
+    fn take_inflow(&mut self, result: TyId, var: TyId) -> bool {
+        let TypeEntry::Variable(v) = &mut self.entries[var.0 as usize] else {
+            return false;
+        };
+        if v.carries_op || !v.lower_bounds.is_empty() {
+            return false;
+        }
+        v.carries_op = true;
+        self.op_inflow.insert(var, result);
+        true
+    }
+
+    /// Carry `result` into `var` and on up through variables with no lower
+    /// bounds, not across instantiation links: a copy is another use.
+    fn spread_inflow(&mut self, result: TyId, var: TyId) {
+        if !self.take_inflow(result, var) {
+            return;
+        }
+        let mut todo: SmallVec<[TyId; 8]> = SmallVec::from_slice(self.upper_bounds_below(var, 0));
+        while let Some(var) = todo.pop() {
+            if self.take_inflow(result, var) {
+                todo.extend_from_slice(self.upper_bounds_below(var, 0));
+            }
         }
     }
 

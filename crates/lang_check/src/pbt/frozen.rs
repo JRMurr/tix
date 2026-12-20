@@ -16,8 +16,7 @@
 // - Crash-freedom: random dep files + random operations (all 6 match arms)
 // - Correctness: attrset select, lambda apply, merge, passthrough, union
 // - Frozen+Frozen: two imports interacting (merge, union, apply, select)
-// - Large-lambda threshold: exercises lazy decomposition (>64 fields) vs
-//   full interning (<=64 fields)
+// - Lambdas returning records of any size
 
 use hegel::generators;
 use hegel::TestCase;
@@ -433,15 +432,10 @@ fn frozen_let_bind_two(tc: TestCase) {
 }
 
 // ==============================================================================
-// Large-Lambda Threshold Tests
+// Large-Lambda Tests
 // ==============================================================================
-//
-// The FROZEN_LAMBDA_FIELD_THRESHOLD (64) in constrain.rs determines whether
-// a Frozen lambda body is lazily decomposed (>64 fields) or fully interned
-// (<=64 fields). These tests exercise both paths.
 
-const FROZEN_LAMBDA_FIELD_THRESHOLD: usize = 64;
-const MAX_EXTRA_FIELDS: usize = 20;
+const MAX_FIELDS: usize = 84;
 
 /// A dep file that is a lambda returning an attrset with `n` int fields.
 fn make_large_lambda_dep(n: usize) -> String {
@@ -461,24 +455,56 @@ fn assert_large_lambda_select(tc: &TestCase, n_fields: usize) {
     assert_eq!(frozen_ty, inline_ty);
 }
 
-/// Below threshold (<=64 fields): full interning path.
 #[hegel::test(test_cases = 64)]
-fn frozen_lambda_below_threshold(tc: TestCase) {
+fn frozen_lambda_select(tc: TestCase) {
     let n_fields = tc.draw(
         generators::integers::<usize>()
             .min_value(1)
-            .max_value(FROZEN_LAMBDA_FIELD_THRESHOLD),
+            .max_value(MAX_FIELDS),
     );
     assert_large_lambda_select(&tc, n_fields);
 }
+// ==============================================================================
+// Crash-Freedom — Imported Maps
+// ==============================================================================
+//
+// `callPackage` peels the lambda off a partially applied `mapAttrs`, so the
+// imported Map's mapper body holds variables local to it.
 
-/// Above threshold (>64 fields): lazy decomposition path.
-#[hegel::test(test_cases = 64)]
-fn frozen_lambda_above_threshold(tc: TestCase) {
-    let extra = tc.draw(
-        generators::integers::<usize>()
-            .min_value(1)
-            .max_value(MAX_EXTRA_FIELDS),
-    );
-    assert_large_lambda_select(&tc, FROZEN_LAMBDA_FIELD_THRESHOLD + extra);
+/// A mapper body over `value`, narrowed by random type guards.
+fn mapper_body(tc: &TestCase, depth: u32) -> String {
+    let leaves = ["value", "value { }", "1", "\"s\"", "null"];
+    if depth == 0 || tc.draw(generators::booleans()) {
+        return tc
+            .draw(generators::sampled_from(leaves.to_vec()))
+            .to_string();
+    }
+
+    let guard = tc.draw(generators::sampled_from(vec![
+        "builtins.isFunction value",
+        "builtins.isString value",
+        "builtins.isAttrs value",
+        "value == null",
+    ]));
+    let then = mapper_body(tc, depth - 1);
+    let other = mapper_body(tc, depth - 1);
+    format!("if {guard} then {then} else {other}")
+}
+
+/// Selecting from an imported Map never panics.
+#[hegel::test(test_cases = 256)]
+fn frozen_map_crash_freedom(tc: TestCase) {
+    let dep_src = format!("builtins.mapAttrs (_: value: {})", mapper_body(&tc, 3));
+    let import = tc.draw(generators::sampled_from(vec![
+        "(let callPackage = x: x {}; in callPackage /dep.nix {})",
+        "q: (import /dep.nix q)",
+    ]));
+    let op = tc.draw(generators::sampled_from(vec![
+        ".x",
+        ".x.homepage or null",
+        ".${\"x\"}.homepage",
+        " // { y = 1; }",
+    ]));
+    let main_src = format!("{import}{op}");
+    let _ = check_multifile(&[("/main.nix", &main_src), ("/dep.nix", &dep_src)]);
 }

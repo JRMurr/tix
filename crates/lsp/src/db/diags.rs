@@ -29,7 +29,8 @@ pub fn diagnostics(db: &dyn Db, file: SourceFile) -> Arc<Vec<Diagnostic>> {
     let syntax = syntax(db, file);
     let module = &syntax.module(db).module;
     let filter = DiagnosticFilter::new(&dc.suppress, &dc.excluded_files);
-    if !dc.enable || module.nocheck || filter.excludes(file.path(db)) {
+    let skipped = Config::get(db).limits(db).skips(module);
+    if !dc.enable || module.nocheck || skipped || filter.excludes(file.path(db)) {
         return Arc::default();
     }
 

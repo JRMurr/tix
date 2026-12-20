@@ -3,30 +3,30 @@
 // ==============================================================================
 //
 // Converts parsed type annotations (doc comments, .tix stubs) and imported
-// OutputTy values into inference-side TyIds: alias expansion, recursive-alias
+// SNode values into inference-side TyIds: alias expansion, recursive-alias
 // knot tying, frozen import wrapping, and annotation-bound propagation.
 // Split out of lib.rs; all methods are on CheckCtx.
 
 use std::borrow::Cow;
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use comment_parser::{
-    parse_and_collect, parse_context_annotation, ParsedTy, ParsedTyRef, TypeVarValue,
-};
+use comment_parser::{ParsedTy, ParsedTyRef, TypeVarValue};
 
 use lang_ast::{Expr, ExprId, NameId};
-use lang_ty::{OutputTy, OwnedTy, TyRef, TypeArena};
+use lang_ty::{Frozen, SNode, SRef, SchemeRef};
 use rustc_hash::FxHashMap as HashMap;
 use smol_str::SmolStr;
 
+use crate::nf::SetOp;
+use crate::storage::{InstanceVars, Nested};
 use crate::type_table::LitOrigin;
 use crate::{uppercase_primitive_alias, CheckCtx, LocatedError, Ty, TyId, Warning};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum AliasKey {
     Local(SmolStr),
-    Imported(PathBuf, SmolStr),
+    /// The import path as written, and the alias name.
+    Imported(SmolStr, SmolStr),
     /// A parameterized alias applied to arguments. Their generics are the
     /// annotation's own or uniquely renamed alias-body ones, so equal
     /// arguments mean the same types.
@@ -55,93 +55,194 @@ impl CheckCtx<'_> {
     // ==========================================================================
 
     // ==========================================================================
-    // OutputTy interning (import results → internal types)
+    // SNode interning (import results → internal types)
     // ==========================================================================
 
-    /// Intern an OwnedTy as a single frozen TyId. Instead of eagerly
-    /// converting the entire type tree into TyIds (O(N) allocations),
-    /// wraps it in `Ty::Frozen(OwnedTy)` — one allocation. Fields are
-    /// materialized on demand when `constrain` encounters the Frozen type.
-    pub(crate) fn intern_frozen_owned_ty(&mut self, owned: &OwnedTy) -> TyId {
-        // Signatures keep re-exported imports as `Extern`s; lazy
+    /// `ty` as a new instance at the current level. Wraps it in one
+    /// `Ty::Frozen`; parts are materialized on demand when `constrain`
+    /// encounters them.
+    pub(crate) fn intern_frozen(&mut self, ty: &SchemeRef) -> TyId {
+        let level = self.types.storage.current_level;
+        self.new_frozen(ty, level)
+    }
+
+    /// `ty` as a new instance whose variables live at `level`.
+    pub(crate) fn new_frozen(&mut self, ty: &SchemeRef, level: u32) -> TyId {
+        // Schemes keep re-exported imports as `Import`s; lazy
         // materialization needs the node they stand for.
-        self.alloc_concrete(Ty::Frozen(owned.through_externs()))
+        let ty = ty.through_imports();
+        let inst = self.types.storage.new_instance(level, ty.node);
+        self.alloc_concrete(Ty::Frozen(Frozen { ty, inst }))
     }
 
-    /// Intern an OwnedTy into this file's TypeStorage, creating fresh TyIds.
-    ///
-    /// Each TyVar(n) in the OwnedTy maps to a fresh variable (via a local
-    /// HashMap). This ensures imported types are fully isolated from the
-    /// source file's TypeStorage — constraints applied in this file cannot
-    /// propagate back to the imported file.
-    pub(crate) fn intern_output_ty(&mut self, owned: &OwnedTy) -> TyId {
+    /// `node` of `frozen`'s arena, in the same instance. Records,
+    /// functions, aliases and intersections stay frozen; the rest is
+    /// materialized.
+    pub(crate) fn frozen_part(&mut self, frozen: &Frozen, node: SRef) -> TyId {
+        let storage = &self.types.storage;
+        let iv = storage.instance(frozen.inst).vars.as_ref();
+        if let Some(&done) = iv.and_then(|iv| iv.nodes.get(&node)) {
+            return done;
+        }
+
+        let part = Frozen {
+            ty: frozen.ty.at(node),
+            inst: frozen.inst,
+        };
+        match part.ty.get() {
+            SNode::Rec(name) => match frozen.ty.scheme.rec_binder(name) {
+                Some(binder) => {
+                    let inst = self.types.storage.instance_mut(frozen.inst);
+                    let mut iv = inst.vars.take().unwrap_or_default();
+                    let alias = self.frozen_alias(frozen, binder, &mut iv);
+                    self.types.storage.instance_mut(frozen.inst).vars = Some(iv);
+                    alias
+                }
+                None => self.new_var(),
+            },
+            SNode::AttrSet(_)
+            | SNode::Lambda { .. }
+            | SNode::Named(..)
+            | SNode::Intersection(_) => {
+                // Parts share the instance's vars, materialized or not.
+                let inst = self.types.storage.instance_mut(frozen.inst);
+                inst.vars.get_or_insert_default();
+                self.alloc_concrete(Ty::Frozen(part))
+            }
+            _ => self.materialize(&part),
+        }
+    }
+
+    /// `frozen` as inference types, with its instance's variables. Isolated
+    /// from the exporting file: constraints here don't reach it.
+    pub(crate) fn materialize(&mut self, frozen: &Frozen) -> TyId {
+        let inst = self.types.storage.instance_mut(frozen.inst);
+        let (level, inst_root) = (inst.level, inst.root);
+        let mut iv = inst.vars.take().unwrap_or_default();
+
+        let root = frozen.ty.node;
         // Mapper-local vars only occur in their mapper, so binding them here
-        // is the same as binding them at the Map.
-        let mut var_map: HashMap<u32, TyId> =
-            crate::mapped::output_mapper_locals(&owned.arena, owned.root)
-                .into_iter()
-                .map(|var| (var, self.new_mapper_local()))
-                .collect();
-        let mut ref_cache: HashMap<TyRef, TyId> = HashMap::default();
-        self.intern_output_ty_inner(&owned.arena, owned.root, &mut var_map, &mut ref_cache)
+        // is the same as binding them at the Map. Local to the whole type: a
+        // part's var may occur outside a mapper elsewhere in it.
+        let locals = crate::mapped::output_mapper_locals(&frozen.ty.scheme, inst_root);
+        for &var in locals.iter() {
+            if let std::collections::hash_map::Entry::Vacant(slot) = iv.vars.entry(var) {
+                slot.insert(self.new_mapper_local());
+            }
+        }
+        let id = self.intern_output_ty_inner(frozen, root, &mut iv, level);
+
+        let slot = &mut self.types.storage.instance_mut(frozen.inst).vars;
+        debug_assert!(slot.is_none(), "instance materialized re-entrantly");
+        *slot = Some(iv);
+
+        while let Some(op) = self.ops_reached.pop() {
+            self.frozen_part(&op, op.ty.node);
+        }
+        id
     }
 
-    pub(crate) fn intern_output_ty_inner(
+    /// Alias `node` of `frozen`'s scheme, frozen: one part per instance, so
+    /// that back-edges to it close the cycle.
+    fn frozen_alias(&mut self, frozen: &Frozen, node: SRef, iv: &mut InstanceVars) -> TyId {
+        if let Some(&done) = iv.aliases.get(&node) {
+            return done;
+        }
+        let alias = self.alloc_concrete(Ty::Frozen(Frozen {
+            ty: frozen.ty.at(node),
+            inst: frozen.inst,
+        }));
+        iv.aliases.insert(node, alias);
+        alias
+    }
+
+    /// The instance the `Import` `node` of an imported arena stands for in
+    /// the instance `iv` of that arena: one per slot.
+    fn nested_frozen(
         &mut self,
-        arena: &TypeArena,
-        ty: TyRef,
-        var_map: &mut HashMap<u32, TyId>,
-        ref_cache: &mut HashMap<TyRef, TyId>,
+        node: SRef,
+        target: &SchemeRef,
+        slot: u32,
+        iv: &mut InstanceVars,
+        level: u32,
     ) -> TyId {
-        // Preserve DAG sharing: if we already interned this TyRef, reuse it.
-        // Without this, shared subtrees in the TypeArena expand exponentially
+        let ty = target.through_imports();
+        let inst = *iv
+            .nested
+            .entry(Nested::of(node, slot, target))
+            .or_insert_with(|| self.types.storage.new_instance(level, ty.node));
+        self.alloc_concrete(Ty::Frozen(Frozen { ty, inst }))
+    }
+
+    fn intern_output_ty_inner(
+        &mut self,
+        part: &Frozen,
+        ty: SRef,
+        iv: &mut InstanceVars,
+        level: u32,
+    ) -> TyId {
+        // Preserve DAG sharing: if we already interned this SRef, reuse it.
+        // Without this, shared subtrees in the SArena expand exponentially
         // (e.g. common.nix's output type caused a 1.5GB allocation on chromium).
         // Checked before the stack guard so cache hits skip it.
-        if let Some(&cached) = ref_cache.get(&ty) {
+        if let Some(&cached) = iv.nodes.get(&ty) {
             return cached;
         }
-        lang_ast::stack::with_stack(|| self.intern_output_ty_guarded(arena, ty, var_map, ref_cache))
+        lang_ast::stack::with_stack(|| self.intern_output_ty_guarded(part, ty, iv, level))
     }
 
-    pub(crate) fn intern_output_ty_guarded(
+    fn intern_output_ty_guarded(
         &mut self,
-        arena: &TypeArena,
-        ty: TyRef,
-        var_map: &mut HashMap<u32, TyId>,
-        ref_cache: &mut HashMap<TyRef, TyId>,
+        part: &Frozen,
+        ty: SRef,
+        iv: &mut InstanceVars,
+        level: u32,
     ) -> TyId {
-        let result = match &arena[ty] {
-            OutputTy::TyVar(n) => *var_map.entry(*n).or_insert_with(|| self.new_var()),
-            OutputTy::Primitive(prim) => self.alloc_prim(*prim),
-            OutputTy::StrLit(text) => self.types.alloc_str_lit(text.clone(), LitOrigin::Declared),
-            OutputTy::List(inner) => {
+        let result = match &part.ty.arena()[ty] {
+            SNode::TyVar(n) => match iv.vars.entry(*n) {
+                std::collections::hash_map::Entry::Occupied(var) => *var.get(),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    // An operator over it now has a known operand: it
+                    // constrains the var, used or not (`add 1`'s other
+                    // param is a number).
+                    let scheme = &part.ty.scheme;
+                    self.ops_reached
+                        .extend(scheme.ops_over(*n).iter().map(|&op| Frozen {
+                            ty: part.ty.at(op),
+                            inst: part.inst,
+                        }));
+                    *slot.insert(self.types.storage.new_var_at(level))
+                }
+            },
+            SNode::Primitive(prim) => self.alloc_prim(*prim),
+            SNode::StrLit(text, origin) => self.types.alloc_str_lit(text.clone(), *origin),
+            SNode::List(inner) => {
                 let inner = *inner;
-                let elem = self.intern_output_ty_inner(arena, inner, var_map, ref_cache);
+                let elem = self.intern_output_ty_inner(part, inner, iv, level);
                 self.alloc_concrete(Ty::List(elem))
             }
-            OutputTy::Lambda { param, body } => {
+            SNode::Lambda { param, body } => {
                 let (param, body) = (*param, *body);
-                let p = self.intern_output_ty_inner(arena, param, var_map, ref_cache);
-                let b = self.intern_output_ty_inner(arena, body, var_map, ref_cache);
+                let p = self.intern_output_ty_inner(part, param, iv, level);
+                let b = self.intern_output_ty_inner(part, body, iv, level);
                 self.alloc_concrete(Ty::Lambda { param: p, body: b })
             }
-            OutputTy::AttrSet(attr) => {
+            SNode::AttrSet(attr) => {
                 let fields_vec: Vec<_> = attr.fields.iter().map(|(k, &v)| (k.clone(), v)).collect();
                 let dyn_ty = attr.dyn_ty;
                 let open = attr.open;
                 let optional_fields = attr.optional_fields().clone();
                 let defaults_vec: Vec<_> = attr.defaults().map(|(k, &v)| (k.clone(), v)).collect();
 
-                let mut fields = std::collections::BTreeMap::new();
+                let mut fields = lang_ty::FieldMap::new();
                 for (k, v) in fields_vec {
-                    let field_ty = self.intern_output_ty_inner(arena, v, var_map, ref_cache);
+                    let field_ty = self.intern_output_ty_inner(part, v, iv, level);
                     fields.insert(k, field_ty);
                 }
-                let dyn_ty =
-                    dyn_ty.map(|d| self.intern_output_ty_inner(arena, d, var_map, ref_cache));
+                let dyn_ty = dyn_ty.map(|d| self.intern_output_ty_inner(part, d, iv, level));
                 let defaults = defaults_vec
                     .into_iter()
-                    .map(|(k, v)| (k, self.intern_output_ty_inner(arena, v, var_map, ref_cache)))
+                    .map(|(k, v)| (k, self.intern_output_ty_inner(part, v, iv, level)))
                     .collect();
                 self.alloc_concrete(Ty::AttrSet(lang_ty::AttrSetTy {
                     fields,
@@ -150,232 +251,236 @@ impl CheckCtx<'_> {
                     extras: lang_ty::Extras::new(optional_fields, defaults),
                 }))
             }
-            // Union: create a fresh variable with each member as a lower bound.
-            OutputTy::Union(members) => {
+            SNode::Union(members) => {
                 let members = members.clone();
-                let var = self.new_var();
-                for m in &members {
-                    let member_ty = self.intern_output_ty_inner(arena, *m, var_map, ref_cache);
-                    self.types.storage.add_lower_bound(var, member_ty);
-                }
-                var
+                self.intern_output_set_op(part, &members, SetOp::Union, iv, level)
             }
-            // Intersection: create a fresh variable with each member as an upper bound.
-            OutputTy::Intersection(members) => {
+            SNode::Intersection(members) => {
                 let members = members.clone();
-                let var = self.new_var();
-                for m in &members {
-                    let member_ty = self.intern_output_ty_inner(arena, *m, var_map, ref_cache);
-                    self.types.storage.add_upper_bound(var, member_ty);
-                }
-                var
+                self.intern_output_set_op(part, &members, SetOp::Inter, iv, level)
             }
             // Named: if the alias registry has a definition for this name,
             // re-instantiate from the alias definition (with fresh generic
             // variables) instead of interning the potentially-monomorphized
             // inner type from the exporting file. This prevents monomorphized
             // generics in dep files from polluting the importing file's types.
-            OutputTy::Named(name, inner) => {
+            SNode::Named(name, inner) => {
                 let (name, inner) = (name.clone(), *inner);
                 if let Some(alias_body) = self.type_aliases.get(&name).cloned() {
                     let fresh_inner = self.intern_fresh_ty(alias_body);
                     self.alloc_concrete(Ty::Named(name, fresh_inner))
                 } else {
-                    let inner_id = self.intern_output_ty_inner(arena, inner, var_map, ref_cache);
+                    let inner_id = self.intern_output_ty_inner(part, inner, iv, level);
                     self.alloc_concrete(Ty::Named(name, inner_id))
                 }
             }
             // Negation: intern the inner type and wrap in Ty::Neg.
-            OutputTy::Neg(inner) => {
+            SNode::Neg(inner) => {
                 let inner = *inner;
-                let inner_id = self.intern_output_ty_inner(arena, inner, var_map, ref_cache);
+                let inner_id = self.intern_output_ty_inner(part, inner, iv, level);
                 self.alloc_concrete(Ty::Neg(inner_id))
             }
-            // Bottom/Top: fresh unconstrained variables.
-            OutputTy::Bottom => self.new_var(),
-            OutputTy::Top => self.new_var(),
-            // Extern: wrap back as a Frozen type for inference.
-            OutputTy::Extern(owned) => self.intern_frozen_owned_ty(owned),
-            OutputTy::Pred(asserted) => {
-                let asserted = self.intern_output_ty_guarded(arena, *asserted, var_map, ref_cache);
+            SNode::Bottom => self.types.alloc_bottom(),
+            SNode::Top => self.types.alloc_top(),
+            // The alias it refers back to, frozen: materialized on demand.
+            SNode::Rec(name) => match part.ty.scheme.rec_binder(name) {
+                Some(binder) => self.frozen_alias(part, binder, iv),
+                None => self.types.storage.new_var_at(level),
+            },
+            SNode::Import(target, slot) => {
+                let (target, slot) = (target.clone(), *slot);
+                self.nested_frozen(ty, &target, slot, iv, level)
+            }
+            SNode::Pred(asserted) => {
+                let asserted = self.intern_output_ty_guarded(part, *asserted, iv, level);
                 self.alloc_concrete(Ty::Pred(asserted))
             }
-            OutputTy::Map { src, mapper, mods } => {
+            SNode::Map { src, mapper, mods } => {
                 let (src, mapper, mods) = (*src, *mapper, *mods);
-                let src = self.intern_output_ty_inner(arena, src, var_map, ref_cache);
-                let mapper = self.intern_output_ty_inner(arena, mapper, var_map, ref_cache);
+                let src = self.intern_output_ty_inner(part, src, iv, level);
+                let mapper = self.intern_output_ty_inner(part, mapper, iv, level);
                 self.intern_map(src, mapper, mods)
             }
-            OutputTy::KeyOp(op) => {
+            SNode::KeyOp(op) => {
                 let op = op.clone();
-                let op = op.map(|&arg| self.intern_output_ty_inner(arena, arg, var_map, ref_cache));
+                let op = op.map(|&arg| self.intern_output_ty_inner(part, arg, iv, level));
                 match self.reduce_key_op(&op) {
                     Some(reduced) => reduced,
                     None => self.alloc_concrete(Ty::KeyOp(op)),
                 }
             }
+            // Resolved where the operands become known, like a local one.
+            SNode::Op(op) => {
+                let op = op.clone();
+                let [lhs, rhs] = op
+                    .map(|&arg| self.intern_output_ty_inner(part, arg, iv, level))
+                    .args;
+                let ret = self.types.storage.new_var_at(level);
+                self.defer_op(op.kind, lhs, rhs, ret);
+                ret
+            }
         };
 
-        ref_cache.insert(ty, result);
+        // Variables are kept by `vars`; primitives are shared already.
+        if !matches!(
+            part.ty.arena()[ty],
+            SNode::TyVar(_) | SNode::Primitive(_) | SNode::Top | SNode::Bottom
+        ) {
+            iv.nodes.insert(ty, result);
+        }
         result
     }
 
-    /// If `name_id` has a doc comment type annotation (e.g. `/** type: x :: int */`),
-    /// constrain `ty` to match the declared type.
-    ///
-    /// Returns the declared type when it is a predicate (`a -> a is T`): it
-    /// then stands in for the inferred type of the binding.
-    pub(crate) fn apply_type_annotation(
+    /// A set operation's members interned, as a canonical chain. Not merged:
+    /// merging records loses the flow into their fields' variables.
+    fn intern_output_set_op(
+        &mut self,
+        part: &Frozen,
+        members: &[SRef],
+        op: SetOp,
+        iv: &mut InstanceVars,
+        level: u32,
+    ) -> TyId {
+        let members: Vec<TyId> = members
+            .iter()
+            .map(|&m| self.intern_output_ty_inner(part, m, iv, level))
+            .collect();
+        self.types.mk_plain(&members, op)
+    }
+
+    /// `name_id`'s doc comment annotation (e.g. `/** type: x :: int */`),
+    /// unless it has fewer arrows than the bound lambda (a warning).
+    pub(crate) fn usable_annotation(&mut self, name_id: NameId) -> Option<ParsedTy> {
+        let known_ty = self.syntax.module.annotations.name_ty(name_id).cloned()?;
+        let name_str = self.syntax.module[name_id].text.clone();
+        self.report_alias_app_errors(&known_ty, &name_str);
+
+        // An intersection's top-level arity is 0 (it's not a Lambda node),
+        // which would fail the arity guard below.
+        if known_ty.is_intersection_of_lambdas() {
+            return Some(known_ty);
+        }
+
+        // An annotation claiming fewer arguments than the expression's
+        // visible lambda depth (`foo :: a -> a` on `x: y: ...`) can't
+        // describe it. More arrows are fine: the body may return a function
+        // (`escape :: [string] -> string -> string` on `escape = list: ...`).
+        // Alias lookups go by name; imported aliases are inlined first.
+        let view = self.inline_imported_aliases(&known_ty);
+        let annot_arity = view.arity_resolving(&|name| self.type_aliases.get(name));
+        let expr_arity = self
+            .syntax
+            .binding_exprs
+            .get(&name_id)
+            .map(|&e| self.expr_lambda_arity(e))
+            .unwrap_or(0);
+        if annot_arity < expr_arity && expr_arity > 0 {
+            self.emit_warning(Warning::AnnotationArityMismatch {
+                name: name_str,
+                annotation_arity: annot_arity,
+                expression_arity: expr_arity,
+            });
+            return None;
+        }
+
+        Some(known_ty)
+    }
+
+    /// An intersection-of-lambda annotation declares overloads. Verifying
+    /// each against the body requires re-inference (not yet supported), so
+    /// it is only shown for `name_id`: neither checked nor seen by
+    /// references.
+    fn show_overloads(&mut self, name_id: NameId, known_ty: ParsedTy) {
+        let annotation_ty = self.intern_declared(name_id, known_ty);
+        // The name slot is always a variable; the bound type may not be.
+        let name_slot = self.ty_for_name_direct(name_id);
+        self.types.storage.add_lower_bound(name_slot, annotation_ty);
+        self.propagate_annotation_bounds(annotation_ty, name_id);
+        self.emit_warning(Warning::AnnotationUnchecked {
+            name: self.syntax.module[name_id].text.clone(),
+            reason: "intersection-of-function annotations are accepted as declared types \
+                     but not verified against the body"
+                .into(),
+        });
+    }
+
+    /// A param's annotation: the param `ty` is its declared type.
+    pub(crate) fn apply_param_annotation(
         &mut self,
         name_id: NameId,
         ty: TyId,
-    ) -> Result<Option<TyId>, LocatedError> {
-        // Extract doc strings without borrowing self mutably so we can
-        // emit diagnostics for parse errors afterwards.
-        let docs = self
-            .syntax
-            .module
-            .type_dec_map
-            .docs_for_name(name_id)
-            .cloned();
-        let name_str = self.syntax.module[name_id].text.clone();
-
-        let type_annotation = docs.and_then(|docs| {
-            let mut all_decls = Vec::new();
-            for doc in docs.iter() {
-                match parse_and_collect(doc) {
-                    Ok(decls) => all_decls.extend(decls),
-                    Err(err) => {
-                        self.emit_warning(Warning::AnnotationParseError {
-                            name: name_str.clone(),
-                            error: err.to_string().into(),
-                        });
-                    }
-                }
-            }
-            all_decls.into_iter().find_map(|decl| {
-                if decl.identifier == *name_str {
-                    Some(decl.type_expr)
-                } else {
-                    None
-                }
-            })
-        });
-
-        if let Some(known_ty) = type_annotation {
-            self.report_alias_app_errors(&known_ty, &name_str);
-
-            // Intersection-of-lambda annotations declare overloaded function types.
-            // Verifying each component against the body separately requires
-            // re-inference (not yet supported). Accept the annotation as the
-            // declared type for callers without constraining the body.
-            // This check runs before the arity guard because an intersection's
-            // top-level arity is 0 (it's not a Lambda node), which would
-            // incorrectly trigger the arity mismatch.
-            if known_ty.is_intersection_of_lambdas() {
-                let annotation_ty = self.intern_fresh_ty(known_ty);
-                // Add annotation as lower bound of the name slot for display
-                // (no constraint propagation — avoids the false errors that
-                // caused the skip). Use the name slot (always a variable),
-                // not `ty` which may be concrete from infer_expr.
-                let name_slot = self.ty_for_name_direct(name_id);
-                self.types.storage.add_lower_bound(name_slot, annotation_ty);
-                self.propagate_annotation_bounds(annotation_ty, name_id);
-                self.emit_warning(Warning::AnnotationUnchecked {
-                    name: self.syntax.module[name_id].text.clone(),
-                    reason: "intersection-of-function annotations are accepted as declared types \
-                             but not verified against the body"
-                        .into(),
-                });
-                return Ok(None);
-            }
-
-            // Guard: skip annotations whose arity is LESS than the expression's
-            // visible lambda depth. This means the doc comment claims fewer
-            // arguments than the function actually has (e.g. `foo :: a -> a` on
-            // a two-argument function `x: y: ...`). Applying such an annotation
-            // would partially constrain the type table before failing, corrupting
-            // downstream inference. Emit a warning instead.
-            //
-            // An annotation with MORE arrows than visible lambdas is fine — the
-            // function body may return a function (eta-reduction), e.g.
-            // `escape :: [string] -> string -> string` on `escape = list: ...`
-            // where the body returns `string -> string`.
-            let annot_arity = known_ty.arity_resolving(&|name| self.type_aliases.get(name));
-            let expr_arity = self
-                .syntax
-                .binding_exprs
-                .get(&name_id)
-                .map(|&e| self.expr_lambda_arity(e))
-                .unwrap_or(0);
-            if annot_arity < expr_arity && expr_arity > 0 {
-                self.emit_warning(Warning::AnnotationArityMismatch {
-                    name: self.syntax.module[name_id].text.clone(),
-                    annotation_arity: annot_arity,
-                    expression_arity: expr_arity,
-                });
-                return Ok(None);
-            }
-
-            // Annotations that contain union types in function parameters can't
-            // be verified without full narrowing support (e.g. `isAttrs`/`isList`
-            // branching). Applying bidirectional constraints on such annotations
-            // pushes all union members as lower bounds into the inferred param,
-            // causing false type errors. Skip these with a warning.
-            //
-            // Only skip for actual function bindings (expr_arity > 0). For
-            // non-function bindings (lambda params, simple let-bindings), there's
-            // no body-vs-annotation conflict — the constraint is safe. This
-            // prevents over-skipping where a nested union in a field type (e.g.
-            // `module pkgs { val mkDerivation :: (A | B) -> D; }`) would
-            // incorrectly cause the entire annotation to be dropped.
-            //
-            // Expand alias references to detect unions hidden behind type aliases
-            // (e.g. `Nullable = int | null`). Unions nested in a record inside a
-            // record param (e.g. `Derivation.builder`) don't skip unless the
-            // body type-guards a field access, which narrowing can't follow.
-            let lookup = |name: &str| self.type_aliases.get(name);
-            let guards_field = || {
-                self.syntax
-                    .binding_exprs
-                    .get(&name_id)
-                    .is_some_and(|&e| lang_ast::narrow::guards_field_access(self.syntax.module, e))
-            };
-            let has_union = known_ty.has_branchable_union(&lookup)
-                || (known_ty.contains_union_resolving(&lookup) && guards_field());
-
-            // The body only ever infers `bool` for a test tix cannot read
-            // (`v.type or null == "derivation"`), and `constrain` reads
-            // `Pred` as `bool`, so a declared predicate anywhere in the
-            // annotation (`{ isDrv: a -> a is Drv }`) would be lost: the
-            // declared type replaces the inferred one.
-            let declares_pred = known_ty.contains_pred_resolving(&lookup);
-            if has_union && expr_arity > 0 {
-                // Still intern for display purposes, but don't apply constraints.
-                // Add annotation as lower bound of the name slot so
-                // canonicalization shows the alias.
-                let annotation_ty = self.intern_fresh_ty(known_ty);
-                let name_slot = self.ty_for_name_direct(name_id);
-                self.types.storage.add_lower_bound(name_slot, annotation_ty);
-                self.propagate_annotation_bounds(annotation_ty, name_id);
-                return Ok(declares_pred.then_some(annotation_ty));
-            }
-
-            let annotation_ty = self.intern_fresh_ty(known_ty);
-            self.constrain_equal(ty, annotation_ty)?;
-            // constrain_equal unwraps Named transparently, so the Named
-            // wrapper doesn't flow into bounds. Add it explicitly as a
-            // lower bound on the name slot for display.
-            let name_slot = self.ty_for_name_direct(name_id);
-            self.types.storage.add_lower_bound(name_slot, annotation_ty);
-            self.propagate_annotation_bounds(annotation_ty, name_id);
-
-            if declares_pred {
-                return Ok(Some(annotation_ty));
-            }
+    ) -> Result<(), LocatedError> {
+        let Some(known_ty) = self.usable_annotation(name_id) else {
+            return Ok(());
+        };
+        if known_ty.is_intersection_of_lambdas() {
+            self.show_overloads(name_id, known_ty);
+            return Ok(());
         }
 
-        Ok(None)
+        let annotation_ty = self.intern_declared(name_id, known_ty);
+        self.constrain_equal(ty, annotation_ty)?;
+        // constrain_equal unwraps Named transparently, so the Named
+        // wrapper doesn't flow into bounds. Add it explicitly as a
+        // lower bound on the name slot for display.
+        let name_slot = self.ty_for_name_direct(name_id);
+        self.types.storage.add_lower_bound(name_slot, annotation_ty);
+        Ok(())
+    }
+
+    /// Bind `ty` to annotated `name_id`, linked to `name_slot`. Returns the
+    /// binding's type: the declared one, unless the annotation declares
+    /// overloads. The error, located at the binding, is for a value whose
+    /// type `ty` is not within the declared one. Declared predicates
+    /// (`a -> a is T`) are trusted: `constrain` reads `Pred` as `bool`.
+    pub(crate) fn bind_annotated(
+        &mut self,
+        name_id: NameId,
+        known_ty: ParsedTy,
+        ty: TyId,
+        name_slot: TyId,
+    ) -> (TyId, Option<LocatedError>) {
+        if known_ty.is_intersection_of_lambdas() {
+            let err = self.constrain_equal(ty, name_slot).err();
+            self.show_overloads(name_id, known_ty);
+            return (ty, err);
+        }
+
+        let declared = self.intern_declared(name_id, known_ty);
+        self.propagate_annotation_bounds(declared, name_id);
+
+        if let Some(&expr) = self.syntax.binding_exprs.get(&name_id) {
+            self.current_expr = expr;
+        }
+        let err = self.constrain_at(ty, declared).err();
+        let link = self.constrain_equal(declared, name_slot).err();
+        (declared, err.or(link))
+    }
+
+    /// `ty` with each plain imported alias (`import("x").T`) replaced by its
+    /// body.
+    fn inline_imported_aliases<'t>(&self, ty: &'t ParsedTy) -> Cow<'t, ParsedTy> {
+        let mut imports = false;
+        ty.visit(&mut |node| imports |= matches!(node, ParsedTy::ImportType(..)));
+        if !imports {
+            return Cow::Borrowed(ty);
+        }
+        Cow::Owned(self.inline_imports(ty))
+    }
+
+    fn inline_imports(&self, ty: &ParsedTy) -> ParsedTy {
+        let ParsedTy::ImportType(path, name) = ty else {
+            return ty.map_children(&mut |child| self.inline_imports(&child.0).into());
+        };
+        let body = self
+            .inputs
+            .imported_type_exports
+            .get(path.as_str())
+            .and_then(|exports| exports.get(name));
+        match body {
+            Some(body) if body.alias_params().is_empty() => body.clone(),
+            _ => ty.clone(),
+        }
     }
 
     /// Report malformed alias applications in `binding`'s annotation `ty`.
@@ -385,12 +490,7 @@ impl CheckCtx<'_> {
 
         let lookup = |head: &ParsedTy| match head {
             ParsedTy::ImportType(path, name) => {
-                let exports = self
-                    .inputs
-                    .file_base_dir
-                    .as_ref()
-                    .and_then(|base| self.inputs.imported_type_exports.get(&base.join(path)));
-                match exports {
+                match self.inputs.imported_type_exports.get(path.as_str()) {
                     Some(exports) => exports
                         .get(name)
                         .map_or(HeadLookup::Unknown, HeadLookup::Alias),
@@ -534,6 +634,24 @@ impl CheckCtx<'_> {
         }
     }
 
+    /// Interns `name`'s annotation. Records it for field completion when
+    /// `name` is bound to an attrset literal (or `{ a }`, which parses as a
+    /// pattern lambda); others are skipped, as canonicalizing a big
+    /// declared type (`lib :: Lib`) is costly.
+    fn intern_declared(&mut self, name: NameId, annotation: ParsedTy) -> TyId {
+        let ty = self.intern_fresh_ty(annotation);
+        let completes_fields = self.syntax.binding_exprs.get(&name).is_some_and(|&e| {
+            matches!(
+                self.syntax.module[e],
+                Expr::AttrSet { .. } | Expr::Lambda { pat: Some(_), .. }
+            )
+        });
+        if completes_fields {
+            self.display.declared.insert(name, ty);
+        }
+        ty
+    }
+
     /// Intern a ParsedTy with fresh type variables for each free generic var
     /// and alias resolution for Reference vars. Each call produces an independent
     /// "instance" — analogous to polymorphic instantiation.
@@ -658,14 +776,13 @@ impl CheckCtx<'_> {
                 Some((AliasKey::Local(name.clone()), body))
             }
             ParsedTy::ImportType(path, name) => {
-                let resolved = self.inputs.file_base_dir.as_ref()?.join(path);
                 let body = self
                     .inputs
                     .imported_type_exports
-                    .get(&resolved)?
+                    .get(path.as_str())?
                     .get(name)?
                     .clone();
-                Some((AliasKey::Imported(resolved, name.clone()), body))
+                Some((AliasKey::Imported(path.into(), name.clone()), body))
             }
             _ => None,
         }
@@ -774,6 +891,12 @@ impl CheckCtx<'_> {
                 if name == "Any" && self.type_aliases.get("Any").is_none() {
                     return self.new_var();
                 }
+                // Nixpkgs doc comments conventionally use uppercase primitive
+                // names (String, Bool, Int, etc.). They win over a module's
+                // alias (`module path` makes `Path`).
+                if let Some(prim) = uppercase_primitive_alias(name) {
+                    return self.alloc_prim(prim);
+                }
                 // Borrow the body through our own handle on the registry:
                 // stub aliases like `Pkgs` are large to clone.
                 let aliases = Arc::clone(&self.type_aliases);
@@ -785,12 +908,6 @@ impl CheckCtx<'_> {
                     }
                     let key = AliasKey::Local(SmolStr::from(name.as_str()));
                     return self.intern_alias_ref(key, body, st, memo);
-                }
-                // Nixpkgs doc comments conventionally use uppercase primitive
-                // names (String, Bool, Int, etc.). Map them to the
-                // corresponding lowercase primitive type.
-                if let Some(prim) = uppercase_primitive_alias(name) {
-                    return self.alloc_prim(prim);
                 }
                 // Unknown reference — degrade to fresh variable.
                 self.new_var()
@@ -846,6 +963,15 @@ impl CheckCtx<'_> {
                 };
                 self.intern_map(src, mapper, *mods)
             }
+            // Resolved where the operands become known, like `a + b`.
+            ParsedTy::Op(op) => {
+                let [lhs, rhs] = op
+                    .map(|arg| self.intern_parsed_ty(&arg.0, substitutions, st, memo))
+                    .args;
+                let ret = self.new_var();
+                self.defer_op(op.kind, lhs, rhs, ret);
+                ret
+            }
             ParsedTy::KeyOp(op) => {
                 let mut go = |arg: &comment_parser::ParsedTyRef| {
                     self.intern_parsed_ty(&arg.0, substitutions, st, memo)
@@ -876,7 +1002,7 @@ impl CheckCtx<'_> {
             ParsedTy::Abs { .. } => self.new_var(),
             ParsedTy::AttrSet(attr) => {
                 st.guard_depth += 1;
-                let mut fields = std::collections::BTreeMap::new();
+                let mut fields = lang_ty::FieldMap::new();
                 for (k, v) in &attr.fields {
                     let new_v = self.intern_parsed_ty(&v.0, substitutions, st, memo);
                     fields.insert(k.clone(), new_v);
@@ -903,9 +1029,15 @@ impl CheckCtx<'_> {
             // parent types (e.g. Derivation, Pkgs) that contain union fields.
             // Semantics are equivalent: constrain(Union(a,b), T) distributes to
             // constrain(a, T) ∧ constrain(b, T), same as the old variable approach.
+            // `any` absorbs a union and `never` drops out of it, whatever
+            // the member order.
             ParsedTy::Union(members) => {
+                if members.iter().any(|m| matches!(*m.0, ParsedTy::Top)) {
+                    return self.new_var();
+                }
                 let tys: Vec<TyId> = members
                     .iter()
+                    .filter(|m| !matches!(*m.0, ParsedTy::Bottom))
                     .map(|m| self.intern_parsed_ty(&m.0, substitutions, st, memo))
                     .collect();
                 tys.into_iter()
@@ -914,9 +1046,14 @@ impl CheckCtx<'_> {
             }
             // Intersection annotations: build a concrete Ty::Inter tree.
             // Same rationale as Union above — keeps the type fully concrete.
+            // Dually, `never` absorbs and `any` drops out.
             ParsedTy::Intersection(members) => {
+                if members.iter().any(|m| matches!(*m.0, ParsedTy::Bottom)) {
+                    return self.new_var();
+                }
                 let tys: Vec<TyId> = members
                     .iter()
+                    .filter(|m| !matches!(*m.0, ParsedTy::Top))
                     .map(|m| self.intern_parsed_ty(&m.0, substitutions, st, memo))
                     .collect();
                 tys.into_iter()
@@ -982,14 +1119,10 @@ impl CheckCtx<'_> {
 
             // import("./path.nix").TypeName — resolve from imported type exports.
             ParsedTy::ImportType(path, name) => {
-                if let Some(base) = &self.inputs.file_base_dir {
-                    let resolved = base.join(path);
-                    if let Some(exports) = self.inputs.imported_type_exports.get(&resolved) {
-                        if let Some(alias_body) = exports.get(name.as_str()).cloned() {
-                            let key = AliasKey::Imported(resolved, name.clone());
-                            return self.intern_alias_ref(key, &alias_body, st, memo);
-                        }
-                    }
+                let exports = self.inputs.imported_type_exports.get(path.as_str());
+                if let Some(alias_body) = exports.and_then(|e| e.get(name.as_str())).cloned() {
+                    let key = AliasKey::Imported(path.into(), name.clone());
+                    return self.intern_alias_ref(key, &alias_body, st, memo);
                 }
                 // Unresolved — degrade to fresh var.
                 // TODO: emit diagnostic
@@ -999,12 +1132,9 @@ impl CheckCtx<'_> {
             // typeof import("./path.nix") — resolve to the inferred root type
             // of another file.
             ParsedTy::TypeOfImport(path) => {
-                if let Some(base) = &self.inputs.file_base_dir {
-                    let resolved = base.join(path);
-                    if let Some(owned_ty) = self.inputs.typeof_import_types.get(&resolved).cloned()
-                    {
-                        return self.intern_frozen_owned_ty(&owned_ty);
-                    }
+                if let Some(owned_ty) = self.inputs.typeof_import_types.get(path.as_str()).cloned()
+                {
+                    return self.intern_frozen(&owned_ty.root());
                 }
                 // Unresolved — degrade to fresh var.
                 // TODO: emit diagnostic
@@ -1136,32 +1266,23 @@ impl CheckCtx<'_> {
     /// Check whether a lambda expression has a `/** context: <name> */` doc
     /// comment annotation. If so, load the named context's stubs and return
     /// the arg→type map.
-    ///
-    /// Results are NOT cached because context annotations are rare (typically
-    /// one per file at most), and the cost of re-parsing is negligible compared
-    /// to inference.
     pub(crate) fn resolve_doc_comment_context(
         &mut self,
         expr_id: ExprId,
     ) -> Option<Arc<HashMap<smol_str::SmolStr, ParsedTy>>> {
-        let docs = self.syntax.module.type_dec_map.docs_for_expr(expr_id)?;
-        for doc in docs {
-            if let Some(context_name) = parse_context_annotation(doc) {
-                // Arc::make_mut triggers a clone only when the refcount > 1
-                // AND this rare code path fires (context doc comments).
-                match Arc::make_mut(&mut self.type_aliases).load_context_by_name(&context_name) {
-                    Some(Ok(args)) => return Some(args),
-                    Some(Err(e)) => {
-                        log::warn!("Failed to parse context stubs for '{context_name}': {e}");
-                        return None;
-                    }
-                    None => {
-                        log::warn!("Unknown context name: '{context_name}'");
-                        return None;
-                    }
-                }
+        let context_name = self.syntax.module.annotations.context(expr_id)?.clone();
+        // Arc::make_mut triggers a clone only when the refcount > 1
+        // AND this rare code path fires (context doc comments).
+        match Arc::make_mut(&mut self.type_aliases).load_context_by_name(&context_name) {
+            Some(Ok(args)) => Some(args),
+            Some(Err(e)) => {
+                log::warn!("Failed to parse context stubs for '{context_name}': {e}");
+                None
+            }
+            None => {
+                log::warn!("Unknown context name: '{context_name}'");
+                None
             }
         }
-        None
     }
 }

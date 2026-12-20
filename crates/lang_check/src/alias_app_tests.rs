@@ -2,8 +2,8 @@
 // Parameterized type aliases: `type Overridable(t) = t | (t -> t);`
 // ==============================================================================
 
+use smol_str::SmolStr;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use indoc::indoc;
@@ -28,7 +28,9 @@ fn annotation_errors(diags: &[TixDiagnostic], name: &str) -> Vec<String> {
     diags
         .iter()
         .filter_map(|d| match &d.kind {
-            TixDiagnosticKind::AnnotationParseError { name: n, error } if n == name => {
+            TixDiagnosticKind::AnnotationParseError { name: n, error, .. }
+                if n.as_deref() == Some(name) =>
+            {
                 Some(error.to_string())
             }
             _ => None,
@@ -341,7 +343,7 @@ fn applied_alias_crosses_files() {
 fn imported_alias_application() {
     let lib = lang_ast::run_syntax_pipeline("/** type Box(t) = { value: t }; */ 1");
     let exports = crate::extract_type_exports(&lib.module);
-    let imported = [(PathBuf::from("/lib.nix"), Arc::new(exports))]
+    let imported = [(SmolStr::from("./lib.nix"), Arc::new(exports))]
         .into_iter()
         .collect();
 
@@ -361,13 +363,12 @@ fn imported_alias_application() {
         rustc_hash::FxHashMap::default(),
         Arc::default(),
     )
-    .with_imported_type_exports(imported)
-    .with_file_base_dir(PathBuf::from("/"));
+    .with_imported_type_exports(imported);
 
     let (result, diagnostics, _) = check.infer_prog_partial(r.grouped_defs);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    let root = result.expr_ty_map[r.module.entry_expr];
-    assert_eq!(result.arena.display(root).to_string(), "{ value: int }");
+    let root = result.expr_ty(r.module.entry_expr).expect("root type");
+    assert_eq!(root.arena.display(root.root).to_string(), "{ value: int }");
 }
 
 /// Aliases declared in a module are visible to its vals.

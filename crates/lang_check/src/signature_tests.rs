@@ -1,10 +1,10 @@
 // ==============================================================================
-// Signature equality across independent inferences
+// Scheme equality across independent inferences
 // ==============================================================================
 //
 // Salsa backdates a query whose new value `Eq`s the old one. For
 // `file_signature` that needs two inferences of the same (or export-equivalent)
-// source to produce equal `Signature`s, even though the arenas, TyRef indices
+// source to produce equal `Scheme`s, even though the arenas, TyRef indices
 // and inference-time var ids differ.
 
 use std::collections::hash_map::DefaultHasher;
@@ -13,13 +13,12 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use indoc::indoc;
-use lang_ty::Signature;
+use lang_ty::Scheme;
 
 use crate::aliases::TypeAliasRegistry;
 use crate::{extract_file_signature, CheckBuilder};
 
-pub(crate) fn try_signature_of(src: &str) -> Option<Signature> {
-    let entry = lang_ast::run_syntax_pipeline(src).module.entry_expr;
+pub(crate) fn try_signature_of(src: &str) -> Option<Arc<Scheme>> {
     let result = CheckBuilder::from_source(
         src,
         Arc::new(TypeAliasRegistry::default()),
@@ -27,15 +26,15 @@ pub(crate) fn try_signature_of(src: &str) -> Option<Signature> {
         Arc::default(),
     )
     .run();
-    let sig = extract_file_signature(&result, entry)?;
-    Some(Signature::new(&sig.root_ty))
+    let sig = extract_file_signature(&result)?;
+    Some(Scheme::new(sig.scheme.ty()))
 }
 
-fn signature_of(src: &str) -> Signature {
+fn signature_of(src: &str) -> Arc<Scheme> {
     try_signature_of(src).expect("signature")
 }
 
-pub(crate) fn hash_of(sig: &Signature) -> u64 {
+pub(crate) fn hash_of(sig: &Scheme) -> u64 {
     let mut hasher = DefaultHasher::new();
     sig.hash(&mut hasher);
     hasher.finish()
@@ -134,4 +133,44 @@ fn different_exports_differ() {
     for (a, b) in pairs {
         assert_ne!(signature_of(a), signature_of(b), "{a} vs {b}");
     }
+}
+
+/// Whether an `Intersection` under `ty` has an `Intersection` member.
+fn has_nested_intersection(arena: &lang_ty::SArena, ty: lang_ty::SRef) -> bool {
+    use lang_ty::{SNode, TyNode};
+
+    let mut stack = vec![ty];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(ty) = stack.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        if let SNode::Intersection(members) = &arena[ty] {
+            if members
+                .iter()
+                .any(|&m| matches!(arena[m], SNode::Intersection(_)))
+            {
+                return true;
+            }
+        }
+        arena[ty].for_each_child(&mut |child| stack.push(child));
+    }
+    false
+}
+
+/// A field required by many records is one intersection: a chain of
+/// pairwise ones makes var colour refinement take a round per link.
+#[test]
+fn merged_field_intersection_is_flat() {
+    let src = r#"self: { a = self.f 1; b = self.f "x"; c = self.f true; d = self.f null; }"#;
+    let result = CheckBuilder::from_source(
+        src,
+        Arc::new(TypeAliasRegistry::default()),
+        HashMap::default(),
+        Arc::default(),
+    )
+    .run();
+    let sig = extract_file_signature(&result).expect("signature");
+    let ty = sig.scheme.ty();
+    assert!(!has_nested_intersection(&ty.arena, ty.root), "{ty}");
 }

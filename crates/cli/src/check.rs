@@ -21,7 +21,8 @@ use dashmap::DashMap;
 use lang_ast::classify::{classify_nix_file, NixFileKind};
 use lang_ast::LineIndex;
 use lang_ast::ModuleSourceMap;
-use lang_check::coordinator::{InferenceCoordinator, SyntaxProvider};
+use lang_check::coordinator::{Deps, InferenceCoordinator, SyntaxProvider};
+use lang_check::imports::ImportTable;
 use lang_check::SyntaxBundle;
 use rayon::prelude::*;
 use tix_project::config::{
@@ -84,7 +85,8 @@ struct RenderableResult {
     source_text: String,
     source_map: ModuleSourceMap,
     diagnostics: Vec<lang_check::diagnostic::TixDiagnostic>,
-    /// `true` if the file has `# tix-nocheck` — all diagnostics suppressed.
+    /// `true` if the file has `# tix-nocheck` or is skipped as generated:
+    /// all diagnostics suppressed.
     nocheck: bool,
     /// 0-indexed lines where diagnostics are suppressed (`# tix-ignore`).
     ignore_lines: rustc_hash::FxHashSet<u32>,
@@ -105,16 +107,19 @@ fn infer_bundle(
     file_path: &Path,
     bundle: SyntaxBundle,
 ) -> InferBundleResult {
-    let base_dir = file_path.parent().unwrap_or(Path::new("/"));
-
-    let import_resolution = coordinator.resolve_imports(
+    let import_resolution = coordinator.resolve_imports(&bundle.imports, Some(&bundle.registry));
+    let type_imports = coordinator.resolve_type_imports(
+        file_path,
         &bundle.module,
-        &bundle.name_res,
-        base_dir,
-        Some(&bundle.registry),
+        &bundle.module_indices.binding_expr,
+        &bundle.imports,
+        Deps::Cached,
     );
-    let import_diagnostics =
+    let mut import_diagnostics =
         lang_check::imports::import_errors_to_diagnostics(&import_resolution.errors);
+    import_diagnostics.extend(lang_check::imports::import_errors_to_diagnostics(
+        &type_imports.errors,
+    ));
 
     let inputs = lang_check::InferenceInputs {
         module: Arc::new(bundle.module),
@@ -128,24 +133,50 @@ fn infer_bundle(
         rss_limit_mb: None,
         cancel_check: None,
         file_path: Some(file_path.to_path_buf()),
-        imported_type_exports: rustc_hash::FxHashMap::default(),
-        typeof_import_types: rustc_hash::FxHashMap::default(),
-        file_base_dir: None,
+        imported_type_exports: type_imports.imported_type_exports,
+        typeof_import_types: type_imports.typeof_import_types,
         mode: lang_check::InferenceMode::SignatureOnly,
+        limits: coordinator.limits(),
     };
 
     let check_result = lang_check::run_inference(&inputs);
 
-    if let Some(sig) = lang_check::extract_file_signature(&check_result, inputs.module.entry_expr) {
+    if let Some(sig) = lang_check::extract_file_signature(&check_result) {
         coordinator.set_signature(file_path, sig);
     }
+    cache_typeof_exports(coordinator, file_path, &inputs);
 
     InferBundleResult {
         diagnostics: check_result.diagnostics,
-        nocheck: inputs.module.nocheck,
+        nocheck: inputs.module.nocheck || inputs.limits.skips(&inputs.module),
         ignore_lines: inputs.module.ignore_lines.clone(),
         bailed_out: check_result.outcome == lang_check::InferOutcome::BailedOut,
     }
+}
+
+/// Cache the type exports of a file whose exports use `typeof`: they need
+/// its inferred binding types. Plain exports are cached before inference.
+fn cache_typeof_exports(
+    coordinator: &InferenceCoordinator,
+    file_path: &Path,
+    inputs: &lang_check::InferenceInputs,
+) {
+    let raw = lang_check::extract_type_exports(&inputs.module);
+    let targets = lang_check::find_typeof_targets(&raw);
+    if targets.is_empty() {
+        return;
+    }
+
+    let max_group = targets
+        .iter()
+        .filter_map(|name| {
+            lang_check::find_scc_group_for_name(&inputs.module, &inputs.grouped_defs, name)
+        })
+        .max()
+        .unwrap_or(0);
+    let partial = lang_check::run_partial_inference(inputs, max_group, &targets);
+    let exports = lang_check::resolve_export_typeof(&raw, &partial.binding_types);
+    coordinator.set_type_exports(file_path, exports);
 }
 
 /// Entry point for `tix check`.
@@ -252,11 +283,13 @@ pub fn run_check_project(
     // Parse, lower, name resolution, SCC grouping — pure per-file computation
     // parallelized via rayon. This is the expensive step (~ms per file).
 
-    let syntax_results: Vec<(PrereadFile, lang_ast::SyntaxResult)> = preread
+    let syntax_results: Vec<(PrereadFile, lang_ast::SyntaxResult, ImportTable)> = preread
         .into_par_iter()
         .map(|pf| {
             let r = lang_ast::run_syntax_pipeline_for_file(&pf.canonical_path, &pf.contents);
-            (pf, r)
+            let base_dir = pf.canonical_path.parent().unwrap_or(Path::new("/"));
+            let imports = lang_check::imports::import_table(&r.module, &r.name_res, base_dir);
+            (pf, r, imports)
         })
         .collect();
 
@@ -279,13 +312,13 @@ pub fn run_check_project(
         name_res: lang_ast::NameResolution,
         grouped_defs: lang_ast::GroupedDefs,
         context_args: Arc<rustc_hash::FxHashMap<smol_str::SmolStr, comment_parser::ParsedTy>>,
-        import_targets: Vec<PathBuf>,
+        imports: ImportTable,
     }
 
     let mut pre_prepared: Vec<PrePreparedFile> = Vec::with_capacity(syntax_results.len());
     let mut config_warnings: Vec<String> = Vec::new();
 
-    for (pf, r) in syntax_results {
+    for (pf, r, imports) in syntax_results {
         let relative = pf
             .original_path
             .strip_prefix(&config_dir)
@@ -316,14 +349,6 @@ pub fn run_check_project(
             .map(|ctx| Arc::clone(&ctx.args))
             .unwrap_or_default();
 
-        // Scan imports for the file-level dependency graph (Phase 1.5).
-        let base_dir = pf
-            .canonical_path
-            .parent()
-            .unwrap_or(std::path::Path::new("/"));
-        let import_targets =
-            lang_check::imports::scan_all_import_paths(&r.module, &r.name_res, base_dir);
-
         pre_prepared.push(PrePreparedFile {
             canonical_path: pf.canonical_path,
             source_text: pf.contents,
@@ -334,7 +359,7 @@ pub fn run_check_project(
             name_res: r.name_res,
             grouped_defs: r.grouped_defs,
             context_args,
-            import_targets,
+            imports,
         });
     }
     timer.mark("metadata (sequential)");
@@ -349,6 +374,7 @@ pub fn run_check_project(
         HashMap::with_capacity_and_hasher(pre_prepared.len(), Default::default());
     let mut expr_counts: HashMap<PathBuf, usize> =
         HashMap::with_capacity_and_hasher(pre_prepared.len(), Default::default());
+    let mut type_exports = Vec::new();
 
     // Track original discovery order for deterministic Phase 3 output.
     let mut file_order: Vec<PathBuf> = Vec::with_capacity(pre_prepared.len());
@@ -357,7 +383,11 @@ pub fn run_check_project(
         // canonical_path was already computed during parallel pre-read.
         file_order.push(pp.canonical_path.clone());
         expr_counts.insert(pp.canonical_path.clone(), pp.module.exprs().len());
-        import_edges.insert(pp.canonical_path.clone(), pp.import_targets);
+        import_edges.insert(pp.canonical_path.clone(), pp.imports.targets());
+        let exports = lang_check::extract_type_exports(&pp.module);
+        if !exports.is_empty() && lang_check::find_typeof_targets(&exports).is_empty() {
+            type_exports.push((pp.canonical_path.clone(), exports));
+        }
         metadata_map.insert(
             pp.canonical_path.clone(),
             FileMetadata {
@@ -374,6 +404,7 @@ pub fn run_check_project(
                 module_indices: pp.module_indices,
                 name_res: pp.name_res,
                 grouped_defs: pp.grouped_defs,
+                imports: pp.imports,
                 registry: Arc::clone(&registry),
                 context_args: pp.context_args,
             },
@@ -418,7 +449,10 @@ pub fn run_check_project(
     /// 2-3 rounds; 4 is a conservative cap.
     const MAX_FIXPOINT_ROUNDS: usize = 4;
 
-    let coordinator = InferenceCoordinator::new();
+    let coordinator = InferenceCoordinator::new().with_limits(toml_config.inference.limits());
+    for (path, exports) in type_exports {
+        coordinator.set_type_exports(&path, exports);
+    }
     let mut all_results: Vec<RenderableResult> = Vec::with_capacity(files_count);
 
     // Shared inference logic for a single file. Consumes the bundle from the
@@ -565,7 +599,7 @@ pub fn run_check_project(
 
             for round in 0..MAX_FIXPOINT_ROUNDS {
                 // Snapshot signatures before this round for convergence check.
-                let prev_sigs: HashMap<PathBuf, Option<lang_ty::OwnedTy>> = scc
+                let prev_sigs: HashMap<PathBuf, Option<Arc<lang_ty::Scheme>>> = scc
                     .files
                     .iter()
                     .map(|p| (p.clone(), coordinator.get_signature(p)))
@@ -606,11 +640,11 @@ pub fn run_check_project(
                     continue;
                 }
 
-                // Check convergence: all signatures structurally unchanged.
+                // Check convergence: all signatures unchanged.
                 let converged = scc.files.iter().all(|p| {
                     let new_sig = coordinator.get_signature(p);
                     match (&prev_sigs[p], &new_sig) {
-                        (Some(old), Some(new)) => old.structurally_eq(new),
+                        (Some(old), Some(new)) => old == new,
                         (None, None) => true,
                         _ => false,
                     }

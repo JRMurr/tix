@@ -46,10 +46,26 @@ pub enum NarrowPredicate {
     NotHasField(SmolStr),
     /// The variable is known to be an attrset (from `isAttrs x`).
     IsAttrSet,
+    /// The variable is known to NOT be an attrset.
+    IsNotAttrSet,
     /// The variable is known to be a list (from `isList x`).
     IsList,
+    /// The variable is known to NOT be a list.
+    IsNotList,
     /// The variable is known to be a function (from `isFunction x`).
     IsFunction,
+    /// The variable is known to NOT be a function.
+    IsNotFunction,
+    /// The variable is an attrset whose field passes the inner test
+    /// (`{ f: T, ... }`): `x.f == "a"` narrows `x` by its tag.
+    Field(SmolStr, Box<NarrowPredicate>),
+    /// The variable is not an attrset whose field passes the inner test
+    /// (`¬{ f: T, ... }`): the else-branch of `x ? a.b`.
+    NotField(SmolStr, Box<NarrowPredicate>),
+    /// Both tests hold (`T ∧ U`): one side's facts in a disjunction.
+    Both(Box<NarrowPredicate>, Box<NarrowPredicate>),
+    /// Either test holds (`T ∨ U`): the then-branch of `isInt x || isString x`.
+    Either(Box<NarrowPredicate>, Box<NarrowPredicate>),
     /// `fun x` with a callee the syntax says nothing about. If `fun`'s type
     /// turns out to be a predicate (`a -> a is T`), the variable is a `T`
     /// where the call holds and not a `T` where it fails. Resolved during
@@ -64,12 +80,81 @@ pub enum CallOutcome {
     Fails,
 }
 
-/// A narrowing derived from a condition expression — binds a name to a
+/// A narrowing derived from a condition expression — binds a path to a
 /// predicate that holds in a specific branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NarrowBinding {
     pub name: NameId,
+    /// Static field chain from `name`: `[a, b]` for `x.a.b`, empty for `x`.
+    pub path: Vec<SmolStr>,
     pub predicate: NarrowPredicate,
+}
+
+/// A local name and a static field chain from it: what a fact is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Subject {
+    name: NameId,
+    path: Vec<SmolStr>,
+}
+
+impl Subject {
+    fn bind(&self, predicate: NarrowPredicate) -> NarrowBinding {
+        NarrowBinding {
+            name: self.name,
+            path: self.path.clone(),
+            predicate,
+        }
+    }
+
+    fn field(&self, key: SmolStr) -> Subject {
+        let mut path = self.path.clone();
+        path.push(key);
+        Subject {
+            name: self.name,
+            path,
+        }
+    }
+
+    fn name(name: NameId) -> Subject {
+        Subject {
+            name,
+            path: Vec::new(),
+        }
+    }
+
+    fn field_chain(&self, keys: &[SmolStr]) -> Subject {
+        let mut path = self.path.clone();
+        path.extend_from_slice(keys);
+        Subject {
+            name: self.name,
+            path,
+        }
+    }
+
+    /// `x.a` and `b` for `x.a.b`.
+    fn split_last(&self) -> Option<(Subject, SmolStr)> {
+        let (last, parent) = self.path.split_last()?;
+        let parent = Subject {
+            name: self.name,
+            path: parent.to_vec(),
+        };
+        Some((parent, last.clone()))
+    }
+
+    /// Facts that every field on the path is present: `x: { a: ⊤ }` and
+    /// `x.a: { b: ⊤ }` for `x.a.b`.
+    fn presence(&self) -> Vec<NarrowBinding> {
+        let mut prefix = Subject {
+            name: self.name,
+            path: Vec::new(),
+        };
+        let mut facts = Vec::with_capacity(self.path.len());
+        for key in &self.path {
+            facts.push(prefix.bind(NarrowPredicate::HasField(key.clone())));
+            prefix = prefix.field(key.clone());
+        }
+        facts
+    }
 }
 
 /// The narrowings to apply in each branch of an if-then-else.
@@ -77,6 +162,16 @@ pub struct NarrowBinding {
 pub struct NarrowInfo {
     pub then_branch: Vec<NarrowBinding>,
     pub else_branch: Vec<NarrowBinding>,
+}
+
+impl NarrowInfo {
+    /// The facts of the negated condition.
+    fn flip(self) -> Self {
+        NarrowInfo {
+            then_branch: self.else_branch,
+            else_branch: self.then_branch,
+        }
+    }
 }
 
 /// Known library functions where the first argument is a boolean guard
@@ -124,13 +219,24 @@ const TYPE_PREDICATES: &[(&str, PrimitiveTy)] = &[
     ("isPath", PrimitiveTy::Path),
 ];
 
-/// Compound-type predicates: isAttrs, isList, isFunction.
-/// Only the then-branch gets narrowing — negating compound types (¬{..}) is
-/// not yet supported in the solver.
-const COMPOUND_PREDICATES: &[(&str, NarrowPredicate)] = &[
-    ("isAttrs", NarrowPredicate::IsAttrSet),
-    ("isList", NarrowPredicate::IsList),
-    ("isFunction", NarrowPredicate::IsFunction),
+/// Compound-type predicates: isAttrs, isList, isFunction, with the
+/// then-branch and else-branch narrowing.
+const COMPOUND_PREDICATES: &[(&str, NarrowPredicate, NarrowPredicate)] = &[
+    (
+        "isAttrs",
+        NarrowPredicate::IsAttrSet,
+        NarrowPredicate::IsNotAttrSet,
+    ),
+    (
+        "isList",
+        NarrowPredicate::IsList,
+        NarrowPredicate::IsNotList,
+    ),
+    (
+        "isFunction",
+        NarrowPredicate::IsFunction,
+        NarrowPredicate::IsNotFunction,
+    ),
 ];
 
 /// The test a builtin `is*` function performs on its argument:
@@ -144,40 +250,34 @@ pub fn builtin_type_test(builtin: &str) -> Option<NarrowPredicate> {
     on_primitive.or_else(|| {
         COMPOUND_PREDICATES
             .iter()
-            .find(|(name, _)| *name == builtin)
-            .map(|(_, test)| test.clone())
+            .find(|(name, ..)| *name == builtin)
+            .map(|(_, test, _)| test.clone())
     })
 }
 
 /// Look up a narrowing predicate by builtin leaf name and return the
-/// corresponding NarrowInfo for the given variable.
-fn narrow_info_for_predicate(leaf_name: &str, narrowed_var: NameId) -> Option<NarrowInfo> {
-    for &(pred_name, prim) in TYPE_PREDICATES {
-        if leaf_name == pred_name {
-            return Some(NarrowInfo {
-                then_branch: vec![NarrowBinding {
-                    name: narrowed_var,
-                    predicate: NarrowPredicate::IsType(prim),
-                }],
-                else_branch: vec![NarrowBinding {
-                    name: narrowed_var,
-                    predicate: NarrowPredicate::IsNotType(prim),
-                }],
-            });
-        }
-    }
-    for &(pred_name, ref pred) in COMPOUND_PREDICATES {
-        if leaf_name == pred_name {
-            return Some(NarrowInfo {
-                then_branch: vec![NarrowBinding {
-                    name: narrowed_var,
-                    predicate: pred.clone(),
-                }],
-                else_branch: vec![],
-            });
-        }
-    }
-    None
+/// corresponding NarrowInfo for the given subject.
+fn narrow_info_for_predicate(leaf_name: &str, subject: &Subject) -> Option<NarrowInfo> {
+    let (holds, fails) = TYPE_PREDICATES
+        .iter()
+        .find(|(name, _)| *name == leaf_name)
+        .map(|&(_, prim)| {
+            (
+                NarrowPredicate::IsType(prim),
+                NarrowPredicate::IsNotType(prim),
+            )
+        })
+        .or_else(|| {
+            COMPOUND_PREDICATES
+                .iter()
+                .find(|(name, ..)| *name == leaf_name)
+                .map(|(_, holds, fails)| (holds.clone(), fails.clone()))
+        })?;
+
+    Some(NarrowInfo {
+        then_branch: vec![subject.bind(holds)],
+        else_branch: vec![subject.bind(fails)],
+    })
 }
 
 // ==============================================================================
@@ -226,95 +326,37 @@ fn analyze_condition_inner(
     cond: ExprId,
     depth: u8,
 ) -> NarrowInfo {
-    let expr = &module[cond];
-    match expr {
-        // ── x == literal / literal == x / x != literal / literal != x ─
-        //
-        // Recognizes equality comparisons against null, true, false, and
-        // other literal values. Narrows the variable to the literal's
-        // primitive type in the matching branch. The negation (IsNotType)
-        // is only produced for null — the only singleton primitive where
-        // `x == null` being false guarantees x isn't null.
+    let analyze = |expr| analyze_at(module, name_res, binding_exprs, expr, depth);
+
+    match &module[cond] {
+        // ── p == literal / literal == p / p != literal / literal != p ─
         Expr::BinOp {
             lhs,
             rhs,
             op: BinOP::Normal(NormalBinOp::Expr(op)),
         } if matches!(op, ExprBinOp::Equal | ExprBinOp::NotEqual) => {
-            let is_eq = matches!(op, ExprBinOp::Equal);
-            // Try both orientations: x == literal and literal == x.
-            let Some((binding, lit)) = try_literal_comparison(module, name_res, *lhs, *rhs)
-                .or_else(|| try_literal_comparison(module, name_res, *rhs, *lhs))
-            else {
-                return NarrowInfo::default();
-            };
-
-            // Only singleton types (null, a string literal) let `x == lit`
-            // being false prove x is not one. For other primitives (int,
-            // bool, etc.), `x == 1` being false doesn't mean x isn't an int.
-            let (is_lit, is_not_lit) = match lit {
-                ComparedLit::Str(text) => (
-                    NarrowPredicate::IsStrLit(text.clone()),
-                    Some(NarrowPredicate::IsNotStrLit(text)),
-                ),
-                ComparedLit::Prim(prim) => (
-                    NarrowPredicate::IsType(prim),
-                    matches!(prim, PrimitiveTy::Null).then_some(NarrowPredicate::IsNotType(prim)),
-                ),
-            };
-
-            let (then_pred, else_pred) = if is_eq {
-                (Some(is_lit), is_not_lit)
-            } else {
-                (is_not_lit, Some(is_lit))
-            };
-
-            NarrowInfo {
-                then_branch: then_pred
-                    .map(|p| NarrowBinding {
-                        name: binding,
-                        predicate: p,
-                    })
-                    .into_iter()
-                    .collect(),
-                else_branch: else_pred
-                    .map(|p| NarrowBinding {
-                        name: binding,
-                        predicate: p,
-                    })
-                    .into_iter()
-                    .collect(),
+            let info = literal_comparison(module, name_res, *lhs, *rhs)
+                .or_else(|| literal_comparison(module, name_res, *rhs, *lhs))
+                .unwrap_or_default();
+            match op {
+                ExprBinOp::Equal => info,
+                _ => info.flip(),
             }
         }
 
-        // ── x ? field — hasAttr narrows x to have that field ────────
+        // ── p ? a.b — presence along the path ───────────────────────
         Expr::HasAttr { set, attrpath } => {
-            let Some(name) = expr_as_local_name(module, name_res, *set) else {
+            let Some(subject) = subject(module, name_res, *set) else {
                 return NarrowInfo::default();
             };
-            let Some(field) = single_static_attrpath_key(module, attrpath) else {
-                return NarrowInfo::default();
-            };
-            NarrowInfo {
-                then_branch: vec![NarrowBinding {
-                    name,
-                    predicate: NarrowPredicate::HasField(field.clone()),
-                }],
-                else_branch: vec![NarrowBinding {
-                    name,
-                    predicate: NarrowPredicate::NotHasField(field),
-                }],
-            }
+            has_attr(module, &subject, attrpath)
         }
 
         // ── !cond — flip the narrowing ──────────────────────────────
         Expr::UnaryOp {
             op: rnix::ast::UnaryOpKind::Invert,
             expr: inner,
-        } => {
-            let mut info = analyze_at(module, name_res, binding_exprs, *inner, depth);
-            std::mem::swap(&mut info.then_branch, &mut info.else_branch);
-            info
-        }
+        } => analyze(*inner).flip(),
 
         // ── a && b — both hold in then-branch ────────────────────────
         Expr::BinOp {
@@ -322,11 +364,10 @@ fn analyze_condition_inner(
             rhs,
             op: BinOP::Normal(NormalBinOp::Bool(crate::BoolBinOp::And)),
         } => {
-            let a = analyze_at(module, name_res, binding_exprs, *lhs, depth);
-            let b = analyze_at(module, name_res, binding_exprs, *rhs, depth);
+            let (a, b) = (analyze(*lhs), analyze(*rhs));
             NarrowInfo {
+                else_branch: either(&a.else_branch, &b.else_branch),
                 then_branch: [a.then_branch, b.then_branch].concat(),
-                else_branch: vec![], // can't determine which guard failed
             }
         }
 
@@ -336,18 +377,45 @@ fn analyze_condition_inner(
             rhs,
             op: BinOP::Normal(NormalBinOp::Bool(crate::BoolBinOp::Or)),
         } => {
-            let a = analyze_at(module, name_res, binding_exprs, *lhs, depth);
-            let b = analyze_at(module, name_res, binding_exprs, *rhs, depth);
+            let a = analyze(*lhs);
+            // `a || throw "…"` is true only where `a` is.
+            if diverges(module, name_res, binding_exprs, *rhs) {
+                return a;
+            }
+            let b = analyze(*rhs);
             NarrowInfo {
-                then_branch: vec![], // can't determine which guard holds
+                then_branch: either(&a.then_branch, &b.then_branch),
                 else_branch: [a.else_branch, b.else_branch].concat(),
             }
         }
 
-        // ── is* builtins: isNull, isString, isInt, etc. ─────────────
-        //
-        // In the AST this is Apply { fun, arg } where fun resolves to
-        // a builtin type predicate and arg is a reference to a local name.
+        // ── a -> b — false only where a holds and b fails ───────────
+        Expr::BinOp {
+            lhs,
+            rhs,
+            op: BinOP::Normal(NormalBinOp::Bool(crate::BoolBinOp::Implication)),
+        } => {
+            let (a, b) = (analyze(*lhs), analyze(*rhs));
+            NarrowInfo {
+                then_branch: either(&a.else_branch, &b.then_branch),
+                else_branch: [a.then_branch, b.else_branch].concat(),
+            }
+        }
+
+        // ── c, let-bound to a condition ─────────────────────────────
+        Expr::Reference(_) => {
+            if depth >= MAX_PREDICATE_INLINE_DEPTH {
+                return NarrowInfo::default();
+            }
+            let Some(ResolveResult::Definition(name)) = name_res.get(cond) else {
+                return NarrowInfo::default();
+            };
+            let Some(&value) = binding_exprs.get(name) else {
+                return NarrowInfo::default();
+            };
+            analyze_at(module, name_res, binding_exprs, value, depth + 1)
+        }
+
         // ── is* builtins: isNull, isString, isInt, isAttrs, etc. ────
         Expr::Apply { fun, arg } => {
             // Resolve the callee's builtin name once, then a single table
@@ -355,10 +423,10 @@ fn analyze_condition_inner(
             // known predicate name.
             if let Some(callee) = builtin_callee_name(module, name_res, binding_exprs, *fun, 0) {
                 if is_predicate_name(&callee) {
-                    let Some(name) = expr_as_local_name(module, name_res, *arg) else {
+                    let Some(subject) = subject(module, name_res, *arg) else {
                         return NarrowInfo::default();
                     };
-                    if let Some(info) = narrow_info_for_predicate(&callee, name) {
+                    if let Some(info) = narrow_info_for_predicate(&callee, &subject) {
                         return info;
                     }
                 }
@@ -377,25 +445,105 @@ fn analyze_condition_inner(
             // This handles nixpkgs patterns like `lib.types.isString`,
             // `lib.trivial.isFunction`, `lib.isAttrs` where the function
             // is a Select chain that doesn't resolve to a builtin.
-            if let Some((leaf, name)) =
+            if let Some((leaf, subject)) =
                 try_select_chain_predicate(module, name_res, binding_exprs, *fun, *arg)
             {
-                if let Some(info) = narrow_info_for_predicate(&leaf, name) {
+                if let Some(info) = narrow_info_for_predicate(&leaf, &subject) {
                     return info;
                 }
             }
 
+            // A branch the inlined body says nothing about (the then-branch
+            // of `v: isInt v || isString v`) reads the callee's type.
             let inlined = inline_user_predicate(module, name_res, binding_exprs, *fun, *arg, depth)
                 .unwrap_or_default();
-            if !inlined.then_branch.is_empty() || !inlined.else_branch.is_empty() {
-                return inlined;
+            let callee = by_callee(module, name_res, *fun, *arg).unwrap_or_default();
+            let or_callee = |inlined: Vec<NarrowBinding>, callee| match inlined.is_empty() {
+                true => callee,
+                false => inlined,
+            };
+            NarrowInfo {
+                then_branch: or_callee(inlined.then_branch, callee.then_branch),
+                else_branch: or_callee(inlined.else_branch, callee.else_branch),
             }
-
-            by_callee(module, name_res, *fun, *arg).unwrap_or_default()
         }
 
         _ => NarrowInfo::default(),
     }
+}
+
+/// Facts of `p ? k1.k2…`: each key present in the then-branch, up to the
+/// first dynamic key (whose parent is then an attrset). The else-branch
+/// knows the path is missing somewhere, so only a fully static path says
+/// anything there.
+fn has_attr(module: &Mod, subject: &Subject, attrpath: &[ExprId]) -> NarrowInfo {
+    let keys: Vec<SmolStr> = attrpath
+        .iter()
+        .map_while(|&key| static_key(module, key))
+        .collect();
+
+    let mut then_branch = subject.field_chain(&keys).presence();
+    if keys.len() < attrpath.len() {
+        then_branch.push(subject.field_chain(&keys).bind(NarrowPredicate::IsAttrSet));
+    }
+
+    let else_branch = match keys.split_first() {
+        Some((first, rest)) if keys.len() == attrpath.len() => {
+            let nested = rest.iter().rev().fold(None, |inner, key| {
+                Some(match inner {
+                    None => NarrowPredicate::HasField(key.clone()),
+                    Some(inner) => NarrowPredicate::Field(key.clone(), Box::new(inner)),
+                })
+            });
+            let missing = match nested {
+                None => NarrowPredicate::NotHasField(first.clone()),
+                Some(inner) => NarrowPredicate::NotField(first.clone(), Box::new(inner)),
+            };
+            vec![subject.bind(missing)]
+        }
+        _ => vec![],
+    };
+
+    NarrowInfo {
+        then_branch,
+        else_branch,
+    }
+}
+
+/// Facts of "`a` or `b` hold", where each is a list of facts. Expressible
+/// only when all are about one path and come from the syntax: one fact
+/// `T₁ ∧ … ∨ U₁ ∧ …`.
+fn either(a: &[NarrowBinding], b: &[NarrowBinding]) -> Vec<NarrowBinding> {
+    let (Some(first), Some(_)) = (a.first(), b.first()) else {
+        return vec![];
+    };
+    let same_path = |f: &NarrowBinding| f.name == first.name && f.path == first.path;
+    let syntactic = |f: &NarrowBinding| !matches!(f.predicate, NarrowPredicate::ByCallee { .. });
+    if !a.iter().chain(b).all(|f| same_path(f) && syntactic(f)) {
+        return vec![];
+    }
+
+    let all = |facts: &[NarrowBinding]| {
+        facts
+            .iter()
+            .map(|f| f.predicate.clone())
+            .reduce(|t, u| NarrowPredicate::Both(Box::new(t), Box::new(u)))
+            .expect("non-empty")
+    };
+    vec![NarrowBinding {
+        name: first.name,
+        path: first.path.clone(),
+        predicate: NarrowPredicate::Either(Box::new(all(a)), Box::new(all(b))),
+    }]
+}
+
+/// `throw …` or `abort …`: never returns.
+fn diverges(module: &Mod, name_res: &NameRes, binding_exprs: &BindingExprs, expr: ExprId) -> bool {
+    let Expr::Apply { fun, .. } = &module[expr] else {
+        return false;
+    };
+    is_builtin_call(module, name_res, binding_exprs, *fun, "throw")
+        || is_builtin_call(module, name_res, binding_exprs, *fun, "abort")
 }
 
 /// `isCommand x` where `isCommand = v: <condition on v>` is a local binding:
@@ -432,7 +580,7 @@ fn inline_user_predicate(
     else {
         return None;
     };
-    let target = expr_as_local_name(module, name_res, arg)?;
+    let target = subject(module, name_res, arg)?;
 
     let info = analyze_at(module, name_res, binding_exprs, *body, depth + 1);
     let rebind = |bindings: Vec<NarrowBinding>| {
@@ -442,10 +590,7 @@ fn inline_user_predicate(
             // A `ByCallee` keeps pointing at the callee inside the
             // predicate's body (`v: isAttrs v && imported.isCmd v`);
             // inference instantiates that callee's type at each use.
-            .map(|b| NarrowBinding {
-                name: target,
-                predicate: b.predicate,
-            })
+            .map(|b| target.field_chain(&b.path).bind(b.predicate))
             .collect()
     };
 
@@ -457,11 +602,8 @@ fn inline_user_predicate(
 
 /// `fun x` for any callee: narrow `x` by whatever predicate type `fun` has.
 fn by_callee(module: &Mod, name_res: &NameRes, fun: ExprId, arg: ExprId) -> Option<NarrowInfo> {
-    let name = expr_as_local_name(module, name_res, arg)?;
-    let binding = |outcome| NarrowBinding {
-        name,
-        predicate: NarrowPredicate::ByCallee { fun, outcome },
-    };
+    let subject = subject(module, name_res, arg)?;
+    let binding = |outcome| subject.bind(NarrowPredicate::ByCallee { fun, outcome });
 
     Some(NarrowInfo {
         then_branch: vec![binding(CallOutcome::Holds)],
@@ -539,7 +681,7 @@ pub fn predicate_shape(
                         try_select_chain_predicate(module, name_res, binding_exprs, *fun, *arg)
                             .map(|(leaf, _)| leaf)
                     })
-                    .and_then(|name| narrow_info_for_predicate(&name, param));
+                    .and_then(|name| narrow_info_for_predicate(&name, &Subject::name(param)));
 
                 match builtin {
                     Some(info) => exact_test(&info, param),
@@ -565,24 +707,47 @@ pub fn predicate_shape(
 /// Read a leaf condition's narrowing as an exact test on `param`.
 ///
 /// Exact means the else-branch is the negation of the then-branch
-/// (`IsType`/`IsNotType`, `HasField`/`NotHasField`), or is empty only
-/// because the negation of a compound type is not representable.
+/// (`IsType`/`IsNotType`, `HasField`/`NotHasField`, `IsList`/`IsNotList`).
+/// A test on a field (`v.f != null`) is a record test: it holds exactly for
+/// `{ f: ~null, ... }`, and any other value gives `false` or throws.
 fn exact_test(info: &NarrowInfo, param: NameId) -> Option<PredShape> {
-    use NarrowPredicate::*;
-
-    let predicate_on_param = |bindings: &[NarrowBinding]| match bindings {
-        [binding] if binding.name == param => Some(binding.predicate.clone()),
-        _ => None,
-    };
-    let test = |predicate| PredShape::Test(predicate);
-
-    let holds = predicate_on_param(&info.then_branch)?;
-    if info.else_branch.is_empty() {
-        return matches!(holds, IsAttrSet | IsList | IsFunction).then(|| test(holds));
+    fn fact_on(
+        bindings: &[NarrowBinding],
+        param: NameId,
+    ) -> Option<(&[SmolStr], &NarrowPredicate)> {
+        match bindings {
+            [binding] if binding.name == param => Some((&binding.path, &binding.predicate)),
+            _ => None,
+        }
     }
 
-    match (holds, predicate_on_param(&info.else_branch)?) {
+    let (path, holds) = fact_on(&info.then_branch, param)?;
+    let (else_path, fails) = fact_on(&info.else_branch, param)?;
+    if path != else_path {
+        return None;
+    }
+
+    let shape = exact_pair(holds.clone(), fails.clone())?;
+    if path.is_empty() {
+        return Some(shape);
+    }
+
+    let field = path.iter().rev().fold(holds.clone(), |inner, key| {
+        NarrowPredicate::Field(key.clone(), Box::new(inner))
+    });
+    Some(PredShape::Test(field))
+}
+
+/// The test whose then-facts are `holds` and else-facts exactly `fails`.
+fn exact_pair(holds: NarrowPredicate, fails: NarrowPredicate) -> Option<PredShape> {
+    use NarrowPredicate::*;
+
+    let test = |predicate| PredShape::Test(predicate);
+    match (holds, fails) {
         (IsType(a), IsNotType(b)) if a == b => Some(test(IsType(a))),
+        (IsAttrSet, IsNotAttrSet) => Some(test(IsAttrSet)),
+        (IsList, IsNotList) => Some(test(IsList)),
+        (IsFunction, IsNotFunction) => Some(test(IsFunction)),
         (IsStrLit(a), IsNotStrLit(b)) if a == b => Some(test(IsStrLit(a))),
         (HasField(a), NotHasField(b)) if a == b => Some(test(HasField(a))),
         // `v != "lit"`
@@ -661,31 +826,159 @@ pub fn detect_conditional_apply_narrowing(
     Some(info)
 }
 
+/// The facts that hold wherever a binding with dynamic name `key` is
+/// evaluated. A binding named `null` is omitted, so in
+/// `{ ${if c then "n" else null} = v; }` the value `v` is only evaluated
+/// under `c`'s then-facts.
+pub fn dynamic_key_facts(
+    module: &Mod,
+    name_res: &NameRes,
+    binding_exprs: &BindingExprs,
+    key: ExprId,
+) -> Vec<NarrowBinding> {
+    let Expr::IfThenElse {
+        cond,
+        then_body,
+        else_body,
+    } = &module[key]
+    else {
+        return Vec::new();
+    };
+    let is_null =
+        |e: ExprId| expr_literal_primitive(module, name_res, e) == Some(PrimitiveTy::Null);
+
+    let info = || analyze_condition(module, name_res, binding_exprs, *cond);
+    match (is_null(*then_body), is_null(*else_body)) {
+        (false, true) => info().then_branch,
+        (true, false) => info().else_branch,
+        _ => Vec::new(),
+    }
+}
+
 // ==============================================================================
 // Internal helpers
 // ==============================================================================
 
-/// Check if `var_expr` is a reference to a local name and `literal_expr`
-/// is a recognized literal (null, true, false, int, float, string, path).
-/// Returns the NameId of the variable and the primitive type of the literal.
-/// The literal side of `x == lit`.
+/// The literal side of `p == lit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ComparedLit {
     Str(SmolStr),
     Prim(PrimitiveTy),
 }
 
-fn try_literal_comparison(
+impl ComparedLit {
+    fn parse(module: &Mod, name_res: &NameRes, expr: ExprId) -> Option<Self> {
+        match &module[expr] {
+            Expr::Literal(Literal::String(text)) => Some(ComparedLit::Str(text.clone())),
+            _ => Some(ComparedLit::Prim(expr_literal_primitive(
+                module, name_res, expr,
+            )?)),
+        }
+    }
+
+    /// Whether two literals are the same value; `None` if the syntax can't
+    /// tell (`1` and `2` are both `Prim(Int)`).
+    fn same_value(&self, other: &Self) -> Option<bool> {
+        use ComparedLit::*;
+        match (self, other) {
+            (Str(a), Str(b)) => Some(a == b),
+            (Prim(PrimitiveTy::Null), Prim(PrimitiveTy::Null)) => Some(true),
+            (Prim(PrimitiveTy::Null), Str(_)) | (Str(_), Prim(PrimitiveTy::Null)) => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// Facts of `subject == lit`.
+///
+/// Only singleton types (null, a string literal) let `p == lit` being false
+/// prove `p` is not one: `x == 1` being false doesn't mean `x` isn't an int.
+/// A string literal compared on a field is also the parent's tag.
+fn equality_facts(subject: &Subject, lit: ComparedLit) -> NarrowInfo {
+    let (is_lit, is_not_lit) = match lit {
+        ComparedLit::Str(text) => (
+            NarrowPredicate::IsStrLit(text.clone()),
+            Some(NarrowPredicate::IsNotStrLit(text)),
+        ),
+        ComparedLit::Prim(prim) => (
+            NarrowPredicate::IsType(prim),
+            matches!(prim, PrimitiveTy::Null).then_some(NarrowPredicate::IsNotType(prim)),
+        ),
+    };
+
+    let mut info = NarrowInfo {
+        then_branch: vec![subject.bind(is_lit.clone())],
+        else_branch: is_not_lit.iter().map(|p| subject.bind(p.clone())).collect(),
+    };
+
+    if let (NarrowPredicate::IsStrLit(_), Some((parent, key))) = (&is_lit, subject.split_last()) {
+        info.then_branch.push(parent.bind(NarrowPredicate::Field(
+            key.clone(),
+            Box::new(is_lit.clone()),
+        )));
+        info.else_branch
+            .push(parent.bind(NarrowPredicate::NotField(key, Box::new(is_lit))));
+    }
+    info
+}
+
+/// Facts of `subject_expr == literal_expr`, where the subject is a path or
+/// a defaulted select `p.f or D` with a literal `D`.
+fn literal_comparison(
     module: &Mod,
     name_res: &NameRes,
-    var_expr: ExprId,
+    subject_expr: ExprId,
     literal_expr: ExprId,
-) -> Option<(NameId, ComparedLit)> {
-    let lit = match &module[literal_expr] {
-        Expr::Literal(Literal::String(text)) => ComparedLit::Str(text.clone()),
-        _ => ComparedLit::Prim(expr_literal_primitive(module, name_res, literal_expr)?),
+) -> Option<NarrowInfo> {
+    let lit = ComparedLit::parse(module, name_res, literal_expr)?;
+    if let Some(subject) = subject(module, name_res, subject_expr) {
+        return Some(equality_facts(&subject, lit));
+    }
+
+    // `p.f or D == lit`: where the result differs from `D`, `p.f` exists
+    // and is what was compared.
+    let Expr::Select {
+        set,
+        attrpath,
+        default_expr: Some(default),
+    } = &module[subject_expr]
+    else {
+        return None;
     };
-    let name = expr_as_local_name(module, name_res, var_expr)?;
-    Some((name, lit))
+    let keys = static_keys(module, attrpath)?;
+    let subject = subject(module, name_res, *set)?.field_chain(&keys);
+    let default = ComparedLit::parse(module, name_res, *default)?;
+
+    let facts = equality_facts(&subject, lit.clone());
+    let with_presence = |mut facts: Vec<NarrowBinding>| {
+        facts.extend(subject.presence());
+        facts
+    };
+    match default.same_value(&lit)? {
+        true => Some(NarrowInfo {
+            then_branch: vec![],
+            else_branch: with_presence(facts.else_branch),
+        }),
+        false => Some(NarrowInfo {
+            then_branch: with_presence(facts.then_branch),
+            else_branch: vec![],
+        }),
+    }
+}
+
+/// The keyword `false`, not shadowed.
+pub fn is_false(module: &Mod, name_res: &NameRes, expr: ExprId) -> bool {
+    let Expr::Reference(name) = &module[expr] else {
+        return false;
+    };
+    if name.as_str() != "false" {
+        return false;
+    }
+    match name_res.get(expr) {
+        None => true,
+        Some(ResolveResult::Builtin(b)) => *b == "false",
+        _ => false,
+    }
 }
 
 /// If the expression is a literal (or a keyword like null/true/false that
@@ -732,17 +1025,61 @@ fn expr_as_local_name(module: &Mod, name_res: &NameRes, expr: ExprId) -> Option<
     }
 }
 
-/// Extract a single static string key from an attrpath. Returns `None`
-/// for multi-element paths or paths containing dynamic (interpolated) keys
-/// — we only narrow on simple `x ? fieldName` patterns.
-fn single_static_attrpath_key(module: &Mod, attrpath: &[ExprId]) -> Option<SmolStr> {
-    if attrpath.len() != 1 {
-        return None;
+/// The path `expr` reads, if it is a local name or a static select chain
+/// from one: `x.a.b` → `(x, [a, b])`. Selects with a default don't count:
+/// `x.a or d` may not be `x.a`.
+fn subject(module: &Mod, name_res: &NameRes, expr: ExprId) -> Option<Subject> {
+    match &module[expr] {
+        Expr::Reference(_) => expr_as_local_name(module, name_res, expr).map(Subject::name),
+        Expr::Select {
+            set,
+            attrpath,
+            default_expr: None,
+        } => {
+            let keys = static_keys(module, attrpath)?;
+            Some(subject(module, name_res, *set)?.field_chain(&keys))
+        }
+        _ => None,
     }
-    match &module[attrpath[0]] {
+}
+
+/// The path `expr` reads, as a name and field keys (see `subject`).
+pub fn path_of(module: &Mod, name_res: &NameRes, expr: ExprId) -> Option<(NameId, Vec<SmolStr>)> {
+    let Subject { name, path } = subject(module, name_res, expr)?;
+    Some((name, path))
+}
+
+/// `x.a or d`: facts for `d`, which is reached only if `x` lacks `a` (or
+/// is not an attrset). Single static keys only: with more, any of them may
+/// be the missing one.
+pub fn select_default_facts(
+    module: &Mod,
+    name_res: &NameRes,
+    set: ExprId,
+    attrpath: &[ExprId],
+) -> Vec<NarrowBinding> {
+    let (Some(subject), [key]) = (subject(module, name_res, set), attrpath) else {
+        return vec![];
+    };
+    let Some(key) = static_key(module, *key) else {
+        return vec![];
+    };
+    vec![subject.bind(NarrowPredicate::NotHasField(key))]
+}
+
+fn static_key(module: &Mod, key: ExprId) -> Option<SmolStr> {
+    match &module[key] {
         Expr::Literal(Literal::String(key)) => Some(key.clone()),
         _ => None,
     }
+}
+
+/// All keys of `attrpath`, if each is static.
+fn static_keys(module: &Mod, attrpath: &[ExprId]) -> Option<Vec<SmolStr>> {
+    attrpath
+        .iter()
+        .map(|&key| static_key(module, key))
+        .collect()
 }
 
 /// Check for the curried `builtins.hasAttr "field" x` call pattern.
@@ -776,57 +1113,61 @@ fn try_hasattr_builtin_call(
         return None;
     };
 
-    // The outer argument (arg_expr) must be a local name reference.
-    let name = expr_as_local_name(module, name_res, arg_expr)?;
+    let subject = subject(module, name_res, arg_expr)?;
 
     Some(NarrowInfo {
-        then_branch: vec![NarrowBinding {
-            name,
-            predicate: NarrowPredicate::HasField(field_name.clone()),
-        }],
-        else_branch: vec![NarrowBinding {
-            name,
-            predicate: NarrowPredicate::NotHasField(field_name.clone()),
-        }],
+        then_branch: vec![subject.bind(NarrowPredicate::HasField(field_name.clone()))],
+        else_branch: vec![subject.bind(NarrowPredicate::NotHasField(field_name.clone()))],
     })
 }
 
 /// Check if `fun_expr` is a Select chain whose **leaf** segment matches a
 /// known type predicate name (e.g. `lib.types.isString x` → leaf "isString"),
-/// and `arg_expr` is a local name reference. Returns the leaf name and NameId.
+/// and `arg_expr` is a path. Returns the leaf name and the path.
 ///
 /// This is the fallback for `lib.*.is*` patterns that can't be traced to a
 /// builtin — we rely on the naming convention instead. The bare-name and
 /// `builtins.*` paths are already handled by `is_builtin_call`, so this only
-/// fires for multi-segment Selects rooted on something other than `builtins`.
+/// fires for multi-segment Selects rooted on something other than `builtins`,
+/// or a same-named alias of one (`inherit (lib) isString`).
 fn try_select_chain_predicate(
     module: &Mod,
     name_res: &NameRes,
     binding_exprs: &BindingExprs,
     fun_expr: ExprId,
     arg_expr: ExprId,
-) -> Option<(SmolStr, NameId)> {
+) -> Option<(SmolStr, Subject)> {
     if origin(module, name_res, binding_exprs, fun_expr, 0) == Origin::Local {
         return None;
     }
 
+    let leaf_name = select_leaf(module, fun_expr).or_else(|| {
+        let Expr::Reference(alias) = &module[fun_expr] else {
+            return None;
+        };
+        let Some(ResolveResult::Definition(name)) = name_res.get(fun_expr) else {
+            return None;
+        };
+        let leaf = select_leaf(module, *binding_exprs.get(name)?)?;
+        (leaf == *alias).then_some(leaf)
+    })?;
+
+    let subject = subject(module, name_res, arg_expr)?;
+    Some((leaf_name, subject))
+}
+
+/// The last key of a static select without default: `isString` in
+/// `lib.types.isString`.
+fn select_leaf(module: &Mod, expr: ExprId) -> Option<SmolStr> {
     let Expr::Select {
-        set: _,
         attrpath,
         default_expr: None,
-    } = &module[fun_expr]
+        ..
+    } = &module[expr]
     else {
         return None;
     };
-
-    // Extract the leaf (last) segment of the attrpath.
-    let leaf_expr = attrpath.last()?;
-    let Expr::Literal(Literal::String(leaf_name)) = &module[*leaf_expr] else {
-        return None;
-    };
-
-    let name = expr_as_local_name(module, name_res, arg_expr)?;
-    Some((leaf_name.clone(), name))
+    static_key(module, *attrpath.last()?)
 }
 
 /// Where a callee is defined, as far as this file can tell.
@@ -876,63 +1217,10 @@ fn has_type_annotation(module: &Mod, name: NameId) -> bool {
         .is_some_and(|docs| docs.iter().any(|doc| doc.contains("type:")))
 }
 
-/// Whether `expr` has an `if` whose condition type-guards a field access
-/// (`isPath script.builder`, `drv.src == null`). Such guards don't narrow,
-/// since narrowing only applies to local names.
-// TODO: narrow through field accesses, then drop this check.
-pub fn guards_field_access(module: &Mod, expr: ExprId) -> bool {
-    crate::stack::with_stack(|| {
-        let node = &module[expr];
-        if let Expr::IfThenElse { cond, .. } = node {
-            if cond_guards_field(module, *cond) {
-                return true;
-            }
-        }
-
-        let mut found = false;
-        node.walk_child_exprs(|child| found = found || guards_field_access(module, child));
-        found
-    })
-}
-
-/// Whether a condition (or a sub-condition under `!`, `&&`, `||`) is a type
-/// guard on a field access. Purely syntactic: the callee is matched by name.
-fn cond_guards_field(module: &Mod, cond: ExprId) -> bool {
-    let is_field = |e: ExprId| matches!(module[e], Expr::Select { .. });
-
-    match &module[cond] {
-        Expr::Apply { fun, arg } if is_field(*arg) => {
-            callee_leaf_name(module, *fun).is_some_and(|name| is_predicate_name(&name))
-        }
-        Expr::BinOp {
-            lhs,
-            rhs,
-            op: BinOP::Normal(NormalBinOp::Expr(ExprBinOp::Equal | ExprBinOp::NotEqual)),
-        } => is_field(*lhs) || is_field(*rhs),
-        node => {
-            let mut found = false;
-            node.walk_child_exprs(|child| found = found || cond_guards_field(module, child));
-            found
-        }
-    }
-}
-
-/// `isPath` for `isPath`, `builtins.isPath` and `lib.types.isPath`.
-fn callee_leaf_name(module: &Mod, fun: ExprId) -> Option<SmolStr> {
-    match &module[fun] {
-        Expr::Reference(name) => Some(name.clone()),
-        Expr::Select { attrpath, .. } => match &module[*attrpath.last()?] {
-            Expr::Literal(Literal::String(leaf)) => Some(leaf.clone()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// Whether `name` is one of the recognized narrowing predicates.
 fn is_predicate_name(name: &str) -> bool {
     TYPE_PREDICATES.iter().any(|&(n, _)| n == name)
-        || COMPOUND_PREDICATES.iter().any(|(n, _)| *n == name)
+        || COMPOUND_PREDICATES.iter().any(|(n, ..)| *n == name)
 }
 
 /// Resolve the builtin name `expr` refers to, if any: a direct builtin
@@ -1263,11 +1551,111 @@ mod tests {
     }
 
     #[test]
-    fn hasattr_dynamic_key_no_narrowing() {
-        // Dynamic keys can't be statically analyzed.
-        let (info, _module) = analyze(r#"x: y: if x ? ${y} then x else x"#);
-        assert!(info.then_branch.is_empty());
+    fn hasattr_dynamic_key_proves_attrset() {
+        // The key is unknown, but only an attrset has any key.
+        let (info, module) = analyze(r#"x: y: if x ? ${y} then x else x"#);
+        assert_eq!(info.then_branch.len(), 1);
+        assert_binding(
+            &info.then_branch[0],
+            &module,
+            "x",
+            &NarrowPredicate::IsAttrSet,
+        );
         assert!(info.else_branch.is_empty());
+    }
+
+    #[test]
+    fn hasattr_multi_key_narrows_each_prefix() {
+        let (info, module) = analyze("x: if x ? a.b then x else x");
+        let then: Vec<_> = info
+            .then_branch
+            .iter()
+            .map(|b| (&b.path, &b.predicate))
+            .collect();
+        assert_eq!(
+            then,
+            [
+                (&vec![], &NarrowPredicate::HasField("a".into())),
+                (&vec!["a".into()], &NarrowPredicate::HasField("b".into())),
+            ]
+        );
+        assert_binding(
+            &info.else_branch[0],
+            &module,
+            "x",
+            &NarrowPredicate::NotField("a".into(), Box::new(NarrowPredicate::HasField("b".into()))),
+        );
+    }
+
+    #[test]
+    fn field_test_narrows_path() {
+        let (info, module) = analyze("x: if builtins.isString x.a.b then x else x");
+        assert_binding(
+            &info.then_branch[0],
+            &module,
+            "x",
+            &NarrowPredicate::IsType(PrimitiveTy::String),
+        );
+        assert_eq!(info.then_branch[0].path, ["a", "b"]);
+    }
+
+    #[test]
+    fn string_tag_narrows_parent() {
+        let (info, _) = analyze(r#"x: if x.type == "a" then x else x"#);
+        let lit = || Box::new(NarrowPredicate::IsStrLit("a".into()));
+        assert_eq!(
+            info.then_branch[1].predicate,
+            NarrowPredicate::Field("type".into(), lit())
+        );
+        assert_eq!(
+            info.else_branch[1].predicate,
+            NarrowPredicate::NotField("type".into(), lit())
+        );
+        assert!(info.then_branch[1].path.is_empty());
+    }
+
+    #[test]
+    fn defaulted_select_compared_to_its_default() {
+        // `x.t or "m" == "m"` is false only if `x.t` exists and isn't "m".
+        let (info, _) = analyze(r#"x: if x.t or "m" == "m" then x else x"#);
+        assert!(info.then_branch.is_empty());
+        let preds: Vec<_> = info.else_branch.iter().map(|b| &b.predicate).collect();
+        assert!(preds.contains(&&NarrowPredicate::IsNotStrLit("m".into())));
+        assert!(preds.contains(&&NarrowPredicate::HasField("t".into())));
+    }
+
+    #[test]
+    fn let_bound_condition_is_analyzed() {
+        let (info, module) = analyze("x: let ok = x != null; in if ok then x else x");
+        assert_binding(
+            &info.then_branch[0],
+            &module,
+            "x",
+            &NarrowPredicate::IsNotType(PrimitiveTy::Null),
+        );
+    }
+
+    #[test]
+    fn or_throw_keeps_then_facts() {
+        let (info, module) = analyze(r#"x: if x != null || throw "no" then x else x"#);
+        assert_binding(
+            &info.then_branch[0],
+            &module,
+            "x",
+            &NarrowPredicate::IsNotType(PrimitiveTy::Null),
+        );
+    }
+
+    #[test]
+    fn implication_fails_where_lhs_holds() {
+        let (info, module) = analyze("x: if x != null -> x.a == 1 then x else x");
+        assert!(info.then_branch.is_empty());
+        assert_binding(
+            &info.else_branch[0],
+            &module,
+            "x",
+            &NarrowPredicate::IsNotType(PrimitiveTy::Null),
+        );
     }
 
     // ==================================================================
@@ -1338,9 +1726,15 @@ mod tests {
             "x",
             &NarrowPredicate::HasField("name".into()),
         );
-        assert!(
-            info.else_branch.is_empty(),
-            "AND can't determine which guard failed"
+        // Either guard failed.
+        assert_binding(
+            &info.else_branch[0],
+            &module,
+            "x",
+            &NarrowPredicate::Either(
+                Box::new(NarrowPredicate::IsType(PrimitiveTy::Null)),
+                Box::new(NarrowPredicate::NotHasField("name".into())),
+            ),
         );
     }
 
@@ -1497,44 +1891,43 @@ mod tests {
     }
 
     // ==================================================================
-    // Group 8: Compound type predicates (then-only)
+    // Group 8: Compound type predicates
     // ==================================================================
 
-    #[test]
-    fn is_attrs_then_only() {
-        let (info, module) = analyze("x: if builtins.isAttrs x then x else x");
+    #[track_caller]
+    fn assert_compound(src: &str, holds: NarrowPredicate, fails: NarrowPredicate) {
+        let (info, module) = analyze(src);
         assert_eq!(info.then_branch.len(), 1);
-        assert_binding(
-            &info.then_branch[0],
-            &module,
-            "x",
-            &NarrowPredicate::IsAttrSet,
-        );
-        assert!(
-            info.else_branch.is_empty(),
-            "negating compound types is not supported"
+        assert_binding(&info.then_branch[0], &module, "x", &holds);
+        assert_eq!(info.else_branch.len(), 1);
+        assert_binding(&info.else_branch[0], &module, "x", &fails);
+    }
+
+    #[test]
+    fn is_attrs_both_branches() {
+        assert_compound(
+            "x: if builtins.isAttrs x then x else x",
+            NarrowPredicate::IsAttrSet,
+            NarrowPredicate::IsNotAttrSet,
         );
     }
 
     #[test]
-    fn is_list_then_only() {
-        let (info, module) = analyze("x: if builtins.isList x then x else x");
-        assert_eq!(info.then_branch.len(), 1);
-        assert_binding(&info.then_branch[0], &module, "x", &NarrowPredicate::IsList);
-        assert!(info.else_branch.is_empty());
+    fn is_list_both_branches() {
+        assert_compound(
+            "x: if builtins.isList x then x else x",
+            NarrowPredicate::IsList,
+            NarrowPredicate::IsNotList,
+        );
     }
 
     #[test]
-    fn is_function_then_only() {
-        let (info, module) = analyze("x: if builtins.isFunction x then x else x");
-        assert_eq!(info.then_branch.len(), 1);
-        assert_binding(
-            &info.then_branch[0],
-            &module,
-            "x",
-            &NarrowPredicate::IsFunction,
+    fn is_function_both_branches() {
+        assert_compound(
+            "x: if builtins.isFunction x then x else x",
+            NarrowPredicate::IsFunction,
+            NarrowPredicate::IsNotFunction,
         );
-        assert!(info.else_branch.is_empty());
     }
 
     // ==================================================================
@@ -1837,7 +2230,15 @@ mod tests {
             "node",
             &NarrowPredicate::HasField("_nargs".into()),
         );
-        assert!(info.else_branch.is_empty());
+        assert_binding(
+            &info.else_branch[0],
+            &module,
+            "node",
+            &NarrowPredicate::Either(
+                Box::new(NarrowPredicate::IsNotAttrSet),
+                Box::new(NarrowPredicate::NotHasField("_nargs".into())),
+            ),
+        );
     }
 
     #[test]
@@ -1932,10 +2333,18 @@ mod tests {
         assert!(defers_to_callee_type(&flipped), "{flipped:?}");
     }
 
-    /// Only a local name can be narrowed.
+    /// A field path is narrowed like a name.
     #[test]
-    fn unknown_callee_on_non_name_arg_is_ignored() {
+    fn unknown_callee_on_field_defers_to_its_type() {
         let (info, _) = analyze("isCommand: x: if isCommand x.y then x else x");
+        assert!(defers_to_callee_type(&info), "{info:?}");
+        assert_eq!(info.then_branch[0].path, ["y"]);
+    }
+
+    /// Only a path can be narrowed.
+    #[test]
+    fn unknown_callee_on_non_path_arg_is_ignored() {
+        let (info, _) = analyze("isCommand: x: if isCommand (x 1) then x else x");
         assert!(info.then_branch.is_empty() && info.else_branch.is_empty());
     }
 

@@ -232,7 +232,7 @@ fn pick_non_literal_keys_rejected() {
         assert!(
             diags.iter().any(|d| matches!(
                 &d.kind,
-                TixDiagnosticKind::AnnotationParseError { name, .. } if name == "f"
+                TixDiagnosticKind::AnnotationParseError { name, .. } if name.as_deref() == Some("f")
             )),
             "{ty}: expected AnnotationParseError, got {:?}",
             diags.iter().map(|d| &d.kind).collect::<Vec<_>>()

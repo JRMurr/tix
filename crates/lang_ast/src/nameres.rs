@@ -1,6 +1,6 @@
 use std::{iter, ops};
 
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use la_arena::{Arena, ArenaMap, Idx as Id};
 use petgraph::graph::DiGraph;
@@ -338,7 +338,22 @@ struct NameDependencies {
     depths: HashMap<NameId, u32>,
     /// Number of static binding values the traversal is inside.
     depth: u32,
+    /// Names bound by a `let`: reachable only through references in scope.
+    let_bound: HashSet<NameId>,
+    /// Each reference to a name: the facts active there, and the binding
+    /// whose value holds it.
+    uses: HashMap<NameId, Vec<Use>>,
 }
+
+/// A reference: the facts active at it, and the binding whose value holds it.
+#[derive(Debug)]
+struct Use {
+    facts: Vec<crate::narrow::NarrowBinding>,
+    within: Option<NameId>,
+}
+
+/// Rounds of `guarded_by_uses`: how many `let` hops a guard reaches back.
+const MAX_USE_GUARD_ROUNDS: usize = 8;
 
 /// Upper bound on ordering hints checked per file; each costs a graph search.
 const MAX_GUARD_CALLEE_EDGES: usize = 256;
@@ -368,6 +383,8 @@ impl NameDependencies {
             guard_callee_edges: Vec::new(),
             depths: HashMap::default(),
             depth: 0,
+            let_bound: HashSet::default(),
+            uses: HashMap::default(),
         };
 
         name_deps.traverse_expr(
@@ -376,10 +393,104 @@ impl NameDependencies {
             binding_exprs,
             module.entry_expr,
             None,
-            &[],
+            &mut Vec::new(),
         );
+        name_deps.guard_by_uses(module, name_res);
 
         name_deps
+    }
+
+    /// Note a reference to `name`, if a `let` bound it.
+    fn record_use(
+        &mut self,
+        name: NameId,
+        within: Option<NameId>,
+        active: &[crate::narrow::NarrowBinding],
+    ) {
+        if !self.let_bound.contains(&name) {
+            return;
+        }
+        self.uses.entry(name).or_default().push(Use {
+            facts: active.to_vec(),
+            within,
+        });
+    }
+
+    /// Narrow each `let` value by the facts every use of it is under.
+    ///
+    /// A `let` value is evaluated only where it is used, so a fact that holds
+    /// at all of its uses holds wherever it is evaluated. A use inside
+    /// another binding's value also counts that binding's facts:
+    /// `let t = f x; r = [ t ]; in if x != null then r else [ ]`.
+    fn guard_by_uses(&mut self, module: &Module, name_res: &NameResolution) {
+        let mut names: Vec<NameId> = self.uses.keys().copied().collect();
+        names.sort_unstable();
+
+        let mut guarded: HashMap<NameId, Vec<crate::narrow::NarrowBinding>> = HashMap::default();
+        for _ in 0..MAX_USE_GUARD_ROUNDS {
+            let mut changed = false;
+            for &name in &names {
+                let facts = self.common_facts(name, &guarded);
+                if facts.is_empty() || guarded.get(&name) == Some(&facts) {
+                    continue;
+                }
+                guarded.insert(name, facts);
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        for name in names {
+            let Some(facts) = guarded.remove(&name) else {
+                continue;
+            };
+            let scope = self.narrow_scopes.entry(name).or_default();
+            let new: Vec<_> = facts.into_iter().filter(|f| !scope.contains(f)).collect();
+            let callees = new.iter().filter_map(|b| match b.predicate {
+                crate::narrow::NarrowPredicate::ByCallee { fun, .. } => {
+                    callee_root(module, name_res, fun)
+                }
+                _ => None,
+            });
+            self.guard_callee_edges
+                .extend(callees.map(|callee| (name, callee)));
+            scope.extend(new);
+        }
+    }
+
+    /// The facts about other names that hold at every use of `name`.
+    fn common_facts(
+        &self,
+        name: NameId,
+        guarded: &HashMap<NameId, Vec<crate::narrow::NarrowBinding>>,
+    ) -> Vec<crate::narrow::NarrowBinding> {
+        let Some(uses) = self.uses.get(&name) else {
+            return Vec::new();
+        };
+
+        let mut common: Option<Vec<crate::narrow::NarrowBinding>> = None;
+        for u in uses {
+            let inherited = u.within.and_then(|b| guarded.get(&b));
+            let at_use = |f: &crate::narrow::NarrowBinding| {
+                u.facts.contains(f) || inherited.is_some_and(|g| g.contains(f))
+            };
+            common = Some(match common {
+                None => u
+                    .facts
+                    .iter()
+                    .chain(inherited.into_iter().flatten())
+                    .filter(|f| f.name != name)
+                    .cloned()
+                    .collect(),
+                Some(prev) => prev.into_iter().filter(|f| at_use(f)).collect(),
+            });
+            if common.as_ref().is_some_and(Vec::is_empty) {
+                break;
+            }
+        }
+        common.unwrap_or_default()
     }
 
     fn traverse_expr(
@@ -389,11 +500,29 @@ impl NameDependencies {
         binding_exprs: &HashMap<NameId, ExprId>,
         expr: ExprId,
         curr_binding: Option<NameId>,
-        active: &[crate::narrow::NarrowBinding],
+        active: &mut Vec<crate::narrow::NarrowBinding>,
     ) {
         crate::stack::with_stack(|| {
             self.traverse_expr_inner(module, name_res, binding_exprs, expr, curr_binding, active)
         })
+    }
+
+    /// `expr` with `facts` added to the active narrowings.
+    #[allow(clippy::too_many_arguments)]
+    fn traverse_narrowed(
+        &mut self,
+        module: &Module,
+        name_res: &NameResolution,
+        binding_exprs: &HashMap<NameId, ExprId>,
+        expr: ExprId,
+        curr_binding: Option<NameId>,
+        active: &mut Vec<crate::narrow::NarrowBinding>,
+        facts: Vec<crate::narrow::NarrowBinding>,
+    ) {
+        let len = active.len();
+        active.extend(facts);
+        self.traverse_expr(module, name_res, binding_exprs, expr, curr_binding, active);
+        active.truncate(len);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -404,8 +533,14 @@ impl NameDependencies {
         binding_exprs: &HashMap<NameId, ExprId>,
         expr: ExprId,
         curr_binding: Option<NameId>,
-        active: &[crate::narrow::NarrowBinding],
+        active: &mut Vec<crate::narrow::NarrowBinding>,
     ) {
+        if let (Expr::Reference(_), Some(ResolveResult::Definition(id))) =
+            (&module[expr], name_res.get(expr))
+        {
+            self.record_use(*id, curr_binding, active);
+        }
+
         match &module[expr] {
             // If we are not in a let block (ie not curr_binding)
             // we can ignore references (just referencing the args of a root function)
@@ -444,42 +579,34 @@ impl NameDependencies {
                 self.traverse_expr(module, name_res, binding_exprs, *cond, curr_binding, active);
                 let info = crate::narrow::analyze_condition(module, name_res, binding_exprs, *cond);
 
-                let mut then_active = active.to_vec();
-                then_active.extend(info.then_branch);
-                self.traverse_expr(
-                    module,
-                    name_res,
-                    binding_exprs,
-                    *then_body,
-                    curr_binding,
-                    &then_active,
-                );
-
-                let mut else_active = active.to_vec();
-                else_active.extend(info.else_branch);
-                self.traverse_expr(
-                    module,
-                    name_res,
-                    binding_exprs,
-                    *else_body,
-                    curr_binding,
-                    &else_active,
-                );
+                for (body, facts) in [
+                    (*then_body, info.then_branch),
+                    (*else_body, info.else_branch),
+                ] {
+                    self.traverse_narrowed(
+                        module,
+                        name_res,
+                        binding_exprs,
+                        body,
+                        curr_binding,
+                        active,
+                        facts,
+                    );
+                }
             }
 
             // ── Assert — condition narrowing applies to body
             Expr::Assert { cond, body } => {
                 self.traverse_expr(module, name_res, binding_exprs, *cond, curr_binding, active);
                 let info = crate::narrow::analyze_condition(module, name_res, binding_exprs, *cond);
-                let mut body_active = active.to_vec();
-                body_active.extend(info.then_branch);
-                self.traverse_expr(
+                self.traverse_narrowed(
                     module,
                     name_res,
                     binding_exprs,
                     *body,
                     curr_binding,
-                    &body_active,
+                    active,
+                    info.then_branch,
                 );
             }
 
@@ -495,15 +622,14 @@ impl NameDependencies {
                 self.traverse_expr(module, name_res, binding_exprs, *fun, curr_binding, active);
 
                 if let Some(info) = narrow_info {
-                    let mut arg_active = active.to_vec();
-                    arg_active.extend(info.then_branch);
-                    self.traverse_expr(
+                    self.traverse_narrowed(
                         module,
                         name_res,
                         binding_exprs,
                         *arg,
                         curr_binding,
-                        &arg_active,
+                        active,
+                        info.then_branch,
                     );
                 } else {
                     self.traverse_expr(module, name_res, binding_exprs, *arg, curr_binding, active);
@@ -511,6 +637,8 @@ impl NameDependencies {
             }
 
             Expr::LetIn { bindings, body } => {
+                self.let_bound
+                    .extend(bindings.statics.iter().map(|&(name, _)| name));
                 self.traverse_bindings(module, name_res, binding_exprs, bindings, active);
                 self.traverse_expr(module, name_res, binding_exprs, *body, curr_binding, active);
             }
@@ -518,16 +646,61 @@ impl NameDependencies {
                 // if its not recursive we wont do generalization on each key
                 // TODO: this might be weird but seems like a good approach for now
                 if *is_rec {
-                    self.traverse_bindings(module, name_res, binding_exprs, bindings, active)
+                    self.traverse_bindings(module, name_res, binding_exprs, bindings, active);
+                    // The set's value is its fields: the enclosing binding
+                    // is inferred after them, as after a `let` body's refs.
+                    if let Some(curr) = curr_binding {
+                        self.edges
+                            .extend(bindings.statics.iter().map(|&(name, _)| (curr, name)));
+                    }
                 } else {
-                    bindings.walk_child_exprs(|e| {
-                        self.traverse_expr(module, name_res, binding_exprs, e, curr_binding, active)
-                    });
+                    self.traverse_set_fields(
+                        module,
+                        name_res,
+                        binding_exprs,
+                        bindings,
+                        curr_binding,
+                        active,
+                    );
                 }
             }
             expr => expr.walk_child_exprs(|e| {
                 self.traverse_expr(module, name_res, binding_exprs, e, curr_binding, active)
             }),
+        }
+    }
+
+    /// The values of a non-`rec` set: no names of their own, but a value
+    /// under a conditional name is narrowed by it.
+    fn traverse_set_fields(
+        &mut self,
+        module: &Module,
+        name_res: &NameResolution,
+        binding_exprs: &HashMap<NameId, ExprId>,
+        bindings: &Bindings,
+        curr_binding: Option<NameId>,
+        active: &mut Vec<crate::narrow::NarrowBinding>,
+    ) {
+        for (_, value) in bindings.statics.iter() {
+            if let BindingValue::Inherit(e) | BindingValue::Expr(e) = value {
+                self.traverse_expr(module, name_res, binding_exprs, *e, curr_binding, active);
+            }
+        }
+        for &e in bindings.inherit_froms.iter() {
+            self.traverse_expr(module, name_res, binding_exprs, e, curr_binding, active);
+        }
+        for &(key, value) in bindings.dynamics.iter() {
+            self.traverse_expr(module, name_res, binding_exprs, key, curr_binding, active);
+            let facts = crate::narrow::dynamic_key_facts(module, name_res, binding_exprs, key);
+            self.traverse_narrowed(
+                module,
+                name_res,
+                binding_exprs,
+                value,
+                curr_binding,
+                active,
+                facts,
+            );
         }
     }
 
@@ -537,7 +710,7 @@ impl NameDependencies {
         name_res: &NameResolution,
         binding_exprs: &HashMap<NameId, ExprId>,
         bindings: &Bindings,
-        active: &[crate::narrow::NarrowBinding],
+        active: &mut Vec<crate::narrow::NarrowBinding>,
     ) {
         for (name, bv) in &bindings.statics {
             let expr = match bv {
@@ -575,7 +748,17 @@ impl NameDependencies {
             // to record dependency edges for. Traverse sub-expressions so
             // any references they contain are still captured.
             self.traverse_expr(module, name_res, binding_exprs, name_expr, None, active);
-            self.traverse_expr(module, name_res, binding_exprs, value_expr, None, active);
+            let facts =
+                crate::narrow::dynamic_key_facts(module, name_res, binding_exprs, name_expr);
+            self.traverse_narrowed(
+                module,
+                name_res,
+                binding_exprs,
+                value_expr,
+                None,
+                active,
+                facts,
+            );
         }
     }
 }

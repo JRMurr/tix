@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
-use lang_ast::classify::{classify_nix_file, Classification, NixFileKind};
+use lang_ast::classify::{classify_nix_file, Classification, ModuleSystem, NixFileKind};
 
 use crate::config::{self, TixConfig};
 
@@ -29,35 +29,16 @@ pub fn run_init(path: PathBuf, yes: bool, dry_run: bool) -> Result<(), Box<dyn E
         .into());
     }
 
-    // Step 3: Discover all .nix files.
-    let empty_config = TixConfig::default();
-    let nix_files = config::discover_all_nix_files(&project_root, &empty_config);
+    // Step 3: Discover and classify all .nix files.
+    eprintln!("Scanning {}...", project_root.display());
+    let classifications = classify_project(&project_root);
 
-    if nix_files.is_empty() {
+    if classifications.is_empty() {
         eprintln!("No .nix files found in {}", project_root.display());
         return Ok(());
     }
 
-    eprintln!("Scanning {}...", project_root.display());
-
-    // Step 4: Parse + classify each file.
-    let mut classifications: Vec<(PathBuf, Classification)> = Vec::new();
-
-    for file_path in &nix_files {
-        let relative = file_path
-            .strip_prefix(&project_root)
-            .unwrap_or(file_path)
-            .to_path_buf();
-
-        match classify_file(file_path) {
-            Some(c) => classifications.push((relative, c)),
-            None => {
-                eprintln!("  warning: failed to parse {}", relative.display());
-            }
-        }
-    }
-
-    // Step 5: Group by NixFileKind.
+    // Step 4: Group by NixFileKind.
     let mut by_kind: HashMap<NixFileKind, Vec<(PathBuf, Classification)>> = HashMap::new();
     for (path, classification) in &classifications {
         by_kind
@@ -66,11 +47,13 @@ pub fn run_init(path: PathBuf, yes: bool, dry_run: bool) -> Result<(), Box<dyn E
             .push((path.clone(), classification.clone()));
     }
 
-    // Step 6: Print summary.
-    eprintln!("Found {} .nix files:", nix_files.len());
+    // Step 5: Print summary.
+    eprintln!("Found {} .nix files:", classifications.len());
     let kind_order = [
         NixFileKind::NixosModule,
         NixFileKind::HomeManagerModule,
+        NixFileKind::DarwinModule,
+        NixFileKind::Module,
         NixFileKind::CallPackage,
         NixFileKind::Overlay,
         NixFileKind::Library,
@@ -89,10 +72,10 @@ pub fn run_init(path: PathBuf, yes: bool, dry_run: bool) -> Result<(), Box<dyn E
         }
     }
 
-    // Step 7: Generate tix.toml content.
+    // Step 6: Generate tix.toml content.
     let toml_content = generate_toml(&by_kind, &project_root);
 
-    // Step 8: Write or print.
+    // Step 7: Write or print.
     if dry_run {
         println!("{toml_content}");
     } else {
@@ -106,6 +89,147 @@ pub fn run_init(path: PathBuf, yes: bool, dry_run: bool) -> Result<(), Box<dyn E
 // ==============================================================================
 // Helpers
 // ==============================================================================
+
+/// Discover and classify every .nix file under `project_root`, by path
+/// relative to it. Modules whose content names no system get one from
+/// their path or the repo, when the module fits it.
+fn classify_project(project_root: &Path) -> Vec<(PathBuf, Classification)> {
+    let empty_config = TixConfig::default();
+    let nix_files = config::discover_all_nix_files(project_root, &empty_config);
+
+    let mut classifications = Vec::new();
+    for file_path in &nix_files {
+        let relative = file_path
+            .strip_prefix(project_root)
+            .unwrap_or(file_path)
+            .to_path_buf();
+
+        match classify_file(file_path) {
+            Some(c) => classifications.push((relative, c)),
+            None => eprintln!("  warning: failed to parse {}", relative.display()),
+        }
+    }
+
+    let repo_system = flake_system(project_root).or_else(|| majority_system(&classifications));
+    for (relative, c) in &mut classifications {
+        if c.kind == NixFileKind::Module {
+            resolve_system(c, relative, repo_system);
+        }
+    }
+
+    classifications
+}
+
+/// Share of modules that must name a system in their content for the
+/// repo's majority to count.
+const MAJORITY_MIN_SHARE: f32 = 0.1;
+/// Share of those that must agree on one system.
+const MAJORITY_AGREEMENT: f32 = 0.9;
+
+/// The system most modules whose content names one agree on, if enough do.
+fn majority_system(classifications: &[(PathBuf, Classification)]) -> Option<ModuleSystem> {
+    let modules = classifications
+        .iter()
+        .filter(|(_, c)| c.kind == NixFileKind::Module || system_of(c.kind).is_some())
+        .count();
+
+    let mut counts: HashMap<ModuleSystem, usize> = HashMap::new();
+    for (_, c) in classifications {
+        if let Some(system) = system_of(c.kind) {
+            *counts.entry(system).or_default() += 1;
+        }
+    }
+
+    let named: usize = counts.values().sum();
+    let (system, top) = counts.into_iter().max_by_key(|(_, n)| *n)?;
+
+    let enough = named as f32 >= modules as f32 * MAJORITY_MIN_SHARE;
+    let agreed = top as f32 >= named as f32 * MAJORITY_AGREEMENT;
+    (enough && agreed).then_some(system)
+}
+
+fn system_of(kind: NixFileKind) -> Option<ModuleSystem> {
+    ModuleSystem::ALL.into_iter().find(|sys| sys.kind() == kind)
+}
+
+/// Give a module of unknown system the one its path names, else the repo's,
+/// if it fits that system's options.
+fn resolve_system(c: &mut Classification, relative: &Path, repo_system: Option<ModuleSystem>) {
+    let candidates = [(path_system(relative), "path"), (repo_system, "repo")];
+    let Some((system, source)) = candidates
+        .into_iter()
+        .find_map(|(sys, source)| sys.map(|sys| (sys, source)))
+    else {
+        return;
+    };
+    if !c.fits.contains(&system) {
+        return;
+    }
+
+    c.kind = system.kind();
+    c.reason = format!("{}; {system:?} by {source}", c.reason);
+}
+
+/// Path components naming a module system, e.g. stylix's `hm.nix`, sops-nix's
+/// `modules/home-manager/`.
+const PATH_SYSTEMS: &[(&str, ModuleSystem)] = &[
+    ("darwin", ModuleSystem::Darwin),
+    ("hm", ModuleSystem::HomeManager),
+    ("home-manager", ModuleSystem::HomeManager),
+    ("nix-darwin", ModuleSystem::Darwin),
+    ("nixos", ModuleSystem::Nixos),
+];
+
+/// The system the path's nearest component names: file stem, then
+/// directories upward.
+fn path_system(relative: &Path) -> Option<ModuleSystem> {
+    let stem = relative.file_stem().and_then(|s| s.to_str());
+    let dirs = relative
+        .parent()
+        .into_iter()
+        .flat_map(|p| p.components().rev())
+        .filter_map(|c| c.as_os_str().to_str());
+
+    stem.into_iter().chain(dirs).find_map(|name| {
+        PATH_SYSTEMS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, sys)| *sys)
+    })
+}
+
+/// Flake outputs naming each system's modules or configurations.
+const FLAKE_OUTPUT_SYSTEMS: &[(&str, ModuleSystem)] = &[
+    ("darwinConfigurations", ModuleSystem::Darwin),
+    ("darwinModule", ModuleSystem::Darwin),
+    ("homeConfigurations", ModuleSystem::HomeManager),
+    ("homeManagerModule", ModuleSystem::HomeManager),
+    ("homeModules", ModuleSystem::HomeManager),
+    ("nixosConfigurations", ModuleSystem::Nixos),
+    ("nixosModule", ModuleSystem::Nixos),
+];
+
+/// The one system the repo's flake outputs (or a NixOS `configuration.nix`)
+/// name; None if they name none or several.
+fn flake_system(project_root: &Path) -> Option<ModuleSystem> {
+    let Ok(flake) = std::fs::read_to_string(project_root.join("flake.nix")) else {
+        let has_configuration = project_root.join("configuration.nix").exists();
+        return has_configuration.then_some(ModuleSystem::Nixos);
+    };
+
+    let mut systems: Vec<ModuleSystem> = FLAKE_OUTPUT_SYSTEMS
+        .iter()
+        .filter(|(output, _)| flake.contains(output))
+        .map(|(_, sys)| *sys)
+        .collect();
+    systems.sort_by_key(|s| *s as u8);
+    systems.dedup();
+
+    match systems[..] {
+        [system] => Some(system),
+        _ => None,
+    }
+}
 
 /// Classify a single file, returning None if parsing fails.
 fn classify_file(file_path: &Path) -> Option<Classification> {
@@ -723,6 +847,8 @@ fn generate_toml(
     // to include in [project] includes for LSP background analysis.
     let mut all_include_patterns: Vec<String> = used_patterns.iter().cloned().collect();
     for kind in [
+        NixFileKind::DarwinModule,
+        NixFileKind::Module,
         NixFileKind::Overlay,
         NixFileKind::Library,
         NixFileKind::Flake,
@@ -1802,12 +1928,212 @@ mod tests {
         );
     }
 
+    /// Classify every file of a repo given as (path, contents), by path.
+    fn classify_repo(files: &[(&str, &str)]) -> HashMap<String, NixFileKind> {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (path, contents) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+
+        classify_project(root)
+            .into_iter()
+            .map(|(path, c)| (path.display().to_string(), c.kind))
+            .collect()
+    }
+
+    const GENERIC_MODULE: &str = r#"{ config, lib, ... }: {
+        options.services.foo.enable = lib.mkEnableOption "foo";
+        config = lib.mkIf config.services.foo.enable {
+            programs.bar.enable = true;
+        };
+    }"#;
+
+    #[test]
+    fn darwin_repo_modules_get_no_nixos_context() {
+        let kinds = classify_repo(&[
+            (
+                "flake.nix",
+                "{ outputs = _: { darwinModules.default = ./modules; }; }",
+            ),
+            ("modules/foo.nix", GENERIC_MODULE),
+        ]);
+        assert_eq!(kinds["modules/foo.nix"], NixFileKind::DarwinModule);
+    }
+
+    #[test]
+    fn nixos_repo_modules_get_nixos_context() {
+        let kinds = classify_repo(&[
+            (
+                "flake.nix",
+                "{ outputs = _: { nixosModules.default = ./modules; }; }",
+            ),
+            ("modules/foo.nix", GENERIC_MODULE),
+        ]);
+        assert_eq!(kinds["modules/foo.nix"], NixFileKind::NixosModule);
+    }
+
+    #[test]
+    fn custom_system_modules_get_no_context() {
+        // devenv: its own module system, no NixOS outputs.
+        let kinds = classify_repo(&[
+            (
+                "flake.nix",
+                "{ outputs = _: { flakeModules.default = ./modules; }; }",
+            ),
+            (
+                "src/modules/languages/foo.nix",
+                r#"{ config, lib, pkgs, ... }: {
+                    options.languages.foo.enable = lib.mkEnableOption "foo";
+                    config = lib.mkIf config.languages.foo.enable {
+                        packages = [ pkgs.foo ];
+                        services.foo.enable = true;
+                    };
+                }"#,
+            ),
+        ]);
+        assert_eq!(kinds["src/modules/languages/foo.nix"], NixFileKind::Module);
+    }
+
+    #[test]
+    fn repo_default_skips_modules_setting_no_option_of_it() {
+        // disko's own submodules in a repo exporting NixOS modules.
+        let kinds = classify_repo(&[
+            (
+                "flake.nix",
+                "{ outputs = _: { nixosModules.default = ./module.nix; }; }",
+            ),
+            (
+                "lib/types/disk.nix",
+                r#"{ config, lib, ... }: {
+                    options.device = lib.mkOption { };
+                    config._meta = { };
+                }"#,
+            ),
+        ]);
+        assert_eq!(kinds["lib/types/disk.nix"], NixFileKind::Module);
+    }
+
+    #[test]
+    fn file_name_picks_system_in_mixed_repo() {
+        // stylix: `hm.nix` / `nixos.nix` per target.
+        let kinds = classify_repo(&[
+            (
+                "flake.nix",
+                "{ outputs = _: { nixosModules.a = 1; homeModules.a = 1; darwinModules.a = 1; }; }",
+            ),
+            ("modules/qt/hm.nix", GENERIC_MODULE),
+            ("modules/qt/nixos.nix", GENERIC_MODULE),
+            ("modules/qt/darwin.nix", GENERIC_MODULE),
+            ("modules/home-manager/sops.nix", GENERIC_MODULE),
+            ("modules/qt/meta.nix", GENERIC_MODULE),
+        ]);
+        assert_eq!(kinds["modules/qt/hm.nix"], NixFileKind::HomeManagerModule);
+        assert_eq!(kinds["modules/qt/nixos.nix"], NixFileKind::NixosModule);
+        assert_eq!(kinds["modules/qt/darwin.nix"], NixFileKind::DarwinModule);
+        assert_eq!(
+            kinds["modules/home-manager/sops.nix"],
+            NixFileKind::HomeManagerModule
+        );
+        assert_eq!(kinds["modules/qt/meta.nix"], NixFileKind::Module);
+    }
+
+    #[test]
+    fn hm_options_beat_nixos_repo_default() {
+        let kinds = classify_repo(&[
+            (
+                "flake.nix",
+                "{ outputs = _: { nixosModules.default = ./modules; }; }",
+            ),
+            (
+                "modules/qt.nix",
+                r#"{ config, lib, ... }: {
+                    config = lib.mkIf config.qt.enable { home.packages = [ ]; };
+                }"#,
+            ),
+        ]);
+        assert_eq!(kinds["modules/qt.nix"], NixFileKind::HomeManagerModule);
+    }
+
+    #[test]
+    fn config_param_file_in_nixos_repo_is_not_module() {
+        // nixvim tests/nixpkgs-mock.nix
+        let kinds = classify_repo(&[
+            (
+                "flake.nix",
+                "{ outputs = _: { nixosModules.default = ./modules; }; }",
+            ),
+            (
+                "tests/nixpkgs-mock.nix",
+                "{ config ? { }, ... }: { lib = { }; }",
+            ),
+        ]);
+        assert_ne!(kinds["tests/nixpkgs-mock.nix"], NixFileKind::NixosModule);
+    }
+
+    const HM_MODULE: &str = r#"{ config, lib, ... }: {
+        config = lib.mkIf config.programs.foo.enable { home.packages = [ ]; };
+    }"#;
+
+    #[test]
+    fn repo_majority_names_system() {
+        // home-manager: its flake exports only integration modules.
+        let mut files: Vec<(String, &str)> = (0..9)
+            .map(|i| (format!("modules/programs/p{i}.nix"), HM_MODULE))
+            .collect();
+        files.push(("nixos/default.nix".into(), GENERIC_MODULE));
+        files.push(("tests/modules/foo.nix".into(), GENERIC_MODULE));
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), *c)).collect();
+
+        let kinds = classify_repo(&files);
+        assert_eq!(
+            kinds["tests/modules/foo.nix"],
+            NixFileKind::HomeManagerModule
+        );
+        assert_eq!(kinds["nixos/default.nix"], NixFileKind::NixosModule);
+    }
+
+    #[test]
+    fn repo_minority_names_no_system() {
+        let mut files: Vec<(String, &str)> = (0..20)
+            .map(|i| (format!("src/modules/m{i}.nix"), GENERIC_MODULE))
+            .collect();
+        files.push(("src/modules/machines/recovery.nix".into(), HM_MODULE));
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), *c)).collect();
+
+        let kinds = classify_repo(&files);
+        assert_eq!(kinds["src/modules/m0.nix"], NixFileKind::Module);
+    }
+
+    #[test]
+    fn generate_toml_has_no_context_for_unknown_systems() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut by_kind = HashMap::new();
+        for kind in [NixFileKind::DarwinModule, NixFileKind::Module] {
+            by_kind.insert(
+                kind,
+                vec![(
+                    PathBuf::from(format!("{kind:?}/a.nix")),
+                    classification(kind),
+                )],
+            );
+        }
+
+        let toml = generate_toml(&by_kind, dir.path());
+        assert!(!toml.contains("[context."), "{toml}");
+        assert!(toml.contains("DarwinModule/a.nix"), "{toml}");
+        assert!(toml.contains("Module/a.nix"), "{toml}");
+    }
+
     fn dummy_classification() -> Classification {
         Classification {
             kind: NixFileKind::NixosModule,
             confidence: 0.8,
             explicit_context: None,
             reason: "test".into(),
+            fits: Vec::new(),
         }
     }
 
@@ -1817,6 +2143,7 @@ mod tests {
             confidence: 0.8,
             explicit_context: None,
             reason: "test".into(),
+            fits: Vec::new(),
         }
     }
 }

@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lang_check::aliases::TypeAliasRegistry;
-use lang_check::{CancelCheck, CheckResult};
+use lang_check::{CancelCheck, CheckResult, InferenceLimits};
 use lsp_types::Diagnostic;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap as HashMap;
@@ -273,10 +273,12 @@ impl TixDatabase {
             Arc::new(registry),
             Arc::default(),
             DiagnosticsConfig::default(),
+            InferenceLimits::default(),
         )
         .registry_durability(Durability::HIGH)
         .contexts_durability(Durability::HIGH)
         .diagnostics_durability(Durability::HIGH)
+        .limits_durability(Durability::HIGH)
         .new(&db);
         project::new_workspace(&db);
         db
@@ -372,6 +374,15 @@ impl TixDatabase {
             .set_contexts(self)
             .with_durability(Durability::HIGH)
             .to(Arc::new(contexts));
+        let limits = project
+            .map(|(cfg, _)| cfg.inference.limits())
+            .unwrap_or_default();
+        if config.limits(self) != limits {
+            config
+                .set_limits(self)
+                .with_durability(Durability::HIGH)
+                .to(limits);
+        }
         self.set_project(project);
     }
 

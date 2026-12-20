@@ -19,8 +19,7 @@ use smol_str::SmolStr;
 use crate::state::FileSnapshot;
 
 // Navigation hands types around as `OwnedTy` (arena + root), not bare
-// `TyRef`s: an imported type is an `Extern` into the import's arena, so
-// following a field can switch arenas.
+// `TyRef`s: context arg types live in an arena of their own.
 
 /// `ty` in `arena`.
 pub(crate) fn ty_at(arena: &Arc<TypeArena>, ty: TyRef) -> OwnedTy {
@@ -32,13 +31,9 @@ fn child_of(parent: &OwnedTy, child: TyRef) -> OwnedTy {
     ty_at(&parent.arena, child)
 }
 
-/// The structural type under any `Named` and `Extern` wrappers.
+/// The structural type under any `Named` wrappers.
 pub(crate) fn structural(ty: &OwnedTy) -> OwnedTy {
-    let mut ty = ty.through_externs();
-    while let OutputTy::Named(_, inner) = ty.get() {
-        ty = child_of(&ty, *inner).through_externs();
-    }
-    ty
+    ty.at(ty.arena.unwrap_named(ty.root))
 }
 
 /// How a binding's type variables display.
@@ -63,8 +58,8 @@ impl VarNames {
 /// shared between bindings are imported once.
 pub(crate) struct DisplayScratch {
     arena: TypeArena,
-    /// Import cache per source arena: an `Extern` root switches arenas. Keyed
-    /// by address; every source arena outlives the request.
+    /// Import cache per source arena, keyed by address; every source arena
+    /// outlives the request.
     imports: HashMap<*const TypeArena, HashMap<TyRef, TyRef>>,
     /// Normalized displays by source root. Bindings from one frozen context
     /// type share a handful of roots.
@@ -98,10 +93,9 @@ pub(crate) fn display_binding(
     dc: &lang_ty::DisplayConfig,
     scratch: &mut DisplayScratch,
 ) -> String {
-    // An `Extern` root stands for a node of a frozen arena.
-    let src = ty_at(arena, ty).through_externs();
+    let src = ty_at(arena, ty);
     if matches!(names, VarNames::Keep) || !src.arena.needs_var_normalization(src.root) {
-        return arena.display_truncated(ty, dc);
+        return src.arena.display_truncated(src.root, dc);
     }
 
     let key = (Arc::as_ptr(&src.arena), src.root);
@@ -299,23 +293,22 @@ pub(crate) fn collect_parent_attrpath_context(attrset_node: &rnix::ast::AttrSet)
 /// Extract attrset fields from a type, unwrapping Named, Intersection, and Union
 /// wrappers as appropriate.
 pub(crate) fn collect_attrset_fields(ty: &OwnedTy) -> BTreeMap<SmolStr, OwnedTy> {
-    let ty = ty.through_externs();
     match ty.get() {
         OutputTy::AttrSet(attr) => attr
             .fields
             .iter()
-            .map(|(name, &field)| (name.clone(), child_of(&ty, field)))
+            .map(|(name, &field)| (name.clone(), child_of(ty, field)))
             .collect(),
 
         // Named wraps an alias around an inner type — look through it.
-        OutputTy::Named(_, inner) => collect_attrset_fields(&child_of(&ty, *inner)),
+        OutputTy::Named(_, inner) => collect_attrset_fields(&child_of(ty, *inner)),
 
         // Intersection of attrsets: merge all fields (a field present in any
         // member is available).
         OutputTy::Intersection(members) => {
             let mut merged = BTreeMap::new();
             for &m in members {
-                for (k, v) in collect_attrset_fields(&child_of(&ty, m)) {
+                for (k, v) in collect_attrset_fields(&child_of(ty, m)) {
                     merged.entry(k).or_insert(v);
                 }
             }
@@ -329,9 +322,9 @@ pub(crate) fn collect_attrset_fields(ty: &OwnedTy) -> BTreeMap<SmolStr, OwnedTy>
             let Some(&first) = iter.next() else {
                 return BTreeMap::new();
             };
-            let mut common = collect_attrset_fields(&child_of(&ty, first));
+            let mut common = collect_attrset_fields(&child_of(ty, first));
             for &m in iter {
-                let member_fields = collect_attrset_fields(&child_of(&ty, m));
+                let member_fields = collect_attrset_fields(&child_of(ty, m));
                 common.retain(|k, _| member_fields.contains_key(k));
             }
             common
@@ -343,17 +336,16 @@ pub(crate) fn collect_attrset_fields(ty: &OwnedTy) -> BTreeMap<SmolStr, OwnedTy>
 
 /// Extract the parameter type from a function type.
 pub(crate) fn extract_lambda_param(ty: &OwnedTy) -> Option<OwnedTy> {
-    let ty = ty.through_externs();
     match ty.get() {
-        OutputTy::Lambda { param, .. } => Some(child_of(&ty, *param)),
-        OutputTy::Named(_, inner) => extract_lambda_param(&child_of(&ty, *inner)),
+        OutputTy::Lambda { param, .. } => Some(child_of(ty, *param)),
+        OutputTy::Named(_, inner) => extract_lambda_param(&child_of(ty, *inner)),
         // For an intersection of lambdas (overloaded function), try the first
         // member that's a lambda. For a union of lambdas (e.g.
         // canonicalization produced `(A→B) | (A→C)`), the param types are
         // typically identical across members.
         OutputTy::Intersection(members) | OutputTy::Union(members) => members
             .iter()
-            .find_map(|&m| extract_lambda_param(&child_of(&ty, m))),
+            .find_map(|&m| extract_lambda_param(&child_of(ty, m))),
         _ => None,
     }
 }
@@ -361,13 +353,12 @@ pub(crate) fn extract_lambda_param(ty: &OwnedTy) -> Option<OwnedTy> {
 /// Extract the element type from a list type, unwrapping Named and
 /// Union/Intersection wrappers as needed.
 pub(crate) fn extract_list_element_ty(ty: &OwnedTy) -> Option<OwnedTy> {
-    let ty = ty.through_externs();
     match ty.get() {
-        OutputTy::List(elem) => Some(child_of(&ty, *elem)),
-        OutputTy::Named(_, inner) => extract_list_element_ty(&child_of(&ty, *inner)),
+        OutputTy::List(elem) => Some(child_of(ty, *elem)),
+        OutputTy::Named(_, inner) => extract_list_element_ty(&child_of(ty, *inner)),
         OutputTy::Intersection(members) | OutputTy::Union(members) => members
             .iter()
-            .find_map(|&m| extract_list_element_ty(&child_of(&ty, m))),
+            .find_map(|&m| extract_list_element_ty(&child_of(ty, m))),
         _ => None,
     }
 }
@@ -379,7 +370,6 @@ pub(crate) fn extract_list_element_ty(ty: &OwnedTy) -> Option<OwnedTy> {
 /// Used for expected-type completion where the user is constructing a value and
 /// can choose ANY variant of a union.
 pub(crate) fn collect_union_all_fields(ty: &OwnedTy) -> BTreeMap<SmolStr, OwnedTy> {
-    let ty = ty.through_externs();
     match ty.get() {
         // Intersection merges too, so that a union inside gets the
         // all-variants treatment rather than falling through to
@@ -387,21 +377,21 @@ pub(crate) fn collect_union_all_fields(ty: &OwnedTy) -> BTreeMap<SmolStr, OwnedT
         OutputTy::Union(members) | OutputTy::Intersection(members) => {
             let mut merged = BTreeMap::new();
             for &m in members {
-                for (k, v) in collect_union_all_fields(&child_of(&ty, m)) {
+                for (k, v) in collect_union_all_fields(&child_of(ty, m)) {
                     merged.entry(k).or_insert(v);
                 }
             }
             merged
         }
-        OutputTy::Named(_, inner) => collect_union_all_fields(&child_of(&ty, *inner)),
-        _ => collect_attrset_fields(&ty),
+        OutputTy::Named(_, inner) => collect_union_all_fields(&child_of(ty, *inner)),
+        _ => collect_attrset_fields(ty),
     }
 }
 
 /// The type's alias name, if it's a Named type. An applied alias
 /// (`Overridable(int)`) gives the alias's own name (`Overridable`).
 pub(crate) fn extract_alias_name(ty: &OwnedTy) -> Option<SmolStr> {
-    match ty.through_externs().get() {
+    match ty.get() {
         OutputTy::Named(name, _) => Some(alias_base_name(name)),
         _ => None,
     }
@@ -413,23 +403,28 @@ pub(crate) fn alias_base_name(name: &str) -> SmolStr {
 }
 
 // Re-export from lang_check::aliases for backward compatibility within the LSP crate.
-pub(crate) use lang_check::aliases::parsed_ty_to_output_ty;
+pub(crate) use lang_check::aliases::parsed_ty_to_snode;
 
 /// Convert context args (from tix.toml) to types sharing a single arena.
 pub(crate) fn convert_context_args(
     context_args: &HashMap<SmolStr, comment_parser::ParsedTy>,
     registry: &lang_check::aliases::TypeAliasRegistry,
 ) -> HashMap<SmolStr, OwnedTy> {
-    let mut arena = TypeArena::new();
-    let roots: Vec<(SmolStr, TyRef)> = context_args
+    let mut nodes = lang_ty::SArena::new();
+    let roots: Vec<(SmolStr, lang_ty::SRef)> = context_args
         .iter()
         .map(|(name, parsed_ty)| {
-            let output_ty = parsed_ty_to_output_ty(parsed_ty, registry, &mut arena, 0);
-            (name.clone(), arena.intern(output_ty))
+            let node = parsed_ty_to_snode(parsed_ty, registry, &mut nodes, 0);
+            (name.clone(), nodes.intern(node))
         })
         .collect();
 
-    let arena = Arc::new(arena);
+    let mut renderer = lang_ty::Renderer::new(&nodes);
+    let roots: Vec<(SmolStr, TyRef)> = roots
+        .into_iter()
+        .map(|(name, root)| (name, renderer.render(&nodes, root)))
+        .collect();
+    let arena = Arc::new(renderer.finish());
     roots
         .into_iter()
         .map(|(name, root)| (name, ty_at(&arena, root)))
@@ -602,27 +597,6 @@ mod tests {
         assert_eq!(fields.len(), 2);
         assert!(fields.contains_key("x"));
         assert!(fields.contains_key("y"));
-    }
-
-    /// An imported type is an `Extern` into another arena; its fields
-    /// resolve there.
-    #[test]
-    fn collect_fields_through_extern() {
-        let mut imported = TypeArena::new();
-        let int = mk_int(&mut imported);
-        let inner = mk_attrset(&mut imported, &[("val", int)]);
-        let node = imported[inner].clone();
-        let imported = owned(imported, node);
-
-        let mut arena = TypeArena::new();
-        mk_string(&mut arena);
-        let ext = arena.intern(OutputTy::Extern(imported));
-        let outer = mk_attrset(&mut arena, &[("a", ext)]);
-        let node = arena[outer].clone();
-        let ty = owned(arena, node);
-
-        let val = resolve_through_segments(&ty, &["a".into(), "val".into()]).expect("val");
-        assert_eq!(prim(&val), OutputTy::Primitive(PrimitiveTy::Int));
     }
 
     fn make_lambda(arena: &mut TypeArena, param: TyRef, body: TyRef) -> TyRef {

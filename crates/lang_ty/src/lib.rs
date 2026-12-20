@@ -3,7 +3,12 @@ pub mod arena;
 mod attrset;
 mod children;
 pub mod disjoint;
+mod display;
+mod field_map;
 mod key_op;
+pub mod op;
+pub mod render;
+pub mod scheme;
 pub mod simplify;
 pub mod stack;
 
@@ -12,14 +17,24 @@ pub mod hegel_gen;
 #[cfg(any(test, feature = "hegel_support"))]
 pub mod raw_ty;
 
-pub use arc_ty::{quote_str_lit, DisplayConfig, OutputTy, Substitutions, TyRef, PRED_ANON_SUBJECT};
+pub use arc_ty::{
+    field_name, needs_quoting, quote_str_lit, DisplayConfig, OutputTy, Substitutions, TyRef,
+    PRED_ANON_SUBJECT,
+};
 pub use arena::{
-    import_from_arena, import_node_from_arena, OwnedTy, Signature, TypeArena, TypeDisplay,
+    import_from_arena, import_node_from_arena, NodeArena, Occurs, Owned, OwnedTy, TyNode,
+    TypeArena, TypeDisplay,
 };
 pub use attrset::{AttrSetTy, Extras, MapMods};
 use derive_more::Debug;
+pub use field_map::FieldMap;
 pub use key_op::{display_key_set, KeyOp, KeySet, RecordKeys};
+pub use op::{OpKind, OpTy};
 pub use primitive::PrimitiveTy;
+pub use render::{render, Renderer};
+pub use scheme::{
+    LitOrigin, Occurrences, SArena, SNode, SRef, Scheme, SchemeRef, ValueLits, OWN_SLOT,
+};
 
 mod primitive;
 
@@ -43,6 +58,14 @@ where
 
     #[debug("{_0:?}")]
     Primitive(PrimitiveTy),
+
+    /// ⊤: every value.
+    #[debug("Top")]
+    Top,
+
+    /// ⊥: no value.
+    #[debug("Bottom")]
+    Bottom,
 
     /// Literal string type `"a"`: a subtype of `string` holding only `a`.
     #[debug("StrLit({_0:?})")]
@@ -88,12 +111,10 @@ where
     #[debug("Pred({_0:?})")]
     Pred(R),
 
-    /// A frozen (rigid) type from a cross-file import. Wraps a fully-resolved
-    /// OwnedTy (arena + root index) without eagerly converting it to inference
-    /// TyIds. Fields are materialized on demand when constrain encounters the
-    /// Frozen type.
+    /// A part of an imported type, not yet converted to inference TyIds.
+    /// Parts are materialized on demand when constrain encounters them.
     #[debug("Frozen({_0:?})")]
-    Frozen(crate::arena::OwnedTy),
+    Frozen(Frozen),
 
     /// Mapped type — `Map(src, k -> a -> T)`: `src`'s fields, each of type
     /// `T` with `k` the key (`string`) and `a` the field's type. Optionality
@@ -111,7 +132,17 @@ where
     KeyOp(KeyOp<R>),
 }
 
-/// Macro for constructing types in a TypeArena. Returns TyRef (arena index).
+/// A node of an imported type in one instance of it. All parts of an
+/// instance share its variables.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[debug("{ty:?}#{inst}")]
+pub struct Frozen {
+    pub ty: crate::scheme::SchemeRef,
+    pub inst: u32,
+}
+
+/// Macro for constructing display types in a TypeArena. Returns TyRef
+/// (arena index).
 ///
 /// First argument must be a `&mut TypeArena` expression.
 ///
@@ -119,103 +150,115 @@ where
 /// If more variants are added, consider extracting a shared `impl_ty_macro!` helper.
 #[macro_export]
 macro_rules! arc_ty {
+    ($arena:expr, $($ty:tt)*) => { $crate::node_ty!(OutputTy; $arena, $($ty)*) };
+}
+
+/// [`arc_ty!`] for scheme nodes, in an `SArena`.
+#[macro_export]
+macro_rules! s_ty {
+    ($arena:expr, $($ty:tt)*) => { $crate::node_ty!(SNode; $arena, $($ty)*) };
+}
+
+/// [`arc_ty!`] for the node type named by its first argument.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! node_ty {
     // -- Match on known primitives -----------------------------------------
-    ($arena:expr, Null) => {
-        $arena.intern($crate::OutputTy::Primitive($crate::PrimitiveTy::Null))
+    ($N:ident; $arena:expr, Null) => {
+        $arena.intern($crate::$N::Primitive($crate::PrimitiveTy::Null))
     };
-    ($arena:expr, Bool) => {
-        $arena.intern($crate::OutputTy::Primitive($crate::PrimitiveTy::Bool))
+    ($N:ident; $arena:expr, Bool) => {
+        $arena.intern($crate::$N::Primitive($crate::PrimitiveTy::Bool))
     };
-    ($arena:expr, Int) => {
-        $arena.intern($crate::OutputTy::Primitive($crate::PrimitiveTy::Int))
+    ($N:ident; $arena:expr, Int) => {
+        $arena.intern($crate::$N::Primitive($crate::PrimitiveTy::Int))
     };
-    ($arena:expr, Float) => {
-        $arena.intern($crate::OutputTy::Primitive($crate::PrimitiveTy::Float))
+    ($N:ident; $arena:expr, Float) => {
+        $arena.intern($crate::$N::Primitive($crate::PrimitiveTy::Float))
     };
-    ($arena:expr, String) => {
-        $arena.intern($crate::OutputTy::Primitive($crate::PrimitiveTy::String))
+    ($N:ident; $arena:expr, String) => {
+        $arena.intern($crate::$N::Primitive($crate::PrimitiveTy::String))
     };
-    ($arena:expr, Path) => {
-        $arena.intern($crate::OutputTy::Primitive($crate::PrimitiveTy::Path))
+    ($N:ident; $arena:expr, Path) => {
+        $arena.intern($crate::$N::Primitive($crate::PrimitiveTy::Path))
     };
-    ($arena:expr, Uri) => {
-        $arena.intern($crate::OutputTy::Primitive($crate::PrimitiveTy::Uri))
+    ($N:ident; $arena:expr, Uri) => {
+        $arena.intern($crate::$N::Primitive($crate::PrimitiveTy::Uri))
     };
-    ($arena:expr, Number) => {
-        $arena.intern($crate::OutputTy::Primitive($crate::PrimitiveTy::Number))
+    ($N:ident; $arena:expr, Number) => {
+        $arena.intern($crate::$N::Primitive($crate::PrimitiveTy::Number))
     };
     // -- Bottom / Top -------------------------------------------------------
-    ($arena:expr, Bottom) => {
-        $arena.intern($crate::OutputTy::Bottom)
+    ($N:ident; $arena:expr, Bottom) => {
+        $arena.intern($crate::$N::Bottom)
     };
-    ($arena:expr, Top) => {
-        $arena.intern($crate::OutputTy::Top)
+    ($N:ident; $arena:expr, Top) => {
+        $arena.intern($crate::$N::Top)
     };
     // -- TyVar syntax: TyVar(N) or # N ------------------------------------
-    ($arena:expr, # $n:expr) => {
-        $arena.intern($crate::OutputTy::TyVar($n))
+    ($N:ident; $arena:expr, # $n:expr) => {
+        $arena.intern($crate::$N::TyVar($n))
     };
-    ($arena:expr, TyVar($n:expr)) => {
-        $arena.intern($crate::OutputTy::TyVar($n))
+    ($N:ident; $arena:expr, TyVar($n:expr)) => {
+        $arena.intern($crate::$N::TyVar($n))
     };
 
-    ($arena:expr, ($($inner:tt)*)) => { $crate::arc_ty!($arena, $($inner)*) };
-    ($arena:expr, [$($inner:tt)*]) => {{
-        let inner = $crate::arc_ty!($arena, $($inner)*);
-        $arena.intern($crate::OutputTy::List(inner))
+    ($N:ident; $arena:expr, ($($inner:tt)*)) => { $crate::node_ty!($N; $arena, $($inner)*) };
+    ($N:ident; $arena:expr, [$($inner:tt)*]) => {{
+        let inner = $crate::node_ty!($N; $arena, $($inner)*);
+        $arena.intern($crate::$N::List(inner))
     }};
 
     // -- Closed attrset: { "key": ty, ... }
-    ($arena:expr, { $($key:literal : $ty:tt),* $(,)? }) => {{
-        let attrset = $crate::AttrSetTy::<$crate::TyRef>::from_internal(
-            [$(($key, $crate::arc_ty!($arena, $ty)),)*],
+    ($N:ident; $arena:expr, { $($key:literal : $ty:tt),* $(,)? }) => {{
+        let attrset = $crate::AttrSetTy::from_internal(
+            [$(($key, $crate::node_ty!($N; $arena, $ty)),)*],
             false,
         );
-        $arena.intern($crate::OutputTy::AttrSet(attrset))
+        $arena.intern($crate::$N::AttrSet(attrset))
     }};
 
     // -- Open attrset: { "key": ty, ... ; ... }
-    ($arena:expr, { $($key:literal : $ty:tt),* $(,)?; ... }) => {{
-        let attrset = $crate::AttrSetTy::<$crate::TyRef>::from_internal(
-            [$(($key, $crate::arc_ty!($arena, $ty)),)*],
+    ($N:ident; $arena:expr, { $($key:literal : $ty:tt),* $(,)?; ... }) => {{
+        let attrset = $crate::AttrSetTy::from_internal(
+            [$(($key, $crate::node_ty!($N; $arena, $ty)),)*],
             true,
         );
-        $arena.intern($crate::OutputTy::AttrSet(attrset))
+        $arena.intern($crate::$N::AttrSet(attrset))
     }};
 
     // -- Union: union!(ty1, ty2, ...)
-    ($arena:expr, union!($($member:tt),+ $(,)?)) => {{
-        $arena.intern($crate::OutputTy::Union(vec![
-            $($crate::arc_ty!($arena, $member),)+
-        ]))
+    ($N:ident; $arena:expr, union!($($member:tt),+ $(,)?)) => {{
+        let members = vec![$($crate::node_ty!($N; $arena, $member),)+];
+        $arena.intern($crate::$N::Union(members))
     }};
 
     // -- Intersection: isect!(ty1, ty2, ...)
-    ($arena:expr, isect!($($member:tt),+ $(,)?)) => {{
-        $arena.intern($crate::OutputTy::Intersection(vec![
-            $($crate::arc_ty!($arena, $member),)+
+    ($N:ident; $arena:expr, isect!($($member:tt),+ $(,)?)) => {{
+        $arena.intern($crate::$N::Intersection(vec![
+            $($crate::node_ty!($N; $arena, $member),)+
         ]))
     }};
 
     // -- Named alias: named!("AliasName", inner_ty)
-    ($arena:expr, named!($name:expr, $inner:tt)) => {{
-        let inner = $crate::arc_ty!($arena, $inner);
-        $arena.intern($crate::OutputTy::Named(
+    ($N:ident; $arena:expr, named!($name:expr, $inner:tt)) => {{
+        let inner = $crate::node_ty!($N; $arena, $inner);
+        $arena.intern($crate::$N::Named(
             smol_str::SmolStr::new($name),
             inner,
         ))
     }};
 
     // -- Negation: neg!(ty)
-    ($arena:expr, neg!($($inner:tt)*)) => {{
-        let inner = $crate::arc_ty!($arena, $($inner)*);
-        $arena.intern($crate::OutputTy::Neg(inner))
+    ($N:ident; $arena:expr, neg!($($inner:tt)*)) => {{
+        let inner = $crate::node_ty!($N; $arena, $($inner)*);
+        $arena.intern($crate::$N::Neg(inner))
     }};
 
-    ($arena:expr, $arg:tt -> $($ret:tt)*) => {{
-        let param = $crate::arc_ty!($arena, $arg);
-        let body = $crate::arc_ty!($arena, $($ret)*);
-        $arena.intern($crate::OutputTy::Lambda {
+    ($N:ident; $arena:expr, $arg:tt -> $($ret:tt)*) => {{
+        let param = $crate::node_ty!($N; $arena, $arg);
+        let body = $crate::node_ty!($N; $arena, $($ret)*);
+        $arena.intern($crate::$N::Lambda {
             param,
             body,
         })

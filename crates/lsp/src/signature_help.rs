@@ -64,7 +64,7 @@ pub fn signature_help(
     let root_fun_expr_id = analysis.syntax.source_map.expr_for_node(root_fun_ptr)?;
 
     // Look up the function's inferred type.
-    let fun_ty_ref = *inference.expr_ty_map.get(root_fun_expr_id)?;
+    let fun_ty = inference.expr_ty(root_fun_expr_id)?;
 
     // Determine the active parameter by checking which argument range contains
     // the cursor.
@@ -79,7 +79,6 @@ pub fn signature_help(
         }
     }
 
-    let fun_ty = ty_at(&inference.arena, fun_ty_ref);
     build_signature_help(&fun_ty, total_params, active_param)
 }
 

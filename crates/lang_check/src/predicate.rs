@@ -12,7 +12,7 @@
 use lang_ast::nameres::ResolveResult;
 use lang_ast::narrow::{CallOutcome, NarrowPredicate, PredShape};
 use lang_ast::{Expr, ExprId, Literal, NameId};
-use lang_ty::{AttrSetTy, OutputTy, OwnedTy, Ty};
+use lang_ty::{Frozen, SNode, Ty};
 use smol_str::SmolStr;
 
 use super::{CheckCtx, TyId};
@@ -26,7 +26,7 @@ const MAX_SHALLOW_DEPTH: u8 = 16;
 /// either in this file's storage or in an imported file's arena.
 enum Shallow {
     Local(TyId),
-    Imported(OwnedTy),
+    Imported(Frozen),
 }
 
 impl CheckCtx<'_> {
@@ -34,11 +34,8 @@ impl CheckCtx<'_> {
     /// as types to intersect `x` with. Empty if `fun` is not a predicate, or
     /// nothing the branch proves is usable.
     ///
-    /// Negation is only usable on primitives and on "has field `f`"
-    /// (`¬{ f: int, ... }` also admits a non-int `f`; `¬{ ... }`, `¬[a]` and
-    /// `¬(a -> b)` have no constraint rules), and unions are not usable at
-    /// all yet. Dropping a member of an intersection only weakens the
-    /// narrowing.
+    /// Unions are not usable yet. Dropping a member of an intersection
+    /// only weakens the narrowing.
     ///
     /// Alias wrappers are removed on the way: narrowing decides
     /// `x ∧ T <: U` by constructor disjointness, which treats a `Named` as
@@ -55,51 +52,7 @@ impl CheckCtx<'_> {
         if let Some(fact) = fact {
             self.usable_members(fact, 0, &mut usable);
         }
-
-        self.survive_restart(usable)
-    }
-
-    /// Reorder `facts` so that applying them in sequence loses as little as
-    /// possible to a "lacks field" fact.
-    ///
-    /// Such a narrowing restarts from the bare variable (see `narrow_by`),
-    /// discarding the facts before it — as the inline condition
-    /// `isAttrs x && !(x ? f)` loses `isAttrs`. Earlier facts on primitives
-    /// are moved after it instead: `α ∧ ¬{ f } ∧ ¬int <: U` isolates `α`
-    /// fine. Earlier structural facts stay lost: isolating `α` next to
-    /// `{ ... }` would need `¬{ ... }`.
-    fn survive_restart(&self, mut facts: Vec<TyId>) -> Vec<TyId> {
-        let Some(restart) = facts
-            .iter()
-            .rposition(|&fact| self.is_negated_attrset(fact))
-        else {
-            return facts;
-        };
-
-        let after = facts.split_off(restart + 1);
-        let lacks_field = facts.pop();
-        let on_primitives = facts
-            .into_iter()
-            .filter(|&fact| self.is_primitive_fact(fact));
-
-        lacks_field
-            .into_iter()
-            .chain(on_primitives)
-            .chain(after)
-            .collect()
-    }
-
-    /// `int` or `~int`.
-    fn is_primitive_fact(&self, fact: TyId) -> bool {
-        let atom = match *self.types.concrete_ref(fact) {
-            Ty::Neg(inner) if !self.types.is_var(inner) => inner,
-            _ => fact,
-        };
-
-        matches!(
-            self.types.concrete_ref(atom),
-            Ty::Primitive(_) | Ty::StrLit(_)
-        )
+        usable
     }
 
     /// Collect the usable members of the intersection `fact` into `out`.
@@ -120,19 +73,12 @@ impl CheckCtx<'_> {
             // `isString x` or `x + 1` gives false errors: constrain has no
             // rule distributing an intersection over a union member, and
             // overloads do not resolve on `int | string`.
-            Ty::Union(..) => {}
+            Ty::Union(..) => out.push(local),
             Ty::Neg(inner) => {
                 let Some(inner) = self.shallow_local(inner) else {
                     return;
                 };
-                let is_usable = match self.types.concrete_ref(inner) {
-                    Ty::Primitive(_) | Ty::StrLit(_) => true,
-                    Ty::AttrSet(attr) => self.sole_untyped_field(attr).is_some(),
-                    _ => false,
-                };
-                if is_usable {
-                    out.push(self.alloc_concrete(Ty::Neg(inner)));
-                }
+                out.push(self.alloc_concrete(Ty::Neg(inner)));
             }
             _ => out.push(local),
         }
@@ -143,7 +89,7 @@ impl CheckCtx<'_> {
     fn shallow_local(&mut self, ty: TyId) -> Option<TyId> {
         match self.shallow(ty)? {
             Shallow::Local(id) => Some(id),
-            Shallow::Imported(owned) => Some(self.intern_output_ty(&owned)),
+            Shallow::Imported(frozen) => Some(self.materialize(&frozen)),
         }
     }
 
@@ -240,23 +186,21 @@ impl CheckCtx<'_> {
                     _ => None,
                 }
             }
-            Shallow::Imported(owned) => {
-                let OutputTy::Lambda { body, .. } = owned.get() else {
+            Shallow::Imported(frozen) => {
+                let SNode::Lambda { body, .. } = frozen.ty.get() else {
                     return None;
                 };
-                let OutputTy::Pred(asserted) = owned.arena.get(*body) else {
+                let SNode::Pred(asserted) = frozen.ty.arena().get(*body) else {
                     return None;
                 };
-
-                let asserted = OwnedTy::new(owned.arena.clone(), *asserted);
-                Some(self.intern_output_ty(&asserted))
+                Some(self.frozen_part(&frozen, *asserted))
             }
         }
     }
 
     /// Peel variables (via their single lower bound), aliases and import
     /// wrappers off `ty`.
-    fn shallow(&self, mut ty: TyId) -> Option<Shallow> {
+    fn shallow(&mut self, mut ty: TyId) -> Option<Shallow> {
         for _ in 0..MAX_SHALLOW_DEPTH {
             if self.types.is_var(ty) {
                 ty = self.types.resolve_to_single_concrete_id(ty)?;
@@ -264,7 +208,19 @@ impl CheckCtx<'_> {
 
             match self.types.concrete_ref(ty) {
                 Ty::Named(_, inner) => ty = *inner,
-                Ty::Frozen(owned) => return Some(Shallow::Imported(shallow_owned(owned))),
+                Ty::Frozen(frozen) => {
+                    let frozen = frozen.clone();
+                    let root = frozen.ty.arena().unwrap_named(frozen.ty.node);
+                    if !matches!(frozen.ty.arena().get(root), SNode::Import(..)) {
+                        let ty = frozen.ty.at(root);
+                        return Some(Shallow::Imported(Frozen {
+                            ty,
+                            inst: frozen.inst,
+                        }));
+                    }
+                    // A node of another scheme, with its own instance.
+                    ty = self.frozen_part(&frozen, root);
+                }
                 _ => return Some(Shallow::Local(ty)),
             }
         }
@@ -313,12 +269,12 @@ impl CheckCtx<'_> {
                 Ty::AttrSet(attr) => attr.fields.get(key).copied(),
                 _ => None,
             },
-            Shallow::Imported(owned) => {
-                let OutputTy::AttrSet(attr) = owned.get() else {
+            Shallow::Imported(frozen) => {
+                let SNode::AttrSet(attr) = frozen.ty.get() else {
                     return None;
                 };
-                let field = OwnedTy::new(owned.arena.clone(), *attr.fields.get(key)?);
-                Some(self.intern_frozen_owned_ty(&field))
+                let field = *attr.fields.get(key)?;
+                Some(self.frozen_part(&frozen, field))
             }
         }
     }
@@ -346,27 +302,6 @@ impl CheckCtx<'_> {
             _ => Some(self.alloc_concrete(Ty::Neg(local))),
         }
     }
-
-    /// The field name if `attr` says exactly "has field `f`": open, one
-    /// required field, of unconstrained type. Only then is its negation
-    /// "lacks `f`"; `¬{ f: int, ... }` also admits a non-int `f`.
-    fn sole_untyped_field(&self, attr: &AttrSetTy<TyId>) -> Option<SmolStr> {
-        if !attr.open || attr.dyn_ty.is_some() || !attr.optional_fields().is_empty() {
-            return None;
-        }
-
-        let mut fields = attr.fields.iter();
-        let (name, &field_ty) = fields.next()?;
-        if fields.next().is_some() {
-            return None;
-        }
-
-        let unconstrained = match self.types.storage.get(field_ty) {
-            TypeEntry::Variable(var) => var.lower_bounds.is_empty() && var.upper_bounds.is_empty(),
-            TypeEntry::Concrete(_) => false,
-        };
-        unconstrained.then(|| name.clone())
-    }
 }
 
 fn is_attrset_test(shape: &PredShape) -> bool {
@@ -375,17 +310,4 @@ fn is_attrset_test(shape: &PredShape) -> bool {
 
 fn is_field_test(shape: &PredShape) -> bool {
     matches!(shape, PredShape::Test(NarrowPredicate::HasField(_)))
-}
-
-/// Follow aliases and nested import wrappers to the head constructor.
-fn shallow_owned(owned: &OwnedTy) -> OwnedTy {
-    let mut owned = OwnedTy::new(owned.arena.clone(), owned.arena.unwrap_named(owned.root));
-    for _ in 0..MAX_SHALLOW_DEPTH {
-        let OutputTy::Extern(inner) = owned.get() else {
-            break;
-        };
-        owned = OwnedTy::new(inner.arena.clone(), inner.arena.unwrap_named(inner.root));
-    }
-
-    owned
 }

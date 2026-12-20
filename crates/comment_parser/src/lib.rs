@@ -3,11 +3,14 @@ pub use alias_app::{AppError, HeadLookup, MAPPER_ALIAS_PARAMS};
 mod collect;
 mod collect_shared;
 pub mod compiled;
+mod doc;
 pub mod tix_collect;
 pub mod tix_parser;
 mod type_expr_collect;
+pub use doc::{is_inline_alias, parse_doc, DocAnnotations, DocError};
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -16,10 +19,9 @@ use std::sync::Arc;
 /// when a file matches a `[context.*]` section in `tix.toml`.
 pub const SKIP_STUB_DIRS: &[&str] = &["contexts", "generated"];
 
-use collect::collect_type_decls;
 use derive_more::Debug;
-use lang_ty::{AttrSetTy, KeyOp, MapMods, PrimitiveTy};
-use pest::{iterators::Pairs, Parser};
+use lang_ty::{AttrSetTy, KeyOp, MapMods, OpTy, PrimitiveTy};
+
 use pest_derive::Parser;
 use smol_str::SmolStr;
 
@@ -27,9 +29,6 @@ use smol_str::SmolStr;
 #[grammar = "comment.pest"]
 #[grammar = "type_expr.pest"]
 pub struct CommentParser;
-
-// Box the error since the raw pest error type is large (clippy::result_large_err).
-type ParseError = Box<pest::error::Error<Rule>>;
 
 // =============================================================================
 // Stub collection error type
@@ -129,49 +128,19 @@ impl From<Box<pest::error::Error<tix_parser::Rule>>> for TixError {
     }
 }
 
-pub fn parse_comment_text(source: &str) -> Result<Pairs<'_, Rule>, ParseError> {
-    Ok(CommentParser::parse(Rule::comment_content, source)?)
-}
-
-// TODO: might be worth caching this
-pub fn parse_and_collect(source: &str) -> Result<Vec<TypeDecl>, ParseError> {
-    let pairs = parse_comment_text(source)?;
-    collect_type_decls(pairs).map_err(|e| collect_error_to_parse_error(source, e))
-}
-
-/// Report a collection error (e.g. `~{..}`) like a syntax error, at its span.
-fn collect_error_to_parse_error(source: &str, err: CollectError) -> ParseError {
-    let variant = pest::error::ErrorVariant::CustomError {
-        message: err.message,
-    };
-    let span = err
-        .span
-        .and_then(|(start, end)| pest::Span::new(source, start, end));
-    let error = match span {
-        Some(span) => pest::error::Error::new_from_span(variant, span),
-        None => pest::error::Error::new_from_pos(variant, pest::Position::from_start(source)),
-    };
-    Box::new(error)
-}
-
-// =============================================================================
-// Context annotation parsing
-// =============================================================================
-
-/// Parse a `context: <name>` annotation from a doc comment string.
-///
-/// A doc comment like `/** context: nixos */` is stored as the string
-/// `"context: nixos"` after the leading `/**` and trailing `*/` are stripped.
-/// This function extracts the context name from such a string.
-pub fn parse_context_annotation(doc: &str) -> Option<SmolStr> {
-    let trimmed = doc.trim();
-    let rest = trimmed.strip_prefix("context:")?;
-    let name = rest.trim();
-    if name.is_empty() {
-        None
-    } else {
-        Some(SmolStr::from(name))
+/// The `name :: T` declarations of a doc comment; the first error if any
+/// line is malformed.
+pub fn parse_and_collect(source: &str) -> Result<Vec<TypeDecl>, CollectError> {
+    let parsed = parse_doc(source);
+    match parsed.errors.into_iter().next() {
+        Some(err) => Err(err.into()),
+        None => Ok(parsed.decls),
     }
+}
+
+/// The context name of a `context: <name>` doc comment.
+pub fn parse_context_annotation(doc: &str) -> Option<SmolStr> {
+    parse_doc(doc).context
 }
 
 // =============================================================================
@@ -250,27 +219,12 @@ pub enum TixDeclaration {
     },
 }
 
-/// Try to parse a doc comment string as an inline type alias declaration.
-/// Returns `Some((name, body))` if the string matches `type Name = ...;`.
-/// Returns `None` if it doesn't look like a type alias.
-///
-/// Reuses the existing `.tix` parser — no new grammar needed.
+/// The first alias of an inline `type Name = ...;` doc comment.
 pub fn parse_inline_type_alias(source: &str) -> Option<(SmolStr, ParsedTy)> {
-    let trimmed = source.trim();
-    if !trimmed.starts_with("type ")
-        || !trimmed
-            .as_bytes()
-            .get(5)
-            .is_some_and(|b| b.is_ascii_uppercase())
-    {
+    if !is_inline_alias(source) {
         return None;
     }
-    let file = parse_tix_file(trimmed).ok()?;
-    file.declarations.into_iter().find_map(|decl| match decl {
-        TixDeclaration::TypeAlias { name, body, .. } => Some((name, body)),
-        // ValDecl and Module don't produce inline aliases.
-        _ => None,
-    })
+    parse_doc(source).aliases.into_iter().next()
 }
 
 pub fn parse_tix_file(source: &str) -> Result<TixDeclFile, TixError> {
@@ -280,7 +234,7 @@ pub fn parse_tix_file(source: &str) -> Result<TixDeclFile, TixError> {
     tix_collect::collect_tix_file(pairs).map_err(TixError::Collect)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeDecl {
     pub identifier: SmolStr,
     pub type_expr: ParsedTy,
@@ -381,9 +335,14 @@ pub enum ParsedTy {
     /// `Pick`/`Omit` is a type here, a literal key set once interned.
     #[debug("{_0:?}")]
     KeyOp(KeyOp<ParsedTyRef, ParsedTyRef>),
+    /// `Add(A, B)`.
+    #[debug("{_0:?}")]
+    Op(OpTy<ParsedTyRef>),
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
 pub enum TypeVarValue {
     Generic(SmolStr),   // A generic with a given identifier
     Reference(SmolStr), // A reference to a different Type, should be resolved during checking
@@ -396,14 +355,67 @@ impl From<ParsedTy> for ParsedTyRef {
 }
 
 impl ParsedTy {
-    /// Collect all free type variables in this type.
-    pub fn free_vars(&self) -> std::collections::HashSet<TypeVarValue> {
-        let mut set = std::collections::HashSet::new();
+    /// Visit every node.
+    pub fn visit(&self, visit: &mut impl FnMut(&ParsedTy)) {
+        visit(self);
+        match self {
+            ParsedTy::Param(inner)
+            | ParsedTy::Return(inner)
+            | ParsedTy::Pred(inner)
+            | ParsedTy::Neg(inner)
+            | ParsedTy::FieldAccess(inner, _)
+            | ParsedTy::List(inner) => inner.0.visit(visit),
+            ParsedTy::Lambda { param, body }
+            | ParsedTy::Map {
+                src: param,
+                mapper: body,
+                ..
+            } => {
+                param.0.visit(visit);
+                body.0.visit(visit);
+            }
+            ParsedTy::KeyOp(op) => {
+                for arg in op.args().chain(op.key_set()) {
+                    arg.0.visit(visit);
+                }
+            }
+            ParsedTy::Op(op) => op.args.iter().for_each(|arg| arg.0.visit(visit)),
+            ParsedTy::AttrSet(attr) => {
+                for val in attr.fields.values() {
+                    val.0.visit(visit);
+                }
+                if let Some(dyn_ty) = &attr.dyn_ty {
+                    dyn_ty.0.visit(visit);
+                }
+            }
+            ParsedTy::Union(members) | ParsedTy::Intersection(members) => {
+                for m in members {
+                    m.0.visit(visit);
+                }
+            }
+            ParsedTy::Abs { .. } | ParsedTy::App { .. } => {
+                self.for_each_child(&mut |child| child.visit(visit));
+            }
+            ParsedTy::TyVar(_)
+            | ParsedTy::Primitive(_)
+            | ParsedTy::StrLit(_)
+            | ParsedTy::Top
+            | ParsedTy::Bottom
+            | ParsedTy::TypeOf(_)
+            | ParsedTy::TypeOfImport(_)
+            | ParsedTy::ImportType(..) => {}
+        }
+    }
+
+    /// Collect all free type variables in this type, ordered (callers
+    /// allocate inference variables in this order).
+    pub fn free_vars(&self) -> BTreeSet<TypeVarValue> {
+        let mut set = BTreeSet::new();
         self.collect_free_vars(&mut set);
         set
     }
 
-    fn collect_free_vars(&self, set: &mut std::collections::HashSet<TypeVarValue>) {
+    fn collect_free_vars(&self, set: &mut BTreeSet<TypeVarValue>) {
         match self {
             ParsedTy::TyVar(var) => {
                 set.insert(var.clone());
@@ -461,6 +473,7 @@ impl ParsedTy {
                     keys.0.collect_free_vars(set);
                 }
             }
+            ParsedTy::Op(op) => op.args.iter().for_each(|arg| arg.0.collect_free_vars(set)),
         }
     }
 
@@ -560,6 +573,9 @@ impl ParsedTy {
                 let rename = |arg: &ParsedTyRef| ParsedTyRef::from(arg.0.rename_generics(suffix));
                 ParsedTy::KeyOp(op.map_both(rename, rename))
             }
+            ParsedTy::Op(op) => {
+                ParsedTy::Op(op.map(|arg| ParsedTyRef::from(arg.0.rename_generics(suffix))))
+            }
         }
     }
 
@@ -596,6 +612,7 @@ impl ParsedTy {
             ParsedTy::App { args, .. } => args.iter().any(|arg| arg.0.contains_union()),
             // `Pick`/`Omit` keys are a set of names, not a value type.
             ParsedTy::KeyOp(op) => op.args().any(|arg| arg.0.contains_union()),
+            ParsedTy::Op(op) => op.args.iter().any(|arg| arg.0.contains_union()),
         }
     }
 
@@ -642,98 +659,6 @@ impl ParsedTy {
         arity
     }
 
-    /// Whether a function annotation has a union the body might branch on:
-    /// in a return position, inside a param, or in a direct field of a record
-    /// param. Unions deeper inside a record param's record fields (e.g.
-    /// `{ script: Derivation }` with `Derivation.builder: path | string`)
-    /// don't count, so such annotations are still checked against the body.
-    pub fn has_branchable_union<'a, F>(&self, lookup: &F) -> bool
-    where
-        F: Fn(&str) -> Option<&'a ParsedTy>,
-    {
-        let mut ty = self.clone();
-        for _ in 0..ALIAS_DEPTH_LIMIT {
-            let ParsedTy::Lambda { param, body } = ty.resolve_alias(lookup).into_owned() else {
-                return ty.contains_union_resolving(lookup);
-            };
-            if param_has_union(&param.0, lookup) {
-                return true;
-            }
-            ty = (*body.0).clone();
-        }
-
-        // Recursive function alias (`Stream = int -> Stream`): no union found
-        // on the first `ALIAS_DEPTH_LIMIT` arrows.
-        false
-    }
-
-    /// Like `contains_union`, but expands alias references via a lookup closure.
-    /// This catches unions hidden behind type aliases (e.g. `Nullable = int | null`).
-    pub fn contains_union_resolving<'a, F>(&self, lookup: &F) -> bool
-    where
-        F: Fn(&str) -> Option<&'a ParsedTy>,
-    {
-        self.contains_resolving(lookup, &|ty| matches!(ty, ParsedTy::Union(_)), 0)
-    }
-
-    /// Whether a predicate (`_ is T`) appears anywhere, expanding aliases.
-    pub fn contains_pred_resolving<'a, F>(&self, lookup: &F) -> bool
-    where
-        F: Fn(&str) -> Option<&'a ParsedTy>,
-    {
-        self.contains_resolving(lookup, &|ty| matches!(ty, ParsedTy::Pred(_)), 0)
-    }
-
-    /// Whether some node matches `target`, expanding aliases. A predicate's
-    /// asserted type is not searched. Depth-guarded against cyclic aliases.
-    fn contains_resolving<'a, F, T>(&self, lookup: &F, target: &T, depth: usize) -> bool
-    where
-        F: Fn(&str) -> Option<&'a ParsedTy>,
-        T: Fn(&ParsedTy) -> bool,
-    {
-        if depth > ALIAS_DEPTH_LIMIT {
-            return false;
-        }
-        if target(self) {
-            return true;
-        }
-
-        let search = |ty: &ParsedTyRef| ty.0.contains_resolving(lookup, target, depth);
-        match self {
-            ParsedTy::TyVar(TypeVarValue::Reference(name)) => {
-                lookup(name).is_some_and(|body| body.contains_resolving(lookup, target, depth + 1))
-            }
-            ParsedTy::App { args, .. } => match self.expand_app(lookup) {
-                Some(expanded) => expanded.contains_resolving(lookup, target, depth + 1),
-                None => args.iter().any(search),
-            },
-            ParsedTy::Abs { body, .. } => search(body),
-            ParsedTy::TyVar(TypeVarValue::Generic(_))
-            | ParsedTy::Primitive(_)
-            | ParsedTy::StrLit(_)
-            | ParsedTy::Top
-            | ParsedTy::Bottom
-            | ParsedTy::Pred(_)
-            | ParsedTy::TypeOf(_)
-            | ParsedTy::TypeOfImport(_)
-            | ParsedTy::ImportType(_, _) => false,
-            ParsedTy::List(inner)
-            | ParsedTy::Param(inner)
-            | ParsedTy::Return(inner)
-            | ParsedTy::Neg(inner)
-            | ParsedTy::FieldAccess(inner, _) => search(inner),
-            ParsedTy::Lambda { param, body } => search(param) || search(body),
-            ParsedTy::Map { src, mapper, .. } => search(src) || search(mapper),
-            ParsedTy::KeyOp(op) => op.args().any(search),
-            ParsedTy::AttrSet(attr) => {
-                attr.fields.values().any(search) || attr.dyn_ty.as_ref().is_some_and(search)
-            }
-            ParsedTy::Union(members) | ParsedTy::Intersection(members) => {
-                members.iter().any(search)
-            }
-        }
-    }
-
     /// Returns true if this type is an intersection where every member is a
     /// lambda. Such annotations declare overloaded function types that can't
     /// be verified against a single lambda body with bidirectional constraints.
@@ -749,25 +674,6 @@ impl ParsedTy {
 
 /// Max alias expansions when resolving a reference chain.
 const ALIAS_DEPTH_LIMIT: usize = 20;
-
-/// See [`ParsedTy::has_branchable_union`]: a union anywhere in the param,
-/// except inside a record nested in a record param.
-fn param_has_union<'a, F>(param: &ParsedTy, lookup: &F) -> bool
-where
-    F: Fn(&str) -> Option<&'a ParsedTy>,
-{
-    let ParsedTy::AttrSet(attr) = &*param.resolve_alias(lookup) else {
-        return param.contains_union_resolving(lookup);
-    };
-
-    attr.fields
-        .values()
-        .chain(attr.dyn_ty.as_ref())
-        .any(|field| match &*field.0.resolve_alias(lookup) {
-            ParsedTy::AttrSet(_) => false,
-            _ => field.0.contains_union_resolving(lookup),
-        })
-}
 
 // TODO: Structurally duplicated from `arc_ty!` in `lang_ty`. If more variants
 // are added, consider extracting a shared `impl_ty_macro!` helper.
@@ -852,7 +758,7 @@ macro_rules! known_ty {
     // -- Dyn attrset: dyn_attrset!(dyn_ty) --------------------------------
     (dyn_attrset!($dyn_ty:tt)) => {{
         $crate::ParsedTy::AttrSet(::lang_ty::AttrSetTy {
-            fields: std::collections::BTreeMap::new(),
+            fields: Default::default(),
             dyn_ty: Some($crate::ParsedTyRef::from($crate::known_ty!($dyn_ty))),
             open: false,
             extras: Default::default(),
@@ -871,6 +777,22 @@ macro_rules! known_ty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Inference allocates a fresh variable per free var in this order, so
+    /// it must not vary between runs.
+    #[test]
+    fn free_vars_ordered() {
+        let (_, ty) =
+            parse_inline_type_alias("type T = h -> g -> f -> e -> d -> c -> b -> a;").unwrap();
+        let names: Vec<_> = ty
+            .free_vars()
+            .into_iter()
+            .map(|var| match var {
+                TypeVarValue::Generic(name) | TypeVarValue::Reference(name) => name,
+            })
+            .collect();
+        assert_eq!(names, ["a", "b", "c", "d", "e", "f", "g", "h"]);
+    }
 
     #[test]
     fn context_annotation_valid() {
@@ -937,6 +859,57 @@ mod tests {
         // Regular text that doesn't start with "type "
         assert!(parse_inline_type_alias("hello world").is_none());
     }
+
+    #[test]
+    fn context_annotation_ignores_rest_of_doc() {
+        for doc in [
+            "context: nixos\nNixOS module for foo",
+            "context: nixos module",
+        ] {
+            assert_eq!(
+                parse_context_annotation(doc),
+                Some("nixos".into()),
+                "{doc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_alias_any_whitespace_after_type() {
+        for doc in ["type  Foo = int;", "type\n  Foo = int;", "type\tFoo = int;"] {
+            let (name, _) = parse_inline_type_alias(doc).expect(doc);
+            assert_eq!(name, "Foo", "{doc:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_type_line_is_an_error() {
+        for doc in [
+            "type: x :: string (f)",
+            "type: x :: [int",
+            "type: f :: Map(f) -> int",
+            "type: f :: int # note",
+        ] {
+            assert!(parse_and_collect(doc).is_err(), "{doc:?}");
+        }
+    }
+
+    #[test]
+    fn tagged_type_fence_is_parsed() {
+        let doc = "# Type\n\n```nix\nf :: int\n```\n";
+        let decls = parse_and_collect(doc).expect("parses");
+        assert_eq!(decls.len(), 1);
+        assert_eq!(decls[0].identifier, "f");
+    }
+
+    #[test]
+    fn bad_fenced_line_keeps_valid_siblings() {
+        let doc = "type:\n```\nf :: int\ng :: Int-\n```";
+        let parsed = parse_doc(doc);
+        assert_eq!(parsed.decls.len(), 1);
+        assert_eq!(parsed.decls[0].identifier, "f");
+        assert_eq!(parsed.errors.len(), 1);
+    }
 }
 
 // =============================================================================
@@ -956,8 +929,7 @@ mod conformance_tests {
     /// Wraps the expression in a `type: x :: <expr>` doc comment.
     fn parse_via_comment(expr: &str) -> ParsedTy {
         let comment = format!("type: x :: {expr}");
-        let pairs = parse_comment_text(&comment).expect("comment parse error");
-        let decls = collect::collect_type_decls(pairs).expect("collect error");
+        let decls = parse_and_collect(&comment).expect("comment parse error");
         assert_eq!(decls.len(), 1, "expected exactly one decl for: {expr}");
         decls.into_iter().next().unwrap().type_expr
     }

@@ -18,6 +18,7 @@ use lang_ast::{
 use lang_ty::{AttrSetTy, PrimitiveTy, Ty};
 use smol_str::SmolStr;
 
+use crate::narrow::{PathFact, SavedNarrowing};
 use crate::type_table::LitOrigin;
 
 /// Primitive type of a literal expression. (Was a `From<Literal>` impl in
@@ -58,7 +59,7 @@ impl CheckCtx<'_> {
     /// Allocate an empty open attrset type `{ ... }`.
     pub(crate) fn alloc_empty_open_attrset(&mut self) -> TyId {
         self.alloc_concrete(Ty::AttrSet(AttrSetTy {
-            fields: BTreeMap::new(),
+            fields: Default::default(),
             dyn_ty: None,
             open: true,
             extras: Default::default(),
@@ -77,6 +78,16 @@ impl CheckCtx<'_> {
         self.alloc_concrete(Ty::Union(attr, non_attr))
     }
 
+    /// The key `ty` is known to be: one string literal (`let k = "a"`, or
+    /// `k` under `k == "a"`).
+    fn literal_key(&self, ty: TyId) -> Option<SmolStr> {
+        let members = self.types.concrete_lower_bounds(ty)?;
+        let [Ty::StrLit(key)] = &members[..] else {
+            return None;
+        };
+        Some(key.clone())
+    }
+
     /// Allocate an open attrset type with a single field `{ field: field_ty, ... }`.
     pub(crate) fn alloc_single_field_open_attrset(
         &mut self,
@@ -93,10 +104,10 @@ impl CheckCtx<'_> {
 
     /// Infer the type of an expression and record it in the expr→type map.
     pub(super) fn infer_expr(&mut self, e: ExprId) -> Result<TyId, LocatedError> {
-        // Bail out if memory pressure was detected (flag set by constrain()'s
-        // periodic check). Return a fresh variable so callers still get a
-        // valid TyId.
-        if self.budget.bailed_out() {
+        // Bail out if memory pressure was detected or the group is abandoned
+        // (flags set by constrain()). Return a fresh variable so callers
+        // still get a valid TyId.
+        if self.budget.stopped() {
             return Ok(self.new_var());
         }
 
@@ -158,7 +169,7 @@ impl CheckCtx<'_> {
                     // (needed for LSP hover/goto-def on the `import` keyword and path).
                     self.infer_expr(fun)?;
                     self.infer_expr(arg)?;
-                    return Ok(self.intern_frozen_owned_ty(&import_ty));
+                    return Ok(self.intern_frozen(&import_ty));
                 }
 
                 // ── Conditional library function narrowing ────────────────
@@ -225,7 +236,7 @@ impl CheckCtx<'_> {
                         self.resolve_doc_comment_context(e)
                     };
 
-                    let mut fields = BTreeMap::new();
+                    let mut fields = lang_ty::FieldMap::new();
                     let mut optional = BTreeSet::new();
                     let mut defaults = BTreeMap::new();
 
@@ -245,19 +256,25 @@ impl CheckCtx<'_> {
                         // The default is kept on the param record, not added
                         // to the field: it applies only where a call omits
                         // the field. Checked against the body once the group
-                        // is inferred.
+                        // is inferred, unless a context passes the field: then
+                        // it never applies, and the field's type is the context's.
+                        let field_text = self.syntax.module[name].text.clone();
+                        let from_context = effective_context
+                            .as_ref()
+                            .is_some_and(|ctx| ctx.contains_key(&field_text));
                         if let (Some(default_ty), Some(at)) = (default_ty, default_expr) {
-                            defaults.insert(self.syntax.module[name].text.clone(), default_ty);
-                            self.defaults.pending.push(crate::PendingDefault {
-                                field: name_ty,
-                                default: default_ty,
-                                at,
-                            });
+                            defaults.insert(field_text.clone(), default_ty);
+                            if !from_context {
+                                self.defaults.pending.push(crate::PendingDefault {
+                                    field: name_ty,
+                                    default: default_ty,
+                                    at,
+                                });
+                            }
                         }
                         // Apply doc comment type annotations and context args, unless
                         // this name was already pre-annotated before SCC groups
                         // (to avoid double-applying and creating redundant constraint paths).
-                        let field_text = self.syntax.module[name].text.clone();
                         if !self.pre_annotated_params.contains(&name) {
                             if let Err(err) = self.apply_param_annotations(
                                 name,
@@ -276,6 +293,15 @@ impl CheckCtx<'_> {
                         fields.insert(field_text, name_ty);
                     }
 
+                    // Through `@args`, a defaulted field reads as passed (Nix
+                    // throws if it wasn't): `args.name` is the field, and
+                    // callers must pass it.
+                    let passed = (param.is_some() && !optional.is_empty()).then(|| AttrSetTy {
+                        fields: fields.clone(),
+                        dyn_ty: None,
+                        open: pat.ellipsis,
+                        extras: Default::default(),
+                    });
                     let attr = self.alloc_concrete(Ty::AttrSet(AttrSetTy {
                         fields,
                         dyn_ty: None,
@@ -283,7 +309,16 @@ impl CheckCtx<'_> {
                         extras: lang_ty::Extras::new(optional, defaults),
                     }));
 
-                    if let Err(err) = self.constrain_equal(param_ty, attr) {
+                    let bound = match passed {
+                        Some(passed) => {
+                            let passed = self.alloc_concrete(Ty::AttrSet(passed));
+                            self.types.storage.record_equiv(param_ty, attr);
+                            self.constrain_at(passed, param_ty)
+                                .and_then(|()| self.constrain_at(param_ty, attr))
+                        }
+                        None => self.constrain_equal(param_ty, attr),
+                    };
+                    if let Err(err) = bound {
                         lambda_error.get_or_insert(err);
                     }
                 }
@@ -336,6 +371,10 @@ impl CheckCtx<'_> {
                     BinOP::Normal(NormalBinOp::Bool(BoolBinOp::Or)) => {
                         self.infer_bool_short_circuit(lhs, rhs, false)
                     }
+                    // `a -> b`: b only evaluates when a is true.
+                    BinOP::Normal(NormalBinOp::Bool(BoolBinOp::Implication)) => {
+                        self.infer_bool_short_circuit(lhs, rhs, true)
+                    }
                     _ => self.infer_bin_op(lhs, rhs, op),
                 }
             }
@@ -387,12 +426,34 @@ impl CheckCtx<'_> {
                 ref attrpath,
                 default_expr,
             } => {
-                let field = match self.select_scheme_field(set, attrpath)? {
+                let attrpath_all = &attrpath[..];
+                // The path read so far, while branch facts may be about it.
+                let mut path = match self.narrow_paths.is_empty() {
+                    true => None,
+                    false => {
+                        lang_ast::narrow::path_of(self.syntax.module, self.syntax.name_res, set)
+                    }
+                };
+                let scheme_keys = match &path {
+                    Some((name, base)) => &attrpath[..self.unnarrowed_keys(*name, base, attrpath)],
+                    None => &attrpath[..],
+                };
+
+                let field = match self.select_scheme_field(set, scheme_keys)? {
                     Some(field) => Some(field),
                     None => self.select_builtins_field(set, attrpath)?,
                 };
                 let (set_ty, attrpath) = match field {
-                    Some((field, depth)) => (field, &attrpath[depth..]),
+                    Some((field, depth)) => {
+                        let field = match &mut path {
+                            Some((name, path)) => {
+                                path.extend(attrpath[..depth].iter().map(|&k| self.key_text(k)));
+                                self.narrow_path(field, *name, path)
+                            }
+                            None => field,
+                        };
+                        (field, &attrpath[depth..])
+                    }
                     None => (self.infer_expr(set)?, &attrpath[..]),
                 };
 
@@ -406,14 +467,19 @@ impl CheckCtx<'_> {
                     let str_ty = self.alloc_prim(PrimitiveTy::String);
                     self.constrain_at(attr_ty, str_ty)?;
 
-                    let opt_key = match &self.syntax.module[attr] {
-                        Expr::Literal(Literal::String(key)) => key.clone(),
-                        _ => {
+                    let static_key = match &self.syntax.module[attr] {
+                        Expr::Literal(Literal::String(key)) => Some(key.clone()),
+                        _ => self.literal_key(attr_ty),
+                    };
+                    let opt_key = match static_key {
+                        Some(key) => key,
+                        None => {
+                            path = None;
                             // Dynamic select key (e.g. `s.${k}`): constrain set_ty to
                             // have a dynamic field type and return that as the result.
                             let dyn_ty = self.new_var();
                             let dyn_attr = self.alloc_concrete(Ty::AttrSet(AttrSetTy {
-                                fields: BTreeMap::new(),
+                                fields: Default::default(),
                                 dyn_ty: Some(dyn_ty),
                                 open: true,
                                 extras: Default::default(),
@@ -448,17 +514,36 @@ impl CheckCtx<'_> {
                             .active
                             .push(super::PendingConstraint::HasField(PendingHasField {
                                 set_ty,
-                                field: opt_key,
+                                demand: field_attr,
+                                field: opt_key.clone(),
                                 field_ty: value_ty,
                                 at_expr: self.current_expr,
                             }));
                     }
 
+                    let value_ty = match &mut path {
+                        Some((name, path)) => {
+                            path.push(opt_key);
+                            self.narrow_path(value_ty, *name, path)
+                        }
+                        None => value_ty,
+                    };
+
                     Ok::<TyId, LocatedError>(value_ty)
                 })?;
 
                 if let Some(default_expr) = default_expr {
-                    let default_ty = self.infer_default(default_expr)?;
+                    // `x.a or d`: `d` runs only where `x` lacks `a`.
+                    let facts = lang_ast::narrow::select_default_facts(
+                        self.syntax.module,
+                        self.syntax.name_res,
+                        set,
+                        attrpath_all,
+                    );
+                    let saved = self.install_narrow_overrides(&facts);
+                    let default_ty = self.infer_default(default_expr);
+                    self.restore_narrow_overrides(saved);
+                    let default_ty = default_ty?;
                     // The result is the union of the field type and the default type.
                     let union_var = self.new_var();
                     self.constrain_at(ret_ty, union_var)?;
@@ -483,10 +568,12 @@ impl CheckCtx<'_> {
             Expr::UnaryOp { op, expr } => {
                 let ty = self.infer_expr(expr)?;
                 match op {
+                    // Only flows into `bool`: as an equality, a narrowed
+                    // operand `α ∧ bool` would make `bool` a lower bound of `α`.
                     rnix::ast::UnaryOpKind::Invert => {
                         let bool_ty = self.alloc_prim(PrimitiveTy::Bool);
-                        self.constrain_equal(ty, bool_ty)?;
-                        Ok(ty)
+                        self.constrain_at(ty, bool_ty)?;
+                        Ok(bool_ty)
                     }
                     rnix::ast::UnaryOpKind::Negate => {
                         // Negation: constrain the operand to Number immediately.
@@ -528,7 +615,13 @@ impl CheckCtx<'_> {
                     self.syntax.binding_exprs,
                     cond,
                 );
-                self.infer_with_narrowing(body, &narrow_info, true)
+                let body_ty = self.infer_with_narrowing(body, &narrow_info, true)?;
+
+                // `assert false; e` never returns, like `throw`.
+                if lang_ast::narrow::is_false(self.syntax.module, self.syntax.name_res, cond) {
+                    return Ok(self.new_var());
+                }
+                Ok(body_ty)
             }
 
             Expr::With { env, body } => {
@@ -553,13 +646,30 @@ impl CheckCtx<'_> {
         }
     }
 
-    /// The type of a `with` env for one name lookup through it. An env that
-    /// names a generalized binding (`with lib;`) is instantiated per lookup,
-    /// so two lookups don't share its type variables.
-    fn with_env_ty(&mut self, env: ExprId) -> TyId {
+    /// The type of a `with` env for one lookup of `name` through it. An env
+    /// that names a generalized binding (`with lib;`) or `builtins` is
+    /// instantiated per lookup, so two lookups don't share its type variables.
+    fn with_env_ty(&mut self, env: ExprId, name: &SmolStr) -> TyId {
+        if self.is_builtins_ref(env) {
+            return self.builtins_env(name);
+        }
         self.poly_reference(env)
             .and_then(|name| self.instantiate_name(name))
             .unwrap_or_else(|| self.ty_for_expr(env))
+    }
+
+    /// `builtins` as seen by one lookup of `name`: just that field, or an
+    /// open record that may have it if it is not modeled.
+    fn builtins_env(&mut self, name: &SmolStr) -> TyId {
+        let Some(field) = self.builtins_field(name) else {
+            let dyn_ty = Some(self.new_var());
+            return self.alloc_concrete(Ty::AttrSet(AttrSetTy {
+                dyn_ty,
+                open: true,
+                ..AttrSetTy::new()
+            }));
+        };
+        self.alloc_single_field_open_attrset(name.clone(), field)
     }
 
     /// The type `name`'s skipped references display: a copy of its scheme
@@ -641,12 +751,9 @@ impl CheckCtx<'_> {
         let Some(field) = self.builtins_field(&key) else {
             return Ok(None);
         };
-        let field = field.map_err(|err| self.locate_err(err))?;
 
         if self.inferred_exprs.insert(set) {
-            let shown = self
-                .builtins_shown(key, field)
-                .map_err(|err| self.locate_err(err))?;
+            let shown = self.builtins_shown(key, field);
             self.display.scheme_refs.insert(set, shown);
         }
         self.infer_expr(attr)?;
@@ -667,17 +774,17 @@ impl CheckCtx<'_> {
 
     /// The type a skipped `builtins` reference shows: one shared record of
     /// unconstrained builtins, with the selected `key` swapped for `field`.
-    fn builtins_shown(&mut self, key: SmolStr, field: TyId) -> Result<TyId, crate::InferenceError> {
+    fn builtins_shown(&mut self, key: SmolStr, field: TyId) -> TyId {
         let mut record = match &self.display.builtins_shown {
             Some(record) => record.clone(),
             None => {
-                let record = self.synth_builtins_record()?;
+                let record = self.synth_builtins_record();
                 self.display.builtins_shown = Some(record.clone());
                 record
             }
         };
         record.fields.insert(key, field);
-        Ok(self.alloc_concrete(Ty::AttrSet(record)))
+        self.alloc_concrete(Ty::AttrSet(record))
     }
 
     fn infer_reference(&mut self, e: ExprId, var_name: &SmolStr) -> Result<TyId, LocatedError> {
@@ -687,9 +794,7 @@ impl CheckCtx<'_> {
                 match var_name.as_str() {
                     "true" | "false" => Ok(self.alloc_prim(PrimitiveTy::Bool)),
                     "null" => Ok(self.alloc_prim(PrimitiveTy::Null)),
-                    "builtins" => self
-                        .synth_builtins_attrset()
-                        .map_err(|err| self.locate_err(err)),
+                    "builtins" => Ok(self.synth_builtins_attrset()),
                     #[cfg(test)]
                     name if name.starts_with("__pbt_assert_") => {
                         self.infer_pbt_assert_builtin(name)
@@ -752,7 +857,10 @@ impl CheckCtx<'_> {
                         if let Some((field, _)) = field {
                             return Ok(field);
                         }
-                        let env_ty = self.with_env_ty(env_id);
+                        if self.is_builtins_ref(env_id) {
+                            return Ok(self.synthesize_builtin(var_name));
+                        }
+                        let env_ty = self.with_env_ty(env_id, var_name);
                         let value_ty = self.new_var();
                         let field_attr =
                             self.alloc_single_field_open_attrset(var_name.clone(), value_ty);
@@ -773,7 +881,7 @@ impl CheckCtx<'_> {
                             Expr::With { env, .. } => *env,
                             _ => unreachable!("WithExprs should reference With nodes"),
                         };
-                        let env_ty = self.with_env_ty(env_id);
+                        let env_ty = self.with_env_ty(env_id, var_name);
                         let value_ty = self.new_var();
 
                         // Mark the field as optional so a closed attrset without
@@ -806,9 +914,7 @@ impl CheckCtx<'_> {
 
                     Ok(result_ty)
                 }
-                ResolveResult::Builtin(name) => self
-                    .synthesize_builtin(name)
-                    .map_err(|err| self.locate_err(err)),
+                ResolveResult::Builtin(name) => Ok(self.synthesize_builtin(name)),
             },
         }
     }
@@ -848,9 +954,7 @@ impl CheckCtx<'_> {
     /// first for nested narrowing support.
     ///
     /// We intentionally bypass `poly_type_env` here because we want the raw
-    /// variable with all its lower bounds. While `resolve_to_single_concrete_id`
-    /// now preserves unions (returning None for multi-headed bounds), the name
-    /// slot variable is still the right source for narrowing intersections.
+    /// variable with all its lower bounds.
     ///
     /// `None` when the predicate turns out to narrow nothing: a `ByCallee`
     /// whose callee is not a predicate.
@@ -858,13 +962,7 @@ impl CheckCtx<'_> {
         &mut self,
         binding: &crate::narrow::NarrowBinding,
     ) -> Option<TyId> {
-        let facts = match binding.predicate {
-            crate::narrow::NarrowPredicate::ByCallee { fun, outcome } => {
-                self.callee_narrowing(fun, outcome)
-            }
-            // The literal of `x == "a"` is shown as `string`, like `"a"`.
-            ref test => vec![self.test_ty(test, LitOrigin::Value)],
-        };
+        let facts = self.binding_facts(binding);
 
         // A predicate type can assert several facts (`isAttrs v && v ? f`).
         // Each is applied as its own narrowing, exactly as the equivalent
@@ -881,20 +979,19 @@ impl CheckCtx<'_> {
         narrowed
     }
 
+    /// The types a binding's subject is intersected with.
+    fn binding_facts(&mut self, binding: &crate::narrow::NarrowBinding) -> Vec<TyId> {
+        match binding.predicate {
+            crate::narrow::NarrowPredicate::ByCallee { fun, outcome } => {
+                self.callee_narrowing(fun, outcome)
+            }
+            // The literal of `x == "a"` is shown as `string`, like `"a"`.
+            ref test => vec![self.test_ty(test, LitOrigin::Value)],
+        }
+    }
+
     /// `name`'s type under one more fact, given its current override.
     fn narrow_by(&mut self, name: NameId, current: Option<TyId>, fact: TyId) -> TyId {
-        // α ∧ ¬{field: β, ...} — the variable does NOT have this field.
-        //
-        // Always use the raw name slot as the base (not the existing
-        // override) to ensure variable isolation works in
-        // constrain_lhs_inter. The poly_type_env entry may have been
-        // resolved to a concrete type (e.g. a closed attrset), which
-        // lacks the variable needed for MLstruct-style isolation.
-        if self.is_negated_attrset(fact) {
-            let var_ty = self.ty_for_name_direct(name);
-            return self.alloc_concrete(Ty::Inter(var_ty, fact));
-        }
-
         // For narrowing, use the pre-allocated name slot (raw variable) rather
         // than the poly_type_env entry. The name slot variable retains all
         // lower bounds, so `Inter(name_slot, ~Null)` correctly represents
@@ -906,14 +1003,11 @@ impl CheckCtx<'_> {
         // base variable at the top level of the Inter:
         //
         //   Inter(base_var, Inter(existing_constraint, new_constraint))
-        //
-        // This avoids creating Inter(Inter(var, C1), C2) which causes
-        // MLstruct variable isolation in constrain_lhs_inter to recursively
-        // unwrap and add spurious negation constraints to the base variable.
         let (base_var, existing_constraint) = match current {
             Some(overridden) => self.decompose_narrow_inter(overridden),
             None => (self.ty_for_name_direct(name), None),
         };
+        self.types.storage.narrowed.insert(base_var);
 
         // Compose: Inter(base_var, Inter(existing, new)) or Inter(base_var, new)
         let combined = match existing_constraint {
@@ -923,19 +1017,8 @@ impl CheckCtx<'_> {
         self.alloc_concrete(Ty::Inter(base_var, combined))
     }
 
-    pub(crate) fn is_negated_attrset(&self, ty: TyId) -> bool {
-        if self.types.is_var(ty) {
-            return false;
-        }
-        let Ty::Neg(inner) = *self.types.concrete_ref(ty) else {
-            return false;
-        };
-
-        !self.types.is_var(inner) && matches!(self.types.concrete_ref(inner), Ty::AttrSet(_))
-    }
-
     /// The type a syntactic test intersects the tested variable with:
-    /// `isString x` → `string`, `x ? f` → `{ f: β, ... }`.
+    /// `isString x` → `string`, `x ? f` → `{ f: ⊤, ... }`.
     ///
     /// Shared by branch narrowing and by predicate synthesis, where it is
     /// the `T` of `a -> a is T`. `lit` is the origin of `x == "a"`'s `"a"`;
@@ -959,27 +1042,47 @@ impl CheckCtx<'_> {
                 self.alloc_concrete(Ty::Neg(prim_ty))
             }
             NarrowPredicate::HasField(field_name) => {
-                let fresh_field_var = self.new_var();
-                self.alloc_single_field_open_attrset(field_name.clone(), fresh_field_var)
+                let field_ty = self.types.alloc_top();
+                self.alloc_single_field_open_attrset(field_name.clone(), field_ty)
             }
             NarrowPredicate::NotHasField(field_name) => {
-                let fresh_field_var = self.new_var();
+                let field_ty = self.types.alloc_top();
                 let has_field_ty =
-                    self.alloc_single_field_open_attrset(field_name.clone(), fresh_field_var);
+                    self.alloc_single_field_open_attrset(field_name.clone(), field_ty);
                 self.alloc_concrete(Ty::Neg(has_field_ty))
             }
             NarrowPredicate::IsAttrSet => self.alloc_empty_open_attrset(),
-            NarrowPredicate::IsList => {
-                let elem_var = self.new_var();
-                self.alloc_concrete(Ty::List(elem_var))
+            NarrowPredicate::IsNotAttrSet => {
+                let any_attrset = self.alloc_empty_open_attrset();
+                self.alloc_concrete(Ty::Neg(any_attrset))
             }
-            NarrowPredicate::IsFunction => {
-                let param_var = self.new_var();
-                let body_var = self.new_var();
-                self.alloc_concrete(Ty::Lambda {
-                    param: param_var,
-                    body: body_var,
-                })
+            NarrowPredicate::IsList => self.alloc_any_list(),
+            NarrowPredicate::IsNotList => {
+                let any_list = self.alloc_any_list();
+                self.alloc_concrete(Ty::Neg(any_list))
+            }
+            NarrowPredicate::IsFunction => self.alloc_any_function(),
+            NarrowPredicate::IsNotFunction => {
+                let any_function = self.alloc_any_function();
+                self.alloc_concrete(Ty::Neg(any_function))
+            }
+            // A tag literal is shown as written: `~{ type: "a", ... }`.
+            NarrowPredicate::Field(key, inner) => {
+                let field_ty = self.test_ty(inner, LitOrigin::Declared);
+                self.alloc_single_field_open_attrset(key.clone(), field_ty)
+            }
+            NarrowPredicate::NotField(key, inner) => {
+                let field_ty = self.test_ty(inner, LitOrigin::Declared);
+                let record = self.alloc_single_field_open_attrset(key.clone(), field_ty);
+                self.alloc_concrete(Ty::Neg(record))
+            }
+            NarrowPredicate::Both(a, b) => {
+                let (a, b) = (self.test_ty(a, lit), self.test_ty(b, lit));
+                self.alloc_concrete(Ty::Inter(a, b))
+            }
+            NarrowPredicate::Either(a, b) => {
+                let (a, b) = (self.test_ty(a, lit), self.test_ty(b, lit));
+                self.alloc_concrete(Ty::Union(a, b))
             }
             NarrowPredicate::ByCallee { .. } => {
                 unreachable!("ByCallee is resolved from the callee's type, not the syntax")
@@ -987,32 +1090,76 @@ impl CheckCtx<'_> {
         }
     }
 
-    /// Constrain the operands of `<`, `<=`, `>`, `>=` to the same type.
-    ///
-    /// A narrowed operand `α ∧ T` only reads `α`: comparing it must not make
-    /// the other operand a lower bound of `α`, or that type leaks into every
-    /// use of the variable. So the other operand is checked against `T` alone.
-    fn constrain_ordered(&mut self, lhs: TyId, rhs: TyId) -> Result<(), LocatedError> {
-        let lhs_sink = self.narrowed_sink(lhs);
-        let rhs_sink = self.narrowed_sink(rhs);
-        if lhs_sink == lhs && rhs_sink == rhs {
-            return self.constrain_equal(lhs, rhs);
-        }
-
-        self.constrain_at(lhs, rhs_sink)?;
-        self.constrain_at(rhs, lhs_sink)
+    /// `[⊤]`: every list.
+    fn alloc_any_list(&mut self) -> TyId {
+        let elem = self.types.alloc_top();
+        self.alloc_concrete(Ty::List(elem))
     }
 
-    /// The narrowing `T` of a narrowed reference `α ∧ T`, else `ty` itself.
-    fn narrowed_sink(&self, ty: TyId) -> TyId {
-        if !self.narrow_overrides.values().any(|&o| o == ty) {
-            return ty;
-        }
+    /// `⊥ -> ⊤`: every function.
+    fn alloc_any_function(&mut self) -> TyId {
+        let param = self.types.alloc_bottom();
+        let body = self.types.alloc_top();
+        self.alloc_concrete(Ty::Lambda { param, body })
+    }
 
-        match self.decompose_narrow_inter(ty) {
-            (_, Some(narrowing)) => narrowing,
-            (base, None) => base,
-        }
+    /// `ret` is `lhs op rhs`, resolved once the operands' types are known.
+    /// `ret` is the result of operator `kind` on `lhs` and `rhs`, resolved
+    /// once they are known.
+    pub(crate) fn defer_op(&mut self, kind: lang_ty::OpKind, lhs: TyId, rhs: TyId, ret: TyId) {
+        let Some(op) = crate::operators::ast_op(kind) else {
+            self.defer_merge(lhs, rhs, ret);
+            return;
+        };
+        self.defer_arith(op, lhs, rhs, ret);
+    }
+
+    /// `ret = lhs // rhs`, resolved once both are known.
+    fn defer_merge(&mut self, lhs: TyId, rhs: TyId, ret: TyId) {
+        self.deferred
+            .active
+            .push(super::PendingConstraint::Merge(BinConstraint {
+                lhs,
+                rhs,
+                ret,
+                at_expr: self.current_expr,
+            }));
+    }
+
+    pub(crate) fn defer_arith(&mut self, op: OverloadBinOp, lhs: TyId, rhs: TyId, ret: TyId) {
+        self.types.storage.set_op_result(ret, (op, lhs, rhs));
+        self.deferred
+            .active
+            .push(super::PendingConstraint::Overload(PendingOverload {
+                op: DeferredOp::Arith(op),
+                constraint: BinConstraint {
+                    lhs,
+                    rhs,
+                    ret,
+                    at_expr: self.current_expr,
+                },
+            }));
+    }
+
+    /// `lhs < rhs`, checked once both operands' types are known.
+    fn defer_compare(&mut self, lhs: TyId, rhs: TyId) {
+        self.defer_compare_at(lhs, rhs, self.current_expr);
+    }
+
+    /// `lhs < rhs` at `at_expr`, checked once both operands' types are known.
+    pub(crate) fn defer_compare_at(&mut self, lhs: TyId, rhs: TyId, at_expr: ExprId) {
+        let ret = self.alloc_prim(PrimitiveTy::Bool);
+        self.deferred
+            .active
+            .push(super::PendingConstraint::Overload(PendingOverload {
+                op: DeferredOp::Compare,
+                constraint: BinConstraint {
+                    lhs,
+                    rhs,
+                    ret,
+                    at_expr,
+                },
+            }));
     }
 
     /// Decompose a narrowing override `Inter(base, constraint)` into its parts.
@@ -1068,15 +1215,29 @@ impl CheckCtx<'_> {
     pub(crate) fn install_narrow_overrides(
         &mut self,
         bindings: &[crate::narrow::NarrowBinding],
-    ) -> Vec<(NameId, Option<TyId>)> {
-        let mut saved: Vec<(NameId, Option<TyId>)> = Vec::new();
+    ) -> SavedNarrowing {
+        let mut saved = SavedNarrowing {
+            names: Vec::new(),
+            paths: self.narrow_paths.len(),
+        };
 
         for binding in bindings.iter() {
+            if !binding.path.is_empty() {
+                for fact in self.binding_facts(binding) {
+                    self.narrow_paths.push(PathFact {
+                        name: binding.name,
+                        path: binding.path.clone(),
+                        fact,
+                    });
+                }
+                continue;
+            }
+
             let Some(override_ty) = self.compute_narrow_override(binding) else {
                 continue;
             };
             let prev = self.narrow_overrides.insert(binding.name, override_ty);
-            saved.push((binding.name, prev));
+            saved.names.push((binding.name, prev));
         }
 
         saved
@@ -1084,8 +1245,9 @@ impl CheckCtx<'_> {
 
     /// Restore narrowing overrides from saved state. Handles nested narrowing
     /// correctly by restoring in reverse order.
-    pub(crate) fn restore_narrow_overrides(&mut self, saved: Vec<(NameId, Option<TyId>)>) {
-        for (name, prev) in saved.into_iter().rev() {
+    pub(crate) fn restore_narrow_overrides(&mut self, saved: SavedNarrowing) {
+        self.narrow_paths.truncate(saved.paths);
+        for (name, prev) in saved.names.into_iter().rev() {
             match prev {
                 Some(ty) => {
                     self.narrow_overrides.insert(name, ty);
@@ -1094,6 +1256,48 @@ impl CheckCtx<'_> {
                     self.narrow_overrides.remove(&name);
                 }
             }
+        }
+    }
+
+    /// `ty`, the value at `name.path`, intersected with the facts known
+    /// about that path.
+    fn narrow_path(&mut self, ty: TyId, name: NameId, path: &[SmolStr]) -> TyId {
+        let facts: Vec<TyId> = self
+            .narrow_paths
+            .iter()
+            .filter(|f| f.name == name && f.path == path)
+            .map(|f| f.fact)
+            .collect();
+        facts
+            .into_iter()
+            .fold(ty, |ty, fact| self.alloc_concrete(Ty::Inter(ty, fact)))
+    }
+
+    /// How many of `attrpath`'s keys can be read from `name.base` before
+    /// reaching a path some fact is about (that key included).
+    fn unnarrowed_keys(&self, name: NameId, base: &[SmolStr], attrpath: &[ExprId]) -> usize {
+        let mut path = base.to_vec();
+        for (i, &key) in attrpath.iter().enumerate() {
+            let Expr::Literal(Literal::String(key)) = &self.syntax.module[key] else {
+                return attrpath.len();
+            };
+            path.push(key.clone());
+            if self
+                .narrow_paths
+                .iter()
+                .any(|f| f.name == name && f.path == path)
+            {
+                return i + 1;
+            }
+        }
+        attrpath.len()
+    }
+
+    /// The text of a static attrpath key.
+    fn key_text(&self, key: ExprId) -> SmolStr {
+        match &self.syntax.module[key] {
+            Expr::Literal(Literal::String(key)) => key.clone(),
+            _ => unreachable!("scheme selects read static keys only"),
         }
     }
 
@@ -1127,6 +1331,14 @@ impl CheckCtx<'_> {
         Ok(bool_ty)
     }
 
+    /// An operand's concrete type for eager overload resolution, through
+    /// narrowings (`x ∧ (int ∨ string) ∧ ¬string` is an `int`).
+    fn single_operand(&mut self, ty: TyId) -> Option<Ty<TyId>> {
+        let members = self.operand_members(ty, Self::resolve_operand_concrete);
+        let [member] = <[_; 1]>::try_from(members).ok()?;
+        Some(member)
+    }
+
     fn infer_bin_op(&mut self, lhs: ExprId, rhs: ExprId, op: &BinOP) -> Result<TyId, LocatedError> {
         let lhs_ty = self.infer_expr(lhs)?;
         let rhs_ty = self.infer_expr(rhs)?;
@@ -1153,14 +1365,10 @@ impl CheckCtx<'_> {
                 // entries from accumulating and being carried across SCC
                 // groups — the main cause of exponential blowup in files
                 // like generators.nix and fileset/internal.nix.
-                let lhs_concrete = self
-                    .types
-                    .find_concrete_through_inter(lhs_ty)
-                    .map(Ty::demote_lit);
-                let rhs_concrete = self
-                    .types
-                    .find_concrete_through_inter(rhs_ty)
-                    .map(Ty::demote_lit);
+                // An operand of several types (an `if`) waits for the
+                // group: its result is one per member.
+                let lhs_concrete = self.single_operand(lhs_ty);
+                let rhs_concrete = self.single_operand(rhs_ty);
 
                 if let (Some(Ty::Primitive(lhs_prim)), Some(Ty::Primitive(rhs_prim))) =
                     (&lhs_concrete, &rhs_concrete)
@@ -1189,17 +1397,7 @@ impl CheckCtx<'_> {
                 // Push the overload for deferred full resolution, which
                 // will pin to the precise type (int vs float) when both
                 // operands become concrete.
-                self.deferred
-                    .active
-                    .push(super::PendingConstraint::Overload(PendingOverload {
-                        op: *overload_op,
-                        constraint: BinConstraint {
-                            lhs: lhs_ty,
-                            rhs: rhs_ty,
-                            ret: ret_ty,
-                            at_expr: self.current_expr,
-                        },
-                    }));
+                self.defer_arith(*overload_op, lhs_ty, rhs_ty, ret_ty);
                 Ok(ret_ty)
             }
 
@@ -1220,7 +1418,7 @@ impl CheckCtx<'_> {
             // Ordering — runtime errors on cross-type comparisons, so
             // bidirectional constraints are correct.
             BinOP::Normal(NormalBinOp::Expr(_)) => {
-                self.constrain_ordered(lhs_ty, rhs_ty)?;
+                self.defer_compare(lhs_ty, rhs_ty);
                 Ok(self.alloc_prim(PrimitiveTy::Bool))
             }
 
@@ -1249,14 +1447,7 @@ impl CheckCtx<'_> {
             BinOP::Normal(NormalBinOp::AttrUpdate) => {
                 // attr merge: we'll handle this as a pending constraint
                 let ret_ty = self.new_var();
-                self.deferred
-                    .active
-                    .push(super::PendingConstraint::Merge(BinConstraint {
-                        lhs: lhs_ty,
-                        rhs: rhs_ty,
-                        ret: ret_ty,
-                        at_expr: self.current_expr,
-                    }));
+                self.defer_merge(lhs_ty, rhs_ty, ret_ty);
                 Ok(ret_ty)
             }
         }
@@ -1308,7 +1499,7 @@ impl CheckCtx<'_> {
             self.infer_deferring(from_expr);
         }
 
-        let mut fields = BTreeMap::new();
+        let mut fields = lang_ty::FieldMap::new();
         for &(name, value) in bindings.statics.iter() {
             let name_text = self.syntax.module[name].text.clone();
 
@@ -1350,7 +1541,16 @@ impl CheckCtx<'_> {
             // but don't track dynamic keys in the attrset type.
             for &(key_expr, value_expr) in bindings.dynamics.iter() {
                 self.infer_deferring(key_expr);
+
+                let facts = lang_ast::narrow::dynamic_key_facts(
+                    self.syntax.module,
+                    self.syntax.name_res,
+                    self.syntax.binding_exprs,
+                    key_expr,
+                );
+                let saved = self.install_narrow_overrides(&facts);
                 self.infer_deferring(value_expr);
+                self.restore_narrow_overrides(saved);
             }
             None
         } else {
@@ -1408,8 +1608,17 @@ pub struct BinConstraint {
 
 #[derive(Debug, Clone)]
 pub struct PendingOverload {
-    pub op: OverloadBinOp,
+    pub op: DeferredOp,
     pub constraint: BinConstraint,
+}
+
+/// An operator resolved once its operands' types are known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredOp {
+    /// `+ - * /`.
+    Arith(OverloadBinOp),
+    /// `< <= > >=`: operands of one kind (numbers, strings, paths, lists).
+    Compare,
 }
 
 /// A deferred attrset merge constraint (`//` operator).
@@ -1426,6 +1635,8 @@ pub struct PendingHasField {
     /// The attrset expression's type — typically a variable that may resolve
     /// to a concrete attrset.
     pub set_ty: TyId,
+    /// `{ field: field_ty, ... }`, the record the select constrains `set_ty` to.
+    pub demand: TyId,
     /// The field that must be present.
     pub field: SmolStr,
     /// The expected field type (fresh variable created at the Select site).

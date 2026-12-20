@@ -15,7 +15,7 @@ use lsp_types::{Hover, HoverContents, MarkupContent, MarkupKind, Position, Range
 use rowan::ast::AstNode;
 
 use crate::state::FileSnapshot;
-use crate::ty_nav::{display_binding, ty_at, DisplayScratch, VarNames};
+use crate::ty_nav::{display_binding, DisplayScratch, VarNames};
 
 /// Whether this name kind represents a parameter (genuine polymorphism).
 /// Param/PatField keep letter names; all others use `?` for unknowns.
@@ -105,7 +105,7 @@ pub fn hover(
                 continue;
             }
 
-            if let Some(&ty_ref) = inference.expr_ty_map.get(expr_id) {
+            if let Some(src) = inference.expr_ty(expr_id) {
                 let range = analysis.syntax.line_index.range(node.text_range());
 
                 // If this expression is a Reference to a Param/PatField,
@@ -129,10 +129,8 @@ pub fn hover(
                 // TypeArena; import the displayed subtree into a small scratch
                 // arena (O(subtree)) instead of cloning the whole shared arena.
                 // Skip entirely when no normalization is needed (common case).
-                // An `Extern` root stands for a node of a frozen arena.
-                let src = ty_at(&inference.arena, ty_ref).through_externs();
                 let ty_str = if !is_param_ref && !src.arena.needs_var_normalization(src.root) {
-                    inference.arena.display_truncated(ty_ref, &dc)
+                    src.arena.display_truncated(src.root, &dc)
                 } else {
                     let mut tmp = lang_ty::TypeArena::new();
                     let mut cache = rustc_hash::FxHashMap::default();
@@ -144,7 +142,7 @@ pub fn hover(
                         tmp.normalize_replacing_unknown(local)
                     };
 
-                    // Same-level parameter references degrade in expr_ty_map:
+                    // Same-level parameter references degrade in their expression type:
                     // - Un-narrowed refs with `? null` get Primitive(Null)
                     // - Narrowed refs lose even that and become bare TyVar
                     // Fall back to name_ty_map for the full type. Only match
@@ -352,8 +350,8 @@ fn try_select_field_doc(
                 // Try to find the inferred type for the expression and extract
                 // the alias name directly from the Named variant.
                 let inference = analysis.inference_result()?;
-                if let Some(&ty_ref) = inference.expr_ty_map.get(current) {
-                    if let OutputTy::Named(alias_name, _) = &inference.arena[ty_ref] {
+                if let Some(ty) = inference.expr_ty(current) {
+                    if let OutputTy::Named(alias_name, _) = &ty.arena[ty.root] {
                         let alias_name = crate::ty_nav::alias_base_name(alias_name);
                         path.reverse();
                         return docs
@@ -1019,7 +1017,7 @@ mod tests {
     #[test]
     fn hover_param_ref_in_narrowed_branch_shows_full_type() {
         // Even inside a narrowing branch, the hover shows the full parameter
-        // type from name_ty_map (expr_ty_map degrades to a bare TyVar for
+        // type from name_ty_map (the expression type degrades to a bare TyVar for
         // same-level param references regardless of narrowing). This is a
         // known limitation — showing narrowed types at hover time would
         // require additional infrastructure.
@@ -1219,7 +1217,7 @@ mod tests {
         let h = hover_at(&t, markers[&1]);
 
         // Hover does return a result — the type is a type variable
-        // (`?` / unknown), but it's still present in expr_ty_map.
+        // (`?` / unknown), but it's still among the expression types.
         let h =
             h.expect("hover on with-resolved name should return a result even with unresolved env");
         let (type_text, _doc) = hover_parts(&h);

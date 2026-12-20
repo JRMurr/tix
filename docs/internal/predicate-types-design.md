@@ -36,6 +36,9 @@ constraints on `T`.
 - `bool <: Pred`, `Pred(T) <: Pred(U)`: accepted unchecked. Declared predicates
   are trusted, as in TypeScript. Checking would reject the motivating case: the
   inferred `{ _nargs: b, ... }` is not a subtype of the declared `Command`.
+- Except when `U` is a variable: `Pred(T) <: Pred(u)` gives `T <: u`, and
+  anything else `⊤ <: u`. A parameter `a -> a is t` then names what its
+  argument asserts: `filter :: (a -> a is t) -> [a] -> [a & t]`.
 - Disjointness / constructor shape: same as `bool`.
 - `constrain` swaps a `Pred` for `bool` before recording anything, so a `Pred`
   never becomes a variable bound. It exists only as a structural child of a

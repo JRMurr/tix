@@ -29,6 +29,8 @@ Follows the [nixdoc](https://github.com/nix-community/nixdoc) convention. The ty
 concatStringsSep = sep: list: builtins.concatStringsSep sep list;
 ````
 
+The fence may carry a language tag (```` ```nix ````). A long declaration may wrap onto following lines inside the fence.
+
 ### Inline type annotation
 
 For quick one-liners, use either block comments or line comments:
@@ -85,7 +87,7 @@ Casing matters: lowercase names like `a` and `b` are generic type variables (imp
 
 | Syntax | Meaning |
 |--------|---------|
-| `int`, `string`, `bool`, `float`, `path`, `null` | Primitives |
+| `int`, `string`, `bool`, `float`, `path`, `uri`, `null` | Primitives (`uri` is a bare URL literal like `http://example.com`) |
 | `"circle"` | [Literal string](./type-system.md#literal-types): only that string. Escape `"` and `\` with `\` |
 | `Int`, `String`, `Bool`, `Float`, `Path`, `Null` | Uppercase aliases (same as lowercase) |
 | `a`, `b` (lowercase) | Generic type variables |
@@ -115,6 +117,7 @@ Casing matters: lowercase names like `a` and `b` are generic type variables (imp
 | `Pick(R, K)` | `R`'s fields named in `K`, a union of literals (`"a" \| "b"`) or a param of the enclosing alias (`type Only(r, k) = Pick(r, k);`) |
 | `Omit(R, K)` | `R`'s fields not named in `K` |
 | `Record(K, T)` | A field of type `T` for each key in `K`; `{ _: T }` if `K` is `string` |
+| `Add(A, B)` | Type of `a + b` for `a: A`, `b: B`, resolved once both are known |
 
 Precedence (low to high): `->` then `|` then `&` then `~` then atoms. Use parens to override.
 
@@ -197,17 +200,24 @@ in withOverride (x: x + 1)
 - A two-parameter alias can be a `Map` mapper: `Map(R, Wrap)` with `type Wrap(k, a) = [a];` is `Map(R, k -> a -> Wrap(k, a))`. The first parameter gets the key, the second the field type, like `mapAttrs`.
 - Recursion must pass the parameters unchanged: `type Tree(a) = { value: a, children: [Tree(a)] };` is fine. `type Nest(a) = { next: Nest([a]) };` or `type DeepPartial(r) = Map(r, k -> a -> DeepPartial(a));` change the arguments on each unfolding, so they have no finite expansion: stubs with them are rejected, and inline the recursive use degrades to `any`.
 
-**Disambiguation:** `type:` (with a colon) triggers a binding annotation (`type: name :: Type`). `type ` (with a space followed by an uppercase letter) triggers an alias declaration (`type Name = ...;`).
+**Disambiguation:** `type:` (with a colon) triggers a binding annotation (`type: name :: Type`). `type` followed by whitespace and an uppercase letter triggers an alias declaration (`type Name = ...;`).
 
 ## Annotation safety
 
-Tix checks that annotations are compatible with the inferred types. In a few cases, annotations are accepted without full verification — a warning is emitted so you know the annotation is trusted rather than checked:
+An annotation is the binding's declared type. Tix checks that the inferred type fits it (a value of type `int` fits `int | null`; a function fits `A -> B` if it accepts every `A` and returns a `B`), reports a mismatch at the binding, and uses the declared type wherever the binding is referenced:
+
+```nix
+let
+  /** type: port :: int | null */
+  port = 8080;
+in port   # int | null
+```
+
+In a few cases, annotations are accepted without full verification — a warning is emitted so you know the annotation is trusted rather than checked:
 
 **Arity mismatch.** If the annotation has fewer arrows than the function's visible lambda parameters (e.g. `foo :: string -> string` on a two-argument function `x: y: ...`), the annotation is skipped. An annotation with *more* arrows than visible lambdas is fine — the body may return a function. Aliases are expanded when counting arrows, so `type Wrapper = Input -> string;` has one.
 
-**Union types.** Function annotations with a union the body might branch on (e.g. `f :: string -> (string | [string]) -> string`) are currently trusted without verification. The function is still type-checked based on its body alone. This covers unions in a parameter, in a direct field of a record parameter, or in the return type. A union nested deeper inside a record parameter (e.g. `{ script: Derivation } -> string`, where `Derivation.builder` is `path | string`) does not count: the annotation is checked, unless the body type-guards a field access (e.g. `if builtins.isPath script.builder`), since narrowing does not apply to field accesses.
-
-**Intersection types (overloaded functions).** Annotations with intersection function types (e.g. `(int -> int) & (string -> string)`) are accepted as declared types for callers but the individual overloads aren't verified against the body. This is useful for declaring overloaded APIs where the implementation dispatches with type guards (`builtins.isInt`, etc.).
+**Intersection types (overloaded functions).** Annotations with intersection function types (e.g. `(int -> int) & (string -> string)`) are shown for the binding, but the individual overloads aren't verified against the body, and callers use the type inferred from the body. This is useful for declaring overloaded APIs where the implementation dispatches with type guards (`builtins.isInt`, etc.).
 
 ## Named alias display in functions
 

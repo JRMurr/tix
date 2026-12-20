@@ -125,6 +125,7 @@ impl ParsedTy {
                     value: f(value),
                 },
             }),
+            ParsedTy::Op(op) => ParsedTy::Op(op.map(|arg| f(arg))),
         }
     }
 

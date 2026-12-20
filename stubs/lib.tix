@@ -15,24 +15,50 @@
 # Top-level types
 # ---------------------------------------------------------------------------
 
+# Only `name`, `type` and `outPath` are always there: `lib.toDerivation`
+# builds one without `drvPath`, and only mkDerivation adds `pname`/`meta`.
 type Derivation = {
   name: string,
-  pname: string,
-  version: string,
   type: string,
   outPath: string,
-  drvPath: string,
-  system: string,
-  builder: path | string,
-  args: [string],
-  outputs: [string],
-  meta: { ... },
+  pname?: string,
+  version?: string,
+  drvPath?: string,
+  system?: string,
+  builder?: path | string,
+  args?: [string],
+  outputs?: [string],
+  meta?: { ... },
   ...
 };
 
-# Opaque type representing a set of local files.
-# Bare paths are also accepted wherever a FileSet is expected.
-type FileSet = path | { ... };
+# A set of local files (lib/fileset/internal.nix). The base fields are
+# missing from the empty file set. lib.fileset functions also take a path.
+type FileSet = {
+  _type: "fileset",
+  _internalVersion: int,
+  _internalIsEmptyWithoutBase: bool,
+  _internalBase?: path,
+  _internalBaseRoot?: path,
+  _internalBaseComponents?: [string],
+  _internalTree?: any,
+  ...
+};
+
+# A function made overridable by callPackage (lib.makeOverridable).
+type MkShell = {
+  __functor: a -> { ... } -> Derivation,
+  override: { ... } -> MkShell,
+  ...
+};
+
+# A GVariant value (lib/gvariant.nix).
+type GVariant = {
+  _type: "gvariant",
+  type: string,
+  __toString: a -> string,
+  ...
+};
 
 # Opaque type representing a NixOS option type descriptor (e.g. types.str).
 type OptionType = { ... };
@@ -74,12 +100,13 @@ module pkgs {
   val writeShellScript :: string -> string -> Derivation;
   val writeShellScriptBin :: string -> string -> Derivation;
   val writeShellApplication :: { name: string, text: string, ... } -> Derivation;
-  val symlinkJoin :: { name: string, paths: [Derivation | string], ... } -> Derivation;
-  val mkShell :: { ... } -> Derivation;
-  val mkShellNoCC :: { ... } -> Derivation;
+  # name defaults to "${pname}-${version}"
+  val symlinkJoin :: ({ name: string, paths: [Derivation | string], ... } | { pname: string, version: string, paths: [Derivation | string], ... }) -> Derivation;
+  val mkShell :: MkShell;
+  val mkShellNoCC :: MkShell;
 
-  # callPackage accepts a function or a path, and can return any type
-  val callPackage :: (({ ... } -> a) | path) -> { ... } -> a;
+  # callPackage accepts a function or a path (or a string naming one), and can return any type
+  val callPackage :: (({ ... } -> a) | path | string) -> { ... } -> a;
 }
 
 # ---------------------------------------------------------------------------
@@ -104,7 +131,7 @@ module lib {
     ## Check if the elements in a list are valid values from a enum, returning
     ## the identity function, or throwing an error message otherwise.
     @source nixpkgs:lib/trivial.nix:1042:5
-    val checkListOfEnum :: string -> [a] -> [a] -> ((b -> b) | Never);
+    val checkListOfEnum :: string -> [a] -> [a] -> ((b -> b) | never);
     ## C-style comparisons
     @source nixpkgs:lib/trivial.nix:678:5
     val compare :: a -> a -> int;
@@ -132,10 +159,19 @@ module lib {
     ## Reads a TOML file.
     @source nixpkgs:lib/trivial.nix:841:16
     val importTOML :: path -> Any;
+    ## Return true if e evaluates to a bool, and false otherwise.
+    @source nixpkgs:lib/trivial.nix:27:5
+    val isBool :: a -> a is bool;
+    ## Return true if e evaluates to a float, and false otherwise.
+    @source nixpkgs:lib/trivial.nix:29:5
+    val isFloat :: a -> a is float;
     ## Check whether something is a function or something annotated with
     ## function args.
     @source nixpkgs:lib/trivial.nix:1144:5
-    val isFunction :: Any -> bool;
+    val isFunction :: a -> a is (b -> c);
+    ## Return true if e evaluates to an integer, and false otherwise.
+    @source nixpkgs:lib/trivial.nix:28:5
+    val isInt :: a -> a is int;
     ## Apply function if the supplied argument is non-null.
     @source nixpkgs:lib/trivial.nix:448:17
     val mapNullable :: (a -> b) -> (a | null) -> (b | null);
@@ -173,11 +209,11 @@ module lib {
     val splitByAndCompare :: (a -> bool) -> (a -> a -> int) -> (a -> a -> int) -> (a -> a -> int);
     ## Like throwIfNot, but negated (throw if the first argument is true).
     @source nixpkgs:lib/trivial.nix:1003:13
-    val throwIf :: bool -> string -> a -> (a | Never);
+    val throwIf :: bool -> string -> a -> (a | never);
     ## Like the assert b; e expression, but with a custom error message and
     ## without the semicolon.
     @source nixpkgs:lib/trivial.nix:982:16
-    val throwIfNot :: bool -> string -> a -> (a | Never);
+    val throwIfNot :: bool -> string -> a -> (a | never);
     ## toBaseDigits base i converts the positive integer i to a list of its
     ## digits in the given base.
     @source nixpkgs:lib/trivial.nix:1340:5
@@ -242,7 +278,7 @@ module lib {
     ## Collect each attribute named attr from a list of attribute sets. Sets
     ## that don't contain the named attribute are ignored.
     @source nixpkgs:lib/attrsets.nix:624:3
-    val catAttrs :: string -> [{ _: a, ... }] -> [a];
+    val catAttrs :: string -> [{ ... }] -> [a];
     ## Pick the outputs of packages to place in buildInputs
     @source nixpkgs:lib/attrsets.nix:2167:3
     val chooseDevOutputs :: [Derivation] -> [Derivation];
@@ -488,7 +524,7 @@ module lib {
     ## Return a list consisting of the elements of list for which the function
     ## f returns true.
     @source nixpkgs:lib/lists.nix:25:5
-    val filter :: (a -> bool) -> [a] -> [a];
+    val filter :: (a -> a is t) -> [a] -> [a & t];
     ## Find the first element in the list matching the specified predicate or
     ## return default if no such element exists.
     @source nixpkgs:lib/lists.nix:650:5
@@ -555,6 +591,9 @@ module lib {
     ## Intersects list list1 and another list (list2).
     @source nixpkgs:lib/lists.nix:2082:20
     val intersectLists :: [a] -> [a] -> [a];
+    ## Return true if e evaluates to a list, and false otherwise.
+    @source nixpkgs:lib/lists.nix:22:5
+    val isList :: a -> a is [b];
     ## Returns the last element of a list.
     @source nixpkgs:lib/lists.nix:1892:5
     val last :: [a] -> a;
@@ -778,12 +817,27 @@ module lib {
     ## Place an element between each element of a list
     @source nixpkgs:lib/strings.nix:208:5
     val intersperse :: a -> [a] -> [a];
+    ## Return true if e evaluates to a set, and false otherwise.
+    @source nixpkgs:lib/strings.nix:48:5
+    val isAttrs :: a -> a is { ... };
     ## Check whether a list or other value x can be passed to toString.
     @source nixpkgs:lib/strings.nix:2683:5
     val isConvertibleWithToString :: Any -> bool;
+    ## Return true if e evaluates to an integer, and false otherwise.
+    @source nixpkgs:lib/strings.nix:46:5
+    val isInt :: a -> a is int;
+    ## Return true if e evaluates to a list, and false otherwise.
+    @source nixpkgs:lib/strings.nix:47:5
+    val isList :: a -> a is [b];
+    ## Return true if e evaluates to a path, and false otherwise.
+    @source nixpkgs:lib/strings.nix:49:5
+    val isPath :: a -> a is path;
     ## Check whether a value x is a store path.
     @source nixpkgs:lib/strings.nix:2740:5
     val isStorePath :: Any -> bool;
+    ## Return true if e evaluates to a string, and false otherwise.
+    @source nixpkgs:lib/strings.nix:50:5
+    val isString :: a -> a is string;
     ## Check whether a value can be coerced to a string. The value must be a
     ## string, path, or attribute set.
     @source nixpkgs:lib/strings.nix:2703:18
@@ -1109,7 +1163,7 @@ module lib {
     ## Make an attribute set (a "scope") from functions that take arguments
     ## from that same attribute set. See [](#ex-makeScope) for how to use it.
     @source nixpkgs:lib/customisation.nix:629:5
-    val makeScope :: ({ ... } -> (({ ... } -> a) | path) -> { ... } -> a) -> ({ ... } -> { ... }) -> Scope;
+    val makeScope :: ({ ... } -> (({ ... } -> a) | path) -> { ... } -> a) -> ({ ... } -> { ... }) -> { ... };
     ## overrideDerivation drv f takes a derivation (i.e., the result of a call
     ## to the builtin function derivation) and returns a new derivation in
     ## which the attributes of the original are overridden accor...
@@ -1144,7 +1198,7 @@ module lib {
     ## in the second file set. See also Difference (set
     ## theory)#Relative_complement).
     @source nixpkgs:lib/fileset/default.nix:728:5
-    val difference :: FileSet -> FileSet -> FileSet;
+    val difference :: (FileSet | path) -> (FileSet | path) -> FileSet;
     ## Create a file set with the same files as a lib.sources-based value.
     ## This does not import any of the files into the store.
     @source nixpkgs:lib/fileset/default.nix:881:5
@@ -1155,7 +1209,7 @@ module lib {
     ## The file set containing all files that are in both of two given file
     ## sets. See also Intersection (set theory)).
     @source nixpkgs:lib/fileset/default.nix:669:5
-    val intersection :: FileSet -> FileSet -> FileSet;
+    val intersection :: (FileSet | path) -> (FileSet | path) -> FileSet;
     ## Tests whether a given value is a fileset, or can be used in place of a
     ## fileset.
     @source nixpkgs:lib/fileset/default.nix:1051:15
@@ -1167,27 +1221,27 @@ module lib {
     val maybeMissing :: path -> FileSet;
     ## The list of file paths contained in the given file set.
     @source nixpkgs:lib/fileset/default.nix:512:12
-    val toList :: FileSet -> [ path ];
+    val toList :: (FileSet | path) -> [ path ];
     ## Incrementally evaluate and trace a file set in a pretty way. This
     ## function is only intended for debugging purposes. The exact tracing
     ## format is unspecified and may change.
     @source nixpkgs:lib/fileset/default.nix:246:5
-    val trace :: FileSet -> Any -> Any;
+    val trace :: (FileSet | path) -> Any -> Any;
     ## Incrementally evaluate and trace a file set in a pretty way. This
     ## function is only intended for debugging purposes. The exact tracing
     ## format is unspecified and may change.
     @source nixpkgs:lib/fileset/default.nix:304:5
-    val traceVal :: FileSet -> FileSet;
+    val traceVal :: (FileSet | path) -> FileSet;
     ## The file set containing all files that are in either of two given file
     ## sets. This is the same as unions, but takes just two file sets instead
     ## of a list. See also Union (set theory)).
     @source nixpkgs:lib/fileset/default.nix:556:5
-    val union :: FileSet -> FileSet -> FileSet;
+    val union :: (FileSet | path) -> (FileSet | path) -> FileSet;
     ## The file set containing all files that are in any of the given file
     ## sets. This is the same as union, but takes a list of file sets instead
     ## of just two. See also Union (set theory)).
     @source nixpkgs:lib/fileset/default.nix:618:5
-    val unions :: [ FileSet ] -> FileSet;
+    val unions :: [ (FileSet | path) ] -> FileSet;
   }
 
   module filesystem {
@@ -1195,6 +1249,9 @@ module lib {
     ## having a cabal file with the same name as the directory itself.
     @source nixpkgs:lib/filesystem.nix:157:5
     val haskellPathsInDir :: path -> { _: path, ... };
+    ## Return true if e evaluates to a path, and false otherwise.
+    @source nixpkgs:lib/filesystem.nix:29:5
+    val isPath :: a -> a is path;
     ## Given a directory, return a flattened list of all files within it
     ## recursively.
     @source nixpkgs:lib/filesystem.nix:242:5
@@ -1358,7 +1415,7 @@ module lib {
     val mkDouble :: float -> GVariant;
     ## Returns the GVariant array from the given empty Nix list.
     @source nixpkgs:lib/gvariant.nix:237:5
-    val mkEmptyArray :: GVariantType -> GVariant;
+    val mkEmptyArray :: string -> GVariant;
     ## Returns the GVariant int16 from the given Nix int value.
     @source nixpkgs:lib/gvariant.nix:25:20
     val mkInt16 :: int -> GVariant;
@@ -1373,10 +1430,10 @@ module lib {
     val mkJust :: Any -> GVariant;
     ## Returns the GVariant maybe from the given element type.
     @source nixpkgs:lib/gvariant.nix:348:5
-    val mkMaybe :: GVariantType -> Any -> GVariant;
+    val mkMaybe :: string -> Any -> GVariant;
     ## Returns the GVariant nothing from the given element type.
     @source nixpkgs:lib/gvariant.nix:370:15
-    val mkNothing :: GVariantType -> GVariant;
+    val mkNothing :: string -> GVariant;
     ## Returns the GVariant object path from the given Nix string value.
     @source nixpkgs:lib/gvariant.nix:483:5
     val mkObjectpath :: string -> GVariant;
@@ -1423,7 +1480,7 @@ module lib {
     ## prefix length is omitted, it defaults to 64. The parser is limited to
     ## the first two versions of IPv6 addresses addressed in RF...
     @source nixpkgs:lib/network/default.nix:44:7
-    val fromString :: string -> IPv6Address;
+    val fromString :: string -> { address: string, prefixLength: int };
     ## Converts a 48-bit MAC address into a EUI-64 IPv6 address suffix.
     @source nixpkgs:lib/network/default.nix:79:7
     val mkEUI64Suffix :: string -> string;
@@ -1560,7 +1617,7 @@ module lib {
     ## A function that returns a value of the given type.
     val functionTo :: OptionType -> OptionType;
     ## Defines a set of sub-options handled like a separate module.
-    val submodule :: ({ ... } | ({ ... } -> { ... })) -> OptionType;
+    val submodule :: ({ ... } | ({ ... } -> { ... }) | path) -> OptionType;
     ## Like submodule but with more options (modules, specialArgs, etc.).
     val submoduleWith :: { ... } -> OptionType;
     ## A module that is not yet evaluated (deferred for later composition).
@@ -1629,8 +1686,8 @@ module lib {
   val callPackageWith :: { ... } -> (({ ... } -> a) | path) -> { ... } -> a;
   val callPackagesWith :: { ... } -> (({ ... } -> { ... }) | path) -> { ... } -> { ... };
   val cartesianProduct :: (r & { _: [a], ... }) -> [Map(r, k -> [e] -> e)];
-  val catAttrs :: string -> [{ _: a, ... }] -> [a];
-  val checkListOfEnum :: string -> [a] -> [a] -> ((b -> b) | Never);
+  val catAttrs :: string -> [{ ... }] -> [a];
+  val checkListOfEnum :: string -> [a] -> [a] -> ((b -> b) | never);
   val chooseDevOutputs :: [Derivation] -> [Derivation];
   val cmakeBool :: string -> bool -> string;
   val cmakeFeature :: string -> string -> string;
@@ -1671,7 +1728,7 @@ module lib {
   val evalModules :: { ... } -> { ... };
   val extendDerivation :: bool -> Any -> Derivation -> Derivation;
   val fileContents :: (path | string) -> string;
-  val filter :: (a -> bool) -> [a] -> [a];
+  val filter :: (a -> a is t) -> [a] -> [a & t];
   val filterAttrs :: (string -> a -> bool) -> (r & { _: a, ... }) -> Partial(r);
   val filterAttrsRecursive :: (string -> Any -> bool) -> { ... } -> { ... };
   val findFirst :: (a -> bool) -> b -> [a] -> (a | b);
@@ -1728,10 +1785,16 @@ module lib {
   val intersectLists :: [a] -> [a] -> [a];
   val intersperse :: a -> [a] -> [a];
   val isAttrs :: a -> a is { ... };
+  val isBool :: a -> a is bool;
   val isDerivation :: Any -> bool;
-  val isFunction :: Any -> bool;
+  val isFloat :: a -> a is float;
+  val isFunction :: a -> a is (b -> c);
+  val isInt :: a -> a is int;
+  val isList :: a -> a is [b];
   val isOption :: Any -> bool;
+  val isPath :: a -> a is path;
   val isStorePath :: Any -> bool;
+  val isString :: a -> a is string;
   val isStringLike :: Any -> bool;
   val isValidPosixName :: string -> bool;
   val join :: string -> [string] -> string;
@@ -1746,7 +1809,7 @@ module lib {
   val makeIncludePath :: [Derivation] -> string;
   val makeLibraryPath :: [Derivation] -> string;
   val makeOverridable :: ({ ... } -> a) -> { ... } -> a;
-  val makeScope :: ({ ... } -> (({ ... } -> a) | path) -> { ... } -> a) -> ({ ... } -> { ... }) -> Scope;
+  val makeScope :: ({ ... } -> (({ ... } -> a) | path) -> { ... } -> a) -> ({ ... } -> { ... }) -> { ... };
   val makeSearchPath :: string -> [a] -> string;
   val makeSearchPathOutput :: string -> string -> [Derivation] -> string;
   val map :: (a -> b) -> [a] -> [b];
@@ -1836,8 +1899,8 @@ module lib {
   val tail :: [a] -> [a];
   val take :: int -> [a] -> [a];
   val takeEnd :: int -> [a] -> [a];
-  val throwIf :: bool -> string -> a -> (a | Never);
-  val throwIfNot :: bool -> string -> a -> (a | Never);
+  val throwIf :: bool -> string -> a -> (a | never);
+  val throwIfNot :: bool -> string -> a -> (a | never);
   val toBaseDigits :: int -> int -> [int];
   val toCamelCase :: string -> string;
   val toDerivation :: path -> Derivation;

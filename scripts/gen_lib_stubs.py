@@ -41,13 +41,27 @@ SKIP_MODULES = {
 # Maximum line width for doc comments before wrapping.
 DOC_WIDTH = 78
 
+# Type predicates re-exported from builtins: same predicate types as
+# builtins.tix, so `lib.isString x` narrows like `builtins.isString x`.
+PREDICATES = {
+    "isAttrs": "a -> a is { ... }",
+    "isBool": "a -> a is bool",
+    "isFloat": "a -> a is float",
+    "isFunction": "a -> a is (b -> c)",
+    "isInt": "a -> a is int",
+    "isList": "a -> a is [b]",
+    "isPath": "a -> a is path",
+    "isString": "a -> a is string",
+}
+PREDICATE_MODULES = [None, "attrsets", "filesystem", "lists", "strings", "trivial"]
+
 # Manual type overrides for functions that noogle doesn't have signatures for.
 # These are mostly builtins that noogle can't extract types from.
 # Key: (module_or_None, func_name), Value: .tix type signature.
 MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     # lists builtins
     ("lists", "map"): "(a -> b) -> [a] -> [b]",
-    ("lists", "filter"): "(a -> bool) -> [a] -> [a]",
+    ("lists", "filter"): "(a -> a is t) -> [a] -> [a & t]",
     ("lists", "head"): "[a] -> a",
     ("lists", "tail"): "[a] -> [a]",
     ("lists", "length"): "[a] -> int",
@@ -75,18 +89,20 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     ("attrsets", "genAttrs"): "[k] -> (k -> a) -> Record(k, a)",
     # The doc signature's `{ [String] :: a }` doesn't translate.
     ("attrsets", "attrsToList"): "{ _: a, ... } -> [{ name: string, value: a }]",
-    ("attrsets", "isAttrs"): "a -> a is { ... }",
     # Keep the input's field names: mapped fields share one value type,
     # filtered fields become optional.
     ("attrsets", "mapAttrs"): "(string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b)",
     ("attrsets", "filterAttrs"): "(string -> a -> bool) -> (r & { _: a, ... }) -> Partial(r)",
     (None, "mapAttrs"): "(string -> a -> b) -> (r & { _: a, ... }) -> Map(r, k -> v -> b)",
     (None, "filterAttrs"): "(string -> a -> bool) -> (r & { _: a, ... }) -> Partial(r)",
+    # The selected field isn't tracked: a union of every field is too wide.
+    ("attrsets", "catAttrs"): "string -> [{ ... }] -> [a]",
+    (None, "catAttrs"): "string -> [{ ... }] -> [a]",
     # strings builtins
     ("strings", "replaceStrings"): "[string] -> [string] -> string -> string",
     # Top-level re-exports of the above
     (None, "map"): "(a -> b) -> [a] -> [b]",
-    (None, "filter"): "(a -> bool) -> [a] -> [a]",
+    (None, "filter"): "(a -> a is t) -> [a] -> [a & t]",
     (None, "head"): "[a] -> a",
     (None, "tail"): "[a] -> [a]",
     (None, "length"): "[a] -> int",
@@ -100,7 +116,6 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     (None, "listToAttrs"): "[{ name: k, value: a }] -> Record(k, a)",
     (None, "genAttrs"): "[k] -> (k -> a) -> Record(k, a)",
     (None, "attrsToList"): "{ _: a, ... } -> [{ name: string, value: a }]",
-    (None, "isAttrs"): "a -> a is { ... }",
     (None, "findFirst"): "(a -> bool) -> b -> [a] -> (a | b)",
     (None, "replaceStrings"): "[string] -> [string] -> string -> string",
     (None, "naturalSort"): "[string] -> [string]",
@@ -189,6 +204,9 @@ MANUAL_OVERRIDES: dict[tuple[str | None, str], str] = {
     (None, "mkAliasOptionModule"): "[string] -> [string] -> { ... }",
     (None, "showOption"): "[string] -> string",
 }
+MANUAL_OVERRIDES.update(
+    {(module, name): sig for module in PREDICATE_MODULES for name, sig in PREDICATES.items()}
+)
 
 # Manual declarations for the lib.types module. Noogle entries for types are
 # opaque values (not functions) and include nested submodules, so they can't
@@ -224,7 +242,7 @@ MANUAL_TYPES_ENTRIES: list[tuple[str, str, str | None]] = [
     ("oneOf", "[OptionType] -> OptionType", "A value that matches one of the given types."),
     ("coercedTo", "OptionType -> (a -> b) -> OptionType -> OptionType", "Accepts fromType (coerced via function) or toType directly."),
     ("functionTo", "OptionType -> OptionType", "A function that returns a value of the given type."),
-    ("submodule", "({ ... } | ({ ... } -> { ... })) -> OptionType", "Defines a set of sub-options handled like a separate module."),
+    ("submodule", "({ ... } | ({ ... } -> { ... }) | path) -> OptionType", "Defines a set of sub-options handled like a separate module."),
     ("submoduleWith", "{ ... } -> OptionType", "Like submodule but with more options (modules, specialArgs, etc.)."),
     ("deferredModule", "OptionType", "A module that is not yet evaluated (deferred for later composition)."),
     ("deferredModuleWith", "{ ... } -> OptionType", "Like deferredModule but accepts statically known modules."),
@@ -308,6 +326,14 @@ PRIMITIVE_MAP = {
     "StorePath": "string",
 }
 
+# noogle's own type names, as .tix types.
+NAMED_TYPE_MAP = {
+    "Never": "never",
+    "GVariantType": "string",
+    "IPv6Address": "{ address: string, prefixLength: int }",
+    "Scope": "{ ... }",
+}
+
 # Types that map to type variables (not expressible in the type system).
 TYVAR_REPLACEMENTS = {
     "ComparableVal": "a",
@@ -321,7 +347,7 @@ TYVAR_REPLACEMENTS = {
 ATTRSET_ALIASES = {"attrs", "Attrs", "AttrSets"}
 
 # Types that stay as alias references.
-KEEP_AS_ALIAS = {"Derivation", "FileSet", "Any"}
+KEEP_AS_ALIAS = {"Derivation", "FileSet", "GVariant", "Any"}
 
 # Tokens that indicate a signature is too complex to auto-translate.
 COMPLEX_MARKERS = [
@@ -580,7 +606,40 @@ def translate_signature(sig: str) -> TranslationResult:
         if word not in VALID_LOWERCASE:
             return TranslationResult(None, True, f"contains unknown type '{word}'")
 
-    return TranslationResult(translated)
+    # After the check above: the mapped types hold lowercase words.
+    for noogle_name, tix_name in NAMED_TYPE_MAP.items():
+        translated = re.sub(rf"\b{noogle_name}\b", tix_name, translated)
+
+    # An undeclared alias would load as a free type variable.
+    for word in re.findall(r"\b([A-Z]\w*)\b", translated):
+        if word not in KEEP_AS_ALIAS:
+            sys.exit(f"unknown type '{word}' in `{sig}`: map it in NAMED_TYPE_MAP")
+
+    return TranslationResult(accept_fileset_paths(translated))
+
+
+def split_arrows(sig: str) -> list[str]:
+    """Split a signature at its top-level `->`s."""
+    parts, depth, start = [], 0, 0
+    for i, ch in enumerate(sig):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif depth == 0 and sig.startswith("->", i):
+            parts.append(sig[start:i].strip())
+            start = i + 2
+    parts.append(sig[start:].strip())
+    return parts
+
+
+def accept_fileset_paths(sig: str) -> str:
+    """Let `FileSet` params take a path: the public lib.fileset functions
+    coerce paths, while `FileSet` itself is the internal record that
+    nixpkgs' own annotations mean."""
+    *params, result = split_arrows(sig)
+    params = [re.sub(r"\bFileSet\b", "(FileSet | path)", p) for p in params]
+    return " -> ".join(params + [result])
 
 
 def check_balanced(s: str) -> bool:
@@ -885,24 +944,50 @@ def generate_tix(
 # Top-level types
 # ---------------------------------------------------------------------------
 
+# Only `name`, `type` and `outPath` are always there: `lib.toDerivation`
+# builds one without `drvPath`, and only mkDerivation adds `pname`/`meta`.
 type Derivation = {
   name: string,
-  pname: string,
-  version: string,
   type: string,
   outPath: string,
-  drvPath: string,
-  system: string,
-  builder: path | string,
-  args: [string],
-  outputs: [string],
-  meta: { ... },
+  pname?: string,
+  version?: string,
+  drvPath?: string,
+  system?: string,
+  builder?: path | string,
+  args?: [string],
+  outputs?: [string],
+  meta?: { ... },
   ...
 };
 
-# Opaque type representing a set of local files.
-# Bare paths are also accepted wherever a FileSet is expected.
-type FileSet = path | { ... };
+# A set of local files (lib/fileset/internal.nix). The base fields are
+# missing from the empty file set. lib.fileset functions also take a path.
+type FileSet = {
+  _type: "fileset",
+  _internalVersion: int,
+  _internalIsEmptyWithoutBase: bool,
+  _internalBase?: path,
+  _internalBaseRoot?: path,
+  _internalBaseComponents?: [string],
+  _internalTree?: any,
+  ...
+};
+
+# A function made overridable by callPackage (lib.makeOverridable).
+type MkShell = {
+  __functor: a -> { ... } -> Derivation,
+  override: { ... } -> MkShell,
+  ...
+};
+
+# A GVariant value (lib/gvariant.nix).
+type GVariant = {
+  _type: "gvariant",
+  type: string,
+  __toString: a -> string,
+  ...
+};
 
 # Opaque type representing a NixOS option type descriptor (e.g. types.str).
 type OptionType = { ... };"""
@@ -948,12 +1033,13 @@ module pkgs {
   val writeShellScript :: string -> string -> Derivation;
   val writeShellScriptBin :: string -> string -> Derivation;
   val writeShellApplication :: { name: string, text: string, ... } -> Derivation;
-  val symlinkJoin :: { name: string, paths: [Derivation | string], ... } -> Derivation;
-  val mkShell :: { ... } -> Derivation;
-  val mkShellNoCC :: { ... } -> Derivation;
+  # name defaults to "${pname}-${version}"
+  val symlinkJoin :: ({ name: string, paths: [Derivation | string], ... } | { pname: string, version: string, paths: [Derivation | string], ... }) -> Derivation;
+  val mkShell :: MkShell;
+  val mkShellNoCC :: MkShell;
 
-  # callPackage accepts a function or a path, and can return any type
-  val callPackage :: (({ ... } -> a) | path) -> { ... } -> a;
+  # callPackage accepts a function or a path (or a string naming one), and can return any type
+  val callPackage :: (({ ... } -> a) | path | string) -> { ... } -> a;
 }"""
     )
 

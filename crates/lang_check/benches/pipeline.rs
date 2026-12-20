@@ -3,14 +3,15 @@
 //! simplification, and inference on synthetic programs that stress one
 //! mechanism each. Run with `cargo bench -p lang_check`.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use lang_check::aliases::TypeAliasRegistry;
 use lang_check::{check_source_with_aliases, CheckBuilder, InferenceMode};
 use lang_ty::simplify::simplify;
-use lang_ty::{AttrSetTy, OutputTy, PrimitiveTy, TyRef, TypeArena};
+use lang_ty::{AttrSetTy, PrimitiveTy, SArena, SNode, SRef};
 
+// `Scenario::growth` is for the scaling guard only.
+#[allow(dead_code)]
 #[path = "../src/stress_programs.rs"]
 mod stress_programs;
 
@@ -249,7 +250,7 @@ fn with_scope_refs(bencher: divan::Bencher) {
 /// variables recur across arms.
 #[divan::bench]
 fn simplify_wide_union(bencher: divan::Bencher) {
-    let mut arena = TypeArena::new();
+    let mut arena = SArena::new();
     let ty = wide_lambda_union(&mut arena);
 
     bencher.bench_local(|| {
@@ -259,7 +260,7 @@ fn simplify_wide_union(bencher: divan::Bencher) {
 }
 
 /// `(α ∧ prim) -> { field: α | β } | ...` repeated with a rotating primitive.
-fn wide_lambda_union(arena: &mut TypeArena) -> TyRef {
+fn wide_lambda_union(arena: &mut SArena) -> SRef {
     const PRIMS: [PrimitiveTy; 4] = [
         PrimitiveTy::Int,
         PrimitiveTy::String,
@@ -269,18 +270,18 @@ fn wide_lambda_union(arena: &mut TypeArena) -> TyRef {
 
     let arms = (0..UNION_ARMS)
         .map(|i| {
-            let var_a = arena.intern(OutputTy::TyVar(i as u32));
-            let var_b = arena.intern(OutputTy::TyVar((i + 1) as u32));
-            let prim = arena.intern(OutputTy::Primitive(PRIMS[i % PRIMS.len()]));
-            let param = arena.intern(OutputTy::Intersection(vec![var_a, prim]));
-            let field = arena.intern(OutputTy::Union(vec![var_a, var_b]));
-            let fields = BTreeMap::from([("field".into(), field)]);
-            let body = arena.intern(OutputTy::AttrSet(AttrSetTy::from_fields(fields)));
-            arena.intern(OutputTy::Lambda { param, body })
+            let var_a = arena.intern(SNode::TyVar(i as u32));
+            let var_b = arena.intern(SNode::TyVar((i + 1) as u32));
+            let prim = arena.intern(SNode::Primitive(PRIMS[i % PRIMS.len()]));
+            let param = arena.intern(SNode::Intersection(vec![var_a, prim]));
+            let field = arena.intern(SNode::Union(vec![var_a, var_b]));
+            let fields = lang_ty::FieldMap::from([("field".into(), field)]);
+            let body = arena.intern(SNode::AttrSet(AttrSetTy::from_fields(fields)));
+            arena.intern(SNode::Lambda { param, body })
         })
         .collect();
 
-    arena.intern(OutputTy::Union(arms))
+    arena.intern(SNode::Union(arms))
 }
 
 // ------------------------------------------------------------------------------

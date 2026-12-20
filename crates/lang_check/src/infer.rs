@@ -26,20 +26,20 @@ macro_rules! log_if_slow {
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    CheckCtx, InferOutcome, InferenceError, InferenceMode, InferenceResult, LocatedError, Polarity,
-    PolyTy, TyId,
+    CheckCtx, InferOutcome, InferenceError, InferenceMode, InferenceResult, Located, LocatedError,
+    Polarity, PolyTy, TyId, Warning,
 };
 use crate::collect::{canonicalize_standalone_shared, Collector};
 use crate::diagnostic;
 use crate::diagnostic::TixDiagnostic;
 use crate::infer_expr::{
-    BinConstraint, PendingHasField, PendingMerge, PendingOverload, PendingWithFallback,
+    BinConstraint, DeferredOp, PendingHasField, PendingMerge, PendingOverload, PendingWithFallback,
 };
-use crate::storage::TypeEntry;
+use crate::storage::{InstanceVars, TypeEntry};
 use lang_ast::nameres::{DependentGroup, GroupedDefs};
 use lang_ast::Expr;
 use lang_ty::simplify::simplify;
-use lang_ty::{OutputTy, PrimitiveTy, Ty, TyRef, TypeArena};
+use lang_ty::{Frozen, PrimitiveTy, SArena, SNode, SRef, Ty};
 
 /// What an extrusion does with the variables it copies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +62,8 @@ struct Extrusion {
     /// Original → copy, for variables and concrete types (identity when
     /// unchanged).
     cache: FxHashMap<TyId, TyId>,
+    /// Frozen import instances: original → copy.
+    insts: FxHashMap<u32, u32>,
 }
 
 /// Whether an overload copy that still shares a variable operand with the
@@ -71,6 +73,36 @@ enum SharedOperand {
     Keep,
     /// Resolving it against a default alone would pin the shared variable.
     Skip,
+}
+
+/// The primitive an operator reads `ty` as: a record with `outPath` or
+/// `__toString` is a string to `+`.
+fn operator_prim(op: lang_ast::OverloadBinOp, ty: &Ty<TyId>) -> Option<PrimitiveTy> {
+    match ty {
+        Ty::Primitive(prim) => Some(*prim),
+        Ty::AttrSet(attr) if op == lang_ast::OverloadBinOp::Add && attr.is_coercible() => {
+            Some(PrimitiveTy::String)
+        }
+        _ => None,
+    }
+}
+
+/// What a value compared with `member` must be: a number, string or path.
+fn compare_kind(member: &Ty<TyId>) -> Option<PrimitiveTy> {
+    match member {
+        Ty::Primitive(prim) if prim.is_number() => Some(PrimitiveTy::Number),
+        Ty::Primitive(prim @ (PrimitiveTy::String | PrimitiveTy::Path)) => Some(*prim),
+        _ => None,
+    }
+}
+
+/// Whether `<` orders the two: numbers, or two strings or two paths.
+fn comparable(l: PrimitiveTy, r: PrimitiveTy) -> bool {
+    match (l, r) {
+        _ if l.is_number() && r.is_number() => true,
+        (PrimitiveTy::String, PrimitiveTy::String) | (PrimitiveTy::Path, PrimitiveTy::Path) => true,
+        _ => false,
+    }
 }
 
 /// Read current process RSS from /proc/self/statm (Linux). Returns MB, or 0
@@ -94,29 +126,26 @@ enum OverloadProgress {
     NoProgress,
 }
 
-/// Walk an OutputTy function type to extract the AttrSet field types from
-/// the parameter position. Returns a map of field name → TyRef within
+/// Walk a function type to extract the AttrSet field types from
+/// the parameter position. Returns a map of field name → SRef within
 /// the same arena, or None if the type isn't a function with an AttrSet param.
-fn extract_lambda_param_fields(
-    arena: &TypeArena,
-    func_ty: TyRef,
-) -> Option<std::collections::BTreeMap<smol_str::SmolStr, TyRef>> {
+fn extract_lambda_param_fields(arena: &SArena, func_ty: SRef) -> Option<lang_ty::FieldMap<SRef>> {
     let mut ty = &arena[func_ty];
     // Unwrap Named wrappers
-    while let OutputTy::Named(_, inner) = ty {
+    while let SNode::Named(_, inner) = ty {
         ty = &arena[*inner];
     }
     let param_ref = match ty {
-        OutputTy::Lambda { param, .. } => *param,
+        SNode::Lambda { param, .. } => *param,
         _ => return None,
     };
     // Unwrap Named on param
     let mut param_ty = &arena[param_ref];
-    while let OutputTy::Named(_, inner) = param_ty {
+    while let SNode::Named(_, inner) = param_ty {
         param_ty = &arena[*inner];
     }
     match param_ty {
-        OutputTy::AttrSet(attr) => Some(attr.fields.clone()),
+        SNode::AttrSet(attr) => Some(attr.fields.clone()),
         _ => None,
     }
 }
@@ -196,6 +225,8 @@ impl CheckCtx<'_> {
             errors.push(err);
         }
 
+        self.record_param_levels(&groups);
+
         let n_groups = groups.len();
         for (i, group) in groups.into_iter().enumerate() {
             if stop_after_group.is_some_and(|stop| i > stop) {
@@ -263,7 +294,7 @@ impl CheckCtx<'_> {
 
         if stop_after_group.is_some() {
             // Force bailed_out so finalize_inference skips expr
-            // canonicalization and file_sig_ty computation.
+            // canonicalization and the signature.
             self.budget.force_bail();
         }
 
@@ -322,7 +353,20 @@ impl CheckCtx<'_> {
             self.types.constrain_cache.len(),
             self.types.storage.len(),
         ));
+        self.keep_unresolved_merges();
         Ok(())
+    }
+
+    /// Keep the merges still unresolved as `Merge(a, b)` results, resolved
+    /// at each use of their scheme (a local binding's, or the file's).
+    fn keep_unresolved_merges(&mut self) {
+        for constraint in &self.deferred.active {
+            if let super::PendingConstraint::Merge(mg) = constraint {
+                self.types
+                    .storage
+                    .set_merge_result(mg.ret, (mg.lhs, mg.rhs));
+            }
+        }
     }
 
     /// Check each pending pattern default against how the body uses its
@@ -428,6 +472,10 @@ impl CheckCtx<'_> {
                 if shared && on_shared == SharedOperand::Skip {
                     continue;
                 }
+                if let DeferredOp::Arith(op) = ov.op {
+                    let op_result = (op, constraint.lhs, constraint.rhs);
+                    self.types.storage.set_op_result(constraint.ret, op_result);
+                }
                 copies.push(PendingOverload {
                     op: ov.op,
                     constraint,
@@ -492,7 +540,7 @@ impl CheckCtx<'_> {
             &Arc<rustc_hash::FxHashMap<smol_str::SmolStr, comment_parser::ParsedTy>>,
         >,
     ) -> Result<(), LocatedError> {
-        self.apply_type_annotation(name, name_ty)?;
+        self.apply_param_annotation(name, name_ty)?;
 
         let Some(ctx_args) = effective_context else {
             return Ok(());
@@ -507,22 +555,27 @@ impl CheckCtx<'_> {
         // and the (large) type is never copied whole. Uses go through the
         // scheme rather than the name slot, so the slot (and the module's
         // signature) shows just the context type.
-        let frozen = self.frozen_context_ty(&ctx_ty);
+        // The slot gets an instance of its own: linking the scheme's would
+        // lower it to the slot's level, sharing it between uses.
+        let level = self.types.storage.current_level;
+        let scheme = self.frozen_context_ty(&ctx_ty, level + 1);
         self.poly_type_env.insert(
             name,
             PolyTy {
-                ty: frozen,
-                level: self.types.storage.current_level + 1,
+                ty: scheme,
+                level: level + 1,
                 end: self.types.storage.len(),
             },
         );
-        self.constrain_equal(frozen, name_ty)?;
+        let slot = self.frozen_context_ty(&ctx_ty, level);
+        self.constrain_equal(slot, name_ty)?;
         Ok(())
     }
 
-    /// A context arg's type as a frozen import. The canonical form is built
-    /// once per alias registry and shared by every file.
-    fn frozen_context_ty(&mut self, ty: &comment_parser::ParsedTy) -> TyId {
+    /// A context arg's type as a frozen import whose variables live at
+    /// `level`. The canonical form is built once per alias registry and
+    /// shared by every file.
+    fn frozen_context_ty(&mut self, ty: &comment_parser::ParsedTy, level: u32) -> TyId {
         let registry = Arc::clone(&self.type_aliases);
         let owned = registry.frozen_context(ty, || {
             let interned = self.intern_fresh_ty(ty.clone());
@@ -535,9 +588,116 @@ impl CheckCtx<'_> {
             // originals, the frozen type stays resident.
             let root = arena.normalize_vars(root);
             let (arena, root) = arena.compact(root);
-            lang_ty::OwnedTy::new(Arc::new(arena), root)
+            lang_ty::Owned::new(Arc::new(arena), root).into()
         });
-        self.intern_frozen_owned_ty(&owned)
+        self.new_frozen(&owned, level)
+    }
+
+    /// Canonicalize generalized `name`'s type `ty` to a scheme whose
+    /// variables below `floor` stay shared.
+    fn build_local_scheme(
+        &mut self,
+        name: lang_ast::NameId,
+        ty: TyId,
+        floor: u32,
+    ) -> Option<crate::LocalScheme> {
+        // Comparisons have no result in the type to carry them: the scheme
+        // keeps them as constraints on its operands.
+        let compares: Vec<(TyId, TyId, lang_ast::ExprId)> = self
+            .deferred
+            .carried
+            .get(&name)
+            .into_iter()
+            .flatten()
+            .filter(|ov| ov.op == DeferredOp::Compare)
+            .map(|ov| (ov.constraint.lhs, ov.constraint.rhs, ov.constraint.at_expr))
+            .collect();
+        let operands: Vec<TyId> = compares.iter().flat_map(|&(l, r, _)| [l, r]).collect();
+
+        let canon = crate::collect::canonicalize_local_scheme(
+            &self.types.storage,
+            ty,
+            floor,
+            &self.defaults.failed,
+            &operands,
+            &mut self.scheme_equiv,
+        );
+        let compares = compares
+            .iter()
+            .zip(canon.operands.chunks(2))
+            .map(|(&(_, _, at), refs)| (refs[0], refs[1], at))
+            .collect();
+        let open = |node: &lang_ty::SNode| {
+            lang_ty::TyNode::var(node).is_some() || matches!(node, lang_ty::SNode::Import(..))
+        };
+        if !canon.arena.any_node_matches(canon.root, &open) {
+            self.local_schemes.insert(name, None);
+            return None;
+        }
+        let scheme = lang_ty::Scheme::local(lang_ty::Owned::new(Arc::new(canon.arena), canon.root));
+        let scheme = lang_ty::SchemeRef::new(scheme, canon.root);
+        let outer = canon.outer.into();
+        let scheme = crate::LocalScheme {
+            ty: scheme,
+            outer,
+            compares,
+        };
+        self.local_schemes.insert(name, Some(scheme.clone()));
+        Some(scheme)
+    }
+
+    /// `name`'s local scheme, built on its first use: by then the enclosing
+    /// lambdas' params have their final levels, and what escaped into them
+    /// is no longer quantified (`lower_escapes_into`).
+    fn local_scheme(&mut self, name: lang_ast::NameId, poly: PolyTy) -> Option<crate::LocalScheme> {
+        if let Some(scheme) = self.local_schemes.get(&name) {
+            return scheme.clone();
+        }
+        // Already lazy: a context arg.
+        if matches!(
+            self.types.storage.get(poly.ty),
+            TypeEntry::Concrete(Ty::Frozen(_))
+        ) {
+            return None;
+        }
+        self.build_local_scheme(name, poly.ty, poly.level)
+    }
+
+    /// A lazy instance of node `ty` of a local scheme at the current level.
+    fn instantiate_local(&mut self, scheme: &crate::LocalScheme, ty: &lang_ty::SchemeRef) -> TyId {
+        let level = self.types.storage.current_level;
+        let id = self.new_frozen(ty, level);
+        let TypeEntry::Concrete(Ty::Frozen(frozen)) = self.types.storage.get(id) else {
+            unreachable!("new_frozen allocates a Frozen");
+        };
+        let inst = frozen.inst;
+
+        // A scheme that is an import instantiates the imported type: its
+        // vars are numbered apart from the outer vars and constraints here.
+        if matches!(scheme.ty.get(), SNode::Import(..)) {
+            return id;
+        }
+        let iv = self
+            .types
+            .storage
+            .instance_mut(inst)
+            .vars
+            .get_or_insert_default();
+        for &(n, var) in scheme.outer.iter() {
+            iv.vars.insert(n, var);
+        }
+        for &(lhs, rhs, at) in scheme.compares.iter() {
+            let lhs = self.materialize(&Frozen {
+                ty: scheme.ty.at(lhs),
+                inst,
+            });
+            let rhs = self.materialize(&Frozen {
+                ty: scheme.ty.at(rhs),
+                inst,
+            });
+            self.defer_compare_at(lhs, rhs, at);
+        }
+        id
     }
 
     /// A fresh instance of `scheme`.
@@ -566,16 +726,13 @@ impl CheckCtx<'_> {
             }
         };
 
-        // Named types flow through constrain_equal automatically.
-        if let Err(err) = self.constrain_equal(ty, name_slot) {
-            return (ty, Some(err));
+        if let Some(known_ty) = self.usable_annotation(name) {
+            return self.bind_annotated(name, known_ty, ty, name_slot);
         }
 
-        match self.apply_type_annotation(name, ty) {
-            Ok(Some(declared_pred)) => (declared_pred, None),
-            Ok(None) => (ty, None),
-            Err(err) => (ty, Some(err)),
-        }
+        // Named types flow through constrain_equal automatically.
+        let err = self.constrain_equal(ty, name_slot).err();
+        (ty, err)
     }
 
     /// Infer an SCC group, returning any errors that occurred. Cleanup (level
@@ -615,12 +772,18 @@ impl CheckCtx<'_> {
             self.lift_expr_slots(def.expr());
         }
 
+        self.budget.begin_group(self.types.work());
         let (inferred, errors) = self.infer_scc_group_inner(&group);
+        if self.budget.end_group() {
+            self.abandon_group(&group, outer_level);
+            return errors;
+        }
 
         // --- Cleanup always runs, even on error ---
 
         // Move unresolved overloads to the per-name carried map — they'll be
         // re-instantiated per call-site during extrusion of that name.
+        self.keep_unresolved_merges();
         let remaining = std::mem::take(&mut self.deferred.active);
         let group_names: Vec<lang_ast::NameId> = group.iter().map(|d| d.name()).collect();
         for constraint in remaining {
@@ -667,26 +830,20 @@ impl CheckCtx<'_> {
         let group_end = self.types.storage.len();
 
         // Record the inferred type in poly_type_env for successfully-inferred
-        // names, resolving Variables to their concrete type where possible.
-        //
-        // Only resolve to a concrete type when the variable has a SINGLE
-        // concrete lower bound. A variable with multiple concrete lower bounds
-        // represents a union type (e.g. `null | int`), and resolving to just
-        // one member would lose the union semantics. This matters for type
-        // narrowing: `if x == null then ... else x + 1` needs the variable
-        // to contain both null and int so that narrowing can exclude null.
+        // names. Keep the variable: no single lower bound stands for it, as
+        // several are a union and a subtype variable is recorded only on its
+        // own upper bounds.
         let inferred_names: FxHashSet<_> = inferred.iter().map(|&(n, _)| n).collect();
         for (name_id, ty) in inferred {
             if self.poly_type_env.contains_idx(name_id) {
                 continue;
             }
-            let poly_ty = self.types.resolve_to_single_concrete_id(ty).unwrap_or(ty);
 
             // If the name slot has a Named lower bound (from type annotation),
             // wrap poly_ty in Named so that extrusion at usage sites preserves
             // the alias name (e.g. `Pkgs` instead of the structural attrset).
             let name_slot = self.ty_for_name_direct(name_id);
-            let poly_ty = self.wrap_named_if_annotated(name_slot, poly_ty);
+            let poly_ty = self.wrap_named_if_annotated(name_slot, ty);
 
             self.poly_type_env.insert(
                 name_id,
@@ -738,6 +895,42 @@ impl CheckCtx<'_> {
         );
 
         errors
+    }
+
+    /// Give up on a group whose work passed the budget: its names become
+    /// `any`, a fresh quantified variable, for every later reference. The
+    /// bounds recorded so far each hold, so nothing they imply is wrong;
+    /// they are only incomplete. Pending constraints are dropped, and the
+    /// group's errors so far kept.
+    fn abandon_group(&mut self, group: &DependentGroup, outer_level: u32) {
+        self.deferred.active.clear();
+
+        let group_level = self.types.storage.current_level;
+        let names: Vec<_> = group.iter().map(|d| d.name()).collect();
+        let anys: Vec<_> = names.iter().map(|_| self.new_var()).collect();
+        let end = self.types.storage.len();
+        for (&name, &ty) in names.iter().zip(&anys) {
+            let poly = PolyTy {
+                ty,
+                level: group_level,
+                end,
+            };
+            self.poly_type_env.insert(name, poly);
+            self.display.early_canonical.remove(name);
+            self.display.abandoned.insert(name);
+        }
+        self.types.storage.set_level(outer_level);
+
+        let texts: Vec<_> = names
+            .iter()
+            .map(|&n| self.syntax.module[n].text.clone())
+            .collect();
+        log::info!("inference budget exceeded for {}", texts.join(", "));
+        let at_expr = group.iter().next().map(|d| d.expr());
+        self.diags.warnings.push(Located {
+            payload: Warning::BudgetExceeded { names: texts },
+            at_expr: at_expr.unwrap_or(self.syntax.module.entry_expr),
+        });
     }
 
     /// Snapshot each successfully-inferred name's canonical type NOW, before
@@ -826,7 +1019,7 @@ impl CheckCtx<'_> {
         let infer_start = std::time::Instant::now();
 
         for def in group {
-            if self.budget.should_bail() {
+            if self.budget.halted() {
                 break;
             }
 
@@ -834,12 +1027,7 @@ impl CheckCtx<'_> {
             // SCC grouping in lang_ast), install the narrowing overrides so
             // that references to narrowed names (e.g. `pasta` after
             // `pasta != null`) get the narrowed type instead of the original.
-            let narrow_scope = def.narrow_scope();
-            let saved = if !narrow_scope.is_empty() {
-                self.install_narrow_overrides(narrow_scope)
-            } else {
-                Vec::new()
-            };
+            let saved = self.install_narrow_overrides(def.narrow_scope());
 
             let def_start = std::time::Instant::now();
             let value = self.infer_expr(def.expr());
@@ -895,22 +1083,40 @@ impl CheckCtx<'_> {
     /// variables. `None` if the name is not generalized yet.
     pub(crate) fn instantiate_name(&mut self, name: lang_ast::NameId) -> Option<TyId> {
         let poly = *self.poly_type_env.get(name)?;
+        if let Some(scheme) = self.local_scheme(name, poly) {
+            return Some(self.instantiate_local(&scheme, &scheme.ty));
+        }
         Some(self.extrude_above(poly.ty, poly.level, poly.end, Some(name)))
     }
 
     /// A copy of the field at `keys` in `name`'s scheme, and how many keys it
     /// went through. It equals that field of a full instance, without copying
-    /// the rest of the record. `None` if no key resolves statically.
+    /// the rest of the record or the carried overloads it doesn't reach.
+    /// `None` if no key resolves statically.
     pub(crate) fn instantiate_field(
         &mut self,
         name: lang_ast::NameId,
         keys: &[smol_str::SmolStr],
     ) -> Option<(TyId, usize)> {
-        // Only a full instance re-creates the name's deferred overloads.
-        if self.deferred.carried.contains_key(&name) {
-            return None;
-        }
         let poly = *self.poly_type_env.get(name)?;
+
+        if let Some(scheme) = self.local_scheme(name, poly) {
+            let mut node = scheme.ty.clone();
+            let mut depth = 0;
+            for key in keys {
+                let field = match node.get() {
+                    SNode::AttrSet(set) if !set.is_optional(key) => set.fields.get(key).copied(),
+                    _ => None,
+                };
+                let Some(field) = field else { break };
+                node = node.at(field);
+                depth += 1;
+            }
+            if depth == 0 {
+                return None;
+            }
+            return Some((self.instantiate_local(&scheme, &node), depth));
+        }
 
         let mut field = poly.ty;
         let mut depth = 0;
@@ -925,7 +1131,7 @@ impl CheckCtx<'_> {
             return None;
         }
 
-        let copy = self.extrude_above(field, poly.level, poly.end, None);
+        let copy = self.extrude_above(field, poly.level, poly.end, Some(name));
         Some((copy, depth))
     }
 
@@ -980,6 +1186,7 @@ impl CheckCtx<'_> {
             end,
             mode,
             cache,
+            insts: FxHashMap::default(),
         }
     }
 
@@ -992,10 +1199,11 @@ impl CheckCtx<'_> {
             return cached;
         }
 
-        // Bail out early if memory pressure was detected. Return the original
-        // type as-is — extrusion results will be incomplete but we avoid
-        // spending unbounded time in the bounds-copying loop.
-        if self.budget.bailed_out() {
+        // Bail out early if memory pressure was detected or the group is
+        // abandoned. Return the original type as-is — extrusion results will
+        // be incomplete but we avoid spending unbounded time in the
+        // bounds-copying loop.
+        if self.budget.stopped() {
             return ty_id;
         }
 
@@ -1010,13 +1218,19 @@ impl CheckCtx<'_> {
         // Fast path: non-polymorphic variables (at or below current level) and
         // primitive/TyVar concrete types are returned as-is without cloning.
         match self.types.storage.get(ty_id) {
+            TypeEntry::Concrete(Ty::Frozen(frozen)) => {
+                let frozen = frozen.clone();
+                let copy = self.extrude_frozen(ty_id, frozen, ex);
+                ex.cache.insert(ty_id, copy);
+                return copy;
+            }
             TypeEntry::Variable(v) if v.level < ex.floor => {
                 return ty_id;
             }
             TypeEntry::Concrete(
-                Ty::Primitive(_) | Ty::StrLit(_) | Ty::TyVar(_) | Ty::Frozen(_),
+                Ty::Primitive(_) | Ty::Top | Ty::Bottom | Ty::StrLit(_) | Ty::TyVar(_),
             ) => {
-                // Leaf concrete types (and frozen imports) are trivially variable-free.
+                // Leaf concrete types are trivially variable-free.
                 self.types.variable_free.insert(ty_id);
                 return ty_id;
             }
@@ -1143,6 +1357,53 @@ impl CheckCtx<'_> {
         fresh
     }
 
+    /// `frozen` in its instance's copy.
+    fn extrude_frozen(&mut self, ty_id: TyId, frozen: Frozen, ex: &mut Extrusion) -> TyId {
+        let inst = self.extrude_instance(frozen.inst, ex);
+        if inst == frozen.inst {
+            return ty_id;
+        }
+        self.alloc_concrete(Ty::Frozen(Frozen { inst, ..frozen }))
+    }
+
+    /// `inst`'s copy. Instances below the floor are not quantified: shared,
+    /// like variables.
+    fn extrude_instance(&mut self, inst: u32, ex: &mut Extrusion) -> u32 {
+        if self.types.storage.instance(inst).level < ex.floor {
+            return inst;
+        }
+        match ex.insts.get(&inst) {
+            Some(&copy) => copy,
+            None => self.copy_instance(inst, ex),
+        }
+    }
+
+    /// A new instance at the current level, with copies of the variables
+    /// and imports `inst` has materialized.
+    fn copy_instance(&mut self, inst: u32, ex: &mut Extrusion) -> u32 {
+        let storage = &mut self.types.storage;
+        let root = storage.instance(inst).root;
+        let copy = storage.new_instance(storage.current_level, root);
+        ex.insts.insert(inst, copy);
+
+        let Some(iv) = &storage.instance(inst).vars else {
+            return copy;
+        };
+        let vars: Vec<(u32, TyId)> = iv.vars.iter().map(|(&n, &var)| (n, var)).collect();
+        let nested: Vec<_> = iv.nested.iter().map(|(&key, &n)| (key, n)).collect();
+        let mut copied = InstanceVars::default();
+        for (n, var) in vars {
+            let var = self.extrude_inner(var, ex);
+            copied.vars.insert(n, var);
+        }
+        for (key, nested) in nested {
+            let inst = self.extrude_instance(nested, ex);
+            copied.nested.insert(key, inst);
+        }
+        self.types.storage.instance_mut(copy).vars = Some(Box::new(copied));
+        copy
+    }
+
     /// Mark a concrete type as unchanged during extrusion: cache it as
     /// identity-mapped and mark variable-free. Returns the original TyId
     /// for use in early-return.
@@ -1215,7 +1476,7 @@ impl CheckCtx<'_> {
         // Fixed-point loop: keep trying until no more progress.
         let mut iterations = 0;
         loop {
-            if self.budget.should_bail() {
+            if self.budget.halted() {
                 break;
             }
 
@@ -1285,6 +1546,8 @@ impl CheckCtx<'_> {
                 }
             }
 
+            // Resolving can defer more (list elements compared).
+            remaining.append(&mut self.deferred.active);
             self.deferred.active = remaining;
 
             if !made_progress {
@@ -1300,33 +1563,39 @@ impl CheckCtx<'_> {
         ov: &PendingOverload,
     ) -> Result<OverloadProgress, InferenceError> {
         let c = &ov.constraint;
-        let spec = crate::operators::overload_spec(ov.op);
-        // resolve_operand_concrete looks through Inter wrappers (so narrowed
-        // types like Inter(α, Int) are visible as Int), transparent Named
-        // layers, and Frozen imports.
-        let lhs_concrete = self.resolve_operand_concrete(c.lhs);
-        let rhs_concrete = self.resolve_operand_concrete(c.rhs);
+        let DeferredOp::Arith(op) = ov.op else {
+            return self.try_resolve_compare(c);
+        };
+        let spec = crate::operators::overload_spec(op);
+        let lhs = self.operand_members(c.lhs, Self::resolve_operand_concrete);
+        let rhs = self.operand_members(c.rhs, Self::resolve_operand_concrete);
 
-        // ---- Phase 1: Full Resolution — both operands concrete ----
-
-        if let (Some(lhs_ty), Some(rhs_ty)) = (&lhs_concrete, &rhs_concrete) {
-            let (Ty::Primitive(l), Ty::Primitive(r)) = (lhs_ty, rhs_ty) else {
-                return Err(InferenceError::InvalidBinOp(Box::new((
-                    ov.op,
-                    lhs_ty.clone(),
-                    rhs_ty.clone(),
-                ))));
-            };
-            let ret_prim = (spec.full_resolve)(l, r).ok_or_else(|| {
-                InferenceError::InvalidBinOp(Box::new((ov.op, lhs_ty.clone(), rhs_ty.clone())))
-            })?;
-
-            let ret_id = self.alloc_prim(ret_prim);
-            self.constrain(ret_id, c.ret)?;
-            self.constrain(c.ret, ret_id)?;
+        // ---- Phase 1: Full Resolution — both operands known ----
+        //
+        // Every pair of members has a result: an `if` of an `int` and a
+        // `float` gives both.
+        if !lhs.is_empty() && !rhs.is_empty() {
+            // Resolved either way: a failure is reported here, not again
+            // wherever a scheme would carry the operator.
+            self.types.storage.op_results.remove(&c.ret);
+            let mut results = Vec::new();
+            for l in &lhs {
+                for r in &rhs {
+                    let invalid =
+                        || InferenceError::InvalidBinOp(Box::new((op, l.clone(), r.clone())));
+                    let (Some(lp), Some(rp)) = (operator_prim(op, l), operator_prim(op, r)) else {
+                        return Err(invalid());
+                    };
+                    let result = (spec.full_resolve)(&lp, &rp).ok_or_else(invalid)?;
+                    if !results.contains(&result) {
+                        results.push(result);
+                    }
+                }
+            }
+            let results: Vec<TyId> = results.into_iter().map(|p| self.alloc_prim(p)).collect();
+            self.constrain_results(&results, c.ret)?;
             return Ok(OverloadProgress::FullyResolved);
         }
-
         // ---- Phase 2: Partial Resolution — at least one operand unknown ----
         //
         // Track the constrain_cache size so we can detect whether partial
@@ -1340,20 +1609,21 @@ impl CheckCtx<'_> {
         // When one operand is a known numeric type, bound the unknown side and
         // result by Number. This gives e.g. `add 1` → `number -> number`
         // instead of `a -> b`.
-        let lhs_numeric = lhs_concrete
-            .as_ref()
-            .is_some_and(|t| matches!(t, Ty::Primitive(p) if p.is_number()));
-        let rhs_numeric = rhs_concrete
-            .as_ref()
-            .is_some_and(|t| matches!(t, Ty::Primitive(p) if p.is_number()));
+        let numeric = |members: &[Ty<TyId>]| {
+            !members.is_empty()
+                && members
+                    .iter()
+                    .all(|t| matches!(t, Ty::Primitive(p) if p.is_number()))
+        };
+        let (lhs_numeric, rhs_numeric) = (numeric(&lhs), numeric(&rhs));
 
         if lhs_numeric || rhs_numeric {
             let number = self.alloc_prim(PrimitiveTy::Number);
             // Only constrain the unknown side — the known side is already concrete.
-            if lhs_numeric && rhs_concrete.is_none() {
+            if lhs_numeric {
                 self.constrain(c.rhs, number)?;
             }
-            if rhs_numeric && lhs_concrete.is_none() {
+            if rhs_numeric {
                 self.constrain(c.lhs, number)?;
             }
             // Result bounded above by Number. We only add upper bound (not lower)
@@ -1365,8 +1635,12 @@ impl CheckCtx<'_> {
         //
         // Use the spec's early_ret_from_lhs to check if the lhs type alone
         // determines the return type (e.g. string + _ → string, path + _ → path).
-        if let Some(Ty::Primitive(lhs_prim)) = &lhs_concrete {
-            if let Some(ret_prim) = (spec.early_ret_from_lhs)(lhs_prim) {
+        let early: Vec<Option<PrimitiveTy>> = lhs
+            .iter()
+            .map(|l| operator_prim(op, l).and_then(|p| (spec.early_ret_from_lhs)(&p)))
+            .collect();
+        if let Some(&Some(ret_prim)) = early.first() {
+            if early.iter().all(|&ret| ret == Some(ret_prim)) {
                 let ret_id = self.alloc_prim(ret_prim);
                 self.constrain(ret_id, c.ret)?;
                 self.constrain(c.ret, ret_id)?;
@@ -1381,6 +1655,59 @@ impl CheckCtx<'_> {
             Ok(OverloadProgress::PartialProgress)
         } else {
             Ok(OverloadProgress::NoProgress)
+        }
+    }
+
+    /// Check `lhs < rhs`: every pair of members of one kind (lists
+    /// elementwise). With one side known, the other is of its kind.
+    fn try_resolve_compare(
+        &mut self,
+        c: &BinConstraint,
+    ) -> Result<OverloadProgress, InferenceError> {
+        let lhs = self.operand_members(c.lhs, Self::resolve_operand_concrete);
+        let rhs = self.operand_members(c.rhs, Self::resolve_operand_concrete);
+        if !lhs.is_empty() && !rhs.is_empty() {
+            for l in &lhs {
+                for r in &rhs {
+                    self.compare_pair(l, r, c.at_expr)?;
+                }
+            }
+            return Ok(OverloadProgress::FullyResolved);
+        }
+
+        let cache_size_before = self.types.constrain_cache.len();
+        for (known, other) in [(&lhs, c.rhs), (&rhs, c.lhs)] {
+            let mut kinds: Vec<PrimitiveTy> = known.iter().filter_map(compare_kind).collect();
+            kinds.dedup();
+            if let [kind] = kinds[..] {
+                let kind = self.alloc_prim(kind);
+                self.constrain(other, kind)?;
+            }
+        }
+        match self.types.constrain_cache.len() > cache_size_before {
+            true => Ok(OverloadProgress::PartialProgress),
+            false => Ok(OverloadProgress::NoProgress),
+        }
+    }
+
+    /// Check one pair of compared members. Lists compare elementwise.
+    fn compare_pair(
+        &mut self,
+        l: &Ty<TyId>,
+        r: &Ty<TyId>,
+        at_expr: lang_ast::ExprId,
+    ) -> Result<(), InferenceError> {
+        if let (Ty::List(l_elem), Ty::List(r_elem)) = (l, r) {
+            let (l_elem, r_elem) = (*l_elem, *r_elem);
+            self.defer_compare_at(l_elem, r_elem, at_expr);
+            return Ok(());
+        }
+        match (l, r) {
+            (Ty::Primitive(lp), Ty::Primitive(rp)) if comparable(*lp, *rp) => Ok(()),
+            _ => Err(InferenceError::TypeMismatch(Box::new((
+                l.clone(),
+                r.clone(),
+            )))),
         }
     }
 
@@ -1400,6 +1727,10 @@ impl CheckCtx<'_> {
         match concrete {
             Ty::AttrSet(attr) => {
                 if let Some(&actual_field_ty) = attr.fields.get(&hf.field) {
+                    // `x ? f` narrows to `{ f: ⊤, ... }`: present, of any type.
+                    if self.types.is_top(actual_field_ty) {
+                        return Ok(true);
+                    }
                     // Field found — link the types. This is likely redundant with
                     // the existing constrain() from Select, but harmless (the
                     // constrain_cache deduplicates).
@@ -1411,7 +1742,15 @@ impl CheckCtx<'_> {
                     // TODO: could constrain dyn_ty <: field_ty here.
                     Ok(false)
                 } else if !attr.open {
-                    // Closed attrset without the field.
+                    // Closed attrset without the field, unless reported as
+                    // the set flowed into the select.
+                    if self
+                        .diags
+                        .missing_fields
+                        .contains(&(hf.demand, hf.field.clone()))
+                    {
+                        return Ok(true);
+                    }
                     Err(InferenceError::MissingField {
                         field: hf.field.clone(),
                         available: attr.fields.keys().cloned().collect(),
@@ -1494,7 +1833,7 @@ impl CheckCtx<'_> {
     /// The field names of a `with` env, through aliases and frozen imports;
     /// `None` while it is not concrete. A non-attrset has no fields and is
     /// closed.
-    fn with_env_keys(&self, env_ty: TyId) -> Option<WithEnvKeys> {
+    fn with_env_keys(&mut self, env_ty: TyId) -> Option<WithEnvKeys> {
         let mut concrete = self.types.find_concrete_through_inter(env_ty)?;
         while let Ty::Named(_, inner) = concrete {
             concrete = self.types.find_concrete_through_inter(inner)?;
@@ -1505,15 +1844,20 @@ impl CheckCtx<'_> {
                 fields: attr.fields.into_keys().collect(),
                 closed: !attr.open && attr.dyn_ty.is_none(),
             },
-            Ty::Frozen(owned) => {
-                let owned = owned.through_externs();
-                let root = owned.arena.unwrap_named(owned.root);
-                match owned.arena.get(root) {
-                    lang_ty::OutputTy::AttrSet(attr) => WithEnvKeys {
+            Ty::Frozen(frozen) => {
+                let owned = frozen.ty.through_imports();
+                let root = owned.arena().unwrap_named(owned.node);
+                match owned.arena().get(root) {
+                    lang_ty::SNode::AttrSet(attr) => WithEnvKeys {
                         fields: attr.fields.keys().cloned().collect(),
                         closed: !attr.open && attr.dyn_ty.is_none(),
                     },
-                    _ => WithEnvKeys::NONE,
+                    // A var (of the instance, or of the enclosing scope for a
+                    // local scheme) or other wrapper: what it stands for.
+                    _ => {
+                        let materialized = self.materialize(&frozen);
+                        return self.with_env_keys(materialized);
+                    }
                 }
             }
             _ => WithEnvKeys::NONE,
@@ -1524,23 +1868,28 @@ impl CheckCtx<'_> {
     /// Resolve an operand for overload/merge resolution: look through Inter
     /// wrappers for a concrete type, unwrap transparent Named layers, and
     /// intern Frozen imports so the caller's match sees the real constructor.
-    fn resolve_operand_concrete(&mut self, id: TyId) -> Option<Ty<TyId>> {
-        let mut current = self.types.find_concrete_through_inter(id)?;
-        while let Ty::Named(_, inner) = &current {
-            match self.types.storage.get(*inner) {
-                crate::storage::TypeEntry::Concrete(c) => current = c.clone(),
-                _ => break,
-            }
+    pub(crate) fn resolve_operand_concrete(&mut self, id: TyId) -> Option<Ty<TyId>> {
+        if let Some(prim) = self.types.narrowed_prim(id) {
+            return Some(Ty::Primitive(prim));
         }
-        if let Ty::Frozen(owned) = &current {
-            // The interned root may itself be an alias (`OptionType`).
-            let owned = owned.clone();
-            let interned = self.intern_output_ty(&owned);
-            return self.resolve_operand_concrete(interned);
+        let mut current = self.types.find_concrete_through_inter(id)?;
+        while let Ty::Named(_, inner) = current {
+            current = self.types.find_concrete_through_inter(inner)?;
+        }
+        if let Ty::Frozen(frozen) = &current {
+            // The materialized root may itself be an alias (`OptionType`).
+            let frozen = frozen.clone();
+            let materialized = self.materialize(&frozen);
+            return self.resolve_operand_concrete(materialized);
+        }
+        // A negation is a fact, not a type to resolve on: one reached
+        // through a frozen narrowing (`α ∧ ¬path`) leaves the operand unknown.
+        if matches!(current, Ty::Neg(_)) {
+            return None;
         }
         if let Ty::Map { src, mapper, mods } = current {
-            // The mapped record once `src` has a concrete record.
-            let src = self.types.resolve_to_concrete_id(src)?;
+            // The mapped record once `src` is one concrete record.
+            let src = self.types.resolve_to_single_concrete_id(src)?;
             let record = self.map_src_record(src)?;
             let mapped = self.map_record(&record, mapper, mods).ok()?;
             return self.types.find_concrete(mapped);
@@ -1580,26 +1929,136 @@ impl CheckCtx<'_> {
         })
     }
 
+    /// A `//` operand. A narrowing `α ∧ T` is `α`'s one record: `T` only
+    /// says what `α` has (`x ? f` → `{ f: ⊤, ... }`), not its fields' types,
+    /// and excludes `α`'s other members. Without one, `T` with its `⊤`
+    /// fields unknown.
+    fn merge_operand(&mut self, id: TyId) -> Option<Ty<TyId>> {
+        let Some(Ty::Inter(base, _)) = self.types.find_concrete(id) else {
+            return self.resolve_operand_concrete(id);
+        };
+        if !self.types.is_var(base) {
+            return self.resolve_operand_concrete(id);
+        }
+        if let Some(record) = self.single_record(base) {
+            return Some(record);
+        }
+
+        let Ty::AttrSet(mut guard) = self.resolve_operand_concrete(id)? else {
+            return self.resolve_operand_concrete(id);
+        };
+        for field in guard.fields.values_mut() {
+            if self.types.is_top(*field) {
+                *field = self.new_var();
+            }
+        }
+        Some(Ty::AttrSet(guard))
+    }
+
+    /// The record among `ty`'s lower bounds, if exactly one.
+    fn single_record(&self, ty: TyId) -> Option<Ty<TyId>> {
+        let members = self.types.concrete_lower_bounds(ty)?;
+        let mut records = members.into_iter().filter(|m| matches!(m, Ty::AttrSet(_)));
+        let record = records.next()?;
+        records.next().is_none().then_some(record)
+    }
+
     fn try_resolve_merge(&mut self, mg: &PendingMerge) -> Result<bool, InferenceError> {
         // See resolve_operand_concrete: Inter, Named, and Frozen wrappers
         // are all looked through before the AttrSet match below.
-        let lhs_unwrapped = self.resolve_operand_concrete(mg.lhs);
-        let rhs_unwrapped = self.resolve_operand_concrete(mg.rhs);
-
-        match (lhs_unwrapped, rhs_unwrapped) {
-            (Some(Ty::AttrSet(lhs_attr)), Some(Ty::AttrSet(rhs_attr))) => {
-                let merged = lhs_attr.merge(rhs_attr);
-                let merged_id = self.alloc_concrete(Ty::AttrSet(merged));
-                self.constrain(merged_id, mg.ret)?;
-                self.constrain(mg.ret, merged_id)?;
-                Ok(true)
-            }
-            (Some(lhs), Some(rhs)) => Err(InferenceError::InvalidAttrMerge(Box::new((
-                lhs.clone(),
-                rhs.clone(),
-            )))),
-            _ => Ok(false),
+        let lhs = self.operand_members(mg.lhs, Self::merge_operand);
+        let rhs = self.operand_members(mg.rhs, Self::merge_operand);
+        if lhs.is_empty() || rhs.is_empty() {
+            return Ok(false);
         }
+
+        // Every pair of members merges: an `if` of two records gives both.
+        let mut results = Vec::new();
+        for l in &lhs {
+            for r in &rhs {
+                let (Ty::AttrSet(l_attr), Ty::AttrSet(r_attr)) = (l, r) else {
+                    return Err(InferenceError::InvalidAttrMerge(Box::new((
+                        l.clone(),
+                        r.clone(),
+                    ))));
+                };
+                let merged = l_attr.clone().merge(r_attr.clone());
+                results.push(self.alloc_concrete(Ty::AttrSet(merged)));
+            }
+        }
+        self.constrain_results(&results, mg.ret)?;
+        Ok(true)
+    }
+
+    /// An operator's `results` flow into `ret`; one result is `ret` exactly.
+    fn constrain_results(&mut self, results: &[TyId], ret: TyId) -> Result<(), InferenceError> {
+        if let [result] = results {
+            self.constrain(*result, ret)?;
+            return self.constrain(ret, *result);
+        }
+        for &result in results {
+            self.constrain(result, ret)?;
+        }
+        Ok(())
+    }
+
+    /// The concrete types an operand may be: its lower bounds through
+    /// variables, unions, aliases, imports and mapped records' sources,
+    /// without duplicates. Other wrappers (narrowings, key operations) are
+    /// read whole by `whole`.
+    pub(crate) fn operand_members(
+        &mut self,
+        id: TyId,
+        whole: fn(&mut Self, TyId) -> Option<Ty<TyId>>,
+    ) -> Vec<Ty<TyId>> {
+        let mut members = Vec::new();
+        let mut stack = vec![id];
+        let mut visited = FxHashSet::default();
+        while let Some(ty) = stack.pop() {
+            if !visited.insert(ty) {
+                continue;
+            }
+            let member = match self.types.storage.get(ty) {
+                crate::storage::TypeEntry::Variable(var) => {
+                    stack.extend(var.lower_bounds.iter().rev());
+                    continue;
+                }
+                crate::storage::TypeEntry::Concrete(entry) => match entry {
+                    Ty::Union(a, b) => {
+                        stack.extend([*b, *a]);
+                        continue;
+                    }
+                    Ty::Named(_, inner) => {
+                        stack.push(*inner);
+                        continue;
+                    }
+                    Ty::Frozen(frozen) => {
+                        let frozen = frozen.clone();
+                        stack.push(self.materialize(&frozen));
+                        continue;
+                    }
+                    &Ty::Map { src, mapper, mods } => match self.map_members(src, mapper, mods) {
+                        Some(mapped) => {
+                            stack.extend(mapped.into_iter().rev());
+                            continue;
+                        }
+                        None => whole(self, ty),
+                    },
+                    Ty::Inter(..) | Ty::KeyOp(_) => whole(self, ty),
+                    // A mapper's local, known only per field: unknown here.
+                    Ty::TyVar(_) => continue,
+                    entry => Some(entry.clone().demote_lit()),
+                },
+            };
+            // `never` has no values: no pair to check (a branch narrowed
+            // away).
+            if let Some(member) = member.filter(|m| *m != Ty::Bottom) {
+                if !members.contains(&member) {
+                    members.push(member);
+                }
+            }
+        }
+        members
     }
 
     /// Compact the bounds graph for an SCC group's type slots.
@@ -1657,6 +2116,38 @@ impl CheckCtx<'_> {
                 vf_after,
                 pruned,
             );
+        }
+    }
+
+    /// The level each lambda param slot gets once its binding's group runs:
+    /// that of the innermost binding whose value holds the lambda (0 for
+    /// one in no binding). Groups run at `depth + 1`.
+    fn record_param_levels(&mut self, groups: &lang_ast::nameres::GroupedDefs) {
+        let mut defs: Vec<(u32, lang_ast::ExprId)> = Vec::new();
+        for group in groups {
+            let level = group.iter().map(|d| d.depth()).min().unwrap_or_default() + 1;
+            defs.extend(group.iter().map(|d| (level, d.expr())));
+        }
+        // Deeper bindings last: their level wins.
+        defs.sort_by_key(|&(level, _)| level);
+
+        let module = self.syntax.module;
+        for (level, root) in defs {
+            let mut stack = vec![root];
+            while let Some(expr) = stack.pop() {
+                if let Expr::Lambda { param, pat, .. } = &module[expr] {
+                    let fields = pat.iter().flat_map(|p| p.fields.iter());
+                    let names = param
+                        .iter()
+                        .copied()
+                        .chain(fields.filter_map(|&(name, _)| name));
+                    for name in names {
+                        let slot = self.ty_for_name_direct(name);
+                        self.param_levels.insert(slot, level);
+                    }
+                }
+                module[expr].walk_child_exprs(|child| stack.push(child));
+            }
         }
     }
 
@@ -1732,18 +2223,22 @@ impl CheckCtx<'_> {
     /// off from `g`. SimpleSub extrudes such types to the owner's level;
     /// lowering is the conservative version: they are not quantified.
     ///
-    /// A module slot below the current level is skipped: it belongs to an
-    /// enclosing lambda not inferred yet, whose final level is set later by
-    /// `set_slot_level`.
+    /// A lambda param's slot sits below its final level while the groups
+    /// nested in its lambda run before its own: its final level counts
+    /// (`param_levels`).
     pub(crate) fn lower_escapes_into(&mut self, owner: TyId, bound: TyId) {
         let Some(v) = self.types.storage.get_var(owner) else {
             return;
         };
         let level = v.level;
-        if level >= self.types.storage.current_level || self.is_module_slot(owner) {
+        let current = self.types.storage.current_level;
+        if level >= current {
             return;
         }
-        self.lower_escaped([bound], level);
+        let level = self.param_levels.get(&owner).copied().unwrap_or(level);
+        if level < current {
+            self.lower_escaped([bound], level);
+        }
     }
 
     /// Lower to `level` the variables above it reachable from `roots`
@@ -1768,6 +2263,13 @@ impl CheckCtx<'_> {
             let TypeEntry::Concrete(concrete) = self.types.storage.get(ty) else {
                 continue;
             };
+            if let Ty::Frozen(Frozen { inst, .. }) = concrete {
+                let above = |current, level| current > level;
+                self.types
+                    .storage
+                    .relevel_instance(*inst, level, above, stack);
+                continue;
+            }
             concrete.for_each_child(|child| stack.push(child));
         }
 
@@ -1825,8 +2327,26 @@ impl CheckCtx<'_> {
 
         // Concrete type — clone and recurse into children.
         let entry = self.types.storage.get(ty_id).clone();
+        if let TypeEntry::Concrete(Ty::Frozen(frozen)) = &entry {
+            self.lift_instance(frozen.inst, visited);
+            return;
+        }
         if let TypeEntry::Concrete(ty) = entry {
             ty.for_each_child(|child| self.lift_reachable_vars_inner(child, visited));
+        }
+    }
+
+    /// Raise `inst` to the current level, with the variables it has
+    /// materialized.
+    fn lift_instance(&mut self, inst: u32, visited: &mut FxHashSet<TyId>) {
+        let level = self.types.storage.current_level;
+        let mut vars = Vec::new();
+        let not_above = |current, level| current <= level;
+        self.types
+            .storage
+            .relevel_instance(inst, level, not_above, &mut vars);
+        for var in vars {
+            self.lift_reachable_vars_inner(var, visited);
         }
     }
 
@@ -1880,11 +2400,10 @@ impl CheckCtx<'_> {
                         ty_id,
                         crate::Polarity::Positive,
                     );
-                    let arena = Arc::new(arena);
                     diagnostics.push(diagnostic::TixDiagnostic {
                         at_expr: expr_id,
                         kind: diagnostic::TixDiagnosticKind::InvalidInterpolation {
-                            actual: diagnostic::DiagTy(lang_ty::OwnedTy::new(arena, ty_ref)),
+                            actual: diagnostic::DiagTy(lang_ty::render(&arena, ty_ref)),
                         },
                     });
                 }
@@ -1899,6 +2418,12 @@ impl CheckCtx<'_> {
     /// preserves the alias name at usage sites.
     ///
     pub(crate) fn wrap_named_if_annotated(&mut self, name_slot: TyId, poly_ty: TyId) -> TyId {
+        if matches!(
+            self.types.storage.get(poly_ty),
+            TypeEntry::Concrete(Ty::Named(..))
+        ) {
+            return poly_ty;
+        }
         if let Some(v) = self.types.storage.get_var(name_slot) {
             for &lb in &v.lower_bounds.clone() {
                 if let TypeEntry::Concrete(Ty::Named(name, _)) = self.types.storage.get(lb) {
@@ -1913,23 +2438,33 @@ impl CheckCtx<'_> {
 
 /// Whether a concrete type can be used in Nix string interpolation.
 ///
-/// In Nix, `"${expr}"` works for strings, paths, and attrsets (derivations).
-/// It does NOT work for int, bool, float, null, lists, or lambdas.
+/// In Nix, `"${expr}"` works for strings, paths, and attrsets with `outPath`
+/// or `__toString` (derivations). It does NOT work for int, bool, float,
+/// null, lists, or lambdas.
 fn is_type_interpolable(types: &crate::type_table::TypeTable, ty: &lang_ty::Ty<TyId>) -> bool {
     use lang_ty::{PrimitiveTy, Ty};
 
+    const COERCION_FIELDS: [&str; 2] = ["outPath", "__toString"];
+
     match ty {
-        Ty::Primitive(PrimitiveTy::String)
-        | Ty::Primitive(PrimitiveTy::Path)
-        | Ty::StrLit(_)
-        | Ty::AttrSet(_) => true,
+        Ty::Primitive(PrimitiveTy::String) | Ty::Primitive(PrimitiveTy::Path) | Ty::StrLit(_) => {
+            true
+        }
+        // Only a closed set is known to lack the coercion fields.
+        Ty::AttrSet(attr) => {
+            attr.open
+                || attr.dyn_ty.is_some()
+                || COERCION_FIELDS
+                    .iter()
+                    .any(|name| attr.fields.contains_key(*name))
+        }
         Ty::Named(_, inner) => match types.find_concrete_through_inter(*inner) {
             Some(ref inner_ty) => is_type_interpolable(types, inner_ty),
             None => true, // Unresolved inner type — give benefit of the doubt.
         },
-        // Frozen types come from imports/stubs — can't inspect cheaply,
-        // assume interpolable (derivations are common).
-        Ty::Frozen(_) => true,
+        Ty::Frozen(frozen) => is_scheme_interpolable(&frozen.ty),
+        // A field `x ? f` only knows is present: unknown, like a variable.
+        Ty::Top => true,
         // A mapped record, like an attrset; keys are strings.
         Ty::Map { .. } | Ty::KeyOp(_) => true,
         // Union/Inter: could be partially interpolable, skip to avoid
@@ -1938,6 +2473,21 @@ fn is_type_interpolable(types: &crate::type_table::TypeTable, ty: &lang_ty::Ty<T
         // Everything else (int, bool, float, null, list, lambda, neg, tyvar)
         // is not interpolable.
         _ => false,
+    }
+}
+
+/// `is_type_interpolable` for a scheme node: only a node known not to be
+/// interpolable (by its head, or every member of a union) is rejected.
+fn is_scheme_interpolable(ty: &lang_ty::SchemeRef) -> bool {
+    use lang_ty::{PrimitiveTy, SNode};
+
+    let ty = ty.through_imports();
+    match ty.get() {
+        SNode::Primitive(PrimitiveTy::String | PrimitiveTy::Path) => true,
+        SNode::Primitive(_) | SNode::List(_) | SNode::Lambda { .. } => false,
+        SNode::Union(members) => members.iter().any(|&m| is_scheme_interpolable(&ty.at(m))),
+        SNode::Named(_, inner) => is_scheme_interpolable(&ty.at(*inner)),
+        _ => true,
     }
 }
 

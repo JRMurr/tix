@@ -1015,6 +1015,7 @@ checksum = "3752f229dcc5a481d60f385fa479ff46818033d881d2d801aa27dffcfb5e8306"
 name = "lang_ast"
 version = "0.2.0"
 dependencies = [
+ "comment_parser",
  "derive_more",
  "hegeltest",
  "indoc",
@@ -1049,10 +1050,10 @@ dependencies = [
  "miette",
  "parking_lot 0.12.3",
  "petgraph",
- "rayon",
  "rnix",
  "rowan",
  "rustc-hash 2.1.0",
+ "serde_json",
  "smallvec",
  "smol_str",
  "stacker",
@@ -2147,6 +2148,7 @@ dependencies = [
  "indexmap",
  "lang_ast",
  "lang_check",
+ "lang_ty",
  "log",
  "rustc-hash 2.1.0",
  "serde",

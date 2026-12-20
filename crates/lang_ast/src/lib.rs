@@ -5,6 +5,7 @@ mod ast_utils;
 mod cancel;
 pub mod classify;
 mod comment;
+pub mod imports;
 mod line_index;
 pub mod lint;
 mod lower;
@@ -23,7 +24,10 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use cancel::Poller;
 pub use cancel::{CancelCheck, Cancelled};
 pub use comment::line_of_offset;
-use comment::{gather_doc_comments, gather_ignore_lines, has_nocheck_directive};
+use comment::{
+    gather_doc_comments, gather_ignore_lines, has_generated_marker, has_nocheck_directive,
+};
+use comment_parser::ParsedTy;
 use derive_more::From;
 use la_arena::{Arena, ArenaMap, Idx as Id};
 pub use line_index::LineIndex;
@@ -73,11 +77,13 @@ fn lower_polled(parse: &rnix::Parse<rnix::Root>, poller: &mut Poller) -> (Module
     let nocheck = has_nocheck_directive(&root, poller);
     let source_text = root.syntax().text().to_string();
     let ignore_lines = gather_ignore_lines(&root, &source_text, poller);
+    let generated = has_generated_marker(&source_text);
 
     let docs = gather_doc_comments(&root, poller);
 
     let (mut module, source_map) = lower(root, docs, poller);
     module.nocheck = nocheck;
+    module.generated = generated;
     module.ignore_lines = ignore_lines;
     module
         .lower_diagnostics
@@ -254,14 +260,17 @@ pub struct Module {
     names: Arena<Name>,
     pub entry_expr: ExprId,
     pub type_dec_map: ModuleTypeDecMap,
-    /// Inline type alias declarations extracted from doc comments
-    /// (e.g. `/** type Pair = { fst: a, snd: b }; */` or `# type Nullable = a | null;`).
-    /// File-scoped — loaded into the TypeAliasRegistry before inference begins.
-    pub inline_type_aliases: Vec<String>,
+    /// Doc-comment annotations, parsed once at lowering.
+    pub annotations: ModuleAnnotations,
+    /// Every file the module refers to, by expression or annotation.
+    pub imports: Vec<imports::ImportSite>,
     /// Diagnostics emitted during AST lowering (e.g. duplicate keys).
     pub lower_diagnostics: Vec<LowerDiagnostic>,
     /// `true` when the file contains a `# tix-nocheck` comment — all diagnostics suppressed.
     pub nocheck: bool,
+    /// `true` when a leading comment carries `@generated` (see
+    /// `has_generated_marker`).
+    pub generated: bool,
     /// 0-indexed line numbers where diagnostics should be suppressed (`# tix-ignore`).
     pub ignore_lines: HashSet<u32>,
 }
@@ -308,11 +317,48 @@ pub enum LowerDiagnostic {
     SyntaxError { message: String, range: TextRange },
     /// A static lint finding.
     Lint { lint: lint::Lint, range: TextRange },
+    /// A doc-comment annotation failed to parse.
+    AnnotationError {
+        /// The annotated name, when the annotation got that far.
+        name: Option<SmolStr>,
+        message: String,
+        range: TextRange,
+    },
 }
 
 pub type DocComment = String; // TODO: real type
 
 pub type DocComments = Vec<DocComment>;
+
+/// What a module's doc comments declare.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct ModuleAnnotations {
+    /// `type: name :: T` declared for a name.
+    pub(crate) names: ArenaMap<NameId, ParsedTy>,
+    /// `context: name` on an expression.
+    pub(crate) contexts: ArenaMap<ExprId, SmolStr>,
+    /// Inline aliases (`/** type Pair = { fst: a, snd: b }; */`,
+    /// `# type Nullable = a | null;`), in source order. File-scoped: loaded
+    /// into the alias registry before inference, and exported to importers.
+    pub aliases: Vec<(SmolStr, ParsedTy)>,
+}
+
+impl ModuleAnnotations {
+    /// The type declared for `name`.
+    pub fn name_ty(&self, name: NameId) -> Option<&ParsedTy> {
+        self.names.get(name)
+    }
+
+    /// Every name's declared type.
+    pub fn name_tys(&self) -> impl Iterator<Item = (NameId, &ParsedTy)> {
+        self.names.iter()
+    }
+
+    /// The context named on `expr`.
+    pub fn context(&self, expr: ExprId) -> Option<&SmolStr> {
+        self.contexts.get(expr)
+    }
+}
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct ModuleTypeDecMap {
@@ -345,16 +391,6 @@ impl ModuleTypeDecMap {
     /// Iterate over per-name doc comments.
     pub fn name_docs(&self) -> impl Iterator<Item = (NameId, &DocComments)> {
         self.name_map.iter()
-    }
-
-    /// Iterate over all doc comment strings stored in this map (from both
-    /// expressions and names).
-    pub fn all_doc_strings(&self) -> impl Iterator<Item = &str> {
-        self.expr_map
-            .values()
-            .chain(self.name_map.values())
-            .flat_map(|docs| docs.iter())
-            .map(|s| s.as_str())
     }
 }
 

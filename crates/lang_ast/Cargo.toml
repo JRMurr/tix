@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 la-arena = { workspace = true }
 lang_ty = { path = "../lang_ty" }
+comment_parser = { path = "../comment_parser" }
 derive_more = { workspace = true, features = ["debug", "from"] }
 log = { workspace = true }
 smol_str = { workspace = true }

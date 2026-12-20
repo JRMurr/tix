@@ -1,5 +1,10 @@
 # Narrowing Design for Tix
 
+> Guards now narrow paths (`x.a.b`), not just names, and compose through
+> `&&`, `||`, `!`, `->`, `assert`, `or` and let-bound conditions: see
+> [proposition-narrowing.md](proposition-narrowing.md). The phases below are
+> the original plan; Phase 1's `Guard` enum is `NarrowPredicate` plus a path.
+
 ## Problem Statement
 
 Tix currently implements basic narrowing for null checks and `? attr` by creating fresh type variables per if/else branch. This is insufficient because:
@@ -14,7 +19,7 @@ We extend the existing SimpleSub-based solver with negation types, forming a ful
 
 ### Why not other approaches?
 
-- **Occurrence typing (Typed Racket style)**: Requires tracking logical propositions per expression. It's a checking system, not inference. Too much annotation burden.
+- **Occurrence typing (Typed Racket style)**: Requires tracking logical propositions per expression. It's a checking system, not inference. Too much annotation burden. (We later adopted its propositions over paths, recognized syntactically and applied as BAS intersections: no annotations needed.)
 - **Control flow analysis (TypeScript style)**: Engineering-heavy, theoretically ad-hoc, can't infer type predicates. Doesn't compose with algebraic subtyping.
 - **Semantic subtyping (CDuce/Castagna style)**: The "right" answer theoretically, but changes arrow subtyping semantics. `(Int→Int) ∧ (Bool→Bool)` becomes genuinely different from `(Int∨Bool)→(Int∧Bool)`. Much more complex. We avoid this by keeping MLsub's arrow distribution and requiring annotations for overloaded functions.
 - **Refinement types (Liquid types)**: Requires SMT solver. Incompatible with lightweight constraint-based inference.

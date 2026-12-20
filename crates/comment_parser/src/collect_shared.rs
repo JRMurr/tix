@@ -163,6 +163,7 @@ fn is_negatable(ty: &ParsedTy) -> bool {
         | ParsedTy::Pred(_)
         | ParsedTy::Map { .. }
         | ParsedTy::Abs { .. }
+        | ParsedTy::Op(_)
         | ParsedTy::KeyOp(KeyOp::Pick(..) | KeyOp::Omit(..) | KeyOp::Record { .. }) => false,
         ParsedTy::Union(members) | ParsedTy::Intersection(members) => {
             members.iter().all(|m| is_negatable(&m.0))
