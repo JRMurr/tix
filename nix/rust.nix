@@ -70,13 +70,21 @@ let
     let
       unknown = lib.subtractLists allGrammars grammars;
       features = [ "lsp" ] ++ map (g: "embedded-${g}") grammars;
+      sorted = lib.sort lib.lessThan;
     in
     assert lib.assertMsg (
       unknown == [ ]
     ) "tix: unknown embeddedGrammars ${toString unknown}; known: ${toString allGrammars}";
-    lib.optionalAttrs (lib.sort lib.lessThan grammars != allGrammars) {
+    lib.optionalAttrs (sorted grammars != sorted allGrammars) {
       cargoExtraArgs = "--locked -p cli --no-default-features --features ${lib.concatStringsSep "," features}";
     };
+
+  # The default list, in any order, must build the workspace as is.
+  defaultGrammarsBuildWorkspace =
+    assert lib.assertMsg (
+      grammarArgs (lib.reverseList allGrammars) == { }
+    ) "tix: the default embeddedGrammars must not override the workspace build";
+    true;
 
   # Phase 2: Build workspace crates, reusing pre-built deps.
   # Override with `tix.override { embeddedGrammars = [ "bash" ]; }`.
@@ -84,6 +92,7 @@ let
     {
       embeddedGrammars ? allGrammars,
     }:
+    assert defaultGrammarsBuildWorkspace;
     craneLib.buildPackage (
       commonArgs
       // grammarArgs embeddedGrammars
