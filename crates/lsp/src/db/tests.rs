@@ -1,7 +1,8 @@
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::Duration;
 
 use lang_check::aliases::TypeAliasRegistry;
 use lang_check::diagnostic::TixDiagnosticKind;
@@ -615,152 +616,81 @@ fn deep_import_chain_grows_stack() {
 // Cancellation
 // =============================================================================
 
-/// Bindings in `slow_fixture`; inference time is linear in it.
-const SLOW_BINDINGS: usize = 8;
+/// How long a cancellation test waits for the worker to reach its hold, or
+/// to unwind from it, before failing instead of hanging.
+const HOLD_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Fields of each binding's local polymorphic helper.
-const HELPER_FIELDS: usize = 60;
-
-/// Instantiations of each helper.
-const HELPER_CALLS: usize = 40;
-
-/// Fraction of the full check to wait before writing, so parsing is done.
-const INFERENCE_START_DIVISOR: u32 = 4;
-
-/// Heavy inference per line, linear in `bindings`.
-fn slow_fixture(bindings: usize) -> String {
-    let fields: String = (0..HELPER_FIELDS)
-        .map(|j| format!(" v{j} = [ y ]; w{j} = z: z y;"))
+/// A file whose `phase` is held at its first cancel poll: a few bindings,
+/// so lowering and inference both poll partway through.
+fn held_fixture(phase: CancelPhase) -> String {
+    let bindings: String = (0..64)
+        .map(|i| format!("  f{i} = x: [ x {{ a = x; }} ];\n"))
         .collect();
-    let calls = " (g x).a".repeat(HELPER_CALLS);
-
-    let mut src = String::from("let\n");
-    for i in 0..bindings {
-        src.push_str(&format!(
-            "  f{i} = x: let g = y: {{ a = y;{fields} }}; in [{calls} ];\n"
-        ));
-    }
-    let last = bindings - 1;
-    src.push_str(&format!("in f{last} 1\n"));
-    src
+    format!(
+        "{}\nlet\n{bindings}in f0 1\n",
+        crate::gate::poll_marker(phase)
+    )
 }
 
-#[test]
-fn write_cancels_running_check() {
-    let slow = slow_fixture(SLOW_BINDINGS);
-
-    // Uncancelled baseline.
-    let mut baseline = Fixture::new(&[("slow.nix", &slow)]);
-    let path = baseline.open("slow.nix");
-    let t0 = Instant::now();
-    baseline.db.check(&path).expect("slow is open");
-    let full = t0.elapsed();
-
-    let mut fx = Fixture::new(&[("slow.nix", &slow)]);
-    let path = fx.open("slow.nix");
-    let check_key_seen = {
-        let log = fx.log.clone();
-        let db = fx.db.clone();
-        let file = fx.file("slow.nix").as_id();
-        move || {
-            log.snapshot().iter().any(|k| {
-                k.key_index() == file
-                    && db.ingredient_debug_name(k.ingredient_index()) == CHECK_FILE
-            })
-        }
-    };
+/// Starts a check of a file held at `phase`'s first cancel poll, writes once
+/// it's held, and asserts the check unwound from inside the phase: `change`
+/// returned without the gate being released.
+fn assert_write_cancels(phase: CancelPhase) {
+    let src = held_fixture(phase);
+    let gate = Arc::new(crate::gate::Gate::default());
+    let mut fx = Fixture::new(&[("held.nix", &src)]);
+    fx.db.set_gate(Arc::clone(&gate));
+    let path = fx.open("held.nix");
 
     let worker_db = fx.db.clone();
     let worker_path = path.clone();
     let worker = std::thread::spawn(move || {
         salsa::Cancelled::catch(AssertUnwindSafe(|| worker_db.check(&worker_path)))
     });
+    assert!(
+        gate.wait_held(1, HOLD_TIMEOUT),
+        "{phase:?} never polled the cancel hook"
+    );
 
-    while !check_key_seen() {
-        std::thread::yield_now();
-    }
-    drop(check_key_seen);
+    // Lets the worker go if the write can't cancel it, so the test fails
+    // instead of hanging.
+    let released_by_watchdog = Arc::new(AtomicBool::new(false));
+    let watchdog = {
+        let gate = Arc::clone(&gate);
+        let released = Arc::clone(&released_by_watchdog);
+        std::thread::spawn(move || {
+            std::thread::sleep(HOLD_TIMEOUT);
+            released.store(true, Ordering::SeqCst);
+            gate.release();
+        })
+    };
 
-    // `check_file` parses first; a write landing there cancels at the next
-    // query boundary instead of mid-inference.
-    std::thread::sleep(full / INFERENCE_START_DIVISOR);
-
-    let t0 = Instant::now();
     fx.db.change(&path, "1".into());
-    let latency = t0.elapsed();
+    assert!(
+        !released_by_watchdog.load(Ordering::SeqCst),
+        "the write waited for {phase:?} to finish"
+    );
+    drop(watchdog);
 
     let outcome = worker
         .join()
         .expect("worker panicked with a non-cancel panic");
     assert!(outcome.is_err(), "check finished instead of cancelling");
-    assert!(
-        latency * 4 < full,
-        "cancel took {latency:?}, full check {full:?}"
-    );
     // Fresh state after the write.
     assert!(fx.db.check(&path).is_some());
 }
 
-/// Elements of `big_list`. Lowering it takes about a second in a test build.
-const BIG_LIST_LEN: usize = 100_000;
-
-/// A file with little inference but a lot to lower.
-fn big_list() -> String {
-    let items = "{ a = 1; b = x: x; } ".repeat(BIG_LIST_LEN);
-    format!("[ {items}]")
+/// A write during inference cancels it at inference's next poll.
+#[test]
+fn write_cancels_running_check() {
+    assert_write_cancels(CancelPhase::Inference);
 }
 
 /// A write during lowering of an open file cancels it without waiting for
 /// lowering to finish.
 #[test]
 fn write_cancels_lowering() {
-    let src = big_list();
-
-    // Uncancelled lowering time, parse excluded.
-    let baseline = Fixture::new(&[("big.nix", &src)]);
-    let file = baseline.db.file(&baseline.path("big.nix"));
-    let _ = parse(&baseline.db, file);
-    let t0 = Instant::now();
-    let _ = module_data(&baseline.db, file);
-    let lowering = t0.elapsed();
-
-    let mut fx = Fixture::new(&[("big.nix", &src)]);
-    let path = fx.open("big.nix");
-    let syntax_seen = {
-        let log = fx.log.clone();
-        let db = fx.db.clone();
-        let file = fx.file("big.nix").as_id();
-        move || {
-            log.snapshot().iter().any(|k| {
-                k.key_index() == file && db.ingredient_debug_name(k.ingredient_index()) == SYNTAX
-            })
-        }
-    };
-
-    let worker_db = fx.db.clone();
-    let worker_path = path.clone();
-    let worker = std::thread::spawn(move || {
-        salsa::Cancelled::catch(AssertUnwindSafe(|| worker_db.check(&worker_path)))
-    });
-
-    while !syntax_seen() {
-        std::thread::yield_now();
-    }
-    drop(syntax_seen);
-    std::thread::sleep(lowering / INFERENCE_START_DIVISOR);
-
-    let t0 = Instant::now();
-    fx.db.change(&path, "1".into());
-    let latency = t0.elapsed();
-
-    let outcome = worker
-        .join()
-        .expect("worker panicked with a non-cancel panic");
-    assert!(outcome.is_err(), "check finished instead of cancelling");
-    assert!(
-        latency * 4 < lowering,
-        "cancel took {latency:?}, lowering {lowering:?}"
-    );
+    assert_write_cancels(CancelPhase::Lowering);
 }
 
 // =============================================================================

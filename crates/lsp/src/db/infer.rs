@@ -336,7 +336,11 @@ fn base_inputs(
         import_diagnostics: Vec::new(),
         context_args: Arc::clone(&context_args(db, file).0),
         rss_limit_mb: db.rss_limit_mb(),
-        cancel_check: Some(db.cancel_check()),
+        cancel_check: Some(super::file_cancel_check(
+            db,
+            file,
+            super::CancelPhase::Inference,
+        )),
         file_path: Some(file.path(db).clone()),
         imported_type_exports: HashMap::default(),
         typeof_import_types: HashMap::default(),
