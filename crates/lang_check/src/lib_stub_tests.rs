@@ -335,3 +335,16 @@ fn record_functions_keep_fields() {
     has_error(&lib_call("(lib.recurseIntoAttrs { a = 1; }).c"));
     has_error(&lib_call(r#"(lib.optionalAttrs true { a = 1; }).a + "s""#));
 }
+
+/// `lib.hasAttr` narrows like `builtins.hasAttr` (disko's toposort check).
+#[test]
+fn lib_has_attr_narrows() {
+    no_error(indoc! {r#"
+        let
+          /** type: lib :: Lib */
+          lib = import <nixpkgs/lib>;
+          sorted = lib.toposort (a: b: a < b) [ 1 2 ];
+        in
+        if lib.hasAttr "cycle" sorted then sorted.cycle else sorted.result
+    "#});
+}

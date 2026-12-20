@@ -170,7 +170,7 @@ Tix extends SimpleSub with BAS (Boolean-Algebraic Subtyping): negation types (`N
 - `builtins.isAttrs x`, `isList x`, `isFunction x` → then: `α ∧ {..}` / `[⊤]` / `⊥ → ⊤`, else: their negation
 - `x == null` / `null == x` → then: `α ∧ Null`, else: `α ∧ ¬Null`
 - `x == "lit"` / `"lit" == x` → then: `α ∧ "lit"`, else: `α ∧ ¬"lit"`
-- `x ? attr` / `builtins.hasAttr "attr" x` → then: `α ∧ {attr: ⊤, ...}`, else: `α ∧ ¬{attr: ⊤, ...}`
+- `x ? attr` / `builtins.hasAttr "attr" x` (or `lib.hasAttr`) → then: `α ∧ {attr: ⊤, ...}`, else: `α ∧ ¬{attr: ⊤, ...}`
 - `!cond` → flips then/else narrowings
 - `{ ${if c then "n" else null} = v; }` → `v` under `c`'s then-narrowings (else-narrowings for `if c then null else "n"`): a binding named `null` is omitted (`narrow::dynamic_key_facts`)
 - `a && b` → combines then-branch narrowings; `a || b` → combines else-branch narrowings

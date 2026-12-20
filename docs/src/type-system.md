@@ -160,7 +160,7 @@ In this list `x` is a name or a field path (`x.a.b`).
 - `x.a or d == lit` — narrows where the result differs from `d`
 - `isNull x` / `builtins.isNull x`
 - `isString x` / `builtins.isString x` / `lib.isString x` (and similarly for all `is*` builtins)
-- `x ? field` / `x ? a.b` / `builtins.hasAttr "field" x` — narrows x to have the field in then-branch, not have it in else-branch
+- `x ? field` / `x ? a.b` / `builtins.hasAttr "field" x` (also `lib.hasAttr`, `lib.attrsets.hasAttr`, under `with lib;`) — narrows x to have the field in then-branch, not have it in else-branch
 - `!cond` — flips the narrowing
 - `assert cond; body` — narrows in the body
 - `{ ${if cond then "name" else null} = value; }` — narrows `value` like a then-branch (`if cond then null else "name"`: like an else-branch). A binding named `null` is omitted, so its value is only evaluated when `cond` holds
@@ -291,6 +291,7 @@ Recognized functions:
 - `lib.optionalString` / `lib.strings.optionalString`
 - `lib.optionalAttrs` / `lib.attrsets.optionalAttrs`
 - `lib.optional` / `lib.lists.optional`
+- `lib.optionals` / `lib.lists.optionals`
 - `lib.mkIf`
 
 The detection is name-based, so `lib.strings.optionalString`, `lib.optionalString`, and a bare `optionalString` from `with lib;` or `inherit (lib) optionalString;` are all recognized. A function defined in the same file (`optionalString = c: s: s;`, or a field of an attrset literal) is not: its name proves nothing about what it does. The same holds for `lib.*.isString`-style predicates, which are otherwise matched by name; a local one narrows only through its inferred type.

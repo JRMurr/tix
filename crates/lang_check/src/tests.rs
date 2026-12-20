@@ -7200,6 +7200,22 @@ fn narrow_optional_null_guard() {
     );
 }
 
+/// `lib.optionals (x != null) x.list` — the list argument is narrowed.
+#[test]
+fn narrow_optionals_null_guard() {
+    let registry = registry_from_tix("module lib { val optionals :: bool -> [a] -> [a]; }");
+    let nix = indoc! {r#"
+        let
+            /** type: lib :: Lib */
+            lib = import ./lib.nix;
+            /** type: x :: { args: [string] } | null */
+            x = null;
+        in lib.optionals (x != null) x.args
+    "#};
+    let ty = get_inferred_root_with_aliases(nix, &registry);
+    assert_eq!(ty.to_string(), "[string]");
+}
+
 /// `lib.mkIf (x != null) x.name` — mkIf is a conditional function too.
 #[test]
 fn narrow_mkif_null_guard() {
