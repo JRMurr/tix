@@ -63,20 +63,23 @@ let
     "fish"
   ];
 
+  # The cli's cargo features for `grammars`.
+  grammarFeatures =
+    grammars: lib.concatStringsSep "," ([ "lsp" ] ++ map (g: "embedded-${g}") grammars);
+
   # Default grammars build the workspace as is; others build the cli with
   # only those features.
   grammarArgs =
     grammars:
     let
       unknown = lib.subtractLists allGrammars grammars;
-      features = [ "lsp" ] ++ map (g: "embedded-${g}") grammars;
       sorted = lib.sort lib.lessThan;
     in
     assert lib.assertMsg (
       unknown == [ ]
     ) "tix: unknown embeddedGrammars ${toString unknown}; known: ${toString allGrammars}";
     lib.optionalAttrs (sorted grammars != sorted allGrammars) {
-      cargoExtraArgs = "--locked -p cli --no-default-features --features ${lib.concatStringsSep "," features}";
+      cargoExtraArgs = "--locked -p cli --no-default-features --features ${grammarFeatures grammars}";
     };
 
   # The default list, in any order, must build the workspace as is.
@@ -180,6 +183,26 @@ let
     }
   );
 
+  # Builds with fewer grammars (`embeddedGrammars`) must keep compiling
+  # without warnings: one clippy check per set, none and each alone.
+  grammarSets = {
+    none = [ ];
+  }
+  // lib.genAttrs allGrammars (g: [ g ]);
+  grammarChecks = lib.mapAttrs' (
+    name: grammars:
+    lib.nameValuePair "grammars-${name}" (
+      craneLib.cargoClippy (
+        checkArgs
+        // {
+          pname = "tix-grammars-${name}";
+          cargoArtifacts = checkArtifacts;
+          cargoClippyExtraArgs = "-p cli --no-default-features --features ${grammarFeatures grammars} -- -D warnings";
+        }
+      )
+    )
+  ) grammarSets;
+
   # Full LSP golden responses over the `test/` fixtures. CI builds this for
   # every commit and cachix keeps it, so `dev golden-diff <rev>` fetches a
   # revision's responses instead of building it. Records only: the manifest
@@ -217,5 +240,8 @@ in
     tests = rustTests;
     golden = rustGolden;
     batch-only = rustBatchOnly;
-  };
+    # The override users build, end to end.
+    grammars-none-build = rustBin.override { embeddedGrammars = [ ]; };
+  }
+  // grammarChecks;
 }
