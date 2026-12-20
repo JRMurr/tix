@@ -49,6 +49,7 @@ use serde::de::DeserializeOwned;
 
 use crate::config::{DiagnosticsConfig, TixConfig};
 use crate::db::TixDatabase;
+use crate::embedded::protocol::{self as embedded, EmbeddedRegions};
 use handlers::{uri_to_path, Ctx};
 use pull_diags::{PullState, Scope};
 use scheduler::{guarded, Failure, Lane, Pool};
@@ -759,6 +760,9 @@ impl Server {
                     Box::new(move || report)
                 },
             ),
+            EmbeddedRegions::METHOD => {
+                self.spawn::<EmbeddedRegions>(req, Normal, Yes, handlers::embedded_regions)
+            }
             req::ExecuteCommand::METHOD => self.execute_command(req),
             method => {
                 let message = format!("unhandled method {method}");
@@ -841,6 +845,7 @@ impl Server {
     fn ctx(&self) -> Ctx {
         Ctx {
             inlay_hints: self.editor.inlay_hints.enable,
+            embedded_highlight: self.editor.embedded_highlight,
             background: self.pool.background(),
         }
     }
@@ -1139,6 +1144,7 @@ fn capabilities() -> ServerCapabilities {
             commands,
             work_done_progress_options: Default::default(),
         }),
+        experimental: Some(serde_json::json!({ embedded::CAPABILITY: true })),
         ..Default::default()
     }
 }

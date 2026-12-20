@@ -290,6 +290,8 @@ pub struct LspTestHarness {
     pub workspace: TempProject,
     /// Holds inference of files containing `HOLD_MARKER`.
     gate: Arc<Gate>,
+    /// The server's `initialize` response.
+    pub init_result: Value,
 }
 
 #[allow(dead_code)]
@@ -378,6 +380,33 @@ impl LspTestHarness {
         rss_limit_mb: Option<f64>,
         diagnostics: ClientDiagnostics,
     ) -> Self {
+        Self::start_with(workspace, registry, rss_limit_mb, diagnostics, Value::Null).await
+    }
+
+    /// Create a harness whose client sends `init_options` as
+    /// `initializationOptions`, with `registry`.
+    pub async fn with_init_options(
+        files: &[(&str, &str)],
+        registry: TypeAliasRegistry,
+        init_options: Value,
+    ) -> Self {
+        Self::start_with(
+            TempProject::new(files),
+            registry,
+            None,
+            ClientDiagnostics::Push,
+            init_options,
+        )
+        .await
+    }
+
+    async fn start_with(
+        workspace: TempProject,
+        registry: TypeAliasRegistry,
+        rss_limit_mb: Option<f64>,
+        diagnostics: ClientDiagnostics,
+        init_options: Value,
+    ) -> Self {
         let (client_end, server_end) = StdUnixStream::pair().expect("socket pair");
         let gate = Arc::new(Gate::default());
         spawn_server(server_end, registry, rss_limit_mb, Arc::clone(&gate));
@@ -412,6 +441,7 @@ impl LspTestHarness {
             versions: HashMap::new(),
             workspace,
             gate,
+            init_result: Value::Null,
         };
 
         let root_uri = file_uri(&harness.workspace.root_dir());
@@ -422,8 +452,12 @@ impl LspTestHarness {
                 "workspace": { "diagnostics": { "refreshSupport": true } },
             }),
         };
-        let init = json!({ "capabilities": capabilities, "rootUri": root_uri.as_str() });
-        harness
+        let init = json!({
+            "capabilities": capabilities,
+            "rootUri": root_uri.as_str(),
+            "initializationOptions": init_options,
+        });
+        harness.init_result = harness
             .request("initialize", init)
             .await
             .expect("initialize failed");
@@ -719,6 +753,14 @@ impl LspTestHarness {
     pub async fn semantic_tokens(&mut self, name: &str) -> Option<SemanticTokensResult> {
         let params = json!({ "textDocument": { "uri": self.uri(name).as_str() } });
         self.query("textDocument/semanticTokens/full", params).await
+    }
+
+    /// `tix/embeddedRegions` for a file, as JSON.
+    pub async fn embedded_regions(&mut self, name: &str) -> Value {
+        let params = json!({ "textDocument": { "uri": self.uri(name).as_str() } });
+        self.request("tix/embeddedRegions", params)
+            .await
+            .expect("tix/embeddedRegions")
     }
 
     /// Document links for a file.

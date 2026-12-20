@@ -12,6 +12,20 @@ pub struct TixConfig {
     pub stubs: Vec<PathBuf>,
     pub inlay_hints: InlayHintsConfig,
     pub diagnostics: DiagnosticsConfig,
+    pub embedded_highlight: EmbeddedHighlight,
+}
+
+/// Who highlights code embedded in strings (`tix/embeddedRegions`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EmbeddedHighlight {
+    /// The server, in semantic tokens (where it has the language's grammar).
+    #[default]
+    Tokens,
+    /// The client: the server sends no tokens for embedded code.
+    Client,
+    /// Nobody: embedded code is a string like any other.
+    Off,
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,6 +117,15 @@ mod tests {
         .unwrap();
         assert_eq!(config.suppress, ["unused-binding", "E005"]);
         assert_eq!(config.excluded_files, ["gen/**"]);
+    }
+
+    #[test]
+    fn embedded_highlight_modes() {
+        let config: TixConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.embedded_highlight, EmbeddedHighlight::Tokens);
+
+        let config: TixConfig = serde_json::from_str(r#"{"embeddedHighlight": "client"}"#).unwrap();
+        assert_eq!(config.embedded_highlight, EmbeddedHighlight::Client);
     }
 
     #[test]

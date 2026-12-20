@@ -1,0 +1,159 @@
+use indoc::indoc;
+use lang_check::aliases::TypeAliasRegistry;
+
+use super::*;
+use crate::test_util::TestAnalysis;
+
+const STUBS: &str = indoc! {r#"
+    type Embedded(lang) = string;
+    type Bash = Embedded("bash");
+    type Python = Embedded("python");
+
+    val writeShellScript :: string -> Bash -> int;
+    val writePython :: string -> { ... } -> Python -> int;
+    val writeText :: string -> string -> int;
+    val mkDerivation :: ({ name: string, buildPhase?: Bash, ... } | ({ ... } -> { name: string, buildPhase?: Bash, ... })) -> int;
+    val mkShell :: { packages?: [int], shellHook?: Bash, ... } -> int;
+    val scripts :: [Bash] -> int;
+    val runNullable :: (Bash | null) -> int;
+"#};
+
+fn registry() -> TypeAliasRegistry {
+    let mut registry = TypeAliasRegistry::default();
+    let file = comment_parser::parse_tix_file(STUBS).expect("parse stubs");
+    registry.load_tix_file(&file);
+    registry
+}
+
+/// Each region's literal source and language.
+fn found(src: &str) -> Vec<(String, String)> {
+    let t = TestAnalysis::with_registry(src, registry());
+    regions(&t.snapshot(), &t.root)
+        .into_iter()
+        .map(|r| (src[r.range].to_owned(), r.lang.to_string()))
+        .collect()
+}
+
+fn bash(literal: &str) -> (String, String) {
+    (literal.to_owned(), "bash".to_owned())
+}
+
+#[test]
+fn argument_of_a_function() {
+    let src = r#"writeShellScript "name" ''echo hi''"#;
+    assert_eq!(found(src), [bash("''echo hi''")]);
+}
+
+#[test]
+fn field_of_an_attrset_argument() {
+    let src = r#"mkDerivation { name = "x"; buildPhase = ''make''; }"#;
+    assert_eq!(found(src), [bash("''make''")]);
+}
+
+#[test]
+fn field_of_a_final_attrs_lambda() {
+    let src = r#"mkDerivation (finalAttrs: { name = "x"; buildPhase = ''make''; })"#;
+    assert_eq!(found(src), [bash("''make''")]);
+}
+
+#[test]
+fn list_element() {
+    let src = r#"scripts [ "ls" ''pwd'' ]"#;
+    assert_eq!(found(src), [bash(r#""ls""#), bash("''pwd''")]);
+}
+
+#[test]
+fn nullable_parameter() {
+    assert_eq!(found(r#"runNullable "ls""#), [bash(r#""ls""#)]);
+}
+
+#[test]
+fn second_language() {
+    let src = r#"writePython "p" { } ''print(1)''"#;
+    assert_eq!(
+        found(src),
+        [("''print(1)''".to_owned(), "python".to_owned())]
+    );
+}
+
+#[test]
+fn through_parens_and_branches() {
+    let src = r#"c: writeShellScript "n" (if c then ''a'' else "b")"#;
+    assert_eq!(found(src), [bash("''a''"), bash(r#""b""#)]);
+}
+
+#[test]
+fn plain_string_parameter_is_not_a_region() {
+    assert_eq!(found(r#"writeText "n" ''hello''"#), []);
+}
+
+#[test]
+fn let_bound_with_agreeing_uses() {
+    let src = indoc! {r#"
+        let s = ''echo''; in [ (writeShellScript "a" s) (mkShell { shellHook = s; }) ]
+    "#};
+    assert_eq!(found(src), [bash("''echo''")]);
+}
+
+#[test]
+fn let_bound_with_disagreeing_uses() {
+    let src = indoc! {r#"
+        let s = ''echo''; in [ (writeShellScript "a" s) (writeText "b" s) ]
+    "#};
+    assert_eq!(found(src), []);
+}
+
+#[test]
+fn let_bound_attrset_argument() {
+    let src = indoc! {r#"
+        let attrs = { name = "x"; buildPhase = ''make''; }; in mkDerivation attrs
+    "#};
+    assert_eq!(found(src), [bash("''make''")]);
+}
+
+#[test]
+fn annotated_binding() {
+    let src = indoc! {r#"
+        let
+          /** type: s :: Bash */
+          s = ''echo'';
+        in s
+    "#};
+    assert_eq!(found(src), [bash("''echo''")]);
+}
+
+#[test]
+fn annotated_function_parameter() {
+    let src = indoc! {r#"
+        let
+          /** type: run :: Bash -> int */
+          run = script: 1;
+        in run ''ls''
+    "#};
+    assert_eq!(found(src), [bash("''ls''")]);
+}
+
+#[test]
+fn string_in_a_region_hole_is_part_of_it() {
+    let src = r#"x: writeShellScript "n" ''echo ${writeShellScript "m" "ls"}''"#;
+    assert_eq!(
+        found(src),
+        [bash(r#"''echo ${writeShellScript "m" "ls"}''"#)]
+    );
+}
+
+#[test]
+fn self_referential_binding_terminates() {
+    let src = r#"let s = s; t = ''x''; in t"#;
+    assert_eq!(found(src), []);
+}
+
+#[test]
+fn embedded_alias_names() {
+    assert_eq!(
+        embedded_lang(r#"Embedded("bash")"#).as_deref(),
+        Some("bash")
+    );
+    assert_eq!(embedded_lang("Embedded(a)"), None);
+    assert_eq!(embedded_lang("Bash"), None);
+}

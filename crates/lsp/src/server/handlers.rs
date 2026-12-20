@@ -23,7 +23,9 @@ use lsp_types::*;
 use rowan::ast::AstNode;
 
 use super::scheduler::Background;
+use crate::config::EmbeddedHighlight;
 use crate::db::{Config, TixDatabase};
+use crate::embedded::protocol::{region_info, EmbeddedRegionsParams, RegionInfo};
 use crate::snapshot::{completion_snapshot, file_snapshot, DbSources, Need};
 use crate::state::FileSnapshot;
 
@@ -39,6 +41,7 @@ fn ready<T: Send + 'static>(value: T) -> Deferred<T> {
 /// Server state a handler may read, copied from the main loop at dispatch.
 pub struct Ctx {
     pub inlay_hints: bool,
+    pub embedded_highlight: EmbeddedHighlight,
     pub background: Background,
 }
 
@@ -48,6 +51,7 @@ impl Ctx {
     pub fn for_tests() -> Self {
         Ctx {
             inlay_hints: true,
+            embedded_highlight: EmbeddedHighlight::default(),
             background: Background::inline(),
         }
     }
@@ -361,6 +365,19 @@ pub fn semantic_tokens(
             result_id: None,
             data,
         }))
+    })
+}
+
+pub fn embedded_regions(
+    db: &TixDatabase,
+    _: &Ctx,
+    params: EmbeddedRegionsParams,
+) -> Deferred<Option<Vec<RegionInfo>>> {
+    let snap = snapshot(db, &params.text_document.uri, Need::Inference);
+    defer(snap, |snap, root| {
+        let regions = crate::embedded::regions(snap, root);
+        let lines = &snap.syntax.line_index;
+        Some(regions.iter().map(|r| region_info(r, lines)).collect())
     })
 }
 
