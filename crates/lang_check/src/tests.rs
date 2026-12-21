@@ -1960,6 +1960,51 @@ fn extra_field_checked_against_dyn_field() {
     assert!(result.is_err(), "`a: string` does not fit `_: int`");
 }
 
+// A dynamic select on an open record may read a field it doesn't list.
+#[test]
+fn dyn_select_on_open_record_is_unknown() {
+    get_inferred_root(indoc! {"
+        let
+          /** type: f :: string -> { name: string, outputs: [string], ... } -> { name: string, ... } */
+          f = output: pkg: pkg.${output};
+        in f
+    "});
+}
+
+// The same at a use of a generic select: the passed record is open.
+#[test]
+fn dyn_select_instance_on_open_record_is_unknown() {
+    get_inferred_root(indoc! {r#"
+        let
+          getOutput = output: pkg: pkg.${output};
+          /** type: drv :: { name: string, outputs: [string], ... } */
+          drv = drv;
+          /** type: bin :: { name: string, ... } */
+          bin = getOutput "bin" drv;
+        in bin
+    "#});
+}
+
+// `attrValues` reads every field, so an open record's values are unknown.
+#[test]
+fn attr_values_of_open_record_is_unknown() {
+    get_inferred_root(indoc! {"
+        let
+          /** type: r :: { a: int, ... } */
+          r = r;
+          /** type: xs :: [string] */
+          xs = builtins.attrValues r;
+        in xs
+    "});
+}
+
+// A closed record's fields are all there is.
+#[test]
+fn dyn_select_on_closed_record() {
+    let ty = get_inferred_root(r#"k: { a = 1; b = "s"; }.${k}"#);
+    assert_eq!(ty.to_string(), "string -> int | string");
+}
+
 #[test]
 fn select_conflicting_field_through_dyn_inter() {
     let registry = registry_from_tix(TAG_DYN_STUB);
