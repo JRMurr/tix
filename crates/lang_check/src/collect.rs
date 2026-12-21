@@ -1012,22 +1012,33 @@ impl<'a> Canonicalizer<'a> {
         // as a cycle of them would be one class.
         for _ in 0..MAX_SLOT_CHAIN {
             if is_result(current) {
-                return self.op_result(current);
+                return self.op_result_from(id, current);
             }
             let v = table.get_var(current)?;
             if let Some(result) = v.lower_bounds.iter().copied().find(|&l| is_result(l)) {
-                return self.op_result(result);
+                return self.op_result_from(id, result);
             }
             match v.lower_bounds[..] {
                 [] => {
                     let result = *table.op_inflow.get(&current)?;
-                    return self.op_result(result);
+                    return self.op_result_from(id, result);
                 }
                 [single] if table.get_var(single).is_some() => current = single,
                 _ => return None,
             }
         }
         None
+    }
+
+    /// `op_result` of `result`, reached from `id`. A display that shows the
+    /// result's own bounds instead (`r <: number`) shows them at `id` too,
+    /// whose bounds don't have them.
+    fn op_result_from(&mut self, id: TyId, result: TyId) -> Option<SNode> {
+        let shown = self.op_result(result);
+        if shown.is_some() || result == id {
+            return shown;
+        }
+        Some(self.canonicalize(result, Positive))
     }
 
     /// `id`'s own bounds at `polarity`.
