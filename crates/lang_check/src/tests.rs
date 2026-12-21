@@ -1960,6 +1960,51 @@ fn extra_field_checked_against_dyn_field() {
     assert!(result.is_err(), "`a: string` does not fit `_: int`");
 }
 
+// A dynamic select on an open record may read a field it doesn't list.
+#[test]
+fn dyn_select_on_open_record_is_unknown() {
+    get_inferred_root(indoc! {"
+        let
+          /** type: f :: string -> { name: string, outputs: [string], ... } -> { name: string, ... } */
+          f = output: pkg: pkg.${output};
+        in f
+    "});
+}
+
+// The same at a use of a generic select: the passed record is open.
+#[test]
+fn dyn_select_instance_on_open_record_is_unknown() {
+    get_inferred_root(indoc! {r#"
+        let
+          getOutput = output: pkg: pkg.${output};
+          /** type: drv :: { name: string, outputs: [string], ... } */
+          drv = drv;
+          /** type: bin :: { name: string, ... } */
+          bin = getOutput "bin" drv;
+        in bin
+    "#});
+}
+
+// `attrValues` reads every field, so an open record's values are unknown.
+#[test]
+fn attr_values_of_open_record_is_unknown() {
+    get_inferred_root(indoc! {"
+        let
+          /** type: r :: { a: int, ... } */
+          r = r;
+          /** type: xs :: [string] */
+          xs = builtins.attrValues r;
+        in xs
+    "});
+}
+
+// A closed record's fields are all there is.
+#[test]
+fn dyn_select_on_closed_record() {
+    let ty = get_inferred_root(r#"k: { a = 1; b = "s"; }.${k}"#);
+    assert_eq!(ty.to_string(), "string -> int | string");
+}
+
 #[test]
 fn select_conflicting_field_through_dyn_inter() {
     let registry = registry_from_tix(TAG_DYN_STUB);
@@ -8049,6 +8094,38 @@ fn has_field_direct_merge_missing() {
         "expected MissingField for 'z', got: {err:?}"
     );
 }
+
+// A generic merge's field requirement holds at each use.
+#[test]
+fn has_field_generic_merge_missing() {
+    let err = get_check_error("let f = a: b: (a // b).z; in f { x = 1; } { y = 2; }");
+    assert!(
+        matches!(err, TixDiagnosticKind::MissingField { ref field, .. } if field == "z"),
+        "expected MissingField for 'z', got: {err:?}"
+    );
+}
+
+test_case!(
+    has_field_generic_merge_present,
+    "let f = a: b: (a // b).z; in f { x = 1; } { z = 2; }",
+    Int
+);
+
+// A generic `+`'s result requirement holds at each use.
+#[test]
+fn generic_add_result_requirement() {
+    let err = get_check_error("let f = a: b: builtins.stringLength (a + b); in f 1 2");
+    assert!(
+        matches!(err, TixDiagnosticKind::TypeMismatch { .. }),
+        "expected TypeMismatch, got: {err:?}"
+    );
+}
+
+test_case!(
+    generic_add_result_requirement_met,
+    r#"let f = a: b: builtins.stringLength (a + b); in f "x" "y""#,
+    Int
+);
 
 // Direct merge + field access: field present → ok.
 test_case!(

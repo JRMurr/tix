@@ -48,6 +48,14 @@ A generalized local binding gets the import treatment.
     resolves its own.
   - An operator with a ⊥ operand is ⊥: its branch is dead.
   - An operator over ground primitives shows its result (`ground_op`).
+- **Operator requirements.** An unresolved operator's result can be
+  required to be something without appearing in the type: in
+  `a: b: (a // b).z` the merge's result only meets `{ z: c, ... }`. The
+  scheme keeps each result with its upper bounds (`op_bounds`), constrained
+  per instance, so each use checks its own. These are canonicalized after
+  co-occurrence is detected, so they don't change the type. Left out:
+  `number` on `- * /` (implied), and a var found nowhere else in the
+  scheme (the slot the result flows into).
 - **Comparisons.** `<` has no result type to hang on. The binding's carried
   compares are canonicalized together with its type (shared variables), and
   `instantiate_local` re-defers them per instance.

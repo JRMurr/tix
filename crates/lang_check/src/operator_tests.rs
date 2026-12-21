@@ -154,6 +154,14 @@ fn merge_in_scheme_resolves_per_use() {
     assert_root(src, "[{ x: int, y: string } | { z: bool }]");
 }
 
+// An unresolved result shows through a var it flows into.
+#[test]
+fn op_result_through_returned_var() {
+    let registry = crate::tests::registry_from_tix("val ret :: (a -> b) -> b;");
+    let root = crate::tests::get_inferred_root_with_aliases("{ r = ret (x: x + 1); }", &registry);
+    assert_eq!(root.to_string(), "{ r: number }");
+}
+
 // ==============================================================================
 // String coercion
 // ==============================================================================
@@ -166,6 +174,15 @@ fn add_coerces_out_path_record() {
     );
     assert_root(
         r#"let src = { outPath = "/nix/store/x"; }; in "${src}" + src"#,
+        "string",
+    );
+}
+
+// An open record may have `outPath`, as in interpolation.
+#[test]
+fn add_coerces_open_record() {
+    assert_root(
+        r#"let /** type: src :: { rev: string, ... } */ src = src; in src + "/flake.nix""#,
         "string",
     );
 }

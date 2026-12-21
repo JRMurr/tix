@@ -156,11 +156,14 @@ impl<RefType> AttrSetTy<RefType> {
         self.optional_fields().contains(key)
     }
 
-    /// Whether Nix coerces it to a string: it has `outPath` or `__toString`.
+    /// Whether Nix may coerce it to a string: it has `outPath` or
+    /// `__toString`, or is open. Only a closed set is known to lack them.
     pub fn is_coercible(&self) -> bool {
-        ["outPath", "__toString"]
-            .iter()
-            .any(|field| self.fields.contains_key(*field))
+        self.open
+            || self.dyn_ty.is_some()
+            || ["outPath", "__toString"]
+                .iter()
+                .any(|field| self.fields.contains_key(*field))
     }
 
     /// The default value type of field `key` (`{ key ? d }`).

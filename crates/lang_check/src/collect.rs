@@ -1012,22 +1012,33 @@ impl<'a> Canonicalizer<'a> {
         // as a cycle of them would be one class.
         for _ in 0..MAX_SLOT_CHAIN {
             if is_result(current) {
-                return self.op_result(current);
+                return self.op_result_from(id, current);
             }
             let v = table.get_var(current)?;
             if let Some(result) = v.lower_bounds.iter().copied().find(|&l| is_result(l)) {
-                return self.op_result(result);
+                return self.op_result_from(id, result);
             }
             match v.lower_bounds[..] {
                 [] => {
                     let result = *table.op_inflow.get(&current)?;
-                    return self.op_result(result);
+                    return self.op_result_from(id, result);
                 }
                 [single] if table.get_var(single).is_some() => current = single,
                 _ => return None,
             }
         }
         None
+    }
+
+    /// `op_result` of `result`, reached from `id`. A display that shows the
+    /// result's own bounds instead (`r <: number`) shows them at `id` too,
+    /// whose bounds don't have them.
+    fn op_result_from(&mut self, id: TyId, result: TyId) -> Option<SNode> {
+        let shown = self.op_result(result);
+        if shown.is_some() || result == id {
+            return shown;
+        }
+        Some(self.canonicalize(result, Positive))
     }
 
     /// `id`'s own bounds at `polarity`.
@@ -1744,13 +1755,15 @@ pub(crate) fn canonicalize_standalone_shared(
 /// A local generic binding's type as a scheme: export canonicalization with
 /// the variables below `floor` kept as themselves (returned), shared with
 /// the enclosing scope. `operands` (its constraints' operands) are
-/// canonicalized with it, sharing its variables.
+/// canonicalized with it, sharing its variables; `trailing` ones too, but
+/// after co-occurrence is detected, so they leave the type as it is.
 pub(crate) fn canonicalize_local_scheme(
     table: &TypeStorage,
     ty_id: TyId,
     floor: u32,
     failed_defaults: &FxHashSet<TyId>,
-    operands: &[TyId],
+    operands: &[(TyId, Polarity)],
+    trailing: &[(TyId, Polarity)],
     equiv: &mut EquivDsu,
 ) -> LocalCanon {
     let mut shared = std::mem::take(equiv);
@@ -1761,12 +1774,17 @@ pub(crate) fn canonicalize_local_scheme(
     canon.floor = Some(floor);
     canon.failed_defaults = failed_defaults.clone();
     let ty = canon.canonicalize_child(ty_id, Positive);
-    let refs = operands
+    let mut refs: Vec<SRef> = operands
         .iter()
-        .map(|&op| canon.canonicalize_child(op, Positive))
+        .map(|&(op, polarity)| canon.canonicalize_child(op, polarity))
         .collect();
     let cooccurring = canon.detected_cooccurring();
     if cooccurring.is_empty() {
+        refs.extend(
+            trailing
+                .iter()
+                .map(|&(op, polarity)| canon.canonicalize_child(op, polarity)),
+        );
         *equiv = canon.equiv;
         return LocalCanon::renumbered(canon.arena, ty, refs, &canon.outer);
     }
@@ -1780,7 +1798,8 @@ pub(crate) fn canonicalize_local_scheme(
     let ty2 = canon2.canonicalize_child(ty_id, Positive);
     let refs = operands
         .iter()
-        .map(|&op| canon2.canonicalize_child(op, Positive))
+        .chain(trailing)
+        .map(|&(op, polarity)| canon2.canonicalize_child(op, polarity))
         .collect();
     *equiv = canon2.equiv;
     LocalCanon::renumbered(canon2.arena, ty2, refs, &canon2.outer)

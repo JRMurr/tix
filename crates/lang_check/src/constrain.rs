@@ -680,7 +680,10 @@ impl CheckCtx<'_> {
         }
 
         // Sub fields the sup doesn't name fall under the sup's dyn_ty.
-        if let Some(sup_dyn) = sup_attr.dyn_ty {
+        if let Some(sup_dyn) = sup_attr
+            .dyn_ty
+            .filter(|_| listed_bound_dyn(sub_attr, sup_attr))
+        {
             for (key, &sub_field) in &sub_attr.fields {
                 if !sup_attr.fields.contains_key(key) {
                     pairs.push((sub_field, sup_dyn));
@@ -743,7 +746,7 @@ impl CheckCtx<'_> {
             self.constrain(sub_dyn, sup_dyn)?;
         }
 
-        let Some(sup_dyn) = sup.dyn_ty else {
+        let Some(sup_dyn) = sup.dyn_ty.filter(|_| listed_bound_dyn(sub, sup)) else {
             return Ok(());
         };
         for (key, &sub_field) in &sub.fields {
@@ -829,6 +832,9 @@ impl CheckCtx<'_> {
         if let Some(sub_dyn) = sub.dyn_ty {
             self.constrain(sub_dyn, sup_dyn)?;
         }
+        if !listed_bound_dyn(sub, sup) {
+            return Ok(());
+        }
         for (key, &sub_field) in &sub.fields {
             if !sup.fields.contains_key(key) {
                 self.constrain(sub_field, sup_dyn)?;
@@ -899,6 +905,15 @@ enum Side {
 
 /// `field` is missing; `available` are the record's fields, the field itself
 /// (present but optional) left out.
+/// Whether `sub`'s fields that `sup` doesn't name bound `sup`'s dyn field.
+/// Not when `sup` is `{ _: d, ... }`, any field (what a dynamic select or
+/// `attrValues` reads), and `sub` is open: its unlisted fields are unknown,
+/// so the listed ones don't say what any field is.
+fn listed_bound_dyn<A, B>(sub: &AttrSetTy<A>, sup: &AttrSetTy<B>) -> bool {
+    let any_field = sup.open && sup.fields.is_empty();
+    !(any_field && sub.open)
+}
+
 fn missing_field<'a>(
     field: &SmolStr,
     available: impl Iterator<Item = &'a SmolStr>,

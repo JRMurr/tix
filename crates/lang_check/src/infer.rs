@@ -39,7 +39,7 @@ use crate::storage::{InstanceVars, TypeEntry};
 use lang_ast::nameres::{DependentGroup, GroupedDefs};
 use lang_ast::Expr;
 use lang_ty::simplify::simplify;
-use lang_ty::{Frozen, PrimitiveTy, SArena, SNode, SRef, Ty};
+use lang_ty::{Frozen, OpKind, PrimitiveTy, SArena, SNode, SRef, Ty};
 
 /// What an extrusion does with the variables it copies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +85,92 @@ fn operator_prim(op: lang_ast::OverloadBinOp, ty: &Ty<TyId>) -> Option<Primitive
         }
         _ => None,
     }
+}
+
+/// The upper bounds of `bounded`'s operator results (pairs of result and
+/// bound) that a use can change, one pair per member of a bound. Left out:
+/// - an operator none of whose operands reaches a quantified var of the
+///   type: it is the same at every use, checked where it was written;
+/// - `number` on `- * /`, which the operator implies;
+/// - a var found nowhere else in `canon` (the slot a result flows into).
+fn required_op_bounds(
+    canon: &crate::collect::LocalCanon,
+    compared: &[SRef],
+    bounded: &[SRef],
+) -> Vec<(SRef, SRef)> {
+    let arena = &canon.arena;
+    let outer = |var: u32| canon.outer.iter().any(|&(n, _)| n == var);
+
+    let mut typed = vars_under(arena, &[&[canon.root], compared].concat());
+    typed.retain(|&var| !outer(var));
+    let varies = |result: SRef| {
+        let SNode::Op(op) = &arena[result] else {
+            return false;
+        };
+        let is_typed =
+            |node: &SNode| lang_ty::TyNode::var(node).is_some_and(|v| typed.contains(&v));
+        op.args
+            .iter()
+            .any(|&arg| arena.any_node_matches(arg, &is_typed))
+    };
+
+    let pairs: Vec<(SRef, Vec<SRef>)> = bounded
+        .chunks(2)
+        .filter(|refs| varies(refs[0]))
+        .map(|refs| {
+            let members = match &arena[refs[1]] {
+                SNode::Intersection(members) => members.to_vec(),
+                SNode::Top => Vec::new(),
+                _ => vec![refs[1]],
+            };
+            (refs[0], members)
+        })
+        .collect();
+
+    // Vars outside the bare var members of bounds.
+    let is_var = |node: SRef| lang_ty::TyNode::var(&arena[node]).is_some();
+    let mut roots = vec![canon.root];
+    roots.extend(compared);
+    roots.extend(pairs.iter().map(|(result, _)| *result));
+    let in_bounds = pairs
+        .iter()
+        .flat_map(|(_, members)| members.iter().copied());
+    roots.extend(in_bounds.filter(|&member| !is_var(member)));
+    let used = vars_under(arena, &roots);
+
+    let mut required = Vec::new();
+    for (result, members) in pairs {
+        let SNode::Op(op) = &arena[result] else {
+            continue;
+        };
+        let numeric = matches!(op.kind, OpKind::Sub | OpKind::Mul | OpKind::Div);
+        for member in members {
+            let implied = numeric && arena[member] == SNode::Primitive(PrimitiveTy::Number);
+            let filler = lang_ty::TyNode::var(&arena[member])
+                .is_some_and(|var| !used.contains(&var) && !outer(var));
+            if !implied && !filler {
+                required.push((result, member));
+            }
+        }
+    }
+    required
+}
+
+/// The var numbers reachable from `roots`.
+fn vars_under(arena: &SArena, roots: &[SRef]) -> FxHashSet<u32> {
+    let mut vars = FxHashSet::default();
+    let mut seen = FxHashSet::default();
+    let mut stack = roots.to_vec();
+    while let Some(node) = stack.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        if let Some(var) = lang_ty::TyNode::var(&arena[node]) {
+            vars.insert(var);
+        }
+        lang_ty::TyNode::for_each_child(&arena[node], &mut |child| stack.push(child));
+    }
+    vars
 }
 
 /// What a value compared with `member` must be: a number, string or path.
@@ -369,6 +455,36 @@ impl CheckCtx<'_> {
         }
     }
 
+    /// Record the results of `remaining`'s operators under each of `names`,
+    /// for their local schemes.
+    fn keep_op_results(
+        &mut self,
+        names: &[lang_ast::NameId],
+        remaining: &[super::PendingConstraint],
+    ) {
+        let results: Vec<TyId> = remaining
+            .iter()
+            .filter_map(|constraint| match constraint {
+                super::PendingConstraint::Overload(ov) if matches!(ov.op, DeferredOp::Arith(_)) => {
+                    Some(ov.constraint.ret)
+                }
+                super::PendingConstraint::Merge(mg) => Some(mg.ret),
+                _ => None,
+            })
+            .collect();
+        if results.is_empty() {
+            return;
+        }
+
+        for &name in names {
+            self.deferred
+                .op_results
+                .entry(name)
+                .or_default()
+                .extend(&results);
+        }
+    }
+
     /// Check each pending pattern default against how the body uses its
     /// field, on a copy of the field: the default must not become a lower
     /// bound of the field itself, or every call would see it mixed with the
@@ -612,21 +728,38 @@ impl CheckCtx<'_> {
             .filter(|ov| ov.op == DeferredOp::Compare)
             .map(|ov| (ov.constraint.lhs, ov.constraint.rhs, ov.constraint.at_expr))
             .collect();
-        let operands: Vec<TyId> = compares.iter().flat_map(|&(l, r, _)| [l, r]).collect();
+        let op_results = self
+            .deferred
+            .op_results
+            .get(&name)
+            .cloned()
+            .unwrap_or_default();
+
+        let compared: Vec<(TyId, Polarity)> = compares
+            .iter()
+            .flat_map(|&(l, r, _)| [(l, Polarity::Positive), (r, Polarity::Positive)])
+            .collect();
+        let bounded: Vec<(TyId, Polarity)> = op_results
+            .iter()
+            .flat_map(|&ret| [(ret, Polarity::Positive), (ret, Polarity::Negative)])
+            .collect();
 
         let canon = crate::collect::canonicalize_local_scheme(
             &self.types.storage,
             ty,
             floor,
             &self.defaults.failed,
-            &operands,
+            &compared,
+            &bounded,
             &mut self.scheme_equiv,
         );
+        let (compared, bounded) = canon.operands.split_at(compares.len() * 2);
         let compares = compares
             .iter()
-            .zip(canon.operands.chunks(2))
+            .zip(compared.chunks(2))
             .map(|(&(_, _, at), refs)| (refs[0], refs[1], at))
             .collect();
+        let op_bounds = required_op_bounds(&canon, compared, bounded).into();
         let open = |node: &lang_ty::SNode| {
             lang_ty::TyNode::var(node).is_some() || matches!(node, lang_ty::SNode::Import(..))
         };
@@ -641,6 +774,7 @@ impl CheckCtx<'_> {
             ty: scheme,
             outer,
             compares,
+            op_bounds,
         };
         self.local_schemes.insert(name, Some(scheme.clone()));
         Some(scheme)
@@ -696,6 +830,19 @@ impl CheckCtx<'_> {
                 inst,
             });
             self.defer_compare_at(lhs, rhs, at);
+        }
+        for &(result, bound) in scheme.op_bounds.iter() {
+            let result = self.materialize(&Frozen {
+                ty: scheme.ty.at(result),
+                inst,
+            });
+            let bound = self.materialize(&Frozen {
+                ty: scheme.ty.at(bound),
+                inst,
+            });
+            if let Err(err) = self.constrain_at(result, bound) {
+                self.diags.deferred_errors.push(err);
+            }
         }
         id
     }
@@ -786,6 +933,7 @@ impl CheckCtx<'_> {
         self.keep_unresolved_merges();
         let remaining = std::mem::take(&mut self.deferred.active);
         let group_names: Vec<lang_ast::NameId> = group.iter().map(|d| d.name()).collect();
+        self.keep_op_results(&group_names, &remaining);
         for constraint in remaining {
             if let super::PendingConstraint::Overload(ov) = constraint {
                 if group_names.len() == 1 {
@@ -824,7 +972,7 @@ impl CheckCtx<'_> {
             self.lift_reachable_vars(ty);
         }
 
-        self.compact_scc_graph(slots_before);
+        self.compact_scc_graph(slots_before, &group_names);
 
         self.types.storage.set_level(outer_level);
         let group_end = self.types.storage.len();
@@ -2063,12 +2211,13 @@ impl CheckCtx<'_> {
 
     /// Compact the bounds graph for an SCC group's type slots.
     ///
-    /// Runs three passes over `[slots_before..len)`:
+    /// Runs three passes over `[slots_before..len)`, then prunes the carried
+    /// overloads of the group's `names`:
     /// 1. **Pin**: Replace fully-determined variables with their concrete type.
     /// 2. **Dedup**: Remove duplicate bounds on remaining variables.
     /// 3. **Variable-free propagation**: Newly-concrete entries may make parents
     ///    variable-free, enabling O(1) extrusion short-circuits.
-    fn compact_scc_graph(&mut self, slots_before: usize) {
+    fn compact_scc_graph(&mut self, slots_before: usize, names: &[lang_ast::NameId]) {
         let t_compact = Instant::now();
         let vf_before = self.types.variable_free.len();
 
@@ -2083,13 +2232,17 @@ impl CheckCtx<'_> {
             self.types.try_mark_variable_free(TyId(idx as u32));
         }
 
-        // Pass 4: prune carried overloads whose operands are both concrete.
-        // These are fully resolved and would never contribute new constraints
-        // during future extrusions — keeping them would cause stale entries
-        // to accumulate.
-        let carried_before: usize = self.deferred.carried.values().map(|v| v.len()).sum();
-        let types = &self.types;
-        for overloads in self.deferred.carried.values_mut() {
+        // Pass 4: prune the group's carried overloads whose operands are both
+        // concrete. These are fully resolved and would never contribute new
+        // constraints during future extrusions. Earlier groups' were pruned
+        // in theirs: rescanning them every group is quadratic.
+        let mut pruned = 0;
+        for name in names {
+            let Some(overloads) = self.deferred.carried.get_mut(name) else {
+                continue;
+            };
+            let types = &self.types;
+            let before = overloads.len();
             overloads.retain(|ov| {
                 let lhs_concrete = types
                     .find_concrete_through_inter(ov.constraint.lhs)
@@ -2099,10 +2252,11 @@ impl CheckCtx<'_> {
                     .is_some();
                 !(lhs_concrete && rhs_concrete)
             });
+            pruned += before - overloads.len();
+            if overloads.is_empty() {
+                self.deferred.carried.remove(name);
+            }
         }
-        self.deferred.carried.retain(|_, v| !v.is_empty());
-        let carried_after: usize = self.deferred.carried.values().map(|v| v.len()).sum();
-        let pruned = carried_before - carried_after;
 
         let vf_after = self.types.variable_free.len();
         let elapsed = t_compact.elapsed();
