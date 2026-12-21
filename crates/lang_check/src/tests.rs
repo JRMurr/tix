@@ -11790,6 +11790,40 @@ fn shipped_filter_narrows_by_predicate() {
     .expect("filtered deps have `rename`");
 }
 
+/// A context type keeps what display drops: `lib.filter`'s `[a & t]`.
+#[test]
+fn context_lib_filter_narrows_by_predicate() {
+    let ctx = [(
+        SmolStr::from("lib"),
+        ParsedTy::TyVar(comment_parser::TypeVarValue::Reference("Lib".into())),
+    )]
+    .into_iter()
+    .collect();
+    let src = r#"{ lib }: map (d: d.rename) (lib.filter (d: d ? rename) [ { name = "a"; } { rename = "b"; } ])"#;
+    let (_, result) = check_str_with_context(src, ctx);
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| !d.kind.is_warning())
+        .map(|d| d.kind.to_string())
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// A filtered element displays as the union members its narrowing keeps.
+#[test]
+fn filter_narrowed_element_display() {
+    let nix = indoc! {r#"
+        let
+            deps = [ { name = "zlib"; } { name = "openssl"; rename = "libssl"; } ];
+        in map (d: d.rename) (builtins.filter (d: d ? rename) deps)
+    "#};
+    assert_eq!(
+        get_name_type(nix, "d").to_string(),
+        "{ name: string, rename: string }"
+    );
+}
+
 /// Each `pipe` stage may change the type.
 #[test]
 fn shipped_pipe_stages_change_type() {

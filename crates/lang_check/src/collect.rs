@@ -1580,6 +1580,7 @@ impl<'a> Canonicalizer<'a> {
                 // Distribute negations into unions (handles cases that bypass
                 // the contradiction retry path).
                 let concrete = simplify_union_neg_intersection(&mut self.arena, concrete);
+                let concrete = distribute_records_into_unions(&mut self.arena, concrete);
                 // Factor shared members from intersections of unions:
                 // (A|C) & (B|C) = C | (A&B).
                 let concrete = self.factor_shared(concrete);
@@ -1689,6 +1690,27 @@ fn canonicalize_two_pass(
         cancel,
         value_lits,
         CanonMode::Display,
+        equiv,
+    );
+    (arena, ty)
+}
+
+/// `canonicalize_standalone` for a declared type other files instantiate:
+/// exact, so a narrowing keeps its var (`filter`'s `[a & t]`).
+pub(crate) fn canonicalize_declared(
+    table: &TypeStorage,
+    ty_id: TyId,
+    polarity: Polarity,
+) -> (SArena, SRef) {
+    let equiv = EquivDsu::from_storage(table);
+    let (arena, ty, _) = canonicalize_two_pass_with(
+        table,
+        ty_id,
+        polarity,
+        None,
+        None,
+        ValueLits::Exact,
+        CanonMode::Export,
         equiv,
     );
     (arena, ty)
@@ -2466,6 +2488,92 @@ fn remove_redundant_negations(arena: &SArena, members: Vec<SNode>) -> Vec<SNode>
 
 /// Simplify `(A | B) & ~T` by removing union members that are subtypes of `T`.
 ///
+/// Distributes record members into unions: `(A | B) & R` is
+/// `(A & R) | (B & R)`. `B & R` is empty when `B` and `R` are disjoint, and
+/// `A & R` is `A` when `A` has every field `R` requires.
+///
+/// `{ rename: any, ... } & ({ name: string } | { name: string, rename: string })`
+/// is `{ name: string, rename: string }`.
+fn distribute_records_into_unions(arena: &mut SArena, members: Vec<SNode>) -> Vec<SNode> {
+    let records: SmallVec<[SNode; 4]> = members
+        .iter()
+        .filter(|m| matches!(m, SNode::AttrSet(_)))
+        .cloned()
+        .collect();
+    if records.is_empty() || !members.iter().any(|m| matches!(m, SNode::Union(_))) {
+        return members;
+    }
+
+    let mut result: Vec<SNode> = Vec::with_capacity(members.len());
+    let mut implied = vec![true; records.len()];
+    let mut changed = false;
+
+    for m in &members {
+        let SNode::Union(alts) = m else {
+            result.push(m.clone());
+            continue;
+        };
+
+        let kept: Vec<SNode> = alts
+            .iter()
+            .map(|&alt| arena[alt].clone())
+            .filter(|alt| !records.iter().any(|r| are_output_types_disjoint(alt, r)))
+            .collect();
+        changed |= kept.len() < alts.len();
+
+        for (record, implied) in records.iter().zip(&mut implied) {
+            *implied &= kept
+                .iter()
+                .all(|alt| has_required_fields(arena, alt, record));
+        }
+
+        match kept.len() {
+            // An empty member empties the whole intersection.
+            0 => return vec![SNode::Bottom],
+            1 => result.push(kept.into_iter().next().unwrap()),
+            _ => result.push(SNode::Union(
+                kept.into_iter().map(|alt| arena.intern(alt)).collect(),
+            )),
+        }
+    }
+
+    // A record every surviving alternative already satisfies adds nothing.
+    if implied.iter().any(|&i| i) {
+        changed = true;
+        result.retain(|m| {
+            !records
+                .iter()
+                .zip(&implied)
+                .any(|(record, &implied)| implied && m == record)
+        });
+    }
+
+    match changed {
+        // A negation left over from a union may now be implied.
+        true => remove_redundant_negations(arena, result),
+        false => members,
+    }
+}
+
+/// Whether `alt` has every field the open record `required` asks for, each
+/// at `any` or at the same type.
+fn has_required_fields(arena: &SArena, alt: &SNode, required: &SNode) -> bool {
+    let (SNode::AttrSet(alt), SNode::AttrSet(req)) = (alt, required) else {
+        return false;
+    };
+    if !req.open || req.dyn_ty.is_some() {
+        return false;
+    }
+
+    req.fields.iter().all(|(key, &ty)| {
+        let Some(&alt_ty) = alt.get(key) else {
+            return false;
+        };
+        let any = matches!(arena[ty], SNode::Top);
+        !alt.is_optional(key) && (any || alt_ty == ty)
+    })
+}
+
 /// Distributes the negation constraint into the union:
 ///   (A | B) & ~C  =  (A & ~C) | (B & ~C)
 /// When `B <: C`, `B & ~C = Bottom`, so the result is `A & ~C`.
@@ -3505,6 +3613,77 @@ mod tests {
             "string & ~null should simplify to string, got: {:?}",
             result_arena[result_ty]
         );
+    }
+
+    // -- distribute_records_into_unions tests ---------------------------------
+
+    /// `{ k1: t1, ... }` (open) or `{ k1: t1 }` (closed).
+    fn record(arena: &mut SArena, fields: Vec<(&str, SNode)>, open: bool) -> SNode {
+        SNode::AttrSet(AttrSetTy {
+            fields: fields
+                .into_iter()
+                .map(|(k, t)| (SmolStr::from(k), arena.intern(t)))
+                .collect(),
+            dyn_ty: None,
+            open,
+            extras: Default::default(),
+        })
+    }
+
+    #[test]
+    fn distribute_record_drops_disjoint_and_implied() {
+        // { rename: any, ... } & ({ name: string } | { name: string, rename: string })
+        //   → { name: string, rename: string }
+        let mut a = SArena::new();
+        let has_rename = record(&mut a, vec![("rename", SNode::Top)], true);
+        let without = record(&mut a, vec![("name", string())], false);
+        let with = record(
+            &mut a,
+            vec![("name", string()), ("rename", string())],
+            false,
+        );
+        let members = vec![has_rename, union(&mut a, vec![without, with.clone()])];
+        let result = distribute_records_into_unions(&mut a, members);
+        assert_eq!(result, vec![with]);
+    }
+
+    #[test]
+    fn distribute_record_keeps_record_not_implied() {
+        // { port: int, ... } & ({ name: string } | { port: any, ... }): the open
+        // alternative's `port` isn't known to be int, so the record stays.
+        let mut a = SArena::new();
+        let port_int = record(&mut a, vec![("port", int())], true);
+        let named = record(&mut a, vec![("name", string())], false);
+        let port_any = record(&mut a, vec![("port", SNode::Top)], true);
+        let members = vec![
+            port_int.clone(),
+            union(&mut a, vec![named, port_any.clone()]),
+        ];
+        let result = distribute_records_into_unions(&mut a, members);
+        assert_eq!(result, vec![port_int, port_any]);
+    }
+
+    #[test]
+    fn distribute_record_empties_intersection() {
+        // {} & (null | bool) & a → never: no member of the union is a record.
+        let mut a = SArena::new();
+        let empty = record(&mut a, vec![], false);
+        let members = vec![empty, union(&mut a, vec![null(), bool_()]), SNode::TyVar(0)];
+        let result = distribute_records_into_unions(&mut a, members);
+        assert_eq!(result, vec![SNode::Bottom]);
+    }
+
+    #[test]
+    fn distribute_record_leaves_overlapping_union() {
+        // { a: any, ... } & ({ a: int, ... } | { b: int, ... }): neither is
+        // disjoint (open), nor does every alternative have `a`.
+        let mut a = SArena::new();
+        let has_a = record(&mut a, vec![("a", SNode::Top)], true);
+        let a_int = record(&mut a, vec![("a", int())], true);
+        let b_int = record(&mut a, vec![("b", int())], true);
+        let members = vec![has_a, union(&mut a, vec![a_int, b_int])];
+        let result = distribute_records_into_unions(&mut a, members.clone());
+        assert_eq!(result, members);
     }
 
     // -- simplify_union_neg_intersection tests ----------------------------------
