@@ -972,7 +972,7 @@ impl CheckCtx<'_> {
             self.lift_reachable_vars(ty);
         }
 
-        self.compact_scc_graph(slots_before);
+        self.compact_scc_graph(slots_before, &group_names);
 
         self.types.storage.set_level(outer_level);
         let group_end = self.types.storage.len();
@@ -2211,12 +2211,13 @@ impl CheckCtx<'_> {
 
     /// Compact the bounds graph for an SCC group's type slots.
     ///
-    /// Runs three passes over `[slots_before..len)`:
+    /// Runs three passes over `[slots_before..len)`, then prunes the carried
+    /// overloads of the group's `names`:
     /// 1. **Pin**: Replace fully-determined variables with their concrete type.
     /// 2. **Dedup**: Remove duplicate bounds on remaining variables.
     /// 3. **Variable-free propagation**: Newly-concrete entries may make parents
     ///    variable-free, enabling O(1) extrusion short-circuits.
-    fn compact_scc_graph(&mut self, slots_before: usize) {
+    fn compact_scc_graph(&mut self, slots_before: usize, names: &[lang_ast::NameId]) {
         let t_compact = Instant::now();
         let vf_before = self.types.variable_free.len();
 
@@ -2231,13 +2232,17 @@ impl CheckCtx<'_> {
             self.types.try_mark_variable_free(TyId(idx as u32));
         }
 
-        // Pass 4: prune carried overloads whose operands are both concrete.
-        // These are fully resolved and would never contribute new constraints
-        // during future extrusions — keeping them would cause stale entries
-        // to accumulate.
-        let carried_before: usize = self.deferred.carried.values().map(|v| v.len()).sum();
-        let types = &self.types;
-        for overloads in self.deferred.carried.values_mut() {
+        // Pass 4: prune the group's carried overloads whose operands are both
+        // concrete. These are fully resolved and would never contribute new
+        // constraints during future extrusions. Earlier groups' were pruned
+        // in theirs: rescanning them every group is quadratic.
+        let mut pruned = 0;
+        for name in names {
+            let Some(overloads) = self.deferred.carried.get_mut(name) else {
+                continue;
+            };
+            let types = &self.types;
+            let before = overloads.len();
             overloads.retain(|ov| {
                 let lhs_concrete = types
                     .find_concrete_through_inter(ov.constraint.lhs)
@@ -2247,10 +2252,11 @@ impl CheckCtx<'_> {
                     .is_some();
                 !(lhs_concrete && rhs_concrete)
             });
+            pruned += before - overloads.len();
+            if overloads.is_empty() {
+                self.deferred.carried.remove(name);
+            }
         }
-        self.deferred.carried.retain(|_, v| !v.is_empty());
-        let carried_after: usize = self.deferred.carried.values().map(|v| v.len()).sum();
-        let pruned = carried_before - carried_after;
 
         let vf_after = self.types.variable_free.len();
         let elapsed = t_compact.elapsed();

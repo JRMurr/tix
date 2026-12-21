@@ -43,6 +43,9 @@ pub enum Growth {
 const BASE: usize = 60;
 /// Base size for scenarios whose items are a single small expression.
 const CHEAP_BASE: usize = 1000;
+/// Base size for `many_generic_arith`: big enough to show a quadratic, small
+/// enough for a debug build.
+const ARITH_BASE: usize = 500;
 /// Base size for `crate2nix`, whose items each cost the whole record.
 const CRATE2NIX_BASE: usize = 30;
 
@@ -112,6 +115,16 @@ pub const SCENARIOS: &[Scenario] = &[
             list(n, |i| {
                 format!(r#"(builtins.listToAttrs [ {{ name = "n{i}"; value = {i}; }} ])"#)
             })
+        },
+    },
+    // Each binding carries its unresolved `+`/`*` to later groups.
+    Scenario {
+        name: "many_generic_arith",
+        base: ARITH_BASE,
+        growth: Growth::Linear,
+        build: |n| {
+            let body = "{ a, b }: let s = a + b * 2; in if a == 0 then s else s + 1";
+            attrs(n, |_| body.to_string())
         },
     },
     Scenario {
