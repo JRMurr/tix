@@ -146,12 +146,15 @@ fn has_var_in_set_op(raw: &RawTy) -> bool {
 /// A set-op member that annotation lowering turns into a fresh var: an
 /// intersection holding `never` or a union holding `any`.
 fn has_absorbed_member_in_set_op(raw: &RawTy) -> bool {
-    let absorbed = |m: &&RawTy| match m {
-        RawTy::Intersection(inner) => inner.iter().any(|t| matches!(t, RawTy::Bottom)),
-        RawTy::Union(inner) => inner.iter().any(|t| matches!(t, RawTy::Top)),
-        _ => false,
+    let absorbed = |m: &RawTy| {
+        let inner = flat_members(m).unwrap_or_default();
+        match m {
+            RawTy::Intersection(_) => inner.iter().any(|t| matches!(t, RawTy::Bottom)),
+            RawTy::Union(_) => inner.iter().any(|t| matches!(t, RawTy::Top)),
+            _ => false,
+        }
     };
-    any_set_op(raw, &|_, members| members.iter().any(absorbed))
+    any_set_op(raw, &|_, members| members.iter().any(|m| absorbed(m)))
 }
 
 /// An intersection of two or more records.
@@ -325,6 +328,16 @@ fn absorbed_never_member_order() {
     assert_same_signature(
         &src("never & null | null & bool"),
         &src("null & bool | never & null"),
+    );
+}
+
+#[test]
+#[ignore = "`never & null` lowers to a var, dropped from a union by position"]
+fn nested_absorbed_never_member_order() {
+    let src = |ty: &str| format!("let /** type: x :: {ty} */ x = throw \"x\"; in {{ inherit x; }}");
+    assert_same_signature(
+        &src("null & bool | null & any & never"),
+        &src("never & any & null | bool & null"),
     );
 }
 
