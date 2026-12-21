@@ -170,6 +170,15 @@ fn add_coerces_out_path_record() {
     );
 }
 
+// An open record may have `outPath`, as in interpolation.
+#[test]
+fn add_coerces_open_record() {
+    assert_root(
+        r#"let /** type: src :: { rev: string, ... } */ src = src; in src + "/flake.nix""#,
+        "string",
+    );
+}
+
 mod hegel_tests {
     use hegel::generators;
     use hegel::TestCase;

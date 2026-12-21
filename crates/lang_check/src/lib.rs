@@ -548,6 +548,9 @@ pub(crate) struct LocalScheme {
     /// Comparisons `lhs < rhs` of its operand nodes, checked per instance,
     /// and where each was written.
     pub(crate) compares: std::sync::Arc<[(lang_ty::SRef, lang_ty::SRef, ExprId)]>,
+    /// Unresolved operator results and what each must be (`Merge(a, b)` and
+    /// `{ z: c, ... }` for `(a // b).z`), constrained per instance.
+    pub(crate) op_bounds: std::sync::Arc<[(lang_ty::SRef, lang_ty::SRef)]>,
 }
 
 /// A generalized name's type: variables at or above `level` (the level its
@@ -1151,6 +1154,9 @@ pub struct DeferredConstraints {
     /// being instantiated are re-instantiated — changing growth from O(3^N)
     /// to O(N).
     pub carried: FxHashMap<lang_ast::NameId, Vec<PendingOverload>>,
+    /// Results of the operators (`+ - * /`, `//`) left unresolved in each
+    /// name's group: their upper bounds ride the name's local scheme.
+    pub op_results: FxHashMap<lang_ast::NameId, Vec<TyId>>,
 }
 
 /// Inputs from outside the file: imported files' types and the context

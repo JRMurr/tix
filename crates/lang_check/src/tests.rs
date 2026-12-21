@@ -8050,6 +8050,38 @@ fn has_field_direct_merge_missing() {
     );
 }
 
+// A generic merge's field requirement holds at each use.
+#[test]
+fn has_field_generic_merge_missing() {
+    let err = get_check_error("let f = a: b: (a // b).z; in f { x = 1; } { y = 2; }");
+    assert!(
+        matches!(err, TixDiagnosticKind::MissingField { ref field, .. } if field == "z"),
+        "expected MissingField for 'z', got: {err:?}"
+    );
+}
+
+test_case!(
+    has_field_generic_merge_present,
+    "let f = a: b: (a // b).z; in f { x = 1; } { z = 2; }",
+    Int
+);
+
+// A generic `+`'s result requirement holds at each use.
+#[test]
+fn generic_add_result_requirement() {
+    let err = get_check_error("let f = a: b: builtins.stringLength (a + b); in f 1 2");
+    assert!(
+        matches!(err, TixDiagnosticKind::TypeMismatch { .. }),
+        "expected TypeMismatch, got: {err:?}"
+    );
+}
+
+test_case!(
+    generic_add_result_requirement_met,
+    r#"let f = a: b: builtins.stringLength (a + b); in f "x" "y""#,
+    Int
+);
+
 // Direct merge + field access: field present → ok.
 test_case!(
     has_field_direct_merge_present,

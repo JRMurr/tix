@@ -394,7 +394,7 @@ merged = base // override;
 | `path` | `string` | `path` |
 | `string` | `path` | `string` |
 
-A record with `outPath` (a derivation, a flake input) counts as a `string` on the left of `+`. Other arithmetic operators (`-`, `*`, `/`) work on `int` and `float`.
+A record with `outPath` or `__toString` (a derivation, a flake input) counts as a `string` on the left of `+`, and so does an open record, which may have them. Other arithmetic operators (`-`, `*`, `/`) work on `int` and `float`.
 
 Comparisons (`<`, `<=`, `>`, `>=`) take two numbers (`int` and `float` mix), two strings, two paths or two lists, compared elementwise.
 

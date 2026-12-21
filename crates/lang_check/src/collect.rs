@@ -1744,13 +1744,15 @@ pub(crate) fn canonicalize_standalone_shared(
 /// A local generic binding's type as a scheme: export canonicalization with
 /// the variables below `floor` kept as themselves (returned), shared with
 /// the enclosing scope. `operands` (its constraints' operands) are
-/// canonicalized with it, sharing its variables.
+/// canonicalized with it, sharing its variables; `trailing` ones too, but
+/// after co-occurrence is detected, so they leave the type as it is.
 pub(crate) fn canonicalize_local_scheme(
     table: &TypeStorage,
     ty_id: TyId,
     floor: u32,
     failed_defaults: &FxHashSet<TyId>,
-    operands: &[TyId],
+    operands: &[(TyId, Polarity)],
+    trailing: &[(TyId, Polarity)],
     equiv: &mut EquivDsu,
 ) -> LocalCanon {
     let mut shared = std::mem::take(equiv);
@@ -1761,12 +1763,17 @@ pub(crate) fn canonicalize_local_scheme(
     canon.floor = Some(floor);
     canon.failed_defaults = failed_defaults.clone();
     let ty = canon.canonicalize_child(ty_id, Positive);
-    let refs = operands
+    let mut refs: Vec<SRef> = operands
         .iter()
-        .map(|&op| canon.canonicalize_child(op, Positive))
+        .map(|&(op, polarity)| canon.canonicalize_child(op, polarity))
         .collect();
     let cooccurring = canon.detected_cooccurring();
     if cooccurring.is_empty() {
+        refs.extend(
+            trailing
+                .iter()
+                .map(|&(op, polarity)| canon.canonicalize_child(op, polarity)),
+        );
         *equiv = canon.equiv;
         return LocalCanon::renumbered(canon.arena, ty, refs, &canon.outer);
     }
@@ -1780,7 +1787,8 @@ pub(crate) fn canonicalize_local_scheme(
     let ty2 = canon2.canonicalize_child(ty_id, Positive);
     let refs = operands
         .iter()
-        .map(|&op| canon2.canonicalize_child(op, Positive))
+        .chain(trailing)
+        .map(|&(op, polarity)| canon2.canonicalize_child(op, polarity))
         .collect();
     *equiv = canon2.equiv;
     LocalCanon::renumbered(canon2.arena, ty2, refs, &canon2.outer)
